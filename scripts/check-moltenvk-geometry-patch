@@ -1,0 +1,104 @@
+#!/bin/sh
+# Check the narrow source invariant fixed by the Limen MoltenVK patch.
+# This is intentionally source-level: it does not launch a VM or require a
+# game disk, and it catches the old null-stage-handle dereference before build.
+set -eu
+
+source_dir=${1:?usage: check-moltenvk-geometry-patch MOLTENVK_SOURCE_DIR}
+pipeline="$source_dir/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm"
+spirv_msl="$source_dir/External/SPIRV-Cross/spirv_msl.cpp"
+
+test -f "$pipeline" || {
+    echo "MoltenVK pipeline source not found: $pipeline" >&2
+    exit 2
+}
+test -f "$spirv_msl" || {
+    echo "SPIRV-Cross MSL source not found: $spirv_msl" >&2
+    exit 2
+}
+
+grep -Fq '_vertexModule->getSPIRV()' "$pipeline" || {
+    echo 'geometry pipeline does not use the resolved vertex module' >&2
+    exit 1
+}
+grep -Fq '_geometryModule->getSPIRV()' "$pipeline" || {
+    echo 'geometry pipeline does not use the resolved geometry module' >&2
+    exit 1
+}
+if grep -Fq '((MVKShaderModule*)pVertexSS->module)->getSPIRV()' "$pipeline" ||
+   grep -Fq '((MVKShaderModule*)pGeometrySS->module)->getSPIRV()' "$pipeline"; then
+    echo 'geometry pipeline still dereferences stage module handles directly' >&2
+    exit 1
+fi
+
+grep -Fq 'pCreateInfo->module == VK_NULL_HANDLE' "$pipeline" || {
+    echo 'inline shader-module resolution guard is missing' >&2
+    exit 1
+}
+grep -Fq 'VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO' "$pipeline" || {
+    echo 'inline shader-module create-info handling is missing' >&2
+    exit 1
+}
+grep -Fq 'payload.vertices[i].in.' "$spirv_msl" || {
+    echo 'vertex mesh payload does not exclude builtin-only output members' >&2
+    exit 1
+}
+
+grep -Fq '!active_output_builtins.get(BuiltInPosition);' "$spirv_msl" || {
+    echo 'geometry mesh output position fix is missing' >&2
+    exit 1
+}
+grep -Fq '!capture_output_to_buffer && !xfb_buffer_id' "$spirv_msl" || {
+    echo 'transform-feedback buffer is still treated as read-only' >&2
+    exit 1
+}
+grep -Fq 'spvXfbCapacity' "$spirv_msl" || {
+	echo 'geometry transform-feedback capacity guard is missing' >&2
+	exit 1
+}
+grep -Fq 'spvXfbBaseBuffer' "$spirv_msl" || {
+    echo 'geometry transform-feedback does not preserve the Begin byte offset separately' >&2
+    exit 1
+}
+grep -Fq 'spvXfbVertexOrdinal = spvPrimitiveIndex *' "$spirv_msl" || {
+    echo 'geometry transform-feedback record placement does not follow primitive order' >&2
+    exit 1
+}
+grep -Fq 'atomic_fetch_max_explicit' "$spirv_msl" || {
+    echo 'geometry transform-feedback End counter does not advance monotonically' >&2
+    exit 1
+}
+if grep -Fq 'spvXfbReserved' "$spirv_msl"; then
+    echo 'geometry transform-feedback still allocates record slots by execution-order CAS' >&2
+    exit 1
+fi
+grep -Fq 'spvXfbCounterBuffer' "$spirv_msl" || {
+    echo 'geometry transform-feedback counter buffer is missing' >&2
+    exit 1
+}
+grep -Fq 'builtin_block_type_is_required = is_mesh_shader() || msl_options.for_mesh_pipeline' "$spirv_msl" || {
+    echo 'geometry builtin payload block declaration is missing' >&2
+    exit 1
+}
+grep -Fq 'var->storage == StorageClassInput)' "$spirv_msl" || {
+    echo 'geometry payload builtin members are still rewritten as stage aliases' >&2
+    exit 1
+}
+grep -Fq '_limen_per_vertex' "$spirv_msl" || {
+    echo 'vertex payload does not carry the builtin per-vertex block' >&2
+    exit 1
+}
+grep -Fq 'per_vertex_type_id && outputs_by_builtin.count(BuiltInPosition)' "$spirv_msl" || {
+    echo 'vertex payload carries builtin data when the geometry stage does not consume it' >&2
+    exit 1
+}
+grep -Fq 'addNextStageInputToShaderConversionConfig(shaderConfig, geometryInputs)' "$pipeline" || {
+    echo 'vertex conversion is not informed by geometry inputs' >&2
+    exit 1
+}
+grep -Fq 'shaderConfig.shaderOutputs.clear();' "$pipeline" || {
+    echo 'geometry conversion reuses the vertex requested-output interface' >&2
+    exit 1
+}
+
+printf '%s\n' 'MoltenVK geometry inline-module source check passed'

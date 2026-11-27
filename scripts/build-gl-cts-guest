@@ -1,0 +1,49 @@
+#!/bin/sh
+# Native ARM64 GL CTS for the disposable guest capability harness.
+set -eu
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+source_dir=${LIMEN_GL_CTS_SOURCE_DIR:-"$project_dir/build/upstream/vk-gl-cts-1.4.6.2"}
+build_dir=${LIMEN_GL_CTS_BUILD_DIR:-"$project_dir/build/build/gl-cts-guest"}
+output_dir=${LIMEN_GL_CTS_OUTPUT_DIR:-"$project_dir/build/runtime/gl-cts-guest"}
+revision=f6a29701220f34dd1407513bfe80d74ca7b392ce
+sdk='registry.gitlab.steamos.cloud/proton/steamrt4/sdk/arm64-llvm@sha256:99db33ac7a587feb12e91150787b5e7ca5380d5506ae019574b44d3c7b611f7a'
+test -d "$source_dir" || {
+    echo 'Missing pinned VK-GL-CTS checkout; run scripts/build-vulkan-cts first.' >&2
+    exit 1
+}
+test "$(git -C "$source_dir" rev-parse HEAD)" = "$revision"
+test -z "$(git -C "$source_dir" status --porcelain --untracked-files=no)"
+# fetch_sources.py pins each external archive and verifies its digest.
+python3 "$source_dir/external/fetch_sources.py"
+mkdir -p "$build_dir" "$output_dir"
+docker run --rm --read-only --platform linux/arm64 --entrypoint sh \
+    --tmpfs /tmp:rw,size=512m \
+    -e CC=/usr/bin/gcc -e CXX=/usr/bin/g++ -e CCACHE_DISABLE=1 \
+    -e CCACHE_DIR=/tmp/ccache -e XDG_CACHE_HOME=/tmp/cache \
+    -v "$source_dir:/src" -v "$build_dir:/build" "$sdk" -ec '
+        cmake -S /src -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DDEQP_TARGET=x11_glx -DDEQP_CPU=DE_CPU_ARM_64 \
+            -DCMAKE_C_COMPILER=/usr/bin/gcc -DCMAKE_CXX_COMPILER=/usr/bin/g++ \
+            -DSELECTED_BUILD_TARGETS=glcts
+        cmake --build /build --target glcts --parallel 2
+    '
+module_dir="$build_dir/external/openglcts/modules"
+file "$module_dir/glcts" | grep -q 'ARM aarch64'
+root="$output_dir/root/opt/limen/gl-cts"
+mkdir -p "$root"
+install -m 0755 "$module_dir/glcts" "$root/glcts"
+for name in gl_cts gles2 gles3 gles31; do
+    mkdir -p "$root/$name"
+    for data in data shaders graphicsfuzz; do
+        if test -d "$module_dir/$name/$data"; then
+            cp -R "$module_dir/$name/$data" "$root/$name/"
+        fi
+    done
+done
+{
+    printf 'cts_revision=%s\nsdk=%s\narchitecture=aarch64\ntarget=x11_glx\nbuild_type=Release\n' "$revision" "$sdk"
+    shasum -a 256 "$source_dir/external/fetch_sources.py" "$0"
+} > "$output_dir/build.lock"
+(cd "$output_dir/root" && find opt -type f -exec shasum -a 256 {} \; | LC_ALL=C sort) > "$output_dir/artifacts.sha256"
+tar -C "$output_dir/root" -cf "$output_dir/gl-cts-tools.tar" opt
+echo "Guest GL CTS archive: $output_dir/gl-cts-tools.tar"

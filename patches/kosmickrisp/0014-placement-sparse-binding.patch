@@ -1,0 +1,765 @@
+Tracks-upstream: none (Mesa issue #14251 still lists KosmicKrisp sparse memory as unimplemented; checked 2026-09-29)
+Related-upstream: common Vulkan vkQueueBindSparse runtime; PanVK, Turnip, PVR sparse implementations
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/bridge/mtl_command_queue.h b/src/kosmickrisp/bridge/mtl_command_queue.h
+index 11b2ba2..3c5ecc4 100644
+--- a/src/kosmickrisp/bridge/mtl_command_queue.h
++++ b/src/kosmickrisp/bridge/mtl_command_queue.h
+@@ -32,6 +32,16 @@ void mtl_signal_event(mtl_command_queue *queue, mtl_event *event,
+ void mtl_wait_for_event(mtl_command_queue *queue, mtl_event *event,
+                         uint64_t value);
+ 
++void mtl_command_queue_update_buffer_mapping(
++   mtl_command_queue *queue, mtl_buffer *buffer, mtl_heap *heap,
++   enum mtl_sparse_mapping_mode mode, uint64_t resource_page_offset,
++   uint64_t page_count, uint64_t heap_page_offset);
++void mtl_command_queue_update_texture_opaque_mapping(
++   mtl_command_queue *queue, mtl_texture *texture, mtl_heap *heap,
++   enum mtl_sparse_mapping_mode mode, uint64_t resource_page_offset,
++   uint64_t page_count, uint64_t heap_page_offset,
++   enum mtl_sparse_page_size page_size);
++
+ void mtl_command_queue_commit(mtl_command_queue *queue,
+                               mtl_command_buffer **command_buffers,
+                               uint32_t count, mtl_commit_options *options);
+diff --git a/src/kosmickrisp/bridge/mtl_command_queue.m b/src/kosmickrisp/bridge/mtl_command_queue.m
+index c8ed5bb..f1d6f87 100644
+--- a/src/kosmickrisp/bridge/mtl_command_queue.m
++++ b/src/kosmickrisp/bridge/mtl_command_queue.m
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "mtl_command_queue.h"
++#include "util/macros.h"
+ 
+ #include <Metal/MTLDevice.h>
+ #include <Metal/MTLCommandQueue.h>
+@@ -96,6 +97,114 @@ mtl_wait_for_event(mtl_command_queue *queue, mtl_event *event, uint64_t value)
+    }
+ }
+ 
++void
++mtl_command_queue_update_buffer_mapping(mtl_command_queue *queue,
++                                        mtl_buffer *buffer, mtl_heap *heap,
++                                        enum mtl_sparse_mapping_mode mode,
++                                        uint64_t resource_page_offset,
++                                        uint64_t page_count,
++                                        uint64_t heap_page_offset)
++{
++   @autoreleasepool {
++      MTL4UpdateSparseBufferMappingOperation op = {
++         .mode = (MTLSparseTextureMappingMode)mode,
++         .bufferRange = NSMakeRange(resource_page_offset, page_count),
++         .heapOffset = heap_page_offset,
++      };
++      [(id<MTL4CommandQueue>)queue updateBufferMappings:(id<MTLBuffer>)buffer
++         heap:(id<MTLHeap>)heap operations:&op count:1];
++   }
++}
++
++static NSUInteger
++mtl_command_queue_sparse_texture_slice_count(id<MTLTexture> texture)
++{
++   switch (texture.textureType) {
++   case MTLTextureTypeCube: return 6;
++   case MTLTextureTypeCubeArray: return texture.arrayLength * 6;
++   case MTLTextureType1DArray:
++   case MTLTextureType2DArray:
++   case MTLTextureType2DMultisampleArray: return texture.arrayLength;
++   default: return 1;
++   }
++}
++
++void
++mtl_command_queue_update_texture_opaque_mapping(
++   mtl_command_queue *queue, mtl_texture *texture, mtl_heap *heap,
++   enum mtl_sparse_mapping_mode mode, uint64_t resource_page_offset,
++   uint64_t page_count, uint64_t heap_page_offset,
++   enum mtl_sparse_page_size page_size)
++{
++   @autoreleasepool {
++      id<MTLTexture> tex = (id<MTLTexture>)texture;
++      id<MTLDevice> dev = tex.device;
++      id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
++      MTLSize tile = [dev sparseTileSizeWithTextureType:tex.textureType
++                                           pixelFormat:tex.pixelFormat
++                                           sampleCount:tex.sampleCount
++                                        sparsePageSize:(MTLSparsePageSize)page_size];
++      const NSUInteger slices = mtl_command_queue_sparse_texture_slice_count(tex);
++      const NSUInteger first_tail = MIN(tex.firstMipmapInTail,
++                                        tex.mipmapLevelCount);
++      uint64_t flat = 0, remaining = page_count, heap_page = heap_page_offset;
++
++      for (NSUInteger slice = 0; slice < slices && remaining; slice++) {
++         for (NSUInteger level = 0; level < first_tail && remaining; level++) {
++            MTLRegion pixels = MTLRegionMake3D(0, 0, 0,
++               MAX((NSUInteger)1, tex.width >> level),
++               MAX((NSUInteger)1, tex.height >> level),
++               MAX((NSUInteger)1, tex.depth >> level));
++            MTLRegion tiles = {0};
++            [dev convertSparsePixelRegions:&pixels toTileRegions:&tiles
++               withTileSize:tile
++               alignmentMode:MTLSparseTextureRegionAlignmentModeOutward
++               numRegions:1];
++            const uint64_t level_pages = tiles.size.width * tiles.size.height *
++                                         tiles.size.depth;
++            for (uint64_t local = 0; local < level_pages && remaining;
++                 local++, flat++) {
++               if (flat < resource_page_offset)
++                  continue;
++               const NSUInteger x = local % tiles.size.width;
++               const NSUInteger y = (local / tiles.size.width) % tiles.size.height;
++               const NSUInteger z = local / (tiles.size.width * tiles.size.height);
++               MTL4UpdateSparseTextureMappingOperation op = {
++                  .mode = (MTLSparseTextureMappingMode)mode,
++                  .textureRegion = MTLRegionMake3D(x, y, z, 1, 1, 1),
++                  .textureLevel = level,
++                  .textureSlice = slice,
++                  .heapOffset = heap_page,
++               };
++               [q updateTextureMappings:tex heap:(id<MTLHeap>)heap
++                              operations:&op count:1];
++               remaining--; heap_page++;
++            }
++         }
++         if (remaining && first_tail < tex.mipmapLevelCount) {
++            const uint64_t page_B = [dev sparseTileSizeInBytesForSparsePageSize:
++                                       (MTLSparsePageSize)page_size];
++            const uint64_t tail_pages = DIV_ROUND_UP(tex.tailSizeInBytes, page_B);
++            for (uint64_t local = 0; local < tail_pages && remaining;
++                 local++, flat++) {
++               if (flat < resource_page_offset)
++                  continue;
++               MTL4UpdateSparseTextureMappingOperation op = {
++                  .mode = (MTLSparseTextureMappingMode)mode,
++                  .textureRegion = MTLRegionMake3D(local, 0, 0, 1, 1, 1),
++                  .textureLevel = first_tail,
++                  .textureSlice = slice,
++                  .heapOffset = heap_page,
++               };
++               [q updateTextureMappings:tex heap:(id<MTLHeap>)heap
++                              operations:&op count:1];
++               remaining--; heap_page++;
++            }
++         }
++      }
++   }
++}
++
+ void
+ mtl_command_queue_commit(mtl_command_queue *queue,
+                          mtl_command_buffer **command_buffers, uint32_t count,
+diff --git a/src/kosmickrisp/bridge/mtl_device.h b/src/kosmickrisp/bridge/mtl_device.h
+index 3e34975..f7063da 100644
+--- a/src/kosmickrisp/bridge/mtl_device.h
++++ b/src/kosmickrisp/bridge/mtl_device.h
+@@ -36,6 +36,7 @@ uint64_t mtl_device_max_buffer_length(mtl_device *dev);
+ uint64_t mtl_device_recommended_max_working_set_size(mtl_device *dev);
+ uint64_t mtl_device_current_allocated_size(mtl_device *dev);
+ uint32_t mtl_device_max_argument_buffer_sampler_count(mtl_device *dev);
++bool mtl_device_supports_placement_sparse(mtl_device *dev);
+ 
+ /* Timestamp query */
+ uint64_t mtl_device_get_gpu_timestamp(mtl_device *dev);
+@@ -66,6 +67,8 @@ struct mtl_size mtl_sparse_tile_count(mtl_device *device,
+ /* Resource creation */
+ mtl_buffer *mtl_new_buffer_with_bytes_no_copy(mtl_device *device, void *ptr,
+                                               uint64_t size_B);
++mtl_buffer *mtl_new_placement_sparse_buffer(mtl_device *device, uint64_t size_B,
++                                            enum mtl_sparse_page_size page_size);
+ mtl_texture *mtl_new_render_target_texture(mtl_device *device,
+                                                   enum mtl_pixel_format format,
+                                                   uint32_t width, uint32_t height,
+diff --git a/src/kosmickrisp/bridge/mtl_device.m b/src/kosmickrisp/bridge/mtl_device.m
+index f6e220b..cc9c2c4 100644
+--- a/src/kosmickrisp/bridge/mtl_device.m
++++ b/src/kosmickrisp/bridge/mtl_device.m
+@@ -180,6 +180,16 @@ mtl_device_max_argument_buffer_sampler_count(mtl_device *dev)
+    }
+ }
+ 
++bool
++mtl_device_supports_placement_sparse(mtl_device *dev)
++{
++   @autoreleasepool {
++      id<MTLDevice> device = (id<MTLDevice>)dev;
++      return [device respondsToSelector:@selector(supportsPlacementSparse)] &&
++             device.supportsPlacementSparse;
++   }
++}
++
+ /* Timestamp query */
+ uint64_t
+ mtl_device_get_gpu_timestamp(mtl_device *dev)
+@@ -357,6 +367,18 @@ mtl_new_render_target_texture(mtl_device *device, enum mtl_pixel_format format,
+    }
+ }
+ 
++mtl_buffer *
++mtl_new_placement_sparse_buffer(mtl_device *device, uint64_t size_B,
++                                enum mtl_sparse_page_size page_size)
++{
++   @autoreleasepool {
++      id<MTLDevice> dev = (id<MTLDevice>)device;
++      return [dev newBufferWithLength:size_B
++                              options:MTLResourceStorageModePrivate
++              placementSparsePageSize:(MTLSparsePageSize)page_size];
++   }
++}
++
+ mtl_buffer *
+ mtl_new_buffer_with_bytes_no_copy(mtl_device *device, void* ptr,
+                                   uint64_t size_B)
+diff --git a/src/kosmickrisp/bridge/mtl_heap.h b/src/kosmickrisp/bridge/mtl_heap.h
+index 1a2f31a..7cabf3c 100644
+--- a/src/kosmickrisp/bridge/mtl_heap.h
++++ b/src/kosmickrisp/bridge/mtl_heap.h
+@@ -26,6 +26,11 @@ mtl_buffer *mtl_new_buffer_with_length(mtl_heap *heap, uint64_t size_B,
+                                        uint64_t offset_B);
+ mtl_texture *mtl_new_texture_with_descriptor(
+    mtl_heap *heap, const struct kk_image_layout *layout, uint64_t offset);
++mtl_texture *mtl_new_placement_sparse_texture(
++   mtl_device *device, const struct kk_image_layout *layout,
++   enum mtl_sparse_page_size page_size);
++uint64_t mtl_placement_sparse_texture_page_count(
++   mtl_texture *texture, enum mtl_sparse_page_size page_size);
+ 
+ void mtl_heap_set_label(mtl_heap *heap, const char *label);
+ void mtl_resource_set_label(mtl_resource *resource, const char *label);
+diff --git a/src/kosmickrisp/bridge/mtl_heap.m b/src/kosmickrisp/bridge/mtl_heap.m
+index dc1e66c..db22218 100644
+--- a/src/kosmickrisp/bridge/mtl_heap.m
++++ b/src/kosmickrisp/bridge/mtl_heap.m
+@@ -24,6 +24,7 @@ mtl_new_heap(mtl_device *device, uint64_t size,
+       descriptor.resourceOptions = (MTLResourceOptions)resource_options;
+       descriptor.size = size;
+       descriptor.sparsePageSize = MTLSparsePageSize16;
++      descriptor.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize64;
+       return [dev newHeapWithDescriptor:descriptor];
+    }
+ }
+@@ -82,6 +83,77 @@ mtl_new_texture_with_descriptor(mtl_heap *heap,
+    }
+ }
+ 
++mtl_texture *
++mtl_new_placement_sparse_texture(mtl_device *device,
++                                 const struct kk_image_layout *layout,
++                                 enum mtl_sparse_page_size page_size)
++{
++   @autoreleasepool {
++      id<MTLDevice> dev = (id<MTLDevice>)device;
++      MTLTextureDescriptor *descriptor =
++         [mtl_new_texture_descriptor(layout) autorelease];
++      descriptor.resourceOptions = MTLResourceStorageModePrivate;
++      descriptor.placementSparsePageSize = (MTLSparsePageSize)page_size;
++      return [dev newTextureWithDescriptor:descriptor];
++   }
++}
++
++static NSUInteger
++mtl_sparse_texture_slice_count(id<MTLTexture> texture)
++{
++   switch (texture.textureType) {
++   case MTLTextureTypeCube:
++      return 6;
++   case MTLTextureTypeCubeArray:
++      return texture.arrayLength * 6;
++   case MTLTextureType1DArray:
++   case MTLTextureType2DArray:
++   case MTLTextureType2DMultisampleArray:
++      return texture.arrayLength;
++   default:
++      return 1;
++   }
++}
++
++uint64_t
++mtl_placement_sparse_texture_page_count(mtl_texture *texture,
++                                        enum mtl_sparse_page_size page_size)
++{
++   @autoreleasepool {
++      id<MTLTexture> tex = (id<MTLTexture>)texture;
++      id<MTLDevice> dev = tex.device;
++      MTLSize tile = [dev sparseTileSizeWithTextureType:tex.textureType
++                                           pixelFormat:tex.pixelFormat
++                                           sampleCount:tex.sampleCount
++                                        sparsePageSize:(MTLSparsePageSize)page_size];
++      const NSUInteger slices = mtl_sparse_texture_slice_count(tex);
++      uint64_t pages = 0;
++      const NSUInteger first_tail = MIN(tex.firstMipmapInTail,
++                                        tex.mipmapLevelCount);
++
++      for (NSUInteger level = 0; level < first_tail; level++) {
++         MTLRegion pixels = MTLRegionMake3D(0, 0, 0,
++            MAX((NSUInteger)1, tex.width >> level),
++            MAX((NSUInteger)1, tex.height >> level),
++            MAX((NSUInteger)1, tex.depth >> level));
++         MTLRegion tiles = {0};
++         [dev convertSparsePixelRegions:&pixels toTileRegions:&tiles
++            withTileSize:tile
++            alignmentMode:MTLSparseTextureRegionAlignmentModeOutward
++            numRegions:1];
++         pages += tiles.size.width * tiles.size.height * tiles.size.depth *
++                  slices;
++      }
++
++      if (first_tail < tex.mipmapLevelCount) {
++         const uint64_t page_B =
++            [dev sparseTileSizeInBytesForSparsePageSize:(MTLSparsePageSize)page_size];
++         pages += DIV_ROUND_UP(tex.tailSizeInBytes, page_B) * slices;
++      }
++      return pages;
++   }
++}
++
+ void
+ mtl_heap_set_label(mtl_heap *heap, const char *label)
+ {
+diff --git a/src/kosmickrisp/bridge/mtl_types.h b/src/kosmickrisp/bridge/mtl_types.h
+index 727a7dd..82c83e1 100644
+--- a/src/kosmickrisp/bridge/mtl_types.h
++++ b/src/kosmickrisp/bridge/mtl_types.h
+@@ -64,6 +64,17 @@ enum mtl_storage_mode {
+    MTL_STORAGE_MODE_MEMORYLESS = 3,
+ };
+ 
++enum mtl_sparse_page_size {
++   MTL_SPARSE_PAGE_SIZE_16 = 101,
++   MTL_SPARSE_PAGE_SIZE_64 = 102,
++   MTL_SPARSE_PAGE_SIZE_256 = 103,
++};
++
++enum mtl_sparse_mapping_mode {
++   MTL_SPARSE_MAPPING_MODE_MAP = 0,
++   MTL_SPARSE_MAPPING_MODE_UNMAP = 1,
++};
++
+ enum mtl_hazard_tracking_mode {
+    MTL_HAZARD_TRACKING_MODE_DFEAULT = 0,
+    MTL_HAZARD_TRACKING_MODE_UNTRACKED = 1,
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_command_queue.c b/src/kosmickrisp/bridge/stubs/mtl_command_queue.c
+index e5687e5..5e7b5bd 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_command_queue.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_command_queue.c
+@@ -49,6 +49,25 @@ mtl_wait_for_event(mtl_command_queue *queue, mtl_event *event, uint64_t value)
+ {
+ }
+ 
++void
++mtl_command_queue_update_buffer_mapping(mtl_command_queue *queue,
++                                        mtl_buffer *buffer, mtl_heap *heap,
++                                        enum mtl_sparse_mapping_mode mode,
++                                        uint64_t resource_page_offset,
++                                        uint64_t page_count,
++                                        uint64_t heap_page_offset)
++{
++}
++
++void
++mtl_command_queue_update_texture_opaque_mapping(
++   mtl_command_queue *queue, mtl_texture *texture, mtl_heap *heap,
++   enum mtl_sparse_mapping_mode mode, uint64_t resource_page_offset,
++   uint64_t page_count, uint64_t heap_page_offset,
++   enum mtl_sparse_page_size page_size)
++{
++}
++
+ void
+ mtl_command_queue_commit(mtl_command_queue *queue,
+                          mtl_command_buffer **command_buffers, uint32_t count,
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_device.c b/src/kosmickrisp/bridge/stubs/mtl_device.c
+index 92886f3..060aaa0 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_device.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_device.c
+@@ -89,6 +89,12 @@ mtl_device_max_argument_buffer_sampler_count(mtl_device *dev)
+    return 0u;
+ }
+ 
++bool
++mtl_device_supports_placement_sparse(mtl_device *dev)
++{
++   return false;
++}
++
+ /* Timestamp query */
+ uint64_t
+ mtl_device_get_gpu_timestamp(mtl_device *dev)
+@@ -158,6 +164,13 @@ mtl_new_render_target_texture(mtl_device *device, enum mtl_pixel_format format,
+    return NULL;
+ }
+ 
++mtl_buffer *
++mtl_new_placement_sparse_buffer(mtl_device *device, uint64_t size_B,
++                                enum mtl_sparse_page_size page_size)
++{
++   return NULL;
++}
++
+ mtl_buffer *
+ mtl_new_buffer_with_bytes_no_copy(mtl_device *device, void *ptr,
+                                   uint64_t size_B)
+diff --git a/src/kosmickrisp/vulkan/kk_buffer.c b/src/kosmickrisp/vulkan/kk_buffer.c
+index 79a6cd9..8a75d2e 100644
+--- a/src/kosmickrisp/vulkan/kk_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_buffer.c
+@@ -46,6 +46,21 @@ kk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
+    if (!buffer)
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
++   if (pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
++      const uint64_t sparse_size = align64(pCreateInfo->size,
++                                           KK_SPARSE_PAGE_SIZE_B);
++      buffer->metal.handle = mtl_new_placement_sparse_buffer(
++         dev->mtl_handle, sparse_size, KK_MTL_SPARSE_PAGE_SIZE);
++      if (!buffer->metal.handle) {
++         vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
++         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++      }
++      kk_device_add_allocation_to_residency_set(
++         dev, (mtl_allocation *)buffer->metal.handle);
++      buffer->vk.device_address =
++         mtl_buffer_get_gpu_address(buffer->metal.handle);
++   }
++
+    *pBuffer = kk_buffer_to_handle(buffer);
+ 
+    return VK_SUCCESS;
+@@ -61,8 +76,12 @@ kk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
+    if (!buffer)
+       return;
+ 
+-   if (buffer->metal.handle)
++   if (buffer->metal.handle) {
++      if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)
++         kk_device_remove_allocation_from_residency_set(
++            dev, (mtl_allocation *)buffer->metal.handle);
+       mtl_release(buffer->metal.handle);
++   }
+ 
+    vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
+ }
+@@ -75,14 +94,19 @@ kk_GetDeviceBufferMemoryRequirements(
+    VK_FROM_HANDLE(kk_device, dev, device);
+    struct kk_physical_device *pdev = kk_device_physical(dev);
+ 
+-   const uint64_t alignment = kk_get_buffer_alignment(
+-      pdev, pInfo->pCreateInfo->size, pInfo->pCreateInfo->usage,
+-      pInfo->pCreateInfo->flags);
++   const bool sparse =
++      pInfo->pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT;
++   const uint64_t alignment = sparse
++      ? KK_SPARSE_PAGE_SIZE_B
++      : kk_get_buffer_alignment(pdev, pInfo->pCreateInfo->size,
++                                pInfo->pCreateInfo->usage,
++                                pInfo->pCreateInfo->flags);
+ 
+    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){
+       .size = align64(pInfo->pCreateInfo->size, alignment),
+       .alignment = alignment,
+-      .memoryTypeBits = BITFIELD_MASK(pdev->mem_type_count),
++      .memoryTypeBits = sparse ? BITFIELD_BIT(KK_MEMORY_TYPE_DEVICE_LOCAL)
++                               : BITFIELD_MASK(pdev->mem_type_count),
+    };
+ 
+    vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
+@@ -159,6 +183,9 @@ kk_bind_buffer_memory(struct kk_device *dev, const VkBindBufferMemoryInfo *info)
+    VK_FROM_HANDLE(kk_device_memory, mem, info->memory);
+    VK_FROM_HANDLE(kk_buffer, buffer, info->buffer);
+ 
++   if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)
++      return vk_error(dev, VK_ERROR_UNKNOWN);
++
+    if (mem->bo->mtl_handle) {
+       buffer->metal.handle = mtl_new_buffer_with_length(
+          mem->bo->mtl_handle, buffer->vk.size, info->memoryOffset);
+diff --git a/src/kosmickrisp/vulkan/kk_image.c b/src/kosmickrisp/vulkan/kk_image.c
+index 5ef545e..df37858 100644
+--- a/src/kosmickrisp/vulkan/kk_image.c
++++ b/src/kosmickrisp/vulkan/kk_image.c
+@@ -289,6 +289,10 @@ kk_GetPhysicalDeviceImageFormatProperties2(
+    if ((pImageFormatInfo->flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT))
+       return VK_ERROR_FORMAT_NOT_SUPPORTED;
+ 
++   if ((pImageFormatInfo->flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
++       pImageFormatInfo->type == VK_IMAGE_TYPE_3D)
++      return VK_ERROR_FORMAT_NOT_SUPPORTED;
++
+    /* From the Vulkan 1.3.279 spec:
+     *
+     *    VUID-VkImageCreateInfo-tiling-04121
+@@ -533,6 +537,10 @@ static VkResult
+ kk_image_init(struct kk_device *dev, struct kk_image *image,
+               const VkImageCreateInfo *pCreateInfo)
+ {
++   if ((pCreateInfo->flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
++       pCreateInfo->imageType == VK_IMAGE_TYPE_3D)
++      return vk_error(dev, VK_ERROR_FORMAT_NOT_SUPPORTED);
++
+    vk_image_init(&dev->vk, &image->vk, pCreateInfo);
+ 
+    if ((image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+@@ -570,6 +578,26 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
+       kk_image_layout_init(dev, &image->vk, vk_format_to_pipe_format(format),
+                            width_scale, height_scale,
+                            &image->planes[plane].layout);
++
++      if (pCreateInfo->flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) {
++         struct kk_image_plane *p = &image->planes[plane];
++         p->mtl_handle = mtl_new_placement_sparse_texture(
++            dev->mtl_handle, &p->layout, KK_MTL_SPARSE_PAGE_SIZE);
++         if (!p->mtl_handle) {
++            for (uint8_t old = 0; old < plane; old++) {
++               kk_device_remove_allocation_from_residency_set(
++                  dev, (mtl_allocation *)image->planes[old].mtl_handle);
++               mtl_release(image->planes[old].mtl_handle);
++               image->planes[old].mtl_handle = NULL;
++            }
++            vk_image_finish(&image->vk);
++            return vk_error(dev, VK_ERROR_FORMAT_NOT_SUPPORTED);
++         }
++         kk_device_add_allocation_to_residency_set(
++            dev, (mtl_allocation *)p->mtl_handle);
++         p->sparse_page_count = mtl_placement_sparse_texture_page_count(
++            p->mtl_handle, KK_MTL_SPARSE_PAGE_SIZE);
++      }
+    }
+ 
+    return VK_SUCCESS;
+@@ -589,8 +617,12 @@ kk_image_plane_finish(struct kk_device *dev, struct kk_image_plane *plane,
+                       VkImageCreateFlags create_flags,
+                       const VkAllocationCallbacks *pAllocator)
+ {
+-   if (plane->mtl_handle != NULL)
++   if (plane->mtl_handle != NULL) {
++      if (create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)
++         kk_device_remove_allocation_from_residency_set(
++            dev, (mtl_allocation *)plane->mtl_handle);
+       mtl_release(plane->mtl_handle);
++   }
+    if (plane->mtl_handle_array != NULL)
+       mtl_release(plane->mtl_handle_array);
+ }
+@@ -694,7 +726,17 @@ kk_get_image_memory_requirements(struct kk_device *dev, struct kk_image *image,
+ 
+    uint64_t size_B = 0;
+    uint32_t align_B = 0;
+-   if (image->disjoint) {
++   if (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) {
++      align_B = KK_SPARSE_PAGE_SIZE_B;
++      if (image->disjoint) {
++         const uint8_t plane = kk_image_memory_aspects_to_plane(image, aspects);
++         size_B = image->planes[plane].sparse_page_count * KK_SPARSE_PAGE_SIZE_B;
++      } else {
++         for (unsigned plane = 0; plane < image->plane_count; plane++)
++            size_B += image->planes[plane].sparse_page_count * KK_SPARSE_PAGE_SIZE_B;
++      }
++      memory_types = BITFIELD_BIT(KK_MEMORY_TYPE_DEVICE_LOCAL);
++   } else if (image->disjoint) {
+       uint8_t plane = kk_image_memory_aspects_to_plane(image, aspects);
+       kk_image_plane_add_req(dev, image, &image->planes[plane], &size_B,
+                              &align_B);
+@@ -937,6 +979,9 @@ kk_bind_image_memory(struct kk_device *dev, const VkBindImageMemoryInfo *info)
+    }
+ #endif
+ 
++   if (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)
++      return vk_error(dev, VK_ERROR_UNKNOWN);
++
+    uint64_t offset_B = info->memoryOffset;
+    if (image->disjoint) {
+       const VkBindImagePlaneMemoryInfo *plane_info =
+diff --git a/src/kosmickrisp/vulkan/kk_image.h b/src/kosmickrisp/vulkan/kk_image.h
+index 40e75a2..d8de994 100644
+--- a/src/kosmickrisp/vulkan/kk_image.h
++++ b/src/kosmickrisp/vulkan/kk_image.h
+@@ -39,6 +39,7 @@ struct kk_image_plane {
+    mtl_texture *mtl_handle;
+    /* Metal handle with 2D array type for 3D images */
+    mtl_texture *mtl_handle_array;
++   uint64_t sparse_page_count;
+    uint64_t addr;
+ };
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index da1acd7..fa8b34c 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -246,6 +246,7 @@ kk_get_device_features(
+       .multiViewport = true,
+       .occlusionQueryPrecise = true,
+       .pipelineStatisticsQuery = true,
++      .sparseBinding = pdev->info.supports_placement_sparse,
+       .robustBufferAccess = true,
+       .samplerAnisotropy = true,
+       .sampleRateShading = true,
+@@ -1071,6 +1072,8 @@ get_metal_limits(struct kk_physical_device *pdev)
+       mtl_device_max_argument_buffer_sampler_count(pdev->mtl_dev_handle);
+    pdev->info.gpu_apple_family =
+       mtl_device_get_gpu_apple_family(pdev->mtl_dev_handle);
++   pdev->info.supports_placement_sparse =
++      mtl_device_supports_placement_sparse(pdev->mtl_dev_handle);
+ 
+    /* Determine the supported MSL version based on the OS. The version used to
+     * compile determines what features are available. */
+@@ -1221,8 +1224,11 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
+    assert(pdev->mem_type_count <= ARRAY_SIZE(pdev->mem_types));
+ 
+    pdev->queue_families[pdev->queue_family_count++] = (struct kk_queue_family){
+-      .queue_flags =
+-         VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
++      .queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
++                     VK_QUEUE_TRANSFER_BIT |
++                     (pdev->info.supports_placement_sparse
++                         ? VK_QUEUE_SPARSE_BINDING_BIT
++                         : 0),
+       .queue_count = 1,
+    };
+    assert(pdev->queue_family_count <= ARRAY_SIZE(pdev->queue_families));
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.h b/src/kosmickrisp/vulkan/kk_physical_device.h
+index a5cb685..55acf48 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.h
++++ b/src/kosmickrisp/vulkan/kk_physical_device.h
+@@ -51,6 +51,7 @@ struct kk_device_info {
+    uint32_t rendering_tile_width;
+    uint32_t rendering_tile_height;
+    VkSampleCountFlags supported_sample_counts;
++   bool supports_placement_sparse;
+ };
+ 
+ struct kk_env_settings {
+diff --git a/src/kosmickrisp/vulkan/kk_private.h b/src/kosmickrisp/vulkan/kk_private.h
+index b58bd21..783eb2f 100644
+--- a/src/kosmickrisp/vulkan/kk_private.h
++++ b/src/kosmickrisp/vulkan/kk_private.h
+@@ -39,6 +39,8 @@
+ #define KK_MAX_SAMPLE_LOCATION         (0.9375f)
+ 
+ #define KK_SPARSE_ADDR_SPACE_SIZE (1ull << 39)
++#define KK_SPARSE_PAGE_SIZE_B      (64ull << 10)
++#define KK_MTL_SPARSE_PAGE_SIZE    MTL_SPARSE_PAGE_SIZE_64
+ 
+ /* Max size of a bound cbuf */
+ #define KK_MAX_CBUF_SIZE (1u << 16)
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index 5509318..2de60ff 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -10,6 +10,7 @@
+ #include "kk_cmd_buffer.h"
+ #include "kk_device.h"
+ #include "kk_entrypoints.h"
++#include "kk_image.h"
+ #include "kk_physical_device.h"
+ #include "kk_sync.h"
+ 
+@@ -172,6 +173,99 @@ unlock:
+    return result;
+ }
+ 
++static void
++kk_queue_submit_sparse_barrier(struct kk_queue *queue)
++{
++   struct kk_device *dev = kk_queue_device(queue);
++   mtl_command_buffer *cmd = mtl_new_command_buffer(dev->mtl_handle);
++   mtl_command_allocator *allocator =
++      mtl_new_command_allocator(dev->mtl_handle);
++
++   assert(cmd != NULL && allocator != NULL);
++   mtl_begin_command_buffer(cmd, allocator);
++
++   mtl_compute_encoder *encoder = mtl_new_compute_command_encoder(cmd);
++   mtl_barrier_after_queue_stages(encoder, MTL_STAGE_RESOURCE_STATE,
++                                  MTL_STAGE_ALL);
++   mtl_end_encoding(encoder);
++   mtl_end_command_buffer(cmd);
++
++   /* The allocator is no longer needed once recording has ended, matching
++    * the normal command-buffer lifecycle in kk_cmd_buffer.c. */
++   mtl_release(allocator);
++
++   mtl_commit_options *options = mtl_new_commit_options();
++   mtl_commit_options_add_feedback_handler(options, commit_callback, dev);
++   mtl_command_queue_commit(queue->mtl_handle, &cmd, 1u, options);
++   mtl_release(options);
++   mtl_release(cmd);
++}
++
++static void
++kk_queue_sparse_memory_bind(struct kk_queue *queue, mtl_buffer *buffer,
++                            const VkSparseMemoryBind *bind)
++{
++   VK_FROM_HANDLE(kk_device_memory, mem, bind->memory);
++   const enum mtl_sparse_mapping_mode mode =
++      mem ? MTL_SPARSE_MAPPING_MODE_MAP : MTL_SPARSE_MAPPING_MODE_UNMAP;
++   mtl_command_queue_update_buffer_mapping(
++      queue->mtl_handle, buffer, mem ? mem->bo->mtl_handle : NULL, mode,
++      bind->resourceOffset / KK_SPARSE_PAGE_SIZE_B,
++      bind->size / KK_SPARSE_PAGE_SIZE_B,
++      mem ? bind->memoryOffset / KK_SPARSE_PAGE_SIZE_B : 0);
++}
++
++static void
++kk_queue_sparse_image_opaque_bind(struct kk_queue *queue,
++                                  struct kk_image *image,
++                                  const VkSparseMemoryBind *bind)
++{
++   VK_FROM_HANDLE(kk_device_memory, mem, bind->memory);
++   const enum mtl_sparse_mapping_mode mode =
++      mem ? MTL_SPARSE_MAPPING_MODE_MAP : MTL_SPARSE_MAPPING_MODE_UNMAP;
++   uint64_t first_page = bind->resourceOffset / KK_SPARSE_PAGE_SIZE_B;
++   uint64_t remaining = bind->size / KK_SPARSE_PAGE_SIZE_B;
++   uint64_t heap_page = mem ? bind->memoryOffset / KK_SPARSE_PAGE_SIZE_B : 0;
++
++   for (uint8_t plane = 0; plane < image->plane_count && remaining; plane++) {
++      const uint64_t plane_pages = image->planes[plane].sparse_page_count;
++      if (first_page >= plane_pages) {
++         first_page -= plane_pages;
++         continue;
++      }
++      const uint64_t count = MIN2(remaining, plane_pages - first_page);
++      mtl_command_queue_update_texture_opaque_mapping(
++         queue->mtl_handle, image->planes[plane].mtl_handle,
++         mem ? mem->bo->mtl_handle : NULL, mode, first_page, count,
++         heap_page, KK_MTL_SPARSE_PAGE_SIZE);
++      remaining -= count;
++      heap_page += count;
++      first_page = 0;
++   }
++}
++
++static void
++kk_queue_process_sparse_binds(struct kk_queue *queue,
++                              const struct vk_queue_submit *submit)
++{
++   for (uint32_t i = 0; i < submit->buffer_bind_count; i++) {
++      VK_FROM_HANDLE(kk_buffer, buffer, submit->buffer_binds[i].buffer);
++      for (uint32_t b = 0; b < submit->buffer_binds[i].bindCount; b++)
++         kk_queue_sparse_memory_bind(queue, buffer->metal.handle,
++                                     &submit->buffer_binds[i].pBinds[b]);
++   }
++
++   for (uint32_t i = 0; i < submit->image_opaque_bind_count; i++) {
++      VK_FROM_HANDLE(kk_image, image, submit->image_opaque_binds[i].image);
++      for (uint32_t b = 0; b < submit->image_opaque_binds[i].bindCount; b++)
++         kk_queue_sparse_image_opaque_bind(
++            queue, image, &submit->image_opaque_binds[i].pBinds[b]);
++   }
++
++   if (submit->buffer_bind_count || submit->image_opaque_bind_count)
++      kk_queue_submit_sparse_barrier(queue);
++}
++
+ static VkResult
+ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+ {
+@@ -189,6 +283,8 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+       mtl_wait_for_event(queue->mtl_handle, sync->mtl_handle, wait->wait_value);
+    }
+ 
++   kk_queue_process_sparse_binds(queue, submit);
++
+    /* Ensure any changes to residency are propagated before we submit any
+     * work. All resources should have been allocated before submission.
+     * Otherwise, users are playing with fire. */

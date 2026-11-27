@@ -1,0 +1,124 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+source_dir=${LIMEN_VULKAN_CTS_SOURCE_DIR:-"$project_dir/build/upstream/vk-gl-cts-1.4.6.2"}
+build_dir=${LIMEN_VULKAN_CTS_BUILD_DIR:-"$project_dir/build/upstream/vk-gl-cts-1.4.6.2-build"}
+output_dir=${LIMEN_VULKAN_CTS_OUTPUT_DIR:-"$project_dir/build/runtime/vulkan-cts-1.4.6.2"}
+revision=f6a29701220f34dd1407513bfe80d74ca7b392ce
+jobs=${LIMEN_BUILD_JOBS:-2}
+
+case "$jobs" in
+    ''|*[!0-9]*|0)
+        echo 'LIMEN_BUILD_JOBS must be a positive integer' >&2
+        exit 2
+        ;;
+esac
+
+test "$(uname -m)" = arm64 || {
+    printf '%s\n' 'Vulkan CTS host build requires an ARM64 macOS host' >&2
+    exit 1
+}
+for command in cmake git make python3; do
+    command -v "$command" >/dev/null 2>&1 || {
+        printf '%s\n' "missing required command: $command" >&2
+        exit 1
+    }
+done
+
+checkout() {
+    directory=$1
+    repository=$2
+    wanted_revision=$3
+
+    if test ! -d "$directory/.git"; then
+        mkdir -p "$directory"
+        git -C "$directory" init -q
+        git -C "$directory" remote add origin "$repository"
+        git -C "$directory" fetch --depth 1 origin "$wanted_revision"
+        git -C "$directory" -c advice.detachedHead=false checkout --detach FETCH_HEAD
+    fi
+
+    actual_revision=$(git -C "$directory" rev-parse HEAD)
+    test "$actual_revision" = "$wanted_revision" || {
+        printf '%s\n' "unexpected revision in $directory: $actual_revision" >&2
+        exit 1
+    }
+    test -z "$(git -C "$directory" status --porcelain --untracked-files=no)" || {
+        printf '%s\n' "modified CTS source: $directory" >&2
+        exit 1
+    }
+}
+
+mkdir -p "$project_dir/build/upstream" "$project_dir/build/runtime"
+checkout "$source_dir" https://github.com/KhronosGroup/VK-GL-CTS.git "$revision"
+
+deps_stamp="$project_dir/build/upstream/vk-gl-cts-1.4.6.2-deps-$revision.stamp"
+if test ! -f "$deps_stamp"; then
+    (
+        cd "$source_dir"
+        python3 external/fetch_sources.py
+    )
+    {
+        printf 'cts_revision=%s\n' "$revision"
+        shasum -a 256 "$source_dir/external/fetch_sources.py"
+    } >"$deps_stamp"
+fi
+
+cmake -S "$source_dir" -B "$build_dir" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_OSX_ARCHITECTURES=arm64 \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
+    -DDEQP_TARGET=osx \
+    -DDE_CPU=DE_CPU_ARM_64 \
+    -DDEQP_DISABLE_VK_VIDEO_TESTS=ON \
+    -DSELECTED_BUILD_TARGETS=deqp-vk
+cmake --build "$build_dir" --target deqp-vk --parallel "$jobs"
+
+module_dir="$build_dir/external/vulkancts/modules/vulkan"
+binary="$module_dir/deqp-vk"
+test -x "$binary" || {
+    printf '%s\n' "Vulkan CTS build did not produce $binary" >&2
+    exit 1
+}
+test "$(lipo -archs "$binary")" = arm64 || {
+    printf '%s\n' 'deqp-vk is not ARM64-only' >&2
+    exit 1
+}
+test -d "$module_dir/vulkan" || {
+    printf '%s\n' "Vulkan CTS module data link is missing: $module_dir/vulkan" >&2
+    exit 1
+}
+
+mkdir -p "$output_dir/bin"
+install -m 0755 "$binary" "$output_dir/bin/deqp-vk"
+{
+    printf 'cts_revision=%s\n' "$revision"
+    printf 'architecture=arm64\n'
+    printf 'minimum_macos=26.0\n'
+    printf 'build_type=Release\n'
+    printf 'deqp_target=osx\n'
+    printf 'deqp_cpu=DE_CPU_ARM_64\n'
+    printf 'video_tests=disabled\n'
+    printf 'module_dir=%s\n' "$module_dir"
+    printf 'binary_sha256=%s\n' "$(shasum -a 256 "$binary" | awk '{print $1}')"
+    printf 'builder_sha256=%s\n' "$(shasum -a 256 "$0" | awk '{print $1}')"
+    printf 'xcode_version=%s\n' "$(xcodebuild -version | tr '\n' ' ' | sed 's/ $//')"
+    printf 'macos_sdk_version=%s\n' "$(xcrun --sdk macosx --show-sdk-version)"
+    printf 'cmake_version=%s\n' "$(cmake --version | head -n 1)"
+    printf 'make_version=%s\n' "$(make --version | head -n 1)"
+} >"$output_dir/build.lock"
+(cd "$output_dir" && shasum -a 256 bin/deqp-vk >artifacts.sha256)
+
+cat <<EOF
+Vulkan CTS 1.4.6.2 built successfully.
+Binary: $output_dir/bin/deqp-vk
+Run directory: $module_dir
+
+Run from the module directory so CTS can find its Vulkan data files, for example:
+  cd "$module_dir"
+  VK_DRIVER_FILES=/path/to/icd.json \
+    "$output_dir/bin/deqp-vk" \
+    --deqp-vk-library-path=/path/to/libvulkan.1.dylib \
+    --deqp-caselist-file=/path/to/cases.txt
+EOF

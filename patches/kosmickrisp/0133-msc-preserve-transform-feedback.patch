@@ -1,0 +1,46 @@
+Subject: [PATCH] kk: preserve transform feedback when MSC is requested
+Date: Fri, 23 Oct 2026 07:00:00 +0000
+
+Local Limen patch. The common Vulkan NIR preprocessing gathers xfb_info
+before kk_compile_shaders. Do not admit shaders with active transform
+feedback outputs to MSC, which does not implement their capture semantics.
+Use the existing whole-pipeline MSL fallback and strict-mode rejection.
+
+The existing path synthesizes the passthrough geometry stage, lowers XFB
+stores and maintains capture counters. Admission must precede MSC cache
+lookup as well as compilation.
+
+Upstream status checked 2026-10-23: Mesa !44928 remains a draft XFB
+implementation dependent on !44786. Its public description documents the
+compile-time passthrough geometry stage for pipelines without application
+geometry shaders. This local guard preserves that path.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/44928
+
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -2346,10 +2346,11 @@
+     * dropped: vkCmdFillBuffer/vkCmdUpdateBuffer wrote nothing, including
+     * Venus fence and semaphore feedback. Keep runtime-internal shaders on MSL;
+     * they are compiled once per device. */
+-   bool meta = false;
++   bool meta = false, xfb = false;
+    for (uint32_t i = 0; i < shader_count; i++) {
+       const char *name = infos[i].nir->info.name;
+       meta |= name && !strncmp(name, "vk-meta-", 8);
++      xfb |= infos[i].nir->xfb_info && infos[i].nir->xfb_info->output_count;
+    }
+    if (kk_msc_requested() && meta) {
+       fprintf(stderr, "LIMEN_KK_SHADER_COMPILER path=meta-msl stages=%u\n", shader_count);
+@@ -2359,8 +2360,8 @@
+          NIR_PASS(_, infos[i].nir, nir_lower_compute_system_values, &csv);
+       }
+    } else if (kk_msc_requested()) {
+-      const char *reason;
+-      if (kk_msc_compile(dev, shader_count, infos, state, pAllocator, shaders_out, &reason)) {
++      const char *reason = "transform feedback requires MSL emulation";
++      if (!xfb && kk_msc_compile(dev, shader_count, infos, state, pAllocator, shaders_out, &reason)) {
+          for (uint32_t i = 0; i < shader_count; i++)
+             ralloc_free(infos[i].nir);
+          fprintf(stderr, "LIMEN_KK_SHADER_COMPILER path=msc stages=%u\n", shader_count);

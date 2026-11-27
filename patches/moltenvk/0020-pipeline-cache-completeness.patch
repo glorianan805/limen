@@ -1,0 +1,77 @@
+Local fork archive completeness, checked 2026-10-06.
+
+Khronos main fae55a1 serializes depth-clip options, but the pinned UTM
+geometry fork ef1c546 and our backport omitted these plus two fork options.
+Serialize every Options field, account for actual native padding (5 bytes),
+and update result-info padding after needsDepthClipStateBuffer.
+Use the final UUID word as a local schema tag so older incomplete archives
+are rejected before Cereal parses the new layout. No upstream submission.
+https://github.com/KhronosGroup/MoltenVK/pull/2712
+Assisted-by: LLM
+
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -3217,6 +3217,7 @@
+ 				opt.xfb_base_buffer_index,
+ 				opt.texture_offset_buffer_index,
+ 				opt.reversed_depth_viewport_buffer_index,
++				opt.depth_clip_state_buffer_index,
+ 				opt.shader_input_wg_index,
+ 				opt.device_index,
+ 				opt.enable_frag_output_mask,
+@@ -3229,6 +3230,7 @@
+ 				opt.disable_rasterization,
+ 				opt.capture_output_to_buffer,
+ 				opt.swizzle_texture_samples,
++				opt.add_texture_buffer_offsets,
+ 				opt.tess_domain_origin_lower_left,
+ 				opt.multiview,
+ 				opt.multiview_layered_rendering,
+@@ -3236,6 +3238,7 @@
+ 				opt.dispatch_base,
+ 				opt.texture_1D_as_2D,
+ 				opt.emulate_reversed_depth_viewport,
++				opt.emulate_depth_clip_enable,
+ 				opt.argument_buffers,
+ 				opt.argument_buffers_tier,
+ 				opt.runtime_array_rich_descriptor,
+@@ -3263,6 +3266,7 @@
+ 				opt.manual_helper_invocation_updates,
+ 				opt.check_discarded_frag_stores,
+ 				opt.sample_dref_lod_array_as_grad,
++				opt.bitwise_not_causes_ice,
+ 				opt.readwrite_texture_fences,
+ 				opt.replace_recursive_inputs,
+ 				opt.agx_manual_cube_grad_fixup,
+@@ -3578,7 +3582,7 @@
+ 
+ void mvkValidateCeralArchiveDefinitions() {
+ 	[[maybe_unused]] size_t missingBytes = 0;
+-	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::CompilerMSL::Options>(9);
++	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::CompilerMSL::Options>(5);
+ 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLShaderInterfaceVariable>(3);
+ 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLResourceBinding>();
+ 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLConstexprSampler>();
+@@ -3589,7 +3593,7 @@
+ 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLResourceBinding>(2);
+ 	missingBytes += mvkValidateCerealArchiveSize<mvk::DescriptorBinding>();
+ 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(107);	// Contains collection
+-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionResultInfo>(40);		// Contains collection
++	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionResultInfo>(39);		// Contains collection
+ 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLSpecializationMacroInfo>(22);			// Contains string
+ 	missingBytes += mvkValidateCerealArchiveSize<MVKShaderModuleKey>();
+ 	missingBytes += mvkValidateCerealArchiveSize<MVKCompressor<std::string>>(20);				// Contains collection
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -3295,6 +3295,9 @@
+ 	mtlFeatures |= _isUsingMetalArgumentBuffers << 0;
+ 	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(mtlFeatures);
+ 	uuidComponentOffset += sizeof(mtlFeatures);
++
++	// Limen archive schema: reject caches missing fork/depth-clip options.
++	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d0001);
+ }
+ 
+ // Combine OS major (8 bits), OS minor (8 bits), Mac GPU family (8 bits), and

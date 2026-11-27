@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Sourced only by proton-run and limen-linux-run, after the title settings.
+# The layer isn't in a loader search directory and needs a separate enable
+# flag, so neither Steam nor labwc/Xwayland inherits a game limit.
+limen_frame_rate() {
+    limit=${LIMEN_FRAME_RATE_LIMIT:-0}
+    case "$limit" in ''|*[!0-9]*) limit=0 ;; esac
+    if ! test "$limit" -gt 0 2>/dev/null || ! test "$limit" -le 480 2>/dev/null; then
+        route_notice 'LIMEN_GRAPHICS_COMPATIBILITY:option=frame-rate-limit:value=0:vulkan=off'
+        return
+    fi
+    # An external cross-API limiter takes priority, including its zero/off.
+    # Keep this list in step with player_frame_limiter in limen-title-routes.
+    external=
+    if test "${MANGOHUD_FPS_LIMIT+x}" = x; then external=MANGOHUD_FPS_LIMIT
+    elif test "${STRANGLE_FPS+x}" = x; then external=STRANGLE_FPS
+    else
+        case ",${MANGOHUD_CONFIG:-}," in *,fps_limit=*) external=MANGOHUD_CONFIG ;; esac
+    fi
+    if test -n "$external"; then
+        route_notice "LIMEN_GRAPHICS_COMPATIBILITY:option=frame-rate-limit:value=player:source=$external"
+        return
+    fi
+    vkd3d=player
+    if test "${VKD3D_FRAME_RATE+x}" != x; then
+        export VKD3D_FRAME_RATE="$limit"
+        vkd3d=$limit
+    fi
+    hz=${LIMEN_VK_FRAME_RATE-$limit}
+    vulkan=off
+    case "$hz" in
+        ''|*[!0-9]*) vulkan=invalid-player-limit ;;
+        *)
+            if test "$hz" -gt 0 2>/dev/null && test "$hz" -le 1000 2>/dev/null; then
+                if test "${LIMEN_FRAME_LIMITER_DISABLE+x}" = x; then
+                    vulkan=player-disabled
+                elif test -r /opt/limen/frame-limiter/VkLayer_LIMEN_frame_limiter.json &&
+                     test -r /opt/limen/frame-limiter/libVkLayer_LIMEN_frame_limiter.so; then
+                    export LIMEN_VK_FRAME_RATE="$hz" LIMEN_FRAME_LIMITER_ENABLE=1
+                    export VK_ADD_IMPLICIT_LAYER_PATH="/opt/limen/frame-limiter${VK_ADD_IMPLICIT_LAYER_PATH:+:$VK_ADD_IMPLICIT_LAYER_PATH}"
+                    vulkan=$hz
+                else
+                    vulkan=unavailable
+                fi
+            fi ;;
+    esac
+    route_notice "LIMEN_GRAPHICS_COMPATIBILITY:option=frame-rate-limit:value=$limit:vulkan=$vulkan:vkd3d=$vkd3d"
+}
+limen_frame_rate
+unset LIMEN_FRAME_RATE_LIMIT

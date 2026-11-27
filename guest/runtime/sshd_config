@@ -1,0 +1,23 @@
+# Used only by limen-developer-access after an explicit boot opt-in.
+Port 22
+AddressFamily inet
+ListenAddress 10.0.2.15
+HostKey /var/lib/limen/ssh/ssh_host_ed25519_key
+PidFile /run/limen/ssh/sshd.pid
+AuthorizedKeysFile /run/limen/ssh/authorized_keys
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+PermitRootLogin no
+AllowUsers limen
+UsePAM yes
+StrictModes yes
+AllowAgentForwarding no
+AllowTcpForwarding no
+X11Forwarding no
+PermitTunnel no
+Subsystem sftp internal-sftp
+# INFO records refused/accepted keys by fingerprint only, never key material.
+LogLevel INFO

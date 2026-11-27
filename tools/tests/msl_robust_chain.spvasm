@@ -1,0 +1,56 @@
+; Two SSA access chains, a reused leaf pointer, and a large dynamic index.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %gid
+OpExecutionMode %main LocalSize 1 1 1
+OpName %input_data "input_data"
+OpName %output_data "output_data"
+OpDecorate %gid BuiltIn GlobalInvocationId
+OpDecorate %arr ArrayStride 4
+OpDecorate %outarr ArrayStride 4
+OpMemberDecorate %Input 0 Offset 0
+OpDecorate %Input BufferBlock
+OpDecorate %input_data DescriptorSet 0
+OpDecorate %input_data Binding 0
+OpMemberDecorate %Output 0 Offset 0
+OpDecorate %Output BufferBlock
+OpDecorate %output_data DescriptorSet 0
+OpDecorate %output_data Binding 1
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%uvec3 = OpTypeVector %uint 3
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%four = OpConstant %uint 4
+%sixteen = OpConstant %uint 16
+%max = OpConstant %uint 4294967295
+%bool = OpTypeBool
+%arr = OpTypeArray %uint %four
+%outarr = OpTypeArray %uint %sixteen
+%Input = OpTypeStruct %arr
+%Output = OpTypeStruct %outarr
+%pInput = OpTypePointer Uniform %Input
+%pOutput = OpTypePointer Uniform %Output
+%pArr = OpTypePointer Uniform %arr
+%pUint = OpTypePointer Uniform %uint
+%pGid = OpTypePointer Input %uvec3
+%input_data = OpVariable %pInput Uniform
+%output_data = OpVariable %pOutput Uniform
+%gid = OpVariable %pGid Input
+%main = OpFunction %void None %fn
+%label = OpLabel
+%v = OpLoad %uvec3 %gid
+%lane = OpCompositeExtract %uint %v 0
+%islast = OpIEqual %bool %lane %four
+%index = OpSelect %uint %islast %max %lane
+%arrayptr = OpAccessChain %pArr %input_data %zero
+%leaf = OpAccessChain %pUint %arrayptr %index
+%a = OpLoad %uint %leaf
+%leaf_copy = OpCopyObject %pUint %leaf
+%b = OpLoad %uint %leaf_copy
+%sum = OpIAdd %uint %a %b
+%outptr = OpAccessChain %pUint %output_data %zero %lane
+OpStore %outptr %sum
+OpReturn
+OpFunctionEnd

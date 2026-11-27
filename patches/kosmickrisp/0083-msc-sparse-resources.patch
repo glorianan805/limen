@@ -1,0 +1,370 @@
+From: Limen local development
+Subject: [PATCH] kk, dxil: admit native sparse resources and translate residency status
+
+Private experimental patch, not for publication. Applies after 0082.
+
+Keep ordinary placement-sparse image and texel-buffer accesses on their existing
+native resource mappings. An enabled sparseBinding feature is not an active
+sparse-status operation. Translate explicit sparse loads and texture operations
+through the public DXIL CheckAccessFullyMapped operation, normalizing opaque
+status to NIR's resident/nonresident convention and preserving code combination.
+Include status-aware resource component counts, readonly-image conversion and
+bindless image lowering.
+
+Upstream checked 2026-10-21: Mesa 33bec4b8899759b83ecea265f79b63c51f87478e.
+Its DXIL emitter has no sparse status lowering. Reviewed sparse-related kk
+changes !45112, !45110 and !45259, including discussions. The M6-only format and
+minLOD drafts do not replace this M5 path.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45112
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45110
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45259
+https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst
+https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/checkaccessfullymapped
+
+Qualification remains pending. The private debugoptimized driver builds, and
+13 existing public sparse-status DXIL controls plus one ordinary vertex control
+convert with the pinned public MSC library. Output, residency, alias, rebind and
+offset controls are still open because the host-wide newSharedEvent failure
+currently prevents submissions. Compilation is not an output pass.
+
+Assisted-by: LLM
+Generated-by: LLM
+
+diff --git a/src/compiler/nir/nir_lower_readonly_images_to_tex.c b/src/compiler/nir/nir_lower_readonly_images_to_tex.c
+--- a/src/compiler/nir/nir_lower_readonly_images_to_tex.c
++++ b/src/compiler/nir/nir_lower_readonly_images_to_tex.c
+@@ -75,6 +75,7 @@
+                                      const struct readonly_image_lower_options *options)
+ {
+    if (intrin->intrinsic != nir_intrinsic_image_deref_load &&
++       intrin->intrinsic != nir_intrinsic_image_deref_sparse_load &&
+        intrin->intrinsic != nir_intrinsic_image_deref_size &&
+        intrin->intrinsic != nir_intrinsic_image_deref_levels &&
+        intrin->intrinsic != nir_intrinsic_image_deref_samples)
+@@ -104,6 +105,7 @@
+    nir_texop texop;
+    switch (intrin->intrinsic) {
+    case nir_intrinsic_image_deref_load:
++   case nir_intrinsic_image_deref_sparse_load:
+       if (nir_intrinsic_image_dim(intrin) == GLSL_SAMPLER_DIM_MS) {
+          texop = nir_texop_txf_ms;
+          num_srcs = 4;
+@@ -136,6 +138,7 @@
+    tex->sampler_dim = glsl_get_sampler_dim(deref->type);
+    tex->is_array = glsl_sampler_type_is_array(deref->type);
+    tex->is_shadow = false;
++   tex->is_sparse = intrin->intrinsic == nir_intrinsic_image_deref_sparse_load;
+    tex->can_speculate = nir_instr_can_speculate(&intrin->instr);
+ 
+    unsigned coord_components =
+@@ -152,7 +155,8 @@
+    }
+ 
+    switch (intrin->intrinsic) {
+-   case nir_intrinsic_image_deref_load: {
++   case nir_intrinsic_image_deref_load:
++   case nir_intrinsic_image_deref_sparse_load: {
+       nir_def *coord =
+          nir_trim_vector(b, intrin->src[1].ssa, coord_components);
+       tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+@@ -171,7 +175,7 @@
+ 
+       tex->dest_type = nir_intrinsic_dest_type(intrin);
+       unsigned bit_size = nir_alu_type_get_type_size(tex->dest_type);
+-      nir_def_init(&tex->instr, &tex->def, 4, bit_size);
++      nir_def_init(&tex->instr, &tex->def, nir_tex_instr_dest_size(tex), bit_size);
+       break;
+    }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -910,7 +910,6 @@
+ kk_msc_preflight_resources(struct kk_device *dev, const struct vk_shader_compile_info *info,
+                           const char **reason)
+ {
+-   bool texel_buffers = false, images = false;
+    const struct vk_features *features = &dev->vk.enabled_features;
+    bool software_reduction = features->samplerFilterMinmax &&
+       kk_device_physical(dev)->info.gpu_apple_family < 10;
+@@ -920,9 +919,6 @@
+             if (instr->type == nir_instr_type_tex) {
+                nir_tex_instr *tex = nir_instr_as_tex(instr);
+                bool buffer = tex->sampler_dim == GLSL_SAMPLER_DIM_BUF;
+-               texel_buffers |= buffer;
+-               images |= !buffer;
+-               if (tex->is_sparse) { *reason = "sparse texture residency requires MSL"; return false; }
+                if (!buffer && features->minLod &&
+                    (!nir_tex_instr_is_query(tex) || tex->op == nir_texop_lod)) {
+                   *reason = "runtime image view minLOD requires MSL";
+@@ -949,20 +945,9 @@
+                      }
+                   }
+                }
+-            } else if (instr->type == nir_instr_type_intrinsic) {
+-               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+-               if (nir_intrinsic_has_image_dim(intr)) {
+-                  bool buffer = nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF;
+-                  texel_buffers |= buffer;
+-                  images |= !buffer;
+-               }
+             }
+          }
+       }
+-   }
+-   if (features->sparseBinding && (texel_buffers || images)) {
+-      *reason = "runtime sparse image or texel bindings may require MSL";
+-      return false;
+    }
+    return true;
+ }
+diff --git a/src/microsoft/compiler/dxil_function.c b/src/microsoft/compiler/dxil_function.c
+--- a/src/microsoft/compiler/dxil_function.c
++++ b/src/microsoft/compiler/dxil_function.c
+@@ -65,6 +65,7 @@
+ {"dx.op.sampleCmpBias", "R", "i@@ffffiiifff", DXIL_ATTR_KIND_READ_ONLY},
+ {"dx.op.sampleCmpGrad", "R", "i@@ffffiiiffffffff", DXIL_ATTR_KIND_READ_ONLY},
+ {"dx.op.textureLoad", "R", "i@iiiiiii", DXIL_ATTR_KIND_READ_ONLY},
++{"dx.op.checkAccessFullyMapped", "b", "iO", DXIL_ATTR_KIND_READ_ONLY},
+ {"dx.op.textureGather", "R", "i@@ffffiii", DXIL_ATTR_KIND_READ_ONLY},
+ {"dx.op.textureGatherCmp", "R", "i@@ffffiiif", DXIL_ATTR_KIND_READ_ONLY},
+ {"dx.op.discard", "v", "ib", DXIL_ATTR_KIND_NO_UNWIND},
+diff --git a/src/microsoft/compiler/dxil_module.c b/src/microsoft/compiler/dxil_module.c
+--- a/src/microsoft/compiler/dxil_module.c
++++ b/src/microsoft/compiler/dxil_module.c
+@@ -2091,7 +2091,7 @@
+    dwords[0] = get_basic_srv_uav_res_props_dword(false, false, false, false,
+                                                  dxil_sampler_dim_to_resource_kind(tex->sampler_dim, tex->is_array));
+    dwords[1] = get_typed_srv_uav_res_props_dword(comp_type_from_alu_type(tex->dest_type),
+-                                                 nir_tex_instr_dest_size(tex),
++                                                 nir_tex_instr_result_size(tex),
+                                                  0);
+ 
+    const struct dxil_value *values[2] = {
+@@ -2132,6 +2132,9 @@
+    case nir_intrinsic_image_load:
+    case nir_intrinsic_image_deref_load:
+    case nir_intrinsic_bindless_image_load:
++   case nir_intrinsic_image_sparse_load:
++   case nir_intrinsic_image_deref_sparse_load:
++   case nir_intrinsic_bindless_image_sparse_load:
+       return nir_intrinsic_dest_type(intr);
+    case nir_intrinsic_image_store:
+    case nir_intrinsic_image_deref_store:
+@@ -2158,6 +2161,10 @@
+                                                  dxil_sampler_dim_to_resource_kind(nir_intrinsic_image_dim(intr),
+                                                                                    nir_intrinsic_image_array(intr)));
+    unsigned num_comps = intr->num_components ? intr->num_components : 1;
++   if (intr->intrinsic == nir_intrinsic_image_sparse_load ||
++       intr->intrinsic == nir_intrinsic_image_deref_sparse_load ||
++       intr->intrinsic == nir_intrinsic_bindless_image_sparse_load)
++      num_comps--;
+    if (nir_intrinsic_has_format(intr)) {
+       enum pipe_format format = nir_intrinsic_format(intr);
+       if (format != PIPE_FORMAT_NONE)
+diff --git a/src/microsoft/compiler/dxil_nir.c b/src/microsoft/compiler/dxil_nir.c
+--- a/src/microsoft/compiler/dxil_nir.c
++++ b/src/microsoft/compiler/dxil_nir.c
+@@ -2463,6 +2463,7 @@
+             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+             switch (intr->intrinsic) {
+             case nir_intrinsic_image_deref_load:
++            case nir_intrinsic_image_deref_sparse_load:
+             case nir_intrinsic_image_deref_store:
+             case nir_intrinsic_image_deref_atomic:
+             case nir_intrinsic_image_deref_atomic_swap:
+@@ -2470,6 +2471,7 @@
+                   continue;
+                break;
+             case nir_intrinsic_image_load:
++            case nir_intrinsic_image_sparse_load:
+             case nir_intrinsic_image_store:
+             case nir_intrinsic_image_atomic:
+             case nir_intrinsic_image_atomic_swap: {
+@@ -2487,12 +2489,17 @@
+             switch (intr->intrinsic) {
+             case nir_intrinsic_image_deref_load:
+             case nir_intrinsic_image_load:
++            case nir_intrinsic_image_deref_sparse_load:
++            case nir_intrinsic_image_sparse_load:
+             case nir_intrinsic_image_deref_store:
+-            case nir_intrinsic_image_store:
+-               /* Increase unknown formats up to 4 components if a 4-component accessor is used */
+-               if (intr->num_components > util_format_get_nr_components(var->data.image.format))
+-                  var->data.image.format = get_format_for_var(intr->num_components, glsl_get_sampler_result_type(base_type));
++            case nir_intrinsic_image_store: {
++               bool sparse = intr->intrinsic == nir_intrinsic_image_deref_sparse_load ||
++                  intr->intrinsic == nir_intrinsic_image_sparse_load;
++               unsigned components = intr->num_components - sparse;
++               if (components > util_format_get_nr_components(var->data.image.format))
++                  var->data.image.format = get_format_for_var(components, glsl_get_sampler_result_type(base_type));
+                break;
++            }
+             default:
+                /* If an atomic is used, the image format must be 1-component; return immediately */
+                var->data.image.format = get_format_for_var(1, glsl_get_sampler_result_type(base_type));
+diff --git a/src/microsoft/compiler/nir_to_dxil.c b/src/microsoft/compiler/nir_to_dxil.c
+--- a/src/microsoft/compiler/nir_to_dxil.c
++++ b/src/microsoft/compiler/nir_to_dxil.c
+@@ -310,6 +310,7 @@
+ 
+    DXIL_INTR_BUFFER_LOAD = 68,
+    DXIL_INTR_BUFFER_STORE = 69,
++   DXIL_INTR_CHECK_ACCESS_FULLY_MAPPED = 71,
+ 
+    DXIL_INTR_TEXTURE_SIZE = 72,
+    DXIL_INTR_TEXTURE_GATHER = 73,
+@@ -4120,17 +4121,75 @@
+       return emit_texturestore_call(ctx, handle, coord, value, write_mask, overload);
+ }
+ 
++static const struct dxil_value *
++emit_sparse_residency_code(struct ntd_context *ctx,
++                           const struct dxil_value *result)
++{
++   const struct dxil_func *func =
++      dxil_get_function(&ctx->mod, "dx.op.checkAccessFullyMapped", DXIL_I32);
++   const struct dxil_value *status = dxil_emit_extractval(&ctx->mod, result, 4);
++   if (!func || !status)
++      return NULL;
++
++   const struct dxil_value *args[] = {
++      dxil_module_get_int32_const(&ctx->mod, DXIL_INTR_CHECK_ACCESS_FULLY_MAPPED),
++      status,
++   };
++   const struct dxil_value *resident =
++      dxil_emit_call(&ctx->mod, func, args, ARRAY_SIZE(args));
++   if (!resident)
++      return NULL;
++
++   ctx->mod.feats.tiled_resources = true;
++   return dxil_emit_cast(&ctx->mod, DXIL_CAST_ZEXT,
++                         dxil_module_get_int_type(&ctx->mod, 32), resident);
++}
++
++static bool
++emit_sparse_residency_intrinsic(struct ntd_context *ctx,
++                                nir_intrinsic_instr *intr)
++{
++   const struct dxil_value *a = get_src(ctx, &intr->src[0], 0, nir_type_uint);
++   if (!a)
++      return false;
++
++   const struct dxil_value *result;
++   if (intr->intrinsic == nir_intrinsic_sparse_residency_code_and) {
++      const struct dxil_value *b = get_src(ctx, &intr->src[1], 0, nir_type_uint);
++      if (!b)
++         return false;
++      result = dxil_emit_binop(&ctx->mod, DXIL_BINOP_AND, a, b, 0);
++   } else {
++      result = dxil_emit_cmp(&ctx->mod, DXIL_ICMP_NE, a,
++                             dxil_module_get_int32_const(&ctx->mod, 0));
++      if (result && intr->def.bit_size == 32)
++         result = dxil_emit_cast(&ctx->mod, DXIL_CAST_SEXT,
++                                 dxil_module_get_int_type(&ctx->mod, 32), result);
++   }
++   if (!result)
++      return false;
++
++   store_def(ctx, &intr->def, 0, result);
++   return true;
++}
++
+ static bool
+ emit_image_load(struct ntd_context *ctx, nir_intrinsic_instr *intr)
+ {
+-   const struct dxil_value *handle = intr->intrinsic == nir_intrinsic_bindless_image_load ?
+-      create_image_handle(ctx, intr) :
++   const bool sparse = intr->intrinsic == nir_intrinsic_image_sparse_load ||
++      intr->intrinsic == nir_intrinsic_image_deref_sparse_load ||
++      intr->intrinsic == nir_intrinsic_bindless_image_sparse_load;
++   const bool deref = intr->intrinsic == nir_intrinsic_image_deref_load ||
++      intr->intrinsic == nir_intrinsic_image_deref_sparse_load;
++   const bool bindless = intr->intrinsic == nir_intrinsic_bindless_image_load ||
++      intr->intrinsic == nir_intrinsic_bindless_image_sparse_load;
++   const struct dxil_value *handle = bindless ? create_image_handle(ctx, intr) :
+       get_resource_handle(ctx, &intr->src[0], DXIL_RESOURCE_CLASS_UAV, DXIL_RESOURCE_KIND_TEXTURE2D);
+    if (!handle)
+       return false;
+ 
+    bool is_array = false;
+-   if (intr->intrinsic == nir_intrinsic_image_deref_load)
++   if (deref)
+       is_array = glsl_sampler_type_is_array(nir_src_as_deref(intr->src[0])->type);
+    else
+       is_array = nir_intrinsic_image_array(intr);
+@@ -4140,7 +4199,7 @@
+       return false;
+ 
+    const struct dxil_value *coord[3] = { int32_undef, int32_undef, int32_undef };
+-   enum glsl_sampler_dim image_dim = intr->intrinsic == nir_intrinsic_image_deref_load ?
++   enum glsl_sampler_dim image_dim = deref ?
+       glsl_get_sampler_dim(nir_src_as_deref(intr->src[0])->type) :
+       nir_intrinsic_image_dim(intr);
+    unsigned num_coords = glsl_get_sampler_dim_coordinate_components(image_dim);
+@@ -4168,13 +4227,19 @@
+       return false;
+ 
+    assert(intr->def.bit_size == 32);
+-   unsigned num_components = intr->def.num_components;
++   unsigned num_components = intr->def.num_components - sparse;
+    assert(num_components <= 4);
+    for (unsigned i = 0; i < num_components; ++i) {
+       const struct dxil_value *component = dxil_emit_extractval(&ctx->mod, load_result, i);
+       if (!component)
+          return false;
+       store_def(ctx, &intr->def, i, component);
++   }
++   if (sparse) {
++      const struct dxil_value *code = emit_sparse_residency_code(ctx, load_result);
++      if (!code)
++         return false;
++      store_def(ctx, &intr->def, num_components, code);
+    }
+ 
+    if (util_format_get_nr_components(nir_intrinsic_format(intr)) > 1)
+@@ -4862,7 +4927,13 @@
+    case nir_intrinsic_image_load:
+    case nir_intrinsic_image_deref_load:
+    case nir_intrinsic_bindless_image_load:
++   case nir_intrinsic_image_sparse_load:
++   case nir_intrinsic_image_deref_sparse_load:
++   case nir_intrinsic_bindless_image_sparse_load:
+       return emit_image_load(ctx, intr);
++   case nir_intrinsic_is_sparse_texels_resident:
++   case nir_intrinsic_sparse_residency_code_and:
++      return emit_sparse_residency_intrinsic(ctx, intr);
+    case nir_intrinsic_image_size:
+    case nir_intrinsic_image_deref_size:
+    case nir_intrinsic_bindless_image_size:
+@@ -5706,9 +5777,18 @@
+    if (!sample)
+       return false;
+ 
+-   for (unsigned i = 0; i < instr->def.num_components; ++i) {
++   unsigned num_components = instr->def.num_components - instr->is_sparse;
++   for (unsigned i = 0; i < num_components; ++i) {
+       const struct dxil_value *retval = dxil_emit_extractval(&ctx->mod, sample, i);
++      if (!retval)
++         return false;
+       store_def(ctx, &instr->def, i, retval);
++   }
++   if (instr->is_sparse) {
++      const struct dxil_value *code = emit_sparse_residency_code(ctx, sample);
++      if (!code)
++         return false;
++      store_def(ctx, &instr->def, num_components, code);
+    }
+ 
+    return true;
+diff --git a/src/microsoft/spirv_to_dxil/dxil_spirv_nir_lower_bindless.c b/src/microsoft/spirv_to_dxil/dxil_spirv_nir_lower_bindless.c
+--- a/src/microsoft/spirv_to_dxil/dxil_spirv_nir_lower_bindless.c
++++ b/src/microsoft/spirv_to_dxil/dxil_spirv_nir_lower_bindless.c
+@@ -265,6 +265,7 @@
+    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+    switch (intr->intrinsic) {
+    case nir_intrinsic_image_deref_load:
++   case nir_intrinsic_image_deref_sparse_load:
+    case nir_intrinsic_image_deref_store:
+    case nir_intrinsic_image_deref_size:
+    case nir_intrinsic_image_deref_atomic:

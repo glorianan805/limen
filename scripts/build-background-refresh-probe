@@ -1,0 +1,28 @@
+#!/bin/sh
+# Minimal task-owned app/private broker for a hidden Home display check.
+# No runtime installation, LaunchServices activation or personal data access.
+set -eu
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$project_dir"
+cargo build -p limen-app --features developer-tools --bin Limen -p limen-xpc --bin limen-vmm-service
+python3 - "$project_dir" <<'PY'
+import pathlib, plistlib, shutil, subprocess, sys
+root = pathlib.Path(sys.argv[1])
+bundle = root / 'build/results/background-refresh/BackgroundRefresh.app'
+mac = bundle / 'Contents/MacOS'
+service = bundle / 'Contents/XPCServices/LimenVMMService.xpc'
+mac.mkdir(parents=True, exist_ok=True)
+(service / 'Contents/MacOS').mkdir(parents=True, exist_ok=True)
+shutil.copy2(root / 'target/debug/Limen', mac / 'Limen')
+# Keep this private test broker out of the pgrep limen-vmm boot guard.
+shutil.copy2(root / 'target/debug/limen-vmm-service', service / 'Contents/MacOS/LimenFrameBroker')
+app = plistlib.loads((root / 'config/macos/Limen-Info.plist').read_bytes())
+app.update(CFBundleIdentifier='dev.limen.background-refresh-probe', CFBundleName='Limen Background Refresh Probe', LSUIElement=True)
+(bundle / 'Contents/Info.plist').write_bytes(plistlib.dumps(app))
+info = plistlib.loads((root / 'config/macos/LimenVMMService-Info.plist').read_bytes())
+info['CFBundleExecutable'] = 'LimenFrameBroker'
+(service / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
+for path in [service, bundle]:
+    subprocess.run(['codesign', '--force', '--sign', '-', str(path)], check=True)
+print(mac / 'Limen')
+PY

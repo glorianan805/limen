@@ -1,0 +1,243 @@
+From: Limen local integration
+Subject: [PATCH] Version resource GPU release acquisitions across process imports
+
+Upstream checked 2026-10-09: google/gfxstream main 07ee40efb0e7 and
+PR 168 discussions/reviews; AOSP main d047a5722833. No generation-specific
+import cancellation contract found. Limen opt-in ABI; local only.
+Caller begins before the normal ring-0 export fence, retries acquire on the
+existing callback wakeup, and releases the unique lease after its GPU read.
+No CPU wait on submission. Legacy storage-only imports remain unchanged.
+
+Assisted-by: LLM
+
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -22,6 +22,7 @@
+  *
+  **************************************************************************/
+ 
++#include "gfxstream_release.h"
+ #include <stdio.h>
+ #include <time.h>
+ 
+@@ -166,6 +167,7 @@
+ 
+ void virgl_renderer_resource_unref(uint32_t res_handle)
+ {
++   limen_image_cancel(0, res_handle);
+    struct virgl_resource *res = virgl_resource_lookup(res_handle);
+    struct virgl_context_foreach_args args;
+ 
+@@ -214,6 +216,7 @@
+                                      uint32_t ring_idx,
+                                      uint64_t fence_id)
+ {
++   limen_image_fence(ctx->ctx_id, ring_idx, fence_id, true);
+    state.cbs->write_context_fence(state.cookie,
+                                   ctx->ctx_id,
+                                   ring_idx,
+@@ -223,6 +226,7 @@
+ static void per_context_fence_cancel(struct virgl_context *ctx,
+                                      uint32_t ring_idx, uint64_t fence_id)
+ {
++   limen_image_fence(ctx->ctx_id, ring_idx, fence_id, false);
+    if (state.cbs->version >= 5 && state.cbs->write_context_fence_cancelled) {
+       state.cbs->write_context_fence_cancelled(state.cookie, ctx->ctx_id,
+                                              ring_idx, fence_id);
+@@ -317,6 +321,8 @@
+ void virgl_renderer_context_destroy(uint32_t handle)
+ {
+    TRACE_FUNC();
++   limen_image_detach(0, handle);
++   limen_image_cancel(handle, 0);
+    virgl_context_remove(handle);
+ }
+ 
+@@ -329,6 +335,7 @@
+    if (!ctx)
+       return EINVAL;
+ 
++   if (!limen_image_submit(ctx_id)) return EAGAIN;
+    if (ndw < 0 || (unsigned)ndw > UINT32_MAX / sizeof(uint32_t))
+       return EINVAL;
+ 
+@@ -501,7 +508,9 @@
+    struct virgl_resource *res = virgl_resource_lookup(res_handle);
+    if (!ctx || !res)
+       return;
+-   ctx->attach_resource(ctx, res);
++   if (limen_image_attach(res_handle, ctx_id, NULL))
++      ctx->attach_resource(ctx, res);
++   else fprintf(stderr, "gfxstream import blocked: resource=%d consumer=%d requires ready acquisition\n", res_handle, ctx_id);
+ }
+ 
+ void virgl_renderer_ctx_detach_resource(int ctx_id, int res_handle)
+@@ -511,6 +520,7 @@
+    struct virgl_resource *res = virgl_resource_lookup(res_handle);
+    if (!ctx || !res)
+       return;
++   limen_image_detach(res_handle, ctx_id);
+    ctx->detach_resource(ctx, res);
+ }
+ 
+@@ -817,6 +827,7 @@
+ 
+ void virgl_renderer_cleanup(UNUSED void *cookie)
+ {
++   limen_image_cancel(0, 0);
+    TRACE_FUNC();
+    if (state.vrend_initialized)
+       vrend_renderer_prepare_reset();
+@@ -1051,6 +1062,7 @@
+ 
+ void virgl_renderer_reset(void)
+ {
++   limen_image_cancel(0, 0);
+    TRACE_FUNC();
+    if (state.vrend_initialized)
+       vrend_renderer_prepare_reset();
+@@ -1760,6 +1772,7 @@
+    if (((uintptr_t)buffer & 3) != 0)
+       return EFAULT;
+ 
++   if (!limen_image_submit(ctx_id)) return EAGAIN;
+    if (ndw < 0 || (unsigned)ndw > UINT32_MAX / sizeof(uint32_t))
+       return EINVAL;
+ 
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -46,6 +46,7 @@
+ 
+ virglrenderer_sources = [
+    'virglrenderer.c',
++   'gfxstream_release.c',
+ ]
+ 
+ vrend_winsys_gbm_sources = [
+--- a/server/render_protocol.h
++++ b/server/render_protocol.h
+@@ -11,7 +11,7 @@
+ #include "virgl_resource.h"
+ 
+ /* this covers the command line options and the socket type */
+-#define RENDER_SERVER_VERSION 0
++#define RENDER_SERVER_VERSION 1
+ 
+ /* The protocol itself is internal to virglrenderer.  There is no backward
+  * compatibility to be kept.
+@@ -41,6 +41,7 @@
+    RENDER_CONTEXT_OP_SUBMIT_FENCE,
+    RENDER_CONTEXT_OP_ATTACH_FENCE_SOCKET,
+ 
++   RENDER_CONTEXT_OP_ACQUIRE_IMAGE,
+    RENDER_CONTEXT_OP_COUNT,
+ };
+ 
+@@ -176,6 +177,7 @@
+    enum virgl_resource_fd_type fd_type;
+    uint64_t size;
+    uint8_t image_layout[128];
++   uint8_t image_dependency[40]; /* versioned GPU-release generation, or zero */
+    /* followed by 1 fd */
+ };
+ 
+@@ -240,8 +242,14 @@
+    struct render_context_op_header header;
+ };
+ 
++struct render_context_op_acquire_image_request {
++   struct render_context_op_header header;
++   uint8_t image_dependency[40];
++};
++
+ union render_context_op_request {
+    struct render_context_op_header header;
++   struct render_context_op_acquire_image_request acquire_image;
+    struct render_context_op_nop_request nop;
+    struct render_context_op_init_request init;
+    struct render_context_op_create_resource_request create_resource;
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "proxy_context.h"
++#include "gfxstream_release.h"
+ 
+ #include <fcntl.h>
+ #include <poll.h>
+@@ -561,8 +562,13 @@
+    const uint32_t res_id = res->res_id;
+ 
+    /* avoid importing resources created from RENDER_CONTEXT_OP_CREATE_RESOURCE */
+-   if (proxy_context_resource_find(ctx, res_id))
++   if (proxy_context_resource_find(ctx, res_id)) {
++      struct render_context_op_acquire_image_request req = { .header.op = RENDER_CONTEXT_OP_ACQUIRE_IMAGE };
++      if (!limen_image_attach(res_id, ctx->base.ctx_id, req.image_dependency)) return;
++      if (req.image_dependency[0] && !proxy_socket_send_request(&ctx->socket, &req, sizeof(req)))
++         proxy_log("failed to acquire image generation for res %d", res_id);
+       return;
++   }
+ 
+    /* The current render protocol only supports importing dma-buf, shm or pipe resource
+     * that can be exported to dma-buf. A protocol change is needed when there exists use
+@@ -607,6 +613,8 @@
+       .size = res_size,
+    };
+    memcpy(req.image_layout, res->image_layout, sizeof(req.image_layout));
++   if (!limen_image_attach(res_id, ctx->base.ctx_id, req.image_dependency))
++      return;
+    if (!proxy_socket_send_request_with_fds(&ctx->socket, &req, sizeof(req), &res_fd, 1))
+       proxy_log("failed to attach res %d", res_id);
+ 
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "render_context.h"
++#include "gfxstream_release.h"
+ 
+ #include <errno.h>
+ #include <sys/mman.h>
+@@ -184,6 +185,11 @@
+    /* classic 3d resource with valid size reuses the blob import path here */
+    const struct render_context_op_import_resource_request *req =
+       &request->import_resource;
++   struct limen_image_generation dependency;
++   memcpy(&dependency, req->image_dependency, sizeof(dependency));
++   if (dependency.version && (dependency.version != 1 || dependency.reserved ||
++       dependency.resource != req->res_id || !dependency.instance || !dependency.generation ||
++       !dependency.fence || !dependency.producer)) return false;
+    return render_state_import_resource(ctx->ctx_id, req->res_id, req->fd_type, fds[0],
+                                        req->size, req->image_layout);
+ }
+@@ -253,6 +259,20 @@
+ }
+ 
+ static bool
++render_context_dispatch_acquire_image(struct render_context *ctx,
++   const union render_context_op_request *req, UNUSED const int *fds, int fd_count)
++{
++   struct limen_image_generation dependency;
++   memcpy(&dependency, req->acquire_image.image_dependency, sizeof(dependency));
++   if (fd_count || dependency.version != 1 || dependency.reserved || !dependency.resource ||
++       !dependency.instance || !dependency.generation || !dependency.fence || !dependency.producer) return false;
++   render_log("image acquisition ctx=%u res=%u instance=%llu generation=%llu",
++      ctx->ctx_id, dependency.resource, (unsigned long long)dependency.instance,
++      (unsigned long long)dependency.generation);
++   return true; /* parent broker already owns the ready read lease; socket ordering precedes submit */
++}
++
++static bool
+ render_context_dispatch_nop(UNUSED struct render_context *ctx,
+                             UNUSED const union render_context_op_request *req,
+                             UNUSED const int *fds,
+@@ -277,6 +297,7 @@
+       NAME] = { .expect_size = sizeof(struct render_context_op_##name##_request),        \
+                 .max_fd_count = (max_fd),                                                \
+                 .dispatch = render_context_dispatch_##name }
++      RENDER_CONTEXT_DISPATCH(ACQUIRE_IMAGE, acquire_image, 0),
+       RENDER_CONTEXT_DISPATCH(NOP, nop, 0),
+       RENDER_CONTEXT_DISPATCH(INIT, init, 2),
+       RENDER_CONTEXT_DISPATCH(CREATE_RESOURCE, create_resource, 0),

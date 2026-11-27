@@ -1,0 +1,436 @@
+Venus: return host creation/allocation and binding errors.
+Upstream checked 2026-10-15: Mesa main 5f63d33f95d0fcd463d8f547f61de53b7d8e3748.
+Current primary source retains these async constructors. Review of !42501
+rejects masking fatal ring errors, so use existing synchronous replies and
+free only guest state after native failure. Preserve descriptor accounting,
+layout references, feedback lifetime and all-or-nothing allocation cleanup.
+Pipeline calls remain on the per-thread route from 0013; no locks are dropped.
+Ray tracing deferred operations are unchanged and not enabled/qualified here.
+Creation/binding cost qualification remains quiet. Assisted-by: LLM
+
+--- a/src/virtio/vulkan/vn_acceleration_structure.c
++++ b/src/virtio/vulkan/vn_acceleration_structure.c
+@@ -31,8 +31,14 @@
+ 
+    VkAccelerationStructureKHR accel_handle =
+       vn_acceleration_structure_to_handle(accel);
+-   vn_async_vkCreateAccelerationStructureKHR(
++   VkResult result = vn_call_vkCreateAccelerationStructureKHR(
+       dev->primary_ring, device, pCreateInfo, NULL, &accel_handle);
++   if (result != VK_SUCCESS) {
++      vn_object_base_fini(&accel->base);
++      vk_free(alloc, accel);
++      *pAccelerationStructure = VK_NULL_HANDLE;
++      return vn_error(dev->instance, result);
++   }
+ 
+    *pAccelerationStructure = accel_handle;
+ 
+--- a/src/virtio/vulkan/vn_buffer.c
++++ b/src/virtio/vulkan/vn_buffer.c
+@@ -460,17 +460,8 @@
+                      const VkBindBufferMemoryInfo *pBindInfos)
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+-   vn_async_vkBindBufferMemory2(dev->primary_ring, device, bindInfoCount,
+-                                pBindInfos);
+-
+-   for (uint32_t i = 0; i < bindInfoCount; i++) {
+-      const VkBindMemoryStatus *bind_status =
+-         vk_find_struct((void *)pBindInfos[i].pNext, BIND_MEMORY_STATUS);
+-      if (bind_status)
+-         *bind_status->pResult = VK_SUCCESS;
+-   }
+-
+-   return VK_SUCCESS;
++   return vn_call_vkBindBufferMemory2(dev->primary_ring, device, bindInfoCount,
++                                      pBindInfos);
+ }
+ 
+ /* buffer view commands */
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -714,8 +714,15 @@
+    vn_cached_storage_init(&pool->storage, alloc);
+ 
+    VkCommandPool pool_handle = vn_command_pool_to_handle(pool);
+-   vn_async_vkCreateCommandPool(dev->primary_ring, device, pCreateInfo, NULL,
+-                                &pool_handle);
++   VkResult result = vn_call_vkCreateCommandPool(
++      dev->primary_ring, device, pCreateInfo, NULL, &pool_handle);
++   if (result != VK_SUCCESS) {
++      vn_cached_storage_fini(&pool->storage);
++      vn_command_pool_base_fini(&pool->base);
++      vk_free(alloc, pool);
++      *pCommandPool = VK_NULL_HANDLE;
++      return vn_error(dev->instance, result);
++   }
+ 
+    vn_tls_set_async_pipeline_create();
+ 
+@@ -870,8 +877,23 @@
+       pCommandBuffers[i] = cmd_handle;
+    }
+ 
+-   vn_async_vkAllocateCommandBuffers(dev->primary_ring, device, pAllocateInfo,
+-                                     pCommandBuffers);
++   VkResult result = vn_call_vkAllocateCommandBuffers(
++      dev->primary_ring, device, pAllocateInfo, pCommandBuffers);
++   if (result != VK_SUCCESS) {
++      /* Reply decoding updates object IDs, not these local object pointers.
++       * The host frees the whole failed allocation; only guest cleanup remains.
++       */
++      for (uint32_t i = 0; i < pAllocateInfo->commandBufferCount; i++) {
++         struct vn_command_buffer *cmd =
++            vn_command_buffer_from_handle(pCommandBuffers[i]);
++         vn_cs_encoder_fini(&cmd->cs);
++         vn_command_buffer_base_fini(&cmd->base);
++         vk_free(alloc, cmd);
++      }
++      memset(pCommandBuffers, 0,
++             sizeof(*pCommandBuffers) * pAllocateInfo->commandBufferCount);
++      return vn_error(dev->instance, result);
++   }
+ 
+    return VK_SUCCESS;
+ }
+--- a/src/virtio/vulkan/vn_descriptor_set.c
++++ b/src/virtio/vulkan/vn_descriptor_set.c
+@@ -62,7 +62,7 @@
+                                            pCreateInfo, pSupport);
+ }
+ 
+-static void
++static VkResult
+ vn_descriptor_set_layout_init(
+    struct vn_device *dev,
+    const VkDescriptorSetLayoutCreateInfo *create_info,
+@@ -149,8 +149,8 @@
+       }
+    }
+ 
+-   vn_async_vkCreateDescriptorSetLayout(dev->primary_ring, dev_handle,
+-                                        create_info, NULL, &layout_handle);
++   return vn_call_vkCreateDescriptorSetLayout(
++      dev->primary_ring, dev_handle, create_info, NULL, &layout_handle);
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -208,9 +208,17 @@
+    vn_object_base_init(&layout->base, VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT,
+                        &dev->base);
+ 
+-   vn_descriptor_set_layout_init(dev, pCreateInfo, last_binding, layout);
++   VkResult result =
++      vn_descriptor_set_layout_init(dev, pCreateInfo, last_binding, layout);
+ 
+    STACK_ARRAY_FINISH(bindings);
++
++   if (result != VK_SUCCESS) {
++      vn_object_base_fini(&layout->base);
++      vk_free(alloc, layout);
++      *pSetLayout = VK_NULL_HANDLE;
++      return vn_error(dev->instance, result);
++   }
+ 
+    *pSetLayout = vn_descriptor_set_layout_to_handle(layout);
+ 
+@@ -348,8 +356,14 @@
+    list_inithead(&pool->descriptor_sets);
+ 
+    VkDescriptorPool pool_handle = vn_descriptor_pool_to_handle(pool);
+-   vn_async_vkCreateDescriptorPool(dev->primary_ring, device, pCreateInfo,
+-                                   NULL, &pool_handle);
++   VkResult result = vn_call_vkCreateDescriptorPool(
++      dev->primary_ring, device, pCreateInfo, NULL, &pool_handle);
++   if (result != VK_SUCCESS) {
++      vn_object_base_fini(&pool->base);
++      vk_free(alloc, pool);
++      *pDescriptorPool = VK_NULL_HANDLE;
++      return vn_error(dev->instance, result);
++   }
+ 
+    vn_tls_set_async_pipeline_create();
+ 
+@@ -681,15 +695,13 @@
+       pDescriptorSets[i] = vn_descriptor_set_to_handle(set);
+    }
+ 
+-   if (pool->current_state != VN_ASYNC_SET_ALLOC_NONE) {
+-      vn_async_vkAllocateDescriptorSets(dev->primary_ring, device,
+-                                        pAllocateInfo, pDescriptorSets);
+-   } else {
+-      result = vn_call_vkAllocateDescriptorSets(
+-         dev->primary_ring, device, pAllocateInfo, pDescriptorSets);
+-      if (result != VK_SUCCESS)
+-         goto fail;
+-   }
++   /* Pool accounting predicts capacity, not host allocation success. Keep
++    * its accounting and rollback, but always wait for the native result.
++    */
++   result = vn_call_vkAllocateDescriptorSets(
++      dev->primary_ring, device, pAllocateInfo, pDescriptorSets);
++   if (result != VK_SUCCESS)
++      goto fail;
+ 
+    return VK_SUCCESS;
+ 
+--- a/src/virtio/vulkan/vn_image.c
++++ b/src/virtio/vulkan/vn_image.c
+@@ -705,12 +705,12 @@
+       assert(info->memory != VK_NULL_HANDLE);
+    }
+ 
+-   vn_async_vkBindImageMemory2(dev->primary_ring, vn_device_to_handle(dev),
+-                               count, local_infos);
++   VkResult result = vn_call_vkBindImageMemory2(
++      dev->primary_ring, vn_device_to_handle(dev), count, local_infos);
+ 
+    STACK_ARRAY_FINISH(local_infos);
+ 
+-   return VK_SUCCESS;
++   return result;
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -725,17 +725,8 @@
+          return vn_image_bind_wsi_memory(dev, bindInfoCount, pBindInfos);
+    }
+ 
+-   vn_async_vkBindImageMemory2(dev->primary_ring, device, bindInfoCount,
+-                               pBindInfos);
+-
+-   for (uint32_t i = 0; i < bindInfoCount; i++) {
+-      const VkBindMemoryStatus *bind_status =
+-         vk_find_struct((void *)pBindInfos[i].pNext, BIND_MEMORY_STATUS);
+-      if (bind_status)
+-         *bind_status->pResult = VK_SUCCESS;
+-   }
+-
+-   return VK_SUCCESS;
++   return vn_call_vkBindImageMemory2(dev->primary_ring, device, bindInfoCount,
++                                     pBindInfos);
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -883,8 +874,14 @@
+    vn_object_base_init(&sampler->base, VK_OBJECT_TYPE_SAMPLER, &dev->base);
+ 
+    VkSampler sampler_handle = vn_sampler_to_handle(sampler);
+-   vn_async_vkCreateSampler(dev->primary_ring, device, pCreateInfo, NULL,
+-                            &sampler_handle);
++   VkResult result = vn_call_vkCreateSampler(
++      dev->primary_ring, device, pCreateInfo, NULL, &sampler_handle);
++   if (result != VK_SUCCESS) {
++      vn_object_base_fini(&sampler->base);
++      vk_free(alloc, sampler);
++      *pSampler = VK_NULL_HANDLE;
++      return vn_error(dev->instance, result);
++   }
+ 
+    *pSampler = sampler_handle;
+ 
+@@ -951,8 +948,14 @@
+ 
+    VkSamplerYcbcrConversion conv_handle =
+       vn_sampler_ycbcr_conversion_to_handle(conv);
+-   vn_async_vkCreateSamplerYcbcrConversion(dev->primary_ring, device,
+-                                           pCreateInfo, NULL, &conv_handle);
++   VkResult result = vn_call_vkCreateSamplerYcbcrConversion(
++      dev->primary_ring, device, pCreateInfo, NULL, &conv_handle);
++   if (result != VK_SUCCESS) {
++      vn_object_base_fini(&conv->base);
++      vk_free(alloc, conv);
++      *pYcbcrConversion = VK_NULL_HANDLE;
++      return vn_error(dev->instance, result);
++   }
+ 
+    *pYcbcrConversion = conv_handle;
+ 
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -263,8 +263,14 @@
+    vn_object_base_init(&mod->base, VK_OBJECT_TYPE_SHADER_MODULE, &dev->base);
+ 
+    VkShaderModule mod_handle = vn_shader_module_to_handle(mod);
+-   vn_async_vkCreateShaderModule(dev->primary_ring, device, pCreateInfo, NULL,
+-                                 &mod_handle);
++   VkResult result = vn_call_vkCreateShaderModule(
++      dev->primary_ring, device, pCreateInfo, NULL, &mod_handle);
++   if (result != VK_SUCCESS) {
++      vn_object_base_fini(&mod->base);
++      vk_free(alloc, mod);
++      *pShaderModule = VK_NULL_HANDLE;
++      return vn_error(dev->instance, result);
++   }
+ 
+    *pShaderModule = mod_handle;
+ 
+@@ -370,8 +376,16 @@
+    layout->has_push_constant_ranges = pCreateInfo->pushConstantRangeCount > 0;
+ 
+    VkPipelineLayout layout_handle = vn_pipeline_layout_to_handle(layout);
+-   vn_async_vkCreatePipelineLayout(dev->primary_ring, device, pCreateInfo,
+-                                   NULL, &layout_handle);
++   VkResult result = vn_call_vkCreatePipelineLayout(
++      dev->primary_ring, device, pCreateInfo, NULL, &layout_handle);
++   if (result != VK_SUCCESS) {
++      if (layout->push_descriptor_set_layout)
++         vn_descriptor_set_layout_unref(dev, layout->push_descriptor_set_layout);
++      vn_object_base_fini(&layout->base);
++      vk_free(alloc, layout);
++      *pPipelineLayout = VK_NULL_HANDLE;
++      return vn_error(dev->instance, result);
++   }
+ 
+    *pPipelineLayout = layout_handle;
+ 
+@@ -426,8 +440,14 @@
+    }
+ 
+    VkPipelineCache cache_handle = vn_pipeline_cache_to_handle(cache);
+-   vn_async_vkCreatePipelineCache(dev->primary_ring, device, pCreateInfo,
+-                                  NULL, &cache_handle);
++   VkResult result = vn_call_vkCreatePipelineCache(
++      dev->primary_ring, device, pCreateInfo, NULL, &cache_handle);
++   if (result != VK_SUCCESS) {
++      vn_object_base_fini(&cache->base);
++      vk_free(alloc, cache);
++      *pPipelineCache = VK_NULL_HANDLE;
++      return vn_error(dev->instance, result);
++   }
+ 
+    *pPipelineCache = cache_handle;
+ 
+--- a/src/virtio/vulkan/vn_query_pool.c
++++ b/src/virtio/vulkan/vn_query_pool.c
+@@ -144,8 +144,15 @@
+    }
+ 
+    VkQueryPool pool_handle = vn_query_pool_to_handle(pool);
+-   vn_async_vkCreateQueryPool(dev->primary_ring, device, pCreateInfo, NULL,
+-                              &pool_handle);
++   VkResult result = vn_call_vkCreateQueryPool(
++      dev->primary_ring, device, pCreateInfo, NULL, &pool_handle);
++   if (result != VK_SUCCESS) {
++      simple_mtx_destroy(&pool->mutex);
++      vn_object_base_fini(&pool->base);
++      vk_free(alloc, pool);
++      *pQueryPool = VK_NULL_HANDLE;
++      return vn_error(dev->instance, result);
++   }
+ 
+    *pQueryPool = pool_handle;
+ 
+--- a/src/virtio/vulkan/vn_render_pass.c
++++ b/src/virtio/vulkan/vn_render_pass.c
+@@ -239,10 +239,17 @@
+    }
+ 
+    VkRenderPass pass_handle = vn_render_pass_to_handle(pass);
+-   vn_async_vkCreateRenderPass(dev->primary_ring, device, pCreateInfo, NULL,
+-                               &pass_handle);
++   VkResult result = vn_call_vkCreateRenderPass(
++      dev->primary_ring, device, pCreateInfo, NULL, &pass_handle);
+ 
+    STACK_ARRAY_FINISH(attachments);
++
++   if (result != VK_SUCCESS) {
++      vn_object_base_fini(&pass->base);
++      vk_free(alloc, pass);
++      *pRenderPass = VK_NULL_HANDLE;
++      return vn_error(dev->instance, result);
++   }
+ 
+    *pRenderPass = pass_handle;
+ 
+@@ -289,10 +296,17 @@
+       pass->subpasses[i].view_mask = pCreateInfo->pSubpasses[i].viewMask;
+ 
+    VkRenderPass pass_handle = vn_render_pass_to_handle(pass);
+-   vn_async_vkCreateRenderPass2(dev->primary_ring, device, pCreateInfo, NULL,
+-                                &pass_handle);
++   VkResult result = vn_call_vkCreateRenderPass2(
++      dev->primary_ring, device, pCreateInfo, NULL, &pass_handle);
+ 
+    STACK_ARRAY_FINISH(attachments);
++
++   if (result != VK_SUCCESS) {
++      vn_object_base_fini(&pass->base);
++      vk_free(alloc, pass);
++      *pRenderPass = VK_NULL_HANDLE;
++      return vn_error(dev->instance, result);
++   }
+ 
+    *pRenderPass = pass_handle;
+ 
+@@ -378,8 +392,14 @@
+           sizeof(*pCreateInfo->pAttachments) * view_count);
+ 
+    VkFramebuffer fb_handle = vn_framebuffer_to_handle(fb);
+-   vn_async_vkCreateFramebuffer(dev->primary_ring, device, pCreateInfo, NULL,
+-                                &fb_handle);
++   VkResult result = vn_call_vkCreateFramebuffer(
++      dev->primary_ring, device, pCreateInfo, NULL, &fb_handle);
++   if (result != VK_SUCCESS) {
++      vn_object_base_fini(&fb->base);
++      vk_free(alloc, fb);
++      *pFramebuffer = VK_NULL_HANDLE;
++      return vn_error(dev->instance, result);
++   }
+ 
+    *pFramebuffer = fb_handle;
+ 
+--- a/src/virtio/vulkan/vn_sync.c
++++ b/src/virtio/vulkan/vn_sync.c
+@@ -452,8 +452,13 @@
+ 
+    VkSemaphore sem_handle = vn_semaphore_to_handle(sem);
+    if (!sem->sync_fd_export) {
+-      vn_async_vkCreateSemaphore(dev->primary_ring, device, pCreateInfo, NULL,
+-                                 &sem_handle);
++      result = vn_call_vkCreateSemaphore(
++         dev->primary_ring, device, pCreateInfo, NULL, &sem_handle);
++      if (result != VK_SUCCESS) {
++         vn_sync_feedback_fini(dev, &sem->feedback);
++         *pSemaphore = VK_NULL_HANDLE;
++         goto out_payloads_fini;
++      }
+    }
+ 
+    *pSemaphore = sem_handle;
+@@ -899,20 +904,30 @@
+ 
+    vn_object_base_init(&ev->base, VK_OBJECT_TYPE_EVENT, &dev->base);
+ 
++   VkResult result = VK_SUCCESS;
+    /* feedback is only needed to speed up host operations */
+    if (!(pCreateInfo->flags & VK_EVENT_CREATE_DEVICE_ONLY_BIT)) {
+-      VkResult result = vn_event_feedback_init(dev, ev);
++      result = vn_event_feedback_init(dev, ev);
+       if (result != VK_SUCCESS)
+-         return vn_error(dev->instance, result);
++         goto fail;
+    }
+ 
+    VkEvent ev_handle = vn_event_to_handle(ev);
+-   vn_async_vkCreateEvent(dev->primary_ring, device, pCreateInfo, NULL,
+-                          &ev_handle);
++   result = vn_call_vkCreateEvent(dev->primary_ring, device, pCreateInfo,
++                                  NULL, &ev_handle);
++   if (result != VK_SUCCESS)
++      goto fail;
+ 
+    *pEvent = ev_handle;
+ 
+    return VK_SUCCESS;
++
++fail:
++   vn_event_feedback_fini(dev, ev);
++   vn_object_base_fini(&ev->base);
++   vk_free(alloc, ev);
++   *pEvent = VK_NULL_HANDLE;
++   return vn_error(dev->instance, result);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL

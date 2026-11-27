@@ -1,0 +1,18 @@
+#!/bin/sh
+# Standalone Metal scheduling research; does not qualify a Vulkan driver.
+set -eu
+root=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$root"
+out=${1:?usage: check-moltenvk-xfb-pages NEW_RESULT_DIRECTORY}
+mkdir -p "$out"
+test ! -e "$out/probe" || { echo 'use a fresh result directory' >&2; exit 2; }
+xcrun clang++ -std=c++17 -Wall -Wextra -Werror -fobjc-arc \
+    tools/tests/xfb_page_scheduler.mm -framework Metal -framework Foundation -o "$out/probe"
+sw_vers > "$out/host.txt"
+xcrun clang++ --version > "$out/compiler.txt"
+shasum -a 256 tools/tests/xfb_page_scheduler.metal tools/tests/xfb_page_scheduler.mm \
+    > "$out/sources.sha256"
+"$out/probe" tools/tests/xfb_page_scheduler.metal > "$out/compute.log" 2>&1
+"$out/probe" tools/tests/xfb_page_scheduler.metal --mesh > "$out/mesh.log" 2>&1
+tail -1 "$out/compute.log"
+tail -1 "$out/mesh.log"

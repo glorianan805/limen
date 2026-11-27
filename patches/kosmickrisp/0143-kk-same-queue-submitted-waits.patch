@@ -1,0 +1,127 @@
+Limen local fix: use GPU waits only for earlier signals on the same Metal queue.
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 plus local patches through 0141.
+Upstream checked 2026-10-23: Mesa !39067, !43697 and !42334 (merged),
+including public discussions; no equivalent same-queue history optimization.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/39067
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/43697
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/42334
+https://developer.apple.com/documentation/metal/mtl4commandqueue/signalevent(_:value:)
+https://developer.apple.com/documentation/metal/mtl4commandqueue/waitforevent(_:value:)
+
+Only record a signal after its Metal signal operation has been submitted to the
+same queue. A later GPU wait is therefore ordered after that signal, rather than
+waiting for a future host or another queue to submit it. Unknown, higher-value,
+cross-queue and evicted dependencies retain 0035/0139's infinite CPU wait. Never
+restore WAIT_BEFORE_SIGNAL. A bounded 64-entry history retains its events so a
+freed/reused object address cannot create a false same-queue match; binary payload
+moves naturally preserve the old event and give the new cycle a distinct event.
+
+Assisted-by: LLM
+--- a/src/kosmickrisp/vulkan/kk_queue.h
++++ b/src/kosmickrisp/vulkan/kk_queue.h
+@@ -22,6 +22,11 @@
+ struct kk_queue {
+    struct vk_queue vk;
+    struct mtl_command_queue *mtl_handle;
++   struct {
++      mtl_shared_event *event;
++      uint64_t value;
++   } submitted_signals[64];
++   unsigned next_submitted_signal;
+ 
+    /* Resources for command buffer re-recording. These are required for
+     * SIMULTANEOUS_USE command buffers where the same command buffer can be
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -180,6 +180,51 @@
+    return result;
+ }
+ 
++static void
++kk_queue_note_signal(struct kk_queue *queue, mtl_shared_event *event,
++                     uint64_t value)
++{
++   for (unsigned i = 0; i < ARRAY_SIZE(queue->submitted_signals); i++) {
++      if (queue->submitted_signals[i].event == event) {
++         queue->submitted_signals[i].value =
++            MAX2(queue->submitted_signals[i].value, value);
++         return;
++      }
++   }
++   unsigned slot = queue->next_submitted_signal;
++   queue->next_submitted_signal =
++      (slot + 1) % ARRAY_SIZE(queue->submitted_signals);
++   mtl_retain(event);
++   mtl_release(queue->submitted_signals[slot].event);
++   queue->submitted_signals[slot].event = event;
++   queue->submitted_signals[slot].value = value;
++}
++
++static void
++kk_queue_wait_sync(struct kk_queue *queue, mtl_shared_event *event,
++                   uint64_t value)
++{
++   if (mtl_shared_event_get_signaled_value(event) >= value)
++      return;
++   for (unsigned i = 0; i < ARRAY_SIZE(queue->submitted_signals); i++) {
++      if (queue->submitted_signals[i].event == event &&
++          queue->submitted_signals[i].value >= value) {
++         mtl_wait_for_event(queue->mtl_handle, event, value);
++         return;
++      }
++   }
++   mtl_shared_event_wait_until_signaled_value(event, value, OS_TIMEOUT_INFINITE);
++}
++
++static void
++kk_queue_finish_signal_history(struct kk_queue *queue)
++{
++   for (unsigned i = 0; i < ARRAY_SIZE(queue->submitted_signals); i++) {
++      mtl_release(queue->submitted_signals[i].event);
++      queue->submitted_signals[i].event = NULL;
++   }
++}
++
+ static VkResult
+ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+ {
+@@ -194,13 +239,7 @@
+         wait != end; ++wait) {
+       struct kk_sync_timeline *sync =
+          container_of(wait->sync, struct kk_sync_timeline, base);
+-      /* Assisted submission guarantees the signal was submitted. Metal queue
+-       * waits can time out and run dependent work without satisfying the
+-       * dependency, so complete it here on the submit thread instead. */
+-      if (mtl_shared_event_get_signaled_value(sync->mtl_handle) < wait->wait_value)
+-         mtl_shared_event_wait_until_signaled_value(sync->mtl_handle,
+-                                                    wait->wait_value,
+-                                                    OS_TIMEOUT_INFINITE);
++      kk_queue_wait_sync(queue, sync->mtl_handle, wait->wait_value);
+    }
+ 
+    for (uint32_t i = 0; i < submit->command_buffer_count; ++i) {
+@@ -259,6 +298,7 @@
+          container_of(signal->sync, struct kk_sync_timeline, base);
+       mtl_signal_event(queue->mtl_handle, sync->mtl_handle,
+                        signal->signal_value);
++      kk_queue_note_signal(queue, sync->mtl_handle, signal->signal_value);
+       kk_sync_timeline_note_submitted(sync, signal->signal_value);
+    }
+ 
+@@ -312,6 +352,8 @@
+    }
+    queue->cmd_pool = kk_cmd_pool_from_handle(pool_handle);
+ 
++   memset(queue->submitted_signals, 0, sizeof(queue->submitted_signals));
++   queue->next_submitted_signal = 0;
+    queue->free_cmd_buffers = UTIL_DYNARRAY_INIT;
+    queue->commits_in_flight = 0u;
+    mtx_init(&queue->mutex, mtx_plain);
+@@ -341,6 +383,7 @@
+    kk_queue_wait_for_commits(queue);
+ 
+    kk_queue_sparse_finish(dev, queue);
++   kk_queue_finish_signal_history(queue);
+ 
+    mtl_command_queue_remove_residency_set(queue->mtl_handle,
+                                           dev->residency_set.handle);

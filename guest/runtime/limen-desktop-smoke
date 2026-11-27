@@ -1,0 +1,12 @@
+#!/bin/sh
+# Keep the visible-client smoke separate from init's mount/Xorg lifecycle.
+# The caller supplies the readiness marker, avoiding nested shell quoting in
+# the root-to-user transition.
+set -eu
+
+: "${LIMEN_XTERM_READY:?the terminal readiness path is required}"
+
+exec xterm -geometry 100x30 -title 'Limen Linux Test' \
+    -fa 'DejaVu Sans Mono' -fs 10 -bg '#14171d' -fg '#d7dce5' \
+    -cr '#38bdf8' -bd '#303744' -bw 0 +sb \
+    -e /bin/sh -c 'printf "%s\n" "Limen Linux Test"; touch "$LIMEN_XTERM_READY"; sleep 4'

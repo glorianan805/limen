@@ -1,0 +1,29 @@
+Generated-by: LLM
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc_vertex.h b/src/kosmickrisp/vulkan/kk_msc_vertex.h
+--- a/src/kosmickrisp/vulkan/kk_msc_vertex.h
++++ b/src/kosmickrisp/vulkan/kk_msc_vertex.h
+@@ -237,8 +237,8 @@
+    nir_def *shift = nir_iadd(b, word_shift,
+       nir_iand_imm(b, nir_ushr_imm(b, encoding, 8), 255));
+    nir_def *kind = nir_ushr_imm(b, encoding, 16);
+-   nir_def *u = nir_ubfe(b, raw, shift, width);
+-   nir_def *s = nir_ibfe(b, raw, shift, width);
++   nir_def *u = nir_ubitfield_extract(b, raw, shift, width);
++   nir_def *s = nir_ibitfield_extract(b, raw, shift, width);
+    nir_def *constant = nir_channel(b, channel, 3);
+    nir_def *value;
+    if (nir_alu_type_get_base_type(type) == nir_type_float) {
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -174,7 +174,7 @@
+    id<MTLDevice> metal = (id<MTLDevice>)dev->mtl_handle;
+    struct blob b;
+    blob_init(&b);
+-   const char abi[] = "limen-msc-cache-v4-sm66-val18-root32-runtime256-metal3-bounds-minlod-bias-naninf-pullv1-bdav1-coherentv1";
++   const char abi[] = "limen-msc-cache-v5-sm66-val18-root32-runtime256-metal3-bounds-minlod-bias-naninf-pullv2-bdav1-coherentv1";
+    blob_write_bytes(&b, abi, sizeof(abi));
+    blob_write_bytes(&b, pdev->vk.properties.pipelineCacheUUID, VK_UUID_SIZE);
+    blob_write_bytes(&b, pdev->vk.properties.deviceUUID, VK_UUID_SIZE);

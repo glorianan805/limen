@@ -1,0 +1,45 @@
+#!/bin/sh
+# Small Windows controls, built from source with the pinned Proton SDK.
+set -eu
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+output_dir="$project_dir/build/runtime/media-probes"
+sdk=registry.gitlab.steamos.cloud/proton/steamrt4/sdk/arm64-llvm@sha256:99db33ac7a587feb12e91150787b5e7ca5380d5506ae019574b44d3c7b611f7a
+mkdir -p "$output_dir"
+headers="$project_dir/build/build/media-probe-headers"
+mkdir -p "$headers"
+for record in 'xact3.h b791e52be8ffb99ab02385f74e6aac935d8e254d9bcd76fa718bd980a04d6614' \
+              'xact3wb.h 9541c9e8c6a4506c6a9e525409c3c51932f5c02785f0917243d6d9b3f8c71c81'; do
+    set -- $record
+    if ! test -f "$headers/$1" || test "$(shasum -a 256 "$headers/$1" | awk '{print $1}')" != "$2"; then
+        temporary=$(mktemp "$headers/$1.XXXXXX")
+        curl -q --fail --proto '=https' \
+            "https://raw.githubusercontent.com/ValveSoftware/wine/dc26e61847081a1b5cb0733dc30feba6ee575482/include/$1" \
+            --output "$temporary"
+        test "$(shasum -a 256 "$temporary" | awk '{print $1}')" = "$2"
+        mv "$temporary" "$headers/$1"
+    fi
+done
+docker run --rm --platform linux/arm64 --network none --memory 1g --cpus 2 \
+    -v "$project_dir/tools/tests:/source:ro" \
+    -v "$headers:/wine-headers:ro" \
+    -v "$output_dir:/out" "$sdk" sh -ec '
+    mkdir /tmp/xact-headers
+    cp /wine-headers/xact3.h /wine-headers/xact3wb.h /tmp/xact-headers/
+    for arch in x86_64 i686; do
+        "$arch-w64-mingw32-gcc" -O2 -Wall -Wextra -Werror -municode \
+            -ffile-prefix-map=/source=. /source/windows_media_reader.c \
+            -o /out/media-reader-$arch.exe -lmfreadwrite -lmfplat -lmfuuid -lole32 -lgdi32 -lwinmm
+        "$arch-w64-mingw32-gcc" -O2 -Wall -Wextra -Werror -municode \
+            -ffile-prefix-map=/source=. /source/windows_mf_av_player.c \
+            -o /out/mf-av-player-$arch.exe -lmfreadwrite -lmfplat -lmfuuid -lole32 -lgdi32 -lwinmm
+        "$arch-w64-mingw32-gcc" -O2 -Wall -Wextra -Werror -municode \
+            -ffile-prefix-map=/source=. /source/windows_directshow_player.c \
+            -o /out/directshow-player-$arch.exe -lstrmiids -lole32 -loleaut32 -luuid
+        "$arch-w64-mingw32-gcc" -O2 -Wall -Wextra -Werror -municode \
+            -ffile-prefix-map=/source=. /source/windows_d3d12_features.c \
+            -o /out/d3d12-features-$arch.exe -ld3d12 -ldxguid -luuid
+        "$arch-w64-mingw32-gcc" -O2 -Wall -Wextra -Werror -municode -I/tmp/xact-headers \
+            -ffile-prefix-map=/source=. /source/windows_audio_player.c \
+            -o /out/audio-player-$arch.exe -lxaudio2_8 -lole32
+    done'
+(cd "$output_dir" && shasum -a 256 ./*.exe > artifacts.sha256)

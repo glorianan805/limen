@@ -1,0 +1,76 @@
+#!/bin/sh
+# Build the GLib that the app bundles for libslirp and the VMM, for the app's
+# oldest supported macOS. Homebrew's bottle targets the build Mac's macOS: on
+# macOS 27 it calls pipe2, which macOS 26 lacks, so the VMM failed to load on
+# a macOS 26 Mac (2026-11-15). Same version and source as that bottle.
+set -eu
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+version=2.90.1
+source_sha=93c941aa17d5eb1d53fe838365f29a8b4e539c222a256d974ec8f30fc413e396
+meson_version=1.8.2
+minimum_macos=26.0
+archive="$project_dir/build/upstream/glib-$version.tar.xz"
+work="$project_dir/build/build/glib-host"
+output="$project_dir/build/runtime/glib-host"
+test "$(uname -s):$(uname -m)" = Darwin:arm64 || { echo 'build-glib-host requires an ARM64 Mac' >&2; exit 2; }
+mkdir -p "$(dirname -- "$archive")" "$work"
+if ! test -f "$archive"; then
+    curl --fail --location --output "$archive.download" \
+        "https://download.gnome.org/sources/glib/${version%.*}/glib-$version.tar.xz"
+    mv "$archive.download" "$archive"
+fi
+test "$(shasum -a 256 "$archive" | awk '{print $1}')" = "$source_sha" || { echo 'GLib source checksum mismatch' >&2; exit 1; }
+# This generated directory never contains user files.
+rm -rf "$work/source" "$work/build" "$output"
+mkdir "$work/source"
+tar -xf "$archive" -C "$work/source" --strip-components=1
+if ! test -x "$work/venv/bin/meson" || test "$("$work/venv/bin/meson" --version)" != "$meson_version"; then
+    rm -rf "$work/venv"
+    python3 -m venv "$work/venv"
+    "$work/venv/bin/pip" install --quiet "meson==$meson_version"
+fi
+# The prefix is only compiled-in text (locale and library directories GLib
+# never uses here); a neutral one keeps build-machine paths out of the app.
+# Treat an API newer than the minimum as missing, so configure checks such as
+# has_function('pipe2') fail instead of linking a symbol macOS 26 lacks.
+export MACOSX_DEPLOYMENT_TARGET="$minimum_macos"
+export CFLAGS="-mmacosx-version-min=$minimum_macos -Werror=unguarded-availability-new"
+export OBJCFLAGS="$CFLAGS"
+export LDFLAGS="-mmacosx-version-min=$minimum_macos"
+export PKG_CONFIG_PATH=/opt/homebrew/opt/pcre2/lib/pkgconfig
+"$work/venv/bin/meson" setup "$work/build" "$work/source" \
+    --prefix=/opt/limen/glib --buildtype=release -Ddefault_library=shared \
+    -Dtests=false -Dintrospection=disabled -Dnls=disabled -Dman-pages=disabled \
+    -Ddocumentation=false -Dsysprof=disabled -Dlibelf=disabled \
+    -Dproxy-libintl:default_library=static
+# Meson's has_function links without the SDK's availability attributes, so it
+# still reports pipe2. GLib falls back to pipe and fcntl without it; any other
+# newer API stops the compile through -Werror=unguarded-availability-new.
+sed -i '' '/^#define HAVE_PIPE2 /d' "$work/build/config.h"
+! grep -q 'HAVE_PIPE2' "$work/build/config.h" || { echo 'could not disable pipe2' >&2; exit 1; }
+ninja -C "$work/build" glib/libglib-2.0.0.dylib
+mkdir -p "$output/lib"
+cp "$work/build/glib/libglib-2.0.0.dylib" "$output/lib/"
+cp "$work/source/LICENSES/LGPL-2.1-or-later.txt" "$output/LICENSE"
+library="$output/lib/libglib-2.0.0.dylib"
+minos=$(otool -l "$library" | awk '/LC_BUILD_VERSION/{b=1} b&&/minos/{print $2; exit}')
+test "$minos" = "$minimum_macos" || { echo "GLib targets macOS $minos, not $minimum_macos" >&2; exit 1; }
+if strings -a "$library" | grep -E -q "$project_dir|/Users/"; then
+    echo 'GLib embeds a build-machine path' >&2
+    exit 1
+fi
+if nm -u "$library" | grep -qx '_pipe2'; then
+    echo 'GLib still imports pipe2' >&2
+    exit 1
+fi
+python3 - "$output" "$archive" "$source_sha" "$project_dir" "$meson_version" "$minimum_macos" <<'PY'
+import hashlib,json,sys
+from pathlib import Path
+out,archive,digest,root,meson,minimum=Path(sys.argv[1]),Path(sys.argv[2]),sys.argv[3],Path(sys.argv[4]),sys.argv[5],sys.argv[6]
+sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
+(out/'build.lock').write_text(json.dumps({'version':'2.90.1','source_sha256':digest,
+    'meson':meson,'minimum_macos':minimum,
+    'builder_sha256':sha(root/'scripts/build-glib-host'),
+    'library_sha256':sha(out/'lib/libglib-2.0.0.dylib')},sort_keys=True)+'\n')
+PY
+echo "built $library for macOS $minimum_macos"

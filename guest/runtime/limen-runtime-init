@@ -1,0 +1,1958 @@
+#!/bin/sh
+set -eu
+
+# PID 1 must never return, including errexit, explicit exits and a poweroff
+# applet which returns. Install this before the first fallible setup command.
+runtime_poweroff() {
+    trap - EXIT
+    set +eu
+    if test -n "${developer_access_pid:-}"; then
+        kill "$developer_access_pid" 2>/dev/null || true
+        wait "$developer_access_pid" 2>/dev/null || true
+        developer_access_pid=
+    fi
+    if test -n "${memory_guard_pid:-}"; then
+        kill "$memory_guard_pid" 2>/dev/null || true
+        wait "$memory_guard_pid" 2>/dev/null || true
+        memory_guard_pid=
+    fi
+    if test -n "${desktop_user:-}" && command -v stop_desktop_account >/dev/null 2>&1; then
+        stop_desktop_account
+    fi
+    if test -n "${display_pid:-}"; then
+        kill "$display_pid" 2>/dev/null || true
+        wait "$display_pid" 2>/dev/null || true
+    fi
+    sync
+    if command -v remount_runtime_readonly >/dev/null 2>&1; then
+        remount_runtime_readonly
+    else
+        mount -o remount,ro /
+    fi
+    if test "$?" = 0; then
+        echo LIMEN_RUNTIME_ROOT_READONLY
+    else
+        echo LIMEN_RUNTIME_SHUTDOWN_FAILED:root-remount-failed
+    fi
+    echo LIMEN_RUNTIME_POWEROFF_REQUESTED
+    while :; do
+        /bin/busybox poweroff -f
+        echo LIMEN_RUNTIME_POWEROFF_RETURNED
+        sleep 1
+    done
+}
+
+runtime_init_exit() {
+    # Child shells may exit normally; only the real init owns poweroff.
+    if test "$$" != 1; then return; fi
+    # Some shells retain $$ in subshells. A builtin read (not cat, whose
+    # /proc/self would name cat) checks the executing shell when proc exists.
+    if test -r /proc/self/stat; then
+        read -r _init_self _init_stat < /proc/self/stat || true
+        if test "${_init_self:-1}" != 1; then return; fi
+    fi
+    echo "LIMEN_RUNTIME_INIT_FAILED:exit=$1"
+    runtime_poweroff
+}
+trap 'runtime_init_exit $?' EXIT
+
+# Every session inherits PID 1's file-descriptor limits, and the kernel's
+# default hard limit is 4096. Wine's ntsync uses one descriptor per sync
+# object, so Chromium-based launchers (Rockstar's Social Club) exhaust it:
+# "NtCreateFile Too many open files" (GTA IV, 2026-10-14). Raise the hard
+# limit to the kernel's per-process ceiling (fs.nr_open, 1048576 by default).
+# The soft limit stays 1024, as on systemd desktops, so select() users stay
+# safe; Proton, Steam and Chromium raise their own soft limit to the hard one.
+ulimit -Hn 1048576 2>/dev/null || echo 'LIMEN_RUNTIME_WARNING:nofile-hard-limit-unchanged'
+ulimit -Sn 1024 2>/dev/null || true
+
+prepare_clock() {
+    host_epoch=
+    for argument in $(cat /proc/cmdline); do
+        case "$argument" in
+            limen.host_epoch=*) host_epoch=${argument#limen.host_epoch=} ;;
+        esac
+    done
+    test -n "$host_epoch" || return 0
+
+    python3 -I -B -S - "$host_epoch" <<'PY'
+import sys
+import time
+
+epoch = float(sys.argv[1])
+time.clock_settime(time.CLOCK_REALTIME, epoch)
+print(f"LIMEN_CLOCK_READY:{int(time.time())}")
+PY
+}
+
+# Set wall time while root is still read-only. An early unlink with the
+# epoch-zero boot clock writes a tiny i_dtime; e2fsck interprets values below
+# the inode count as orphan-list pointers, even after a clean poweroff.
+prepare_clock
+
+# The bootstrap initramfs mounts the ext4 root read-only before switch_root.
+# Persistent runtime state, including the Wine prefix and graphics caches,
+# belongs on that root. FEX's cache is instead disabled by default or mounted
+# below `/run` for the explicitly bounded diagnostic mode.
+mount -o remount,rw /
+mountpoint -q /proc || mount -t proc proc /proc
+mountpoint -q /sys || mount -t sysfs sysfs /sys
+mountpoint -q /dev || mount -t devtmpfs devtmpfs /dev
+exec > /dev/ttyAMA0 2>&1
+# Executable PE files must reach the same launcher as their MIME handler.
+# No credential/preserve-argv flags: run as the caller with the pathname first.
+mkdir -p /proc/sys/fs/binfmt_misc
+if mountpoint -q /proc/sys/fs/binfmt_misc || mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc; then
+    if test ! -e /proc/sys/fs/binfmt_misc/limen-pe; then
+        printf ':limen-pe:M::MZ::/usr/local/bin/limen-open-exe:\n' > /proc/sys/fs/binfmt_misc/register
+    fi
+    echo LIMEN_PE_EXEC_HANDLER:limen-open-exe
+else
+    echo LIMEN_PE_EXEC_HANDLER_REJECTED:binfmt-misc-unavailable
+fi
+# Runtimes up to 5 kept state under the project's earlier name. Move it
+# once, before anything recreates the new directories: Proton prefixes and
+# saves live in ~/.local/share, shader and log caches in ~/.cache.
+for limen_state in /var/lib/limen /var/cache/limen /var/log/limen \
+    /home/limen/.local/share/limen /home/limen/".cache"/limen \
+    /home/limen/.config/limen /root/.local/share/limen /root/".cache"/limen; do
+    limen_old=$(dirname "$limen_state")/asterion
+    if test -d "$limen_old" && test ! -e "$limen_state"; then
+        mv "$limen_old" "$limen_state" &&
+            echo "LIMEN_STATE_RENAMED:$limen_old" ||
+            echo "LIMEN_STATE_RENAME_FAILED:$limen_old"
+    fi
+done
+mkdir -p /dev/pts /run /tmp /var/cache/limen /var/lib/limen
+# The desktop account must be able to allocate terminals.  Alpine's bare
+# devpts default can leave /dev/ptmx root-only, which works for a root smoke
+# but makes xterm and Steam helpers fail for `limen`.
+mountpoint -q /dev/pts || \
+    mount -t devpts -o gid=5,mode=0620,ptmxmode=0666 devpts /dev/pts
+test -e /dev/ptmx || ln -s pts/ptmx /dev/ptmx
+chmod 0666 /dev/ptmx
+# The base image is assembled on macOS, whose numeric file owners have no
+# guest meaning.  devtmpfs provides the devices at boot, but make the standard
+# null sink explicitly usable before starting an unprivileged desktop.
+# Without a full init/udev boot, devtmpfs nodes can retain root-only defaults.
+# These standard character devices must be usable by the desktop account;
+# Steam otherwise aborts while opening /dev/urandom before showing any UI.
+for device in null zero full random urandom; do
+    test ! -c "/dev/$device" || chmod 0666 "/dev/$device"
+done
+# xterm probes /dev/tty before allocating its own devpts endpoint. The
+# bootstrapped image can retain a root-only static node beneath devtmpfs; make
+# the standard guest tty endpoint usable by the desktop account.
+test ! -e /dev/tty || chmod 0666 /dev/tty
+# `su` retains init's serial controlling terminal. Let the logged-in desktop
+# group use that guest-local console so xterm can detach from it and allocate
+# its own devpts terminal. This affects no host device or shared path.
+if test -e /dev/ttyAMA0; then
+    chown 0:1000 /dev/ttyAMA0
+    chmod 0620 /dev/ttyAMA0
+fi
+# tmpfs defaults to 1777. sshd StrictModes rejects any authorized_keys
+# parent that is group/world-writable, so /run must be the standard 0755.
+mountpoint -q /run || mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run
+mountpoint -q /tmp || mount -t tmpfs -o mode=1777,size=64m tmpfs /tmp
+mkdir -p /dev/shm
+mountpoint -q /dev/shm || mount -t tmpfs -o mode=1777,size=512m tmpfs /dev/shm
+# Configure memory before starting Steam, FEX or the graphical session.
+# A mismatched kernel/runtime is a failed boot, not a silent swapless fallback.
+/usr/local/sbin/limen-memory-setup
+/usr/local/bin/limen-memory-guard &
+memory_guard_pid=$!
+# Local desktop IPC must work even when external networking is disabled.
+# This minimal PID 1 has no network service to bring loopback up for Steam's
+# UI/backend transport and other desktop applications.
+ip link set dev lo up
+hostname limen
+# The Mac passes its time zone as TZ; programs that read /etc/localtime
+# instead (the top bar clock, Wine) should agree with it.
+case "${TZ:-}" in
+    ''|*..*|/*) ;;
+    *) test ! -f "/usr/share/zoneinfo/$TZ" ||
+        ln -sfn "/usr/share/zoneinfo/$TZ" /etc/localtime || true ;;
+esac
+# Limen enlarges the disk file only while the VM is off (Settings > Disk
+# size); grow the mounted root to match. A failure keeps the old size.
+test ! -b /dev/vda || python3 -I /usr/local/bin/limen-grow-root \
+    /dev/vda /sys/block/vda/size / || true
+# Hand space Linux has freed back to the Mac: the disk device punches
+# matching holes in its sparse file. Idle priority, in the background.
+root_trim_pid=
+if test -b /dev/vda; then
+    # nice and ionice exec, so the job's PID is fstrim's; -v logs the
+    # amount trimmed to the serial console.
+    nice -n 19 ionice -c 3 fstrim -v / &
+    root_trim_pid=$!
+fi
+
+# All exit paths share the same bounded, ordinary read-only transition.
+remount_runtime_readonly() {
+    test -z "${memory_guard_pid:-}" || kill "$memory_guard_pid" 2>/dev/null || true
+    test -z "${memory_guard_pid:-}" || wait "$memory_guard_pid" 2>/dev/null || true
+    memory_guard_pid=
+    # An unfinished boot trim only delays reclaiming space; stop it first.
+    test -z "${root_trim_pid:-}" || kill "$root_trim_pid" 2>/dev/null || true
+    # A killed thread or final inode eviction can still hold a mount writer
+    # after its process leader is a zombie. Never use a forced remount: wait
+    # for the kernel to accept the ordinary read-only transition.
+    sync
+    for _remount_attempt in $(seq 1 300); do
+        if mount -o remount,ro / 2>/dev/null; then return 0; fi
+        if test "$_remount_attempt" = 1; then
+            echo LIMEN_RUNTIME_ROOT_WAITING
+            ps -eL -o pid,tid,uid,stat,wchan,comm || true
+        fi
+        sleep 0.1
+    done
+    mount -o remount,ro /
+}
+
+# Startup failures use this before Proton/game processes have been started.
+shutdown_before_game() {
+    if test -n "${display_pid:-}"; then
+        kill "$display_pid" 2>/dev/null || true
+        wait "$display_pid" 2>/dev/null || true
+    fi
+    sync
+    if remount_runtime_readonly; then
+        echo LIMEN_RUNTIME_ROOT_READONLY
+    else
+        echo LIMEN_RUNTIME_SHUTDOWN_FAILED:root-remount-failed
+    fi
+    runtime_poweroff
+}
+
+# Shared Mac folders arrive as virtio-fs devices whose tag is the share's
+# name (Limen > Settings > Sharing). Mount each at /mnt/mac/<name>; the files
+# stay on the Mac, nothing is copied into this disk.
+for tag_file in /sys/fs/virtiofs/*/tag; do
+    test -r "$tag_file" || continue
+    tag=$(cat "$tag_file")
+    case "$tag" in
+        ''|.*|*/*) echo "LIMEN_SHARE_FAILED:invalid-tag"; continue ;;
+    esac
+    mkdir -p "/mnt/mac/$tag"
+    if mountpoint -q "/mnt/mac/$tag" ||
+        mount -t virtiofs "$tag" "/mnt/mac/$tag"; then
+        echo "LIMEN_SHARE_MOUNTED:$tag"
+    else
+        echo "LIMEN_SHARE_FAILED:$tag"
+    fi
+done
+if test -d /mnt/mac && test -d /home/limen && ! test -e /home/limen/Mac; then
+    ln -s /mnt/mac /home/limen/Mac
+    chown -h 1000:1000 /home/limen/Mac
+fi
+
+# Native crash collection is separate from memory-pressure handling. Piped
+# collectors ignore RLIMIT_CORE, so limen-core-dump enforces byte/count/time
+# limits itself. Keep /proc available until the single collector finishes.
+if mountpoint -q /mnt/mac/Shared && test -d /mnt/mac/Shared/LimenLogs; then
+    printf '%s\n' '|/usr/local/bin/limen-core-dump %P %u %g %s %t' > /proc/sys/kernel/core_pattern
+    printf '%s\n' 1 > /proc/sys/kernel/core_pipe_limit
+    ulimit -c unlimited
+    echo LIMEN_NATIVE_CORE_READY:64MiB:4-records:15s-pipe-timeout
+    install -d -o 1000 -g 1000 /home/limen/.cache /home/limen/".cache"/limen /home/limen/".cache"/limen/windows-crashes
+    if mount -t tmpfs -o size=64m,mode=0700,uid=1000,gid=1000,nosuid,nodev tmpfs /home/limen/".cache"/limen/windows-crashes; then
+        echo LIMEN_WINDOWS_CRASH_READY:64MiB-tmpfs:4-records:30s-debugger-timeout
+    else
+        echo LIMEN_RUNTIME_WARNING:windows-crash-tmpfs-unavailable
+    fi
+else
+    echo LIMEN_NATIVE_CORE_UNAVAILABLE:game-log-share-not-mounted
+fi
+
+# The ext4 image is assembled from Docker exports on macOS, where extracted
+# files inherit the invoking host UID. Linux desktop applications such as
+# Firefox require root's home to actually belong to uid/gid 0.
+chown 0:0 /root
+chmod 0700 /root
+
+echo "LIMEN_RUNTIME_ARCH:$(uname -m)"
+echo "LIMEN_RUNTIME_KERNEL:$(uname -r)"
+if test -e /dev/ntsync; then
+    # Match ntsync's upstream misc-device mode. The minimal guest's device
+    # setup can leave this node root-only; desktop Wine runs as limen and
+    # otherwise silently chooses fsync even though the driver is present.
+    chmod 0666 /dev/ntsync
+    echo LIMEN_NTSYNC_OK
+else
+    echo LIMEN_NTSYNC_MISSING
+fi
+file /usr/bin/FEX 2>/dev/null || true
+/usr/bin/FEXGetConfig --version || true
+/usr/bin/FEXGetConfig --current-rootfs || true
+fex_tso_info=$(/usr/bin/FEXGetConfig --tso-emulation-info 2>&1 || true)
+printf '%s\n' "$fex_tso_info"
+case "$fex_tso_info" in
+    *"GPR memory model emulation:"*"Hardware TSO"*)
+        echo LIMEN_STANDALONE_FEX_GPR_TSO:hardware
+        ;;
+    *"GPR memory model emulation:"*)
+        echo LIMEN_STANDALONE_FEX_GPR_TSO:software
+        ;;
+    *)
+        echo LIMEN_STANDALONE_FEX_GPR_TSO:unknown
+        ;;
+esac
+
+prepare_desktop_devices() {
+    # libinput resolves evdev capabilities through udev metadata even when Xorg
+    # is given explicit /dev/input/event* paths. This minimal guest has no
+    # system manager, so initialize udev on demand before a real Xorg session.
+    if test -x /usr/lib/systemd/systemd-udevd &&
+       ls /dev/input/event* >/dev/null 2>&1; then
+        mkdir -p /run/udev
+        /usr/lib/systemd/systemd-udevd --daemon || true
+        /usr/bin/udevadm trigger --subsystem-match=input --action=add || true
+        /usr/bin/udevadm trigger --subsystem-match=drm --action=add || true
+        /usr/bin/udevadm trigger --subsystem-match=sound --action=add || true
+        /usr/bin/udevadm settle --timeout=3 || true
+    fi
+    # This minimal PID 1 does not run a complete udev coldplug. The virtio
+    # sound PCM and mixer nodes can remain root:root even though the desktop
+    # account belongs to audio. Apply the normal audio-group permissions to
+    # guest sound character devices before starting the desktop.
+    if test -d /dev/snd; then
+        find /dev/snd -type c -exec chgrp audio {} +
+        find /dev/snd -type c -exec chmod 0660 {} +
+    fi
+    # devtmpfs also leaves the virtio GPU nodes root:root without a complete
+    # udev coldplug. Steam, DXVK, and native Vulkan run as the desktop user and
+    # need the render node before they can enumerate a physical device.
+    if test -d /dev/dri; then
+        find /dev/dri -maxdepth 1 -type c -name 'card*' -exec chgrp video {} +
+        find /dev/dri -maxdepth 1 -type c -name 'card*' -exec chmod 0660 {} +
+        find /dev/dri -maxdepth 1 -type c -name 'renderD*' -exec chgrp render {} +
+        find /dev/dri -maxdepth 1 -type c -name 'renderD*' -exec chmod 0660 {} +
+    fi
+}
+
+prepare_desktop_services() {
+    mkdir -p /run/dbus
+    if test ! -S /run/dbus/system_bus_socket; then
+        dbus-daemon --system --fork || {
+            echo LIMEN_DBUS_SYSTEM_FAILED
+            return 1
+        }
+    fi
+    echo LIMEN_DBUS_SYSTEM_OK
+}
+
+prepare_desktop_home_ownership() {
+    # The ext4 image is assembled from a staging tree on macOS. Numeric owners
+    # in that host tree have no guest meaning. New images also preinstall the
+    # complete Steam client below the desktop user's home so launching Steam is
+    # not a multi-gigabyte first-click copy.
+    #
+    # Normalize the home exactly once inside Linux. The persistent marker makes
+    # warm boots O(1), while files created later by uid 1000 remain untouched.
+    marker=/var/lib/limen/desktop-home-owner-v1
+    test -e "$marker" && return 0
+    chown -R 1000:1000 /home/limen
+    chmod 0700 /home/limen
+    : > "$marker"
+    chmod 0600 "$marker"
+    echo LIMEN_DESKTOP_HOME_READY
+}
+
+# PID 1 owns the complete desktop account, including applications opened from
+# the dock rather than by this script. Stopping only su leaves Steam/browser
+# helpers alive and can strand teardown before the root becomes read-only.
+stop_desktop_account() {
+    echo LIMEN_DESKTOP_STOP_BEGIN
+    # Steam writes app manifests asynchronously. Ask the running client to
+    # flush/exit while its display and session bus still exist, once per stop.
+    # A stuck client must not prevent the existing bounded account teardown.
+    if test "${steam_shutdown_attempted:-0}" != 1; then
+        steam_shutdown_attempted=1
+        if test -x /usr/local/bin/limen-steam-observer; then
+            timeout --kill-after=1s 20s /usr/local/bin/limen-steam-observer --shutdown-session "$desktop_user" || \
+                echo LIMEN_DESKTOP_STOP_STEAM_UNCLEAN
+        fi
+    fi
+    # Stop compositor restart supervisors before signalling their children.
+    test ! -d /run/user/1000 || : > /run/user/1000/limen-desktop.shutdown
+    kill "$desktop_session_pid" 2>/dev/null || true
+    pkill -TERM -u "$desktop_user" 2>/dev/null || true
+    for _attempt in $(seq 1 50); do
+        if ! ps -L -u "$desktop_user" -o stat= | grep -qv '^[[:space:]]*Z'; then
+            break
+        fi
+        sleep 0.1
+    done
+    if ps -L -u "$desktop_user" -o stat= | grep -qv '^[[:space:]]*Z'; then
+        echo LIMEN_DESKTOP_STOP_ESCALATED
+        pkill -KILL -u "$desktop_user" 2>/dev/null || true
+        # SIGKILL is a request, not proof that each thread released its open
+        # files. A zombie leader can still have a live worker (STAT Zl).
+        for _attempt in $(seq 1 50); do
+            if ! ps -L -u "$desktop_user" -o stat= | grep -qv '^[[:space:]]*Z'; then
+                break
+            fi
+            sleep 0.1
+        done
+    fi
+    if ps -L -u "$desktop_user" -o stat= | grep -qv '^[[:space:]]*Z'; then
+        echo LIMEN_DESKTOP_STOP_PENDING
+        ps -L -u "$desktop_user" -o pid,tid,stat,wchan,comm || true
+    fi
+    echo LIMEN_DESKTOP_STOP_END
+}
+
+desktop_child_is_running() {
+    # The PID is a child of this supervisor. Read its state without starting ps.
+    # The command name can contain parentheses, so remove it through the last ") ".
+    IFS= read -r desktop_child_stat 2>/dev/null < "/proc/$1/stat" || return 1
+    case ${desktop_child_stat##*) } in
+        Z\ *|X\ *) return 1 ;;
+    esac
+}
+
+prepare_internet() {
+    grep -qw limen.internet=1 /proc/cmdline || return 0
+
+    netdev=
+    for _attempt in $(seq 1 50); do
+        for path in /sys/class/net/*; do
+            test -e "$path/address" || continue
+            if test "$(cat "$path/address" 2>/dev/null)" = "02:00:00:00:00:01"; then
+                netdev=${path##*/}
+                break
+            fi
+        done
+        test -n "$netdev" && break
+        sleep 0.1
+    done
+
+    if test -z "$netdev"; then
+        echo LIMEN_INTERNET_FAILED:no-interface
+        return 1
+    fi
+
+    ip link set "$netdev" up
+    ip address replace 10.0.2.15/24 dev "$netdev"
+    ip route replace default via 10.0.2.2 dev "$netdev"
+    rm -f /etc/resolv.conf
+    printf '%s\n' 'nameserver 10.0.2.3' > /etc/resolv.conf
+    echo "LIMEN_INTERNET_READY:$netdev:10.0.2.15"
+}
+
+kernel_parameter() {
+    parameter_name=$1
+    for parameter in $(cat /proc/cmdline); do
+        case "$parameter" in
+            "$parameter_name"=*)
+                printf '%s\n' "${parameter#*=}"
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
+capture_controlled_game_shutdown_diagnostics() {
+    # A presentation watchdog can only prove that frames stopped. Capture the
+    # live X11 tree and a deliberately small process view before it tears down
+    # the game, so a later replay can distinguish a missing game window from a
+    # stalled-but-mapped client. Do not print arguments: a user may have passed
+    # credentials or private paths to a game launcher.
+    echo LIMEN_PROTON_STALL_DIAGNOSTICS_BEGIN
+    echo LIMEN_PROTON_STALL_X11_TREE_BEGIN
+    timeout -k 1 3 xwininfo -display "$DISPLAY" -root -tree 2>&1 | sed -n '1,160p' || true
+    echo LIMEN_PROTON_STALL_X11_TREE_END
+    echo LIMEN_PROTON_STALL_PROCESSES_BEGIN
+    ps -eo pid=,ppid=,stat=,etimes=,comm= 2>/dev/null \
+        | grep -E '([Ff][Ee][Xx]|[Ww][Ii][Nn][Ee]|[Pp][Rr][Oo][Tt][Oo][Nn]|[Kk][Ss][Ll])' \
+        | sed -n '1,80p' || true
+    echo LIMEN_PROTON_STALL_PROCESSES_END
+    echo LIMEN_PROTON_STALL_DIAGNOSTICS_END
+}
+
+configure_graphics_cache() {
+    graphics_cache_mode=$(kernel_parameter limen.graphics_cache || true)
+    : "${graphics_cache_mode:=driver-default}"
+    case "$graphics_cache_mode" in
+        driver-default)
+            echo LIMEN_GRAPHICS_CACHE:driver-default:unbounded
+            ;;
+        disabled)
+            export MESA_SHADER_CACHE_DISABLE=true
+            export DXVK_SHADER_CACHE=0
+            export VKD3D_SHADER_CACHE_PATH=0
+            echo LIMEN_GRAPHICS_CACHE:disabled
+            ;;
+        ephemeral-bounded)
+            graphics_cache_key=$(kernel_parameter limen.cache_key || true)
+            graphics_cache_key=${graphics_cache_key#sha256-}
+            case "$graphics_cache_key" in
+                ''|*[!0-9a-f]*)
+                    echo LIMEN_GRAPHICS_CACHE_FAILED:invalid-key
+                    return 1
+                    ;;
+            esac
+            if test "${#graphics_cache_key}" != 64; then
+                echo LIMEN_GRAPHICS_CACHE_FAILED:invalid-key
+                return 1
+            fi
+            graphics_cache_path="/run/limen/graphics-cache/$graphics_cache_key"
+            mkdir -p "$graphics_cache_path" || return 1
+            if ! mount -t tmpfs -o mode=0755,size=256m tmpfs "$graphics_cache_path"; then
+                echo LIMEN_GRAPHICS_CACHE_FAILED:mount
+                return 1
+            fi
+            # The desktop is UID 1000, while diagnostic Proton launches can
+            # be root. Only shader directories belong here, never XDG profile
+            # state, saves or the Windows prefix.
+            install -d -m 0700 -o 1000 -g 1000 \
+                "$graphics_cache_path/mesa" "$graphics_cache_path/dxvk" \
+                "$graphics_cache_path/vkd3d" || return 1
+            export MESA_SHADER_CACHE_DISABLE=false
+            export MESA_SHADER_CACHE_MAX_SIZE=256M
+            export MESA_SHADER_CACHE_DIR="$graphics_cache_path/mesa"
+            export DXVK_SHADER_CACHE=1
+            export DXVK_SHADER_CACHE_PATH="$graphics_cache_path/dxvk"
+            export VKD3D_SHADER_CACHE_PATH="$graphics_cache_path/vkd3d"
+            echo "LIMEN_GRAPHICS_CACHE:ephemeral-bounded:size_mib=256:key=$graphics_cache_key"
+            ;;
+        *)
+            echo "LIMEN_GRAPHICS_CACHE_FAILED:unsupported-mode=$graphics_cache_mode"
+            return 1
+            ;;
+    esac
+}
+
+if ! configure_graphics_cache; then
+    sync
+    runtime_poweroff
+    exit 1
+fi
+
+configure_fex_cache() {
+    # FEX's disk cache has no upstream size limit. Keep it off unless a
+    # measurement explicitly asks for the bounded, boot-local diagnostic mode.
+    # This applies before the desktop or Proton starts, so ARM64EC FEX modules
+    # inherit the same policy as regular x86/x64 guest programs.
+    fex_cache_mode=$(kernel_parameter limen.fex_cache || true)
+    : "${fex_cache_mode:=disabled}"
+    case "$fex_cache_mode" in
+        disabled)
+            export FEX_DISKCACHE=0
+            unset FEX_DISKCACHEPATH
+            echo LIMEN_FEX_CACHE:disabled
+            ;;
+        ephemeral-bounded)
+            fex_cache_key=$(kernel_parameter limen.cache_key || true)
+            case "$fex_cache_key" in
+                ''|*[!A-Za-z0-9._-]*)
+                    echo LIMEN_FEX_CACHE_FAILED:invalid-key
+                    return 1
+                    ;;
+            esac
+            fex_cache_path="/run/limen/fex-cache/$fex_cache_key"
+            mkdir -p "$fex_cache_path"
+            if ! mount -t tmpfs -o mode=0700,size=256m tmpfs "$fex_cache_path"; then
+                echo LIMEN_FEX_CACHE_FAILED:mount
+                return 1
+            fi
+            export FEX_DISKCACHE=1
+            export FEX_DISKCACHEPATH="$fex_cache_path"
+            echo "LIMEN_FEX_CACHE:ephemeral-bounded:size_mib=256:key=$fex_cache_key"
+            ;;
+        *)
+            echo "LIMEN_FEX_CACHE_FAILED:unsupported-mode=$fex_cache_mode"
+            return 1
+            ;;
+    esac
+}
+
+if ! configure_fex_cache; then
+    sync
+    runtime_poweroff
+    exit 1
+fi
+
+
+# Independent of the graphical session and guest-agent channel. Both are
+# boot-only choices; a Settings save cannot start a server in a running VM.
+if grep -Eq '(^| )limen\.(ssh_port=[0-9]+|developer_console=1)( |$)' /proc/cmdline; then
+    prepare_desktop_home_ownership
+    prepare_internet || echo 'LIMEN_SSH_FAILED:{"message":"guest network setup failed"}'
+    /usr/local/sbin/limen-developer-access &
+    developer_access_pid=$!
+fi
+
+# The desktop keeps running until its user chooses Shut Down.  When the native
+# app owns this boot, give its dedicated virtio-console agent a chance to
+# negotiate in parallel with regular desktop startup.  It is inert without the
+# explicit kernel flag and never runs as the desktop account.
+if grep -qw limen.control=1 /proc/cmdline; then
+    rm -f /run/limen/control.shutdown
+    /usr/local/sbin/limen-agent-service &
+fi
+
+if grep -qw limen.internet_smoke=1 /proc/cmdline; then
+    prepare_internet || {
+        sync
+        runtime_poweroff
+        exit 1
+    }
+    echo LIMEN_INTERNET_SMOKE_BEGIN
+    if python3 -c 'import pathlib, socket, urllib.request; print("LIMEN_DNS_OK:" + socket.gethostbyname("example.com")); r = urllib.request.urlopen("https://example.com", timeout=15); data = r.read(); print("LIMEN_HTTPS_STATUS:%d" % r.status); assert r.status == 200; path = pathlib.Path("/var/lib/limen/internet-smoke.html"); path.write_bytes(data); print("LIMEN_DOWNLOAD_OK:%d:%s" % (len(data), path))'; then
+        echo LIMEN_INTERNET_HTTPS_OK
+        sync
+        if remount_runtime_readonly; then
+            echo LIMEN_RUNTIME_ROOT_READONLY
+            echo LIMEN_RUNTIME_COMPLETE
+        fi
+        runtime_poweroff
+        exit 0
+    fi
+    echo LIMEN_INTERNET_SMOKE_FAILED
+    sync
+    runtime_poweroff
+    exit 1
+fi
+if grep -qw limen.linux_shell=1 /proc/cmdline; then
+    desktop_backend=$(kernel_parameter limen.desktop || printf '%s' x11)
+    case "$desktop_backend" in
+        x11|labwc) ;;
+        *) echo "LIMEN_LINUX_SHELL_FAILED:unsupported-desktop:$desktop_backend"; runtime_poweroff; exit 1 ;;
+    esac
+    if test "$desktop_backend" = x11; then export DISPLAY=:99; else unset DISPLAY; fi
+    export TERM=xterm-256color
+    graphics_profile=$(kernel_parameter limen.desktop_profile || true)
+    if test -z "$graphics_profile"; then
+        echo LIMEN_LINUX_SHELL_FAILED:explicit-desktop-profile-required
+        shutdown_before_game
+        exit 1
+    fi
+    case "$graphics_profile" in
+        opengl-virgl|opengl-software|opengl-zink-moltenvk|opengl-zink-kosmickrisp) ;;
+        *) echo "LIMEN_LINUX_SHELL_FAILED:unsupported-desktop-profile:$graphics_profile"; runtime_poweroff; exit 1 ;;
+    esac
+    export LIMEN_DESKTOP_PROFILE="$graphics_profile"
+    export LIMEN_GAME_GRAPHICS_PROFILE="$(kernel_parameter limen.graphics_profile || printf '%s' dxvk-moltenvk)"
+    export LIMEN_API_VULKAN_PROFILE="$(kernel_parameter limen.api_profile_vulkan || true)"
+    export LIMEN_API_OPENGL_PROFILE="$(kernel_parameter limen.api_profile_opengl || true)"
+    export LIMEN_API_D3D8_PROFILE="$(kernel_parameter limen.api_profile_d3d8 || true)"
+    export LIMEN_API_D3D9_PROFILE="$(kernel_parameter limen.api_profile_d3d9 || true)"
+    export LIMEN_API_D3D10_PROFILE="$(kernel_parameter limen.api_profile_d3d10 || true)"
+    export LIMEN_API_D3D11_PROFILE="$(kernel_parameter limen.api_profile_d3d11 || printf '%s' "$LIMEN_GAME_GRAPHICS_PROFILE")"
+    export LIMEN_API_D3D12_PROFILE="$(kernel_parameter limen.api_profile_d3d12 || true)"
+    export LIMEN_GRAPHICS_PROFILE="$graphics_profile"
+    export LIMEN_REQUIRE_ZINK_DESKTOP="$(kernel_parameter limen.require_zink_desktop || printf '%s' 0)"
+    export LIMEN_VULKAN_LANE="$(kernel_parameter limen.vulkan_lane || true)"
+    export LIMEN_VULKAN_LANE_QUALIFIED="$(kernel_parameter limen.vulkan_lane_qualified || printf '%s' 0)"
+    if ! . /usr/local/lib/limen/graphics-profile-env; then
+        echo LIMEN_LINUX_SHELL_FAILED:graphics-profile-rejected
+        runtime_poweroff
+        exit 1
+    fi
+    desktop_user=limen
+    desktop_home=/home/$desktop_user
+    mkdir -p /tmp/.X11-unix /var/log/limen
+    chmod 1777 /tmp/.X11-unix
+    test -d "$desktop_home" || {
+        echo LIMEN_LINUX_SHELL_FAILED:desktop-user-missing
+        runtime_poweroff
+        exit 1
+    }
+
+    prepare_desktop_home_ownership
+    prepare_desktop_devices
+    prepare_desktop_services || true
+    prepare_internet || true
+    display_pid=
+    seatd_pid=
+    if test "$desktop_backend" = x11; then
+        Xorg :99 -config "$LIMEN_XORG_CONFIG" \
+            -ac -nolisten tcp -noreset -novtswitch > /var/log/limen/xorg.log 2>&1 &
+        display_pid=$!
+        display_ready=0
+        for _attempt in $(seq 1 30); do
+            if timeout -k 1 1 xdpyinfo -display "$DISPLAY" >/dev/null 2>&1; then
+                display_ready=1
+                break
+            fi
+            sleep 0.1
+        done
+        if test "$display_ready" != 1; then
+            cat /var/log/limen/xorg.log
+            echo LIMEN_LINUX_SHELL_FAILED:display-unavailable
+            sync
+            runtime_poweroff
+            exit 1
+        fi
+    else
+        SEATD_VTBOUND=0 seatd -g video > /var/log/limen/seatd.log 2>&1 &
+        seatd_pid=$!
+        ensure_desktop_seat() {
+            if ! desktop_child_is_running "$seatd_pid"; then
+                wait "$seatd_pid" 2>/dev/null || true
+                echo LIMEN_DESKTOP_RESTARTING:seat-service
+                sleep 5
+                SEATD_VTBOUND=0 seatd -g video >> /var/log/limen/seatd.log 2>&1 &
+                seatd_pid=$!
+            fi
+        }
+        _attempt=0
+        while test ! -S /run/seatd.sock; do
+            if test -e /run/limen/control.shutdown; then runtime_poweroff; exit 0; fi
+            _attempt=$((_attempt + 1))
+            if grep -qw limen.linux_shell_test=1 /proc/cmdline; then
+                test "$_attempt" -lt 30 || break
+            else
+                ensure_desktop_seat
+                if test "$_attempt" = 30; then echo LIMEN_DESKTOP_RESTARTING:waiting-for-seat; fi
+            fi
+            sleep 0.1
+        done
+        if test ! -S /run/seatd.sock; then
+            cat /var/log/limen/seatd.log
+            echo LIMEN_LINUX_SHELL_FAILED:seat-unavailable
+            runtime_poweroff
+            exit 1
+        fi
+    fi
+
+    # Root owns mounts, Xorg and shutdown. The actual desktop never runs as
+    # root: Steam and user-facing state belong to the persistent Limen user.
+    install -d -m 0700 -o 1000 -g 1000 /run/user/1000
+    # BusyBox prefers its own su applet for an unqualified command. That
+    # bypasses PAM and loses the audio group's realtime limit, stalling the
+    # shared sound clock. Use Debian's PAM-aware su for every user session.
+    start_desktop_session() {
+    /bin/busybox setsid /usr/bin/su -s /bin/sh "$desktop_user" -c '
+        export TERM=xterm-256color
+        export HOME=/home/limen
+        export USER=limen
+        export XDG_RUNTIME_DIR=/run/user/1000
+        export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.json
+        if grep -qw limen.desktop=labwc /proc/cmdline; then
+            exec /usr/local/bin/limen-labwc-session
+        fi
+        export DISPLAY=:99
+        exec /usr/local/bin/limen-desktop-session
+    ' </dev/null &
+    desktop_session_pid=$!
+    }
+    restart_desktop_session() {
+        echo LIMEN_DESKTOP_RESTARTING:session-exited
+        rm -f /run/user/1000/limen-desktop.ready
+        # At most one new session every five seconds, even if su or D-Bus
+        # fails immediately. Never kill the whole account on this path.
+        sleep 5
+        start_desktop_session
+    }
+    start_desktop_session
+    controlled_shutdown=0
+    control_shutdown_request=/run/limen/control.shutdown
+
+    # The app's ready marker follows the actual unprivileged WM/dock startup,
+    # not merely a successful fork or an X server answering xdpyinfo.
+    desktop_ready=0
+    _attempt=0
+    while :; do
+        if test -e "$control_shutdown_request"; then
+            controlled_shutdown=1
+            break
+        fi
+        if test "$desktop_backend" = labwc; then ensure_desktop_seat; fi
+        if test -f /run/user/1000/limen-desktop.ready; then
+            desktop_ready=1
+            break
+        fi
+        if ! desktop_child_is_running "$desktop_session_pid"; then
+            if grep -qw limen.linux_shell_test=1 /proc/cmdline; then break; fi
+            wait "$desktop_session_pid" 2>/dev/null || true
+            restart_desktop_session
+        fi
+        _attempt=$((_attempt + 1))
+        if test "$_attempt" -ge 200; then
+            if grep -qw limen.linux_shell_test=1 /proc/cmdline; then break; fi
+            echo LIMEN_DESKTOP_RESTARTING:waiting-for-output
+            _attempt=0
+        fi
+        sleep 0.1
+    done
+    if test "$desktop_ready" != 1; then
+        status=1
+        if test "$controlled_shutdown" = 1; then
+            echo LIMEN_CONTROL_SHUTDOWN_REQUESTED
+            status=0
+        else
+            echo LIMEN_LINUX_SHELL_FAILED:desktop-startup
+        fi
+        stop_desktop_account
+        test -z "$display_pid" || kill "$display_pid" 2>/dev/null || true
+        test -z "$seatd_pid" || kill "$seatd_pid" 2>/dev/null || true
+        wait "$desktop_session_pid" 2>/dev/null || true
+        test -z "$display_pid" || wait "$display_pid" 2>/dev/null || true
+        test -z "$seatd_pid" || wait "$seatd_pid" 2>/dev/null || true
+        sync
+        if remount_runtime_readonly; then
+            echo LIMEN_RUNTIME_ROOT_READONLY
+            if test "$status" = 0; then echo LIMEN_RUNTIME_COMPLETE; fi
+        else
+            echo LIMEN_LINUX_SHELL_FAILED:root-remount-failed
+            status=1
+        fi
+        runtime_poweroff
+        exit "$status"
+    fi
+    echo LIMEN_LINUX_SHELL_READY
+    # Boot setup needs errexit; a running desktop must not power Linux off
+    # because a child command fails (for example a fork under memory pressure).
+    # Shutdown's sync/remount checks below remain explicit. Diagnostic smokes
+    # retain their strict failure behavior.
+    if ! grep -qw limen.linux_shell_test=1 /proc/cmdline; then
+        set +e
+    fi
+    echo "Interactive Linux userspace is open in the Limen window."
+
+    status=0
+    browser_pid=
+    steam_pid=
+    if test "$desktop_backend" = labwc && grep -qw limen.linux_shell_test=1 /proc/cmdline; then
+        # The Wayland smoke is deliberately separate from X11's EWMH checks.
+        # A compositor answering wlr-randr is only a startup gate; the host
+        # still has to inspect a presented frame and exercise real input.
+        if /bin/busybox setsid /usr/bin/su -s /bin/sh "$desktop_user" -c \
+            'XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-0 wlr-randr' \
+            </dev/null > /var/log/limen/labwc-output.log 2>&1; then
+            echo LIMEN_LINUX_WAYLAND_OUTPUT_OK
+        else
+            cat /var/log/limen/labwc-output.log
+            echo LIMEN_LINUX_SHELL_FAILED:wayland-output-unavailable
+            status=1
+        fi
+        foot_visible=0
+        for _attempt in $(seq 1 30); do
+            if pgrep -u "$desktop_user" -x foot >/dev/null 2>&1; then
+                foot_visible=1
+                break
+            fi
+            sleep 0.1
+        done
+        if test "$foot_visible" = 1; then
+            echo LIMEN_LINUX_FOOT_STARTED
+            if grep -qw limen.xwayland_frames=1 /proc/cmdline; then
+                frames_done=0
+                for _attempt in $(seq 1 300); do
+                    if test -f /home/limen/".cache"/limen/log/xwayland-frames.done; then
+                        frames_done=1
+                        break
+                    fi
+                    sleep 0.1
+                done
+                cat /home/limen/".cache"/limen/log/xwayland-frames.log || true
+                if test "$frames_done" != 1; then
+                    echo LIMEN_LINUX_SHELL_FAILED:xwayland-frames
+                    status=1
+                fi
+                sleep 2
+            else
+                sleep 5
+            fi
+        else
+            echo LIMEN_LINUX_SHELL_FAILED:foot-not-started
+            status=1
+        fi
+    elif grep -qw limen.linux_shell_test=1 /proc/cmdline; then
+        display_mode=$(xdpyinfo -display "$DISPLAY" 2>/dev/null \
+            | awk '/dimensions:/{print $2; exit}')
+        case "$display_mode" in
+            *x*) echo "LIMEN_LINUX_DISPLAY_MODE:$display_mode" ;;
+            *)
+                echo LIMEN_LINUX_SHELL_FAILED:display-mode-unavailable
+                status=1
+                ;;
+        esac
+        # A successful xterm process is not proof that the player saw a usable
+        # window. Keep it open long enough to be mapped, then query the X tree
+        # for its title before the smoke tears the desktop down.
+        xterm_ready=/tmp/limen-xterm-ready
+        xterm_log=/var/log/limen/xterm-smoke.log
+        rm -f "$xterm_ready"
+        /bin/busybox setsid /usr/bin/su -s /bin/sh "$desktop_user" -c \
+            "DISPLAY=:99 HOME=/home/limen USER=limen LIMEN_XTERM_READY=$xterm_ready \
+            exec /usr/local/bin/limen-desktop-smoke" \
+            </dev/null > "$xterm_log" 2>&1 &
+        xterm_pid=$!
+        xterm_visible=0
+        for _attempt in $(seq 1 30); do
+            if test -e "$xterm_ready" \
+                && xwininfo -display "$DISPLAY" -root -tree 2>/dev/null \
+                    | grep -F 'Limen Linux Test' >/dev/null; then
+                xterm_visible=1
+                break
+            fi
+            sleep 0.1
+        done
+        if test "$xterm_visible" = 1 && kill -0 "$xterm_pid" 2>/dev/null; then
+            echo LIMEN_LINUX_XTERM_OK
+            xwininfo -display "$DISPLAY" -root -tree
+            xprop -display "$DISPLAY" -root _NET_WORKAREA _NET_DESKTOP_GEOMETRY
+            # Keep the mapped client on screen long enough for the host
+            # presentation capture to contain it. Without this, a successful
+            # X-tree query races the immediate teardown and only tests that
+            # the terminal existed for one instant.
+            sleep 2
+        else
+            echo LIMEN_LINUX_SHELL_FAILED:xterm-not-visible
+            cat "$xterm_log" 2>/dev/null || true
+            xwininfo -display "$DISPLAY" -root -tree 2>/dev/null || true
+            status=1
+        fi
+        kill "$xterm_pid" 2>/dev/null || true
+        wait "$xterm_pid" 2>/dev/null || true
+        if kill -0 "$desktop_session_pid" 2>/dev/null; then
+            echo LIMEN_LINUX_THEME_OK
+        else
+            cat "$desktop_home/".cache"/limen/log/"*.log 2>/dev/null || true
+            status=1
+        fi
+    else
+        sleep 0.4
+        # A title-specific session selects its complete graphics stack before
+        # Xorg and the desktop start.  Open only the native ARM64 Steam client
+        # after that session is ready; do not rewrite Steam's per-title
+        # compatibility mapping or inject a backend into an already-running
+        # game. Steam handles the selected AppID, sign-in and compatibility.
+        if test "$desktop_backend" = x11 && grep -qw limen.launch_steam=1 /proc/cmdline; then
+            echo LIMEN_STEAM_LAUNCH_REQUESTED
+            /bin/busybox setsid /usr/bin/su -s /bin/sh "$desktop_user" -c '
+                export DISPLAY=:99
+                export HOME=/home/limen
+                export USER=limen
+                exec dbus-launch --exit-with-session /usr/local/bin/limen-steam-autostart
+            ' </dev/null > "$desktop_home/".cache"/limen/steam-launch.log" 2>&1 &
+            steam_pid=$!
+        fi
+        if test "$desktop_backend" = x11 && grep -qw limen.linux_browser=1 /proc/cmdline; then
+            /bin/busybox setsid /usr/bin/su -s /bin/sh "$desktop_user" -c '
+                export DISPLAY=:99
+                export HOME=/home/limen
+                export USER=limen
+                exec dbus-launch --exit-with-session limen-browser https://example.com
+            ' </dev/null > "$desktop_home/".cache"/limen/browser.log" 2>&1 &
+            browser_pid=$!
+        fi
+        # Only an explicit shutdown ends Linux. Restart an exited desktop
+        # wrapper, including a failed session bus, without stopping the account.
+        # Poll a guest-local, tmpfs-backed control request rather than relying
+        # on shell signal delivery while wait(1) is blocked. PID 1 alone owns
+        # stopping the desktop and the durable root remount.
+        desktop_restarting=0
+        while :; do
+            if test -e "$control_shutdown_request"; then
+                controlled_shutdown=1
+                echo LIMEN_CONTROL_SHUTDOWN_REQUESTED
+                stop_desktop_account
+                break
+            fi
+            if test "$desktop_backend" = labwc; then ensure_desktop_seat; fi
+            if ! desktop_child_is_running "$desktop_session_pid"; then
+                wait "$desktop_session_pid" 2>/dev/null || true
+                if test -e /run/user/1000/limen-desktop.shutdown; then break; fi
+                restart_desktop_session
+                desktop_restarting=1
+            fi
+            if test "$desktop_restarting" = 1 && test -f /run/user/1000/limen-desktop.ready; then
+                echo LIMEN_DESKTOP_RECOVERED
+                desktop_restarting=0
+            elif test "$desktop_restarting" = 0 && test ! -f /run/user/1000/limen-desktop.ready; then
+                echo LIMEN_DESKTOP_RESTARTING:waiting-for-output
+                desktop_restarting=1
+            fi
+            sleep 0.2
+        done
+        wait "$desktop_session_pid" || status=$?
+        if test -e "$control_shutdown_request"; then
+            controlled_shutdown=1
+        fi
+        if test "$controlled_shutdown" != 1; then
+            if test -e /run/user/1000/limen-desktop.shutdown; then
+                echo LIMEN_DESKTOP_SHUTDOWN_REQUESTED
+                status=0
+            else
+                echo "LIMEN_DESKTOP_FAILED:session-exited:status=$status"
+                status=1
+            fi
+        fi
+    fi
+
+    if test "$controlled_shutdown" = 1; then
+        status=0
+    fi
+
+    # Stop the desktop account before waiting for su/dbus wrappers. A wrapper
+    # can wait for its client after receiving TERM; menu shutdown must not
+    # depend on Steam or the browser exiting voluntarily.
+    stop_desktop_account
+    if test -n "$browser_pid"; then
+        kill "$browser_pid" 2>/dev/null || true
+        wait "$browser_pid" 2>/dev/null || true
+    fi
+    if test -n "$steam_pid"; then
+        kill "$steam_pid" 2>/dev/null || true
+        wait "$steam_pid" 2>/dev/null || true
+    fi
+    wait "$desktop_session_pid" 2>/dev/null || true
+    test -z "$display_pid" || kill "$display_pid" 2>/dev/null || true
+    test -z "$display_pid" || wait "$display_pid" 2>/dev/null || true
+    test -z "$seatd_pid" || kill "$seatd_pid" 2>/dev/null || true
+    test -z "$seatd_pid" || wait "$seatd_pid" 2>/dev/null || true
+    sync
+    if remount_runtime_readonly; then
+        echo LIMEN_RUNTIME_ROOT_READONLY
+        if test "$status" = 0; then echo LIMEN_RUNTIME_COMPLETE; fi
+    else
+        echo LIMEN_LINUX_SHELL_FAILED:root-remount-failed
+        ps -eo pid,ppid,uid,stat,comm
+        fuser -vm / 2>/dev/null || true
+        status=1
+    fi
+    if test "$status" != 0; then echo "LIMEN_LINUX_SHELL_FAILED:$status"; fi
+    runtime_poweroff
+    exit "$status"
+fi
+
+if grep -qw limen.vulkan_window=1 /proc/cmdline; then
+    export DISPLAY=:99
+    export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.json
+    export VN_DEBUG=wsi
+    mkdir -p /tmp/.X11-unix /var/log/limen
+    chmod 1777 /tmp/.X11-unix
+    prepare_desktop_devices
+    Xorg :99 -config /etc/limen/xorg/gpu.conf \
+        -ac -nolisten tcp -noreset -novtswitch > /var/log/limen/xorg.log 2>&1 &
+    display_pid=$!
+    display_ready=0
+    for _attempt in $(seq 1 20); do
+        if timeout -k 1 1 xdpyinfo -display "$DISPLAY" >/dev/null 2>&1; then
+            display_ready=1
+            break
+        fi
+        sleep 0.1
+    done
+    if test "$display_ready" != 1; then
+        cat /var/log/limen/xorg.log
+        echo LIMEN_VULKAN_WINDOW_FAILED:display-unavailable
+        shutdown_before_game
+        exit 1
+    fi
+    echo LIMEN_VULKAN_WINDOW_X11_READY
+    vulkan_window_frames=180
+    if grep -qw limen.vulkan_window_interactive=1 /proc/cmdline; then
+        vulkan_window_frames=1200
+    fi
+    vulkan_window_timeout_seconds=$(kernel_parameter limen.vulkan_window_timeout_seconds || printf '%s' 30)
+    case "$vulkan_window_timeout_seconds" in
+        ''|*[!0-9]*)
+            echo "LIMEN_VULKAN_WINDOW_FAILED:invalid-timeout:$vulkan_window_timeout_seconds"
+            kill "$display_pid" 2>/dev/null || true
+            wait "$display_pid" 2>/dev/null || true
+            sync
+            runtime_poweroff
+            exit 2
+            ;;
+    esac
+    if test "$vulkan_window_timeout_seconds" -lt 5 || test "$vulkan_window_timeout_seconds" -gt 600; then
+        echo "LIMEN_VULKAN_WINDOW_FAILED:invalid-timeout:$vulkan_window_timeout_seconds"
+        kill "$display_pid" 2>/dev/null || true
+        wait "$display_pid" 2>/dev/null || true
+        sync
+        runtime_poweroff
+        exit 2
+    fi
+    echo "LIMEN_VULKAN_WINDOW_FRAMES:$vulkan_window_frames"
+    echo "LIMEN_VULKAN_WINDOW_TIMEOUT_SECONDS:$vulkan_window_timeout_seconds"
+    if timeout -k 5 "$vulkan_window_timeout_seconds" vkcube --wsi xcb --c "$vulkan_window_frames" --width 640 --height 360; then
+        status=0
+        echo LIMEN_VULKAN_WINDOW_OK
+    else
+        status=$?
+        echo "LIMEN_VULKAN_WINDOW_FAILED:$status"
+        cat /var/log/limen/xorg.log
+    fi
+    kill "$display_pid" 2>/dev/null || true
+    wait "$display_pid" 2>/dev/null || true
+    sync
+    if remount_runtime_readonly; then
+        echo LIMEN_RUNTIME_ROOT_READONLY
+        if test "$status" = 0; then echo LIMEN_RUNTIME_COMPLETE; fi
+    else
+        echo LIMEN_VULKAN_WINDOW_FAILED:root-remount-failed
+        status=1
+    fi
+    runtime_poweroff
+    exit "$status"
+fi
+if grep -Eqw 'limen\.proton_(smoke|smoke32|d3d9smoke|d3d12smoke|benchmark|window|window32|legacy_window|ordering|game)=1' /proc/cmdline; then
+    proton=/opt/limen/proton
+    workload_dir=/opt/limen/workloads
+    d3d12_candidate=0
+    if grep -Eqw 'limen.graphics_profile=vkd3d-(moltenvk|kosmickrisp)-candidate' /proc/cmdline; then
+        d3d12_candidate=1
+    fi
+    d3d11_driver="$proton/files/lib/wine/dxvk/aarch64-windows/d3d11.dll"
+    if test "$d3d12_candidate" = 1; then
+        echo LIMEN_VKD3D_VARIANT:3.0.1-experimental-candidate
+    elif grep -qw limen.dxvk_compat=1 /proc/cmdline; then
+        workload_dir=/opt/limen/dxvk-compat
+        (cd "$workload_dir" && sha256sum -c artifacts.sha256)
+        d3d11_driver="$workload_dir/d3d11.dll"
+        echo LIMEN_DXVK_VARIANT:3.1.1-experimental-shared-clear-fix
+    else
+        echo LIMEN_DXVK_VARIANT:proton-bundled-shared-clear-fix
+    fi
+    set --
+    workload_abi=x86_64
+    workload_api=d3d11
+    if grep -qw limen.proton_game=1 /proc/cmdline; then
+        game_config=/opt/limen/game/launch.sh
+        if ! test -r "$game_config"; then
+            echo LIMEN_PROTON_GAME_FAILED:missing-launch-config
+            runtime_poweroff
+            exit 1
+        fi
+        # Generated by tools/run_proton_game.py from validated host arguments.
+        # It sets LIMEN_GAME_EXE, LIMEN_GAME_APPID, and positional args.
+        . "$game_config"
+        workload_api=${LIMEN_GAME_API:-d3d11}
+        workload_abi=${LIMEN_GAME_ABI:-x86_64}
+        case "$workload_abi" in
+            i386|x86_64) ;;
+            *) echo "LIMEN_PROTON_GAME_FAILED:invalid-game-abi:$workload_abi"; runtime_poweroff; exit 1 ;;
+        esac
+        case "$workload_api" in
+            d3d8|d3d9|d3d10|d3d11|d3d12|opengl|vulkan) ;;
+            *) echo "LIMEN_PROTON_GAME_FAILED:invalid-game-api:$workload_api"; runtime_poweroff; exit 1 ;;
+        esac
+        # A game run in place from a shared Mac folder sets LIMEN_GAME_ROOT
+        # to its /mnt/mac mount; a copied game lives on this disk.
+        workload="${LIMEN_GAME_ROOT:-/opt/limen/game/files}/$LIMEN_GAME_EXE"
+        success_marker=LIMEN_PROTON_GAME_OK
+        failure_marker=LIMEN_PROTON_GAME_FAILED
+        if test -n "${LIMEN_GAME_ROOT:-}" && ! test -d "$LIMEN_GAME_ROOT"; then
+            echo "$failure_marker:missing-share:$LIMEN_GAME_ROOT"
+            runtime_poweroff
+            exit 1
+        fi
+        test -f "$workload" || {
+            echo "$failure_marker:missing-workload"
+            runtime_poweroff
+            exit 1
+        }
+    elif grep -qw limen.proton_legacy_window=1 /proc/cmdline; then
+        workload_api=$(kernel_parameter limen.legacy_api || true)
+        workload_abi=$(kernel_parameter limen.legacy_abi || true)
+        case "$workload_api" in
+            d3d8|d3d9|d3d10|d3d11) ;;
+            *)
+                echo "LIMEN_PROTON_LEGACY_FAILED:unsupported-api:$workload_api"
+                runtime_poweroff
+                exit 1
+                ;;
+        esac
+        case "$workload_abi" in
+            i386|x86_64) ;;
+            *)
+                echo "LIMEN_PROTON_LEGACY_FAILED:unsupported-abi:$workload_abi"
+                runtime_poweroff
+                exit 1
+                ;;
+        esac
+        if test "$workload_api" = d3d11; then
+            if test "$workload_abi" = i386; then
+                workload="$workload_dir/d3d11-window-i386.exe"
+            else
+                workload="$workload_dir/d3d11-window.exe"
+            fi
+            set -- --self-test
+        else
+            workload="$workload_dir/$workload_api-window-$workload_abi.exe"
+            if test "$workload_api" = d3d10 &&
+               grep -qw limen.legacy_stream_output_only=1 /proc/cmdline; then
+                set -- --stream-output-only
+            fi
+        fi
+        success_marker=LIMEN_PROTON_LEGACY_OK
+        failure_marker=LIMEN_PROTON_LEGACY_FAILED
+        test -f "$workload" || {
+            echo "$failure_marker:missing-workload:$workload_api:$workload_abi"
+            runtime_poweroff
+            exit 1
+        }
+        echo "LIMEN_LEGACY_SELECTION:api=$workload_api abi=$workload_abi"
+    elif grep -qw limen.proton_d3d12smoke=1 /proc/cmdline; then
+        workload="$workload_dir/d3d12-smoke.exe"
+        success_marker=LIMEN_PROTON_D3D12_OK
+        failure_marker=LIMEN_PROTON_D3D12_FAILED
+        workload_api=d3d12
+    elif grep -qw limen.proton_d3d9smoke=1 /proc/cmdline; then
+        workload="$workload_dir/d3d9-smoke-i386.exe"
+        success_marker=LIMEN_PROTON_D3D9_I386_OK
+        failure_marker=LIMEN_PROTON_D3D9_I386_FAILED
+        workload_abi=i386
+        workload_api=d3d9
+    elif grep -qw limen.proton_smoke32=1 /proc/cmdline; then
+        workload="$workload_dir/d3d11-smoke-i386.exe"
+        success_marker=LIMEN_PROTON_D3D11_I386_OK
+        failure_marker=LIMEN_PROTON_D3D11_I386_FAILED
+        workload_abi=i386
+    elif grep -qw limen.proton_window32=1 /proc/cmdline; then
+        workload="$workload_dir/d3d11-window-i386.exe"
+        success_marker=LIMEN_PROTON_WINDOW_OK
+        failure_marker=LIMEN_PROTON_WINDOW_FAILED
+        workload_abi=i386
+        set -- --host-test
+    elif grep -qw limen.proton_window=1 /proc/cmdline; then
+        workload="$workload_dir/d3d11-window.exe"
+        success_marker=LIMEN_PROTON_WINDOW_OK
+        failure_marker=LIMEN_PROTON_WINDOW_FAILED
+        if grep -qw limen.window_benchmark=1 /proc/cmdline; then
+            set -- --benchmark
+        else
+            set -- --self-test
+        fi
+    elif grep -qw limen.proton_ordering=1 /proc/cmdline; then
+        workload="$workload_dir/ordering-smoke.exe"
+        if grep -qw limen.ordering_abi=i386 /proc/cmdline; then
+            workload="$workload_dir/ordering-smoke-i386.exe"
+            workload_abi=i386
+        fi
+        success_marker=LIMEN_FEX_ORDERING_OK
+        failure_marker=LIMEN_FEX_ORDERING_FAILED
+    elif grep -qw limen.proton_benchmark=1 /proc/cmdline; then
+        workload="$workload_dir/d3d11-loop.exe"
+        success_marker=LIMEN_PROTON_BENCHMARK_OK
+        failure_marker=LIMEN_PROTON_BENCHMARK_FAILED
+    else
+        workload="$workload_dir/d3d11-smoke.exe"
+        success_marker=LIMEN_PROTON_D3D11_OK
+        failure_marker=LIMEN_PROTON_D3D11_FAILED
+        workload_abi=x86_64
+    fi
+    if ! prepare_internet; then
+        echo "$failure_marker:network-unavailable"
+        sync
+        runtime_poweroff
+        exit 1
+    fi
+
+    export STEAM_COMPAT_DATA_PATH=/var/lib/limen/proton-prefix
+    export STEAM_COMPAT_CLIENT_INSTALL_PATH=/opt/limen/steam-stub
+    mkdir -p "$STEAM_COMPAT_DATA_PATH" "$STEAM_COMPAT_CLIENT_INSTALL_PATH" /root
+    export HOME=/root
+    export SteamAppId="${LIMEN_GAME_APPID:-480}"
+    export SteamGameId="$SteamAppId"
+    export PROTON_USE_ARM64=1
+    # The ARM64EC/WoW64 bridge has its own FEX configuration. Request x86 TSO
+    # explicitly for the translated Windows process instead of borrowing the
+    # standalone Linux FEXGetConfig result above.
+    export FEX_TSOENABLED=1
+    export PROTON_LOG="${PROTON_LOG:--fex}"
+    export PROTON_LOG_DIR=/var/log/limen
+    export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.json
+    if test "$workload_api" = d3d9; then
+        export WINEDLLOVERRIDES='d3d9=n;d3d11=n;dxgi=n'
+    else
+        export WINEDLLOVERRIDES='d3d11=n;dxgi=n'
+    fi
+    export XDG_CACHE_HOME=/var/cache/limen
+    mkdir -p "$PROTON_LOG_DIR"
+    if grep -qw limen.graphics_debug=1 /proc/cmdline; then
+        export VK_LOADER_DEBUG=all
+        export WINEDEBUG=-all,+timestamp,+pid,+tid,+vulkan,+win32u
+        export DXVK_LOG_LEVEL=debug
+        echo LIMEN_NATIVE_VULKAN_PROBE_BEGIN
+        timeout -k 3 20 python3 /opt/limen/vulkan-probe.py ||
+            echo "LIMEN_NATIVE_VULKAN_PROBE_FAILED:$?"
+    fi
+    graphics_profile=$(kernel_parameter limen.graphics_profile || true)
+    : "${graphics_profile:=dxvk-moltenvk}"
+    export LIMEN_GRAPHICS_PROFILE="$graphics_profile"
+    export LIMEN_VULKAN_LANE="$(kernel_parameter limen.vulkan_lane || true)"
+    export LIMEN_VULKAN_LANE_QUALIFIED="$(kernel_parameter limen.vulkan_lane_qualified || printf '%s' 0)"
+    if ! . /usr/local/lib/limen/graphics-profile-env; then
+        echo "$failure_marker:graphics-profile-rejected"
+        sync
+        runtime_poweroff
+        exit 1
+    fi
+    if grep -qw limen.dxvk_compat=1 /proc/cmdline; then
+        candidate_contract=dxvk-3.1.1-b1a1c99a
+        if test "$graphics_profile" != dxvk-moltenvk; then
+            echo "$failure_marker:dxvk-candidate-profile-mismatch"
+            sync
+            runtime_poweroff
+            exit 1
+        fi
+        if ! timeout -k 3 35 python3 /opt/limen/graphics-contract-preflight.py \
+            --catalogue /opt/limen/graphics-catalogue.toml \
+            --contract "$candidate_contract" \
+            --backend venus-molten-vk; then
+            echo "$failure_marker:dxvk-capability-contract"
+            sync
+            runtime_poweroff
+            exit 1
+        fi
+        echo "LIMEN_DXVK_CAPABILITY_GATE_OK:$candidate_contract"
+    fi
+    if test "$d3d12_candidate" = 1; then
+        candidate=/opt/limen/vkd3d-candidate
+        candidate_contract=vkd3d-proton-3.0.1-3b10bd7a
+        if test "$graphics_profile" != vkd3d-moltenvk-candidate &&
+           test "$graphics_profile" != vkd3d-kosmickrisp-candidate; then
+            echo "$failure_marker:candidate-profile-mismatch"
+            sync
+            runtime_poweroff
+            exit 1
+        fi
+        if ! (cd "$candidate" && sha256sum -c artifacts.sha256) ||
+           ! grep -qx 'vkd3d_revision=3b10bd7a7ec6a7347e616cf8bea59333afec2255' "$candidate/build.lock" ||
+           ! grep -qx "qualification_contract=$candidate_contract" "$candidate/build.lock"; then
+            echo "$failure_marker:candidate-provenance"
+            sync
+            runtime_poweroff
+            exit 1
+        fi
+        candidate_backend=venus-molten-vk
+        if test "$graphics_profile" = vkd3d-kosmickrisp-candidate; then
+            candidate_backend=venus-kosmickrisp
+        fi
+        if ! timeout -k 3 35 python3 /opt/limen/graphics-contract-preflight.py \
+            --catalogue /opt/limen/graphics-catalogue.toml \
+            --contract "$candidate_contract" \
+            --backend "$candidate_backend"; then
+            echo "$failure_marker:capability-contract"
+            sync
+            runtime_poweroff
+            exit 1
+        fi
+        echo "LIMEN_VKD3D_CAPABILITY_GATE_OK:$candidate_contract"
+        export WINEDLLOVERRIDES='d3d12,d3d12core=n;dxgi=n'
+        export WINEDEBUG="${WINEDEBUG:+$WINEDEBUG,}+loaddll"
+    fi
+    wine_vkd3d=0
+    case "$graphics_profile" in
+        wine-vkd3d-moltenvk|wine-vkd3d-kosmickrisp)
+            wine_vkd3d=1
+            wine_d3d12_root="$proton/files/lib/wine/aarch64-windows"
+            for component in d3d12.dll d3d12core.dll dxgi.dll; do
+                test -f "$wine_d3d12_root/$component" || {
+                    echo "$failure_marker:wine-vkd3d-missing:$component"
+                    sync
+                    runtime_poweroff
+                    exit 1
+                }
+            done
+            echo LIMEN_WINE_VKD3D_SELECTED:built-in
+            ;;
+    esac
+    if test "$graphics_profile" = wined3d-gl ||
+       test "$graphics_profile" = wined3d-llvmpipe ||
+       test "$graphics_profile" = wined3d-zink-kosmickrisp; then
+        d3d11_driver="$proton/files/lib/wine/aarch64-windows/d3d11.dll"
+    fi
+    if test "$workload_abi" = i386; then
+        if grep -qw limen.dxvk_compat=1 /proc/cmdline; then
+            echo "$failure_marker:i386-dxvk-compat-unavailable"
+            sync
+            runtime_poweroff
+            exit 1
+        fi
+        case "$graphics_profile" in
+            dxvk-moltenvk|dxvk-kosmickrisp|vulkan-software)
+                if test "$workload_api" = d3d9; then
+                    d3d9_driver="$proton/files/lib/wine/dxvk/i386-windows/d3d9.dll"
+                else
+                    d3d11_driver="$proton/files/lib/wine/dxvk/i386-windows/d3d11.dll"
+                fi
+                ;;
+            dxmt)
+                d3d11_driver=/opt/limen/neptune/i386-windows/d3d11.dll
+                ;;
+            wined3d-gl|wined3d-llvmpipe|wined3d-zink-kosmickrisp)
+                if test "$workload_api" = d3d9; then
+                    d3d9_driver="$proton/files/lib/wine/i386-windows/d3d9.dll"
+                else
+                    d3d11_driver="$proton/files/lib/wine/i386-windows/d3d11.dll"
+                fi
+                ;;
+            *)
+                echo "$failure_marker:i386-profile-unavailable"
+                sync
+                runtime_poweroff
+                exit 1
+                ;;
+        esac
+    fi
+
+    # Offscreen tests only need an X11 discovery session. The windowed test
+    # must use the real virtio-gpu/KMS device so Vulkan WSI presents into the
+    # scanout Limen exports to its native macOS window.
+    export DISPLAY=:99
+    mkdir -p /tmp/.X11-unix
+    chmod 1777 /tmp/.X11-unix
+    if grep -Eqw 'limen\.proton_(d3d12smoke|window|window32|legacy_window|game)=1' /proc/cmdline; then
+        display_log="$PROTON_LOG_DIR/xorg.log"
+        prepare_desktop_devices
+        if grep -qw limen.proton_game=1 /proc/cmdline &&
+           test "$(kernel_parameter limen.desktop_profile || true)" != opengl-virgl; then
+            echo "$failure_marker:explicit-legacy-desktop-required"
+            shutdown_before_game
+            exit 1
+        fi
+        if test "$graphics_profile" = wined3d-zink-kosmickrisp; then
+            # The caller explicitly selected the legacy VirGL desktop.
+            # The Wine process retains this profile's Zink/Venus environment,
+            # so application GL is independent of the X server's glamor GL.
+            # Drop the pinned-Zink search paths so glamor loads the system
+            # virtio_gpu driver.
+            env -u LD_LIBRARY_PATH -u LIBGL_DRIVERS_PATH \
+            MESA_LOADER_DRIVER_OVERRIDE=virtio_gpu \
+            GALLIUM_DRIVER=virgl \
+            VK_DRIVER_FILES= \
+                Xorg :99 -config "$LIMEN_XORG_CONFIG" \
+                -ac -nolisten tcp -noreset -novtswitch > "$display_log" 2>&1 &
+        else
+            Xorg :99 -config "$LIMEN_XORG_CONFIG" \
+                -ac -nolisten tcp -noreset -novtswitch > "$display_log" 2>&1 &
+        fi
+    else
+        display_log="$PROTON_LOG_DIR/xvfb.log"
+        Xvfb :99 -screen 0 1280x720x24 -nolisten tcp -noreset > "$display_log" 2>&1 &
+    fi
+    display_pid=$!
+    display_ready=0
+    for _attempt in $(seq 1 10); do
+        if timeout -k 1 1 xdpyinfo -display "$DISPLAY" >/dev/null 2>&1; then
+            display_ready=1
+            break
+        fi
+        sleep 0.1
+    done
+    if test "$display_ready" != 1; then
+        cat "$display_log"
+        echo "$failure_marker:display-unavailable"
+        sync
+        runtime_poweroff
+        exit 1
+    fi
+    echo LIMEN_X11_READY:1
+
+    case "$graphics_profile" in
+        wined3d-gl|wined3d-llvmpipe|wined3d-zink-kosmickrisp|opengl-virgl|opengl-software|opengl-zink-moltenvk|opengl-zink-kosmickrisp)
+            case "$graphics_profile" in
+                opengl-zink-*|wined3d-zink-*)
+                    if ! timeout -k 3 20 python3 /opt/limen/graphics-preflight.py \
+                        --profile "$graphics_profile" --check-gl \
+                        --qualified-vulkan-lane "$LIMEN_VULKAN_LANE"; then
+                        echo "$failure_marker:graphics-preflight"
+                        shutdown_before_game
+                        exit 1
+                    fi
+                    ;;
+                *)
+                    if ! timeout -k 3 20 python3 /opt/limen/graphics-preflight.py \
+                        --profile "$graphics_profile" --check-gl; then
+                        echo "$failure_marker:graphics-preflight"
+                        shutdown_before_game
+                        exit 1
+                    fi
+                    ;;
+            esac
+            ;;
+        vulkan-software)
+            if ! timeout -k 3 20 python3 /opt/limen/graphics-preflight.py \
+                --profile "$graphics_profile"; then
+                echo "$failure_marker:graphics-preflight"
+                shutdown_before_game
+                exit 1
+            fi
+            ;;
+    esac
+    if test "$graphics_profile" = wined3d-gl ||
+       test "$graphics_profile" = wined3d-llvmpipe ||
+       test "$graphics_profile" = wined3d-zink-kosmickrisp; then
+        if ! timeout -k 3 20 python3 /opt/limen/gl-version-probe.py \
+            --profile "$graphics_profile"; then
+            echo "$failure_marker:gl-version-probe"
+            sync
+            runtime_poweroff
+            exit 1
+        fi
+    fi
+
+    # Manage Wine's top-level windows with the lightweight themed window
+    # manager. No compositor is needed for DXVK presentation.
+    game_wm_pid=
+    if grep -qw limen.proton_game=1 /proc/cmdline; then
+        mkdir -p /root/.config/openbox
+        cp /etc/xdg/openbox/rc.xml /root/.config/openbox/rc.xml
+        sed -i '0,/<name>.*<\/name>/s//<name>Limen<\/name>/' \
+            /root/.config/openbox/rc.xml
+        sed -i '0,/<titleLayout>.*<\/titleLayout>/s//<titleLayout>LIMC<\/titleLayout>/' \
+            /root/.config/openbox/rc.xml
+        openbox > "$PROTON_LOG_DIR/openbox.log" 2>&1 &
+        game_wm_pid=$!
+        game_wm_ready=0
+        for _attempt in $(seq 1 20); do
+            if xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null |
+               grep -q 'window id'; then
+                game_wm_ready=1
+                break
+            fi
+            sleep 0.05
+        done
+        if test "$game_wm_ready" != 1; then
+            cat "$PROTON_LOG_DIR/openbox.log"
+            echo "$failure_marker:window-manager-unavailable"
+            sync
+            runtime_poweroff
+            exit 1
+        fi
+        echo LIMEN_GAME_WINDOW_MANAGER_READY:openbox
+    fi
+
+    proton_fex_version=$(sed -n 's/^fex_description=//p' "$proton/build.lock")
+    if test "$workload_abi" = i386; then
+        proton_fex_abi=wow64
+        proton_fex_unix="$proton/files/lib/wine/aarch64-unix/libwow64fex.so"
+        proton_fex_windows="$proton/files/lib/wine/aarch64-windows/libwow64fex.dll"
+    else
+        proton_fex_abi=arm64ec
+        proton_fex_unix="$proton/files/lib/wine/aarch64-unix/libarm64ecfex.so"
+        proton_fex_windows="$proton/files/lib/wine/aarch64-windows/libarm64ecfex.dll"
+    fi
+    if test -z "$proton_fex_version" || ! test -f "$proton_fex_unix" || ! test -f "$proton_fex_windows"; then
+        echo "$failure_marker:missing-proton-fex-provenance"
+        sync
+        runtime_poweroff
+        exit 1
+    fi
+    echo "LIMEN_PROTON_FEX_VERSION:$proton_fex_version"
+    echo "LIMEN_PROTON_FEX_ABI:$proton_fex_abi"
+    echo "LIMEN_PROTON_FEX_UNIX_SHA256:$(sha256sum "$proton_fex_unix" | cut -d' ' -f1)"
+    echo "LIMEN_PROTON_FEX_WINDOWS_SHA256:$(sha256sum "$proton_fex_windows" | cut -d' ' -f1)"
+    echo LIMEN_PROTON_FEX_TSO_REQUEST:enabled
+    echo "LIMEN_PROTON_UNIX_WINE:$(file -b "$proton/files/bin-arm64/wine")"
+    echo "LIMEN_PROTON_WINDOWS_NTDLL:$(file -b "$proton/files/lib/wine/aarch64-windows/ntdll.dll")"
+    case "$graphics_profile" in
+        vkd3d-moltenvk-candidate|vkd3d-kosmickrisp-candidate)
+            d3d12_driver="$candidate/lib/wine/vkd3d-proton/aarch64-windows/d3d12.dll"
+            d3d12core_driver="$candidate/lib/wine/vkd3d-proton/aarch64-windows/d3d12core.dll"
+            echo "LIMEN_PROTON_VKD3D_D3D12:$(file -b "$d3d12_driver")"
+            echo "LIMEN_PROTON_VKD3D_D3D12_SHA256:$(sha256sum "$d3d12_driver" | cut -d' ' -f1)"
+            echo "LIMEN_PROTON_VKD3D_D3D12CORE_SHA256:$(sha256sum "$d3d12core_driver" | cut -d' ' -f1)"
+            echo LIMEN_PROTON_VKD3D_ABI:arm64ec-chpe
+            ;;
+        wine-vkd3d-moltenvk|wine-vkd3d-kosmickrisp)
+            wine_d3d12_root="$proton/files/lib/wine/aarch64-windows"
+            echo "LIMEN_PROTON_WINE_VKD3D_D3D12:$(file -b "$wine_d3d12_root/d3d12.dll")"
+            echo "LIMEN_PROTON_WINE_VKD3D_D3D12_SHA256:$(sha256sum "$wine_d3d12_root/d3d12.dll" | cut -d' ' -f1)"
+            echo "LIMEN_PROTON_WINE_VKD3D_D3D12CORE_SHA256:$(sha256sum "$wine_d3d12_root/d3d12core.dll" | cut -d' ' -f1)"
+            echo "LIMEN_PROTON_WINE_VKD3D_DXGI_SHA256:$(sha256sum "$wine_d3d12_root/dxgi.dll" | cut -d' ' -f1)"
+            echo LIMEN_PROTON_WINE_VKD3D_ABI:aarch64-wine-builtin
+            ;;
+        dxmt)
+            if test "$workload_abi" = i386; then
+                d3d11_driver=/opt/limen/neptune/i386-windows/d3d11.dll
+                dxmt_abi=i386-pe32-wow64
+            else
+                d3d11_driver=/opt/limen/neptune/aarch64-windows/d3d11.dll
+                dxmt_abi=arm64ec-chpe
+            fi
+            echo "LIMEN_PROTON_DXMT_D3D11:$(file -b "$d3d11_driver")"
+            echo "LIMEN_PROTON_DXMT_SHA256:$(sha256sum "$d3d11_driver" | cut -d' ' -f1)"
+            echo "LIMEN_PROTON_DXMT_ABI:$dxmt_abi"
+            ;;
+        dxvk-moltenvk|dxvk-kosmickrisp|vulkan-software)
+            if test "$workload_api" = d3d9; then
+                echo "LIMEN_PROTON_DXVK_D3D9:$(file -b "$d3d9_driver")"
+                echo "LIMEN_PROTON_DXVK_D3D9_SHA256:$(sha256sum "$d3d9_driver" | cut -d' ' -f1)"
+                echo LIMEN_PROTON_DXVK_D3D9_I386_ABI:i386-pe
+            else
+                echo "LIMEN_PROTON_DXVK_D3D11:$(file -b "$d3d11_driver")"
+                echo "LIMEN_PROTON_DXVK_SHA256:$(sha256sum "$d3d11_driver" | cut -d' ' -f1)"
+                if test "$workload_abi" = i386; then
+                    echo LIMEN_PROTON_DXVK_I386_ABI:i386-pe
+                else
+                    echo LIMEN_PROTON_DXVK_ABI:arm64ec-chpe
+                fi
+            fi
+            ;;
+        wined3d-gl|wined3d-llvmpipe|wined3d-zink-kosmickrisp)
+            if test "$workload_abi" = i386; then
+                wined3d_arch=i386-windows
+                wined3d_abi=i386-wine-builtin-wow64
+            else
+                wined3d_arch=aarch64-windows
+                wined3d_abi=aarch64-wine-builtin
+            fi
+            wined3d_api_driver="$proton/files/lib/wine/$wined3d_arch/$workload_api.dll"
+            case "$workload_api" in
+                opengl) wined3d_api_driver="$proton/files/lib/wine/$wined3d_arch/opengl32.dll" ;;
+                vulkan) wined3d_api_driver="$proton/files/lib/wine/$wined3d_arch/vulkan-1.dll" ;;
+            esac
+            wined3d_driver="$proton/files/lib/wine/$wined3d_arch/wined3d.dll"
+            if ! test -f "$wined3d_api_driver" || ! test -f "$wined3d_driver"; then
+                echo "$failure_marker:missing-wined3d-component:$workload_api:$workload_abi"
+                shutdown_before_game
+                exit 1
+            fi
+            echo "LIMEN_PROTON_WINED3D_API:$workload_api"
+            echo "LIMEN_PROTON_WINED3D_API_DLL:$(file -b "$wined3d_api_driver")"
+            echo "LIMEN_PROTON_WINED3D_API_SHA256:$(sha256sum "$wined3d_api_driver" | cut -d' ' -f1)"
+            echo "LIMEN_PROTON_WINED3D_CORE:$(file -b "$wined3d_driver")"
+            echo "LIMEN_PROTON_WINED3D_CORE_SHA256:$(sha256sum "$wined3d_driver" | cut -d' ' -f1)"
+            echo "LIMEN_PROTON_WINED3D_ABI:$wined3d_abi"
+            if test "$workload_api" = d3d11; then
+                echo "LIMEN_PROTON_WINED3D_D3D11:$(file -b "$wined3d_api_driver")"
+                echo "LIMEN_PROTON_WINED3D_D3D11_SHA256:$(sha256sum "$wined3d_api_driver" | cut -d' ' -f1)"
+            fi
+            ;;
+    esac
+    echo "LIMEN_PROTON_WORKLOAD:$(file -b "$workload")"
+    echo "LIMEN_PROTON_WORKLOAD_ABI:$workload_abi"
+    case "$graphics_profile" in
+        vkd3d-moltenvk-candidate)
+            echo LIMEN_EXECUTION_PATH:proton-native-aarch64-wine-arm64ec-vkd3d-proton-3.0.1-venus-moltenvk
+            ;;
+        vkd3d-kosmickrisp-candidate)
+            echo LIMEN_EXECUTION_PATH:proton-native-aarch64-wine-arm64ec-vkd3d-proton-3.0.1-venus-kosmickrisp
+            ;;
+        wine-vkd3d-moltenvk)
+            echo LIMEN_EXECUTION_PATH:proton-native-aarch64-wine-arm64ec-wine-vkd3d-venus-moltenvk
+            ;;
+        wine-vkd3d-kosmickrisp)
+            echo LIMEN_EXECUTION_PATH:proton-native-aarch64-wine-arm64ec-wine-vkd3d-venus-kosmickrisp
+            ;;
+        dxmt)
+            if test "$workload_abi" = i386; then
+                echo LIMEN_EXECUTION_PATH:proton-native-aarch64-wine-wow64-fex-i386-neptune-dxmt
+            else
+                echo LIMEN_EXECUTION_PATH:proton-native-aarch64-wine-arm64ec-neptune-dxmt
+            fi
+            ;;
+        dxvk-moltenvk|dxvk-kosmickrisp)
+            if test "$workload_abi" = i386; then
+                echo LIMEN_EXECUTION_PATH:proton-native-aarch64-wine-wow64-fex-i386-dxvk
+            else
+                echo LIMEN_EXECUTION_PATH:proton-native-aarch64-wine-arm64ec-dxvk
+            fi
+            ;;
+        vulkan-software)
+            echo LIMEN_EXECUTION_PATH:proton-native-aarch64-wine-arm64ec-dxvk-lavapipe
+            ;;
+        wined3d-gl)
+            virgl_host_gl=$(kernel_parameter limen.virgl_host_gl || printf '%s' angle)
+            case "$virgl_host_gl" in
+                angle|cgl) ;;
+                *) echo LIMEN_PROTON_FAILED:unsupported-virgl-host-gl; shutdown_before_game; exit 1 ;;
+            esac
+            if test "$workload_abi" = i386; then
+                echo "LIMEN_EXECUTION_PATH:proton-native-aarch64-wine-wow64-fex-i386-wined3d-virgl-$virgl_host_gl"
+            else
+                echo "LIMEN_EXECUTION_PATH:proton-native-aarch64-wine-arm64ec-wined3d-virgl-$virgl_host_gl"
+            fi
+            ;;
+        wined3d-llvmpipe)
+            if test "$workload_abi" = i386; then
+                echo LIMEN_EXECUTION_PATH:proton-native-aarch64-wine-wow64-fex-i386-wined3d-llvmpipe
+            else
+                echo LIMEN_EXECUTION_PATH:proton-native-aarch64-wine-arm64ec-wined3d-llvmpipe
+            fi
+            ;;
+        wined3d-zink-kosmickrisp)
+            if test "$workload_abi" = i386; then
+                echo LIMEN_EXECUTION_PATH:proton-native-aarch64-wine-wow64-fex-i386-wined3d-zink-venus-kosmickrisp
+            else
+                echo LIMEN_EXECUTION_PATH:proton-native-aarch64-wine-arm64ec-wined3d-zink-venus-kosmickrisp
+            fi
+            ;;
+    esac
+
+    echo "LIMEN_PROTON_LAUNCH:$workload"
+    status=0
+    controlled_shutdown=0
+    control_shutdown_request=/run/limen/control.shutdown
+    limen_install_vkd3d_candidate_prefix() {
+        test "$d3d12_candidate" = 1 || return 0
+        prefix_system32="$STEAM_COMPAT_DATA_PATH/pfx/drive_c/windows/system32"
+        test -d "$prefix_system32" || {
+            echo LIMEN_VKD3D_PREFIX_REJECTED:missing-system32
+            return 1
+        }
+        for dll in d3d12.dll d3d12core.dll; do
+            source_dll="$candidate/lib/wine/vkd3d-proton/aarch64-windows/$dll"
+            cp "$source_dll" "$prefix_system32/$dll"
+            cmp "$source_dll" "$prefix_system32/$dll"
+        done
+        echo LIMEN_VKD3D_PREFIX_READY:3.0.1-arm64ec
+    }
+    if timeout -k 5 60 /usr/bin/python3 "$proton/proton" prepareprefix; then
+        if ! limen_install_dxmt_prefix; then
+            status=125
+        elif ! limen_install_vkd3d_candidate_prefix; then
+            status=125
+        elif grep -qw limen.proton_game=1 /proc/cmdline; then
+            if grep -qw limen.graphics_debug=1 /proc/cmdline; then
+                (
+                    sleep 1
+                    echo LIMEN_X11_TREE_BEGIN
+                    xwininfo -root -tree
+                    echo LIMEN_X11_TREE_END
+                ) &
+            fi
+            game_workdir=$(dirname "$workload")
+            # A game run is interactive: the launcher may sit at a
+            # configuration screen while the player decides what to start.
+            # Do not apply the validation timeout here; the VMM's
+            # wait-for-poweroff lifecycle is the boundary for this branch.
+            (
+                cd "$game_workdir"
+                exec /usr/bin/python3 "$proton/proton" runinprefix "$workload" "$@"
+            ) &
+            game_pid=$!
+            while kill -0 "$game_pid" 2>/dev/null; do
+                if test -e "$control_shutdown_request"; then
+                    controlled_shutdown=1
+                    echo LIMEN_PROTON_GAME_CONTROLLED_SHUTDOWN
+                    capture_controlled_game_shutdown_diagnostics
+                    kill "$game_pid" 2>/dev/null || true
+                    break
+                fi
+                sleep 0.2
+            done
+            wait "$game_pid" || status=$?
+            echo "LIMEN_PROTON_GAME_EXITED:$status"
+            if test "$controlled_shutdown" = 1; then
+                # The host retains the renderer failure as the session result.
+                # This value only selects the guest's clean teardown path.
+                status=125
+            fi
+        else
+            if test "$graphics_profile" = dxmt && test "$workload_abi" = i386 &&
+               grep -qw limen.neptune_pe32_map_trace=1 /proc/cmdline; then
+                neptune_map_trace=/var/log/limen/neptune-pe32-map.strace
+                timeout -k 5 60 strace -f -yy -v -s 256 \
+                    -e trace=ioctl,mmap,munmap \
+                    -o "$neptune_map_trace" \
+                    /usr/bin/python3 "$proton/proton" runinprefix "$workload" "$@" || status=$?
+                echo LIMEN_NEPTUNE_PE32_MAP_TRACE_BEGIN
+                grep -E 'ioctl\(.*(/dev/dri/|virtio)|mmap\(0x6[89a-fA-F]|mmap\(0x7[0-9a-eA-E]|munmap\(0x6[89a-fA-F]|munmap\(0x7[0-9a-eA-E]' \
+                    "$neptune_map_trace" || true
+                echo LIMEN_NEPTUNE_PE32_MAP_TRACE_END
+            else
+                timeout -k 5 60 /usr/bin/python3 "$proton/proton" runinprefix "$workload" "$@" || status=$?
+            fi
+        fi
+    else
+        status=$?
+    fi
+
+    proton_log="$PROTON_LOG_DIR/steam-$SteamAppId.log"
+    wine_sync_mode=unknown
+    if test -f "$proton_log"; then
+        if grep -Fq 'ntsync: up and running.' "$proton_log"; then
+            wine_sync_mode=ntsync
+        elif grep -Fq 'wineserver: using server-side synchronization.' "$proton_log"; then
+            wine_sync_mode=server
+        fi
+    fi
+    echo "LIMEN_WINE_SYNC_MODE:$wine_sync_mode"
+    if test -f "$proton_log" && grep -Fq 'FEX: Loaded FEXUnixLib' "$proton_log"; then
+        echo LIMEN_PROTON_FEX_LOADED:1
+    else
+        echo LIMEN_PROTON_FEX_NOT_OBSERVED
+        if test "$status" = 0; then
+            status=125
+        fi
+    fi
+    proton_fex_gpr_tso=unknown
+    if test -f "$proton_log"; then
+        if grep -Fq 'FEX: Effective GPR TSO mode: hardware' "$proton_log"; then
+            proton_fex_gpr_tso=hardware
+        elif grep -Fq 'FEX: Effective GPR TSO mode: software' "$proton_log"; then
+            proton_fex_gpr_tso=software
+        elif grep -Fq 'FEX: Effective GPR TSO mode: disabled' "$proton_log"; then
+            proton_fex_gpr_tso=disabled
+        fi
+    fi
+    echo "LIMEN_PROTON_FEX_GPR_TSO:$proton_fex_gpr_tso"
+    if test "$proton_fex_gpr_tso" = unknown || test "$proton_fex_gpr_tso" = disabled; then
+        if test "$status" = 0; then
+            status=125
+        fi
+    fi
+    if grep -qw limen.require_ntsync=1 /proc/cmdline && test "$wine_sync_mode" != ntsync; then
+        echo "LIMEN_WINE_NTSYNC_FAILED:$wine_sync_mode"
+        status=125
+    fi
+    if test "$status" = 0 && test "$graphics_profile" = dxmt &&
+       grep -Eqw 'limen\.proton_(window|game)=1' /proc/cmdline; then
+        dxmt_pixmaps=0
+        if test -f "$proton_log"; then
+            dxmt_pixmaps=$(grep -c 'neptune unixlib wsi: pixmap .* for image ' "$proton_log" || true)
+        fi
+        if test "$dxmt_pixmaps" -lt 3 ||
+           ! grep -q 'neptune unixlib wsi: initialized for window ' "$proton_log" ||
+           ! grep -q 'neptune unixlib wsi: first present retired' "$proton_log" ||
+           grep -Eq 'neptune unixlib wsi: (DRI3 not available|Present not available|already initialized|failed to connect|failed to register|failed to flush|invalid image|dup image|xcb fd dup|DRI3 PixmapFromBuffer failed|DRI3 ImportSyncobj failed|PresentPixmap(Synced)? failed|sync_file -> syncobj failed|wait fence failed)|WSI init failed|npt: dispatch error' "$proton_log"; then
+            echo "LIMEN_DXMT_WSI_FAILED:pixmaps=$dxmt_pixmaps"
+            status=125
+        else
+            echo "LIMEN_DXMT_WSI_READY:pixmaps=$dxmt_pixmaps"
+            echo LIMEN_DXMT_WSI_PRESENTED:1
+        fi
+    fi
+    if test "$status" = 0 && {
+       test "$graphics_profile" = wined3d-gl ||
+       test "$graphics_profile" = wined3d-llvmpipe ||
+       test "$graphics_profile" = wined3d-zink-kosmickrisp;
+    }; then
+        if test "$workload_api" = opengl; then
+            wined3d_components=opengl32.dll
+        elif test "$workload_api" = vulkan; then
+            wined3d_components=vulkan-1.dll
+        else
+            wined3d_components="$workload_api.dll wined3d.dll"
+        fi
+        case "$workload_api" in
+            d3d10) wined3d_components="$wined3d_components d3d10core.dll dxgi.dll" ;;
+            d3d11) wined3d_components="$wined3d_components dxgi.dll" ;;
+        esac
+        wined3d_missing=
+        for component in $wined3d_components; do
+            component_base=${component%.*}
+            if ! test -f "$proton_log" || ! grep -Eiq "trace:loaddll:build_module Loaded .*[/\\\\]$component_base\.dll\".*: (builtin|native)$" "$proton_log"; then
+                wined3d_missing="$wined3d_missing $component"
+            fi
+        done
+        if test -z "$wined3d_missing"; then
+            echo "LIMEN_WINED3D_LOADED:$workload_api"
+            echo "LIMEN_WINED3D_COMPONENTS:$wined3d_components"
+        else
+            echo "LIMEN_WINED3D_NOT_OBSERVED:$workload_api:$wined3d_missing"
+            status=125
+        fi
+    fi
+    if test "$status" = 0 && test "$d3d12_candidate" = 1; then
+        if test -f "$proton_log" &&
+           grep -Eiq 'trace:loaddll:build_module Loaded .*[\\/]d3d12\.dll".*: native$' "$proton_log" &&
+           grep -Eiq 'trace:loaddll:build_module Loaded .*[\\/]d3d12core\.dll".*: native$' "$proton_log" &&
+           grep -Eiq 'trace:loaddll:build_module Loaded .*[\\/]dxgi\.dll".*: native$' "$proton_log"; then
+            echo LIMEN_VKD3D_CANDIDATE_LOADED:1
+        else
+            echo LIMEN_VKD3D_CANDIDATE_NOT_OBSERVED
+            status=125
+        fi
+    fi
+    if test "$status" = 0 && test "$wine_vkd3d" = 1; then
+        if test -f "$proton_log" &&
+           grep -Eiq 'trace:loaddll:build_module Loaded .*d3d12\.dll".*: builtin$' "$proton_log" &&
+           grep -Eiq 'trace:loaddll:build_module Loaded .*dxgi\.dll".*: builtin$' "$proton_log" &&
+           grep -Eq '^vkd3d:[0-9a-f]+:(trace|warn|err):' "$proton_log"; then
+            echo LIMEN_WINE_VKD3D_LOADED:1
+            echo LIMEN_WINE_VKD3D_COMPONENTS:d3d12.dll,dxgi.dll
+            if grep -Eiq 'trace:loaddll:build_module Loaded .*d3d12core\.dll".*: builtin$' "$proton_log"; then
+                echo LIMEN_WINE_VKD3D_D3D12CORE_LOADED:1
+            else
+                echo LIMEN_WINE_VKD3D_D3D12CORE_UNUSED
+            fi
+        else
+            echo LIMEN_WINE_VKD3D_NOT_OBSERVED
+            status=125
+        fi
+    fi
+    if test "$status" = 0 && grep -qw limen.proton_ordering=1 /proc/cmdline; then
+        if test -f "$proton_log" && grep -q '^LIMEN_FEX_ORDERING_OK:' "$proton_log"; then
+            echo LIMEN_PROTON_FEX_TSO_SEMANTICS:validated
+        else
+            echo LIMEN_PROTON_FEX_TSO_SEMANTICS:failed
+            status=125
+        fi
+    fi
+    if test "$status" = 0; then
+        if ! grep -qw limen.proton_game=1 /proc/cmdline; then
+            # PROTON_LOG redirects validation stdout; forward measurements explicitly.
+            grep -E '^(d3d(9|11|12)-smoke |LIMEN_FRAME |LIMEN_D3D(8|9|10)_|LIMEN_D3D11_LOOP_|LIMEN_WINDOW_|LIMEN_PROCESS_ARCH:|LIMEN_SYSTEM_DLL:|LIMEN_RUNTIME_DLLS_OK:|LIMEN_(MIXED_BITNESS|INSTALLER_PATTERN|HELPER_WINDOW|LEGACY_HELPER)_|LIMEN_FEX_ORDERING_)' \
+                "$proton_log" || true
+        fi
+        echo "$success_marker"
+    elif test -f "$proton_log"; then
+        echo LIMEN_PROTON_LOG_BEGIN
+        # Keep application input/present evidence even when Wine's final
+        # exception trace pushes it out of the bounded diagnostic tail.
+        grep '^LIMEN_WINDOW_' "$proton_log" || true
+        tail -n 200 "$proton_log"
+        echo LIMEN_PROTON_LOG_END
+    fi
+    if test "$status" != 0; then
+        echo "$failure_marker:$status"
+    fi
+    # Stop the live process tree before touching the root mount on both the
+    # normal and error paths. A renderer failure can arrive mid-game.
+    WINEPREFIX="$STEAM_COMPAT_DATA_PATH/pfx" timeout -k 2 5 "$proton/files/bin-arm64/wineserver" -k || true
+    WINEPREFIX="$STEAM_COMPAT_DATA_PATH/pfx" timeout -k 2 5 "$proton/files/bin-arm64/wineserver" -w || true
+    if test -n "$game_wm_pid"; then
+        kill "$game_wm_pid" 2>/dev/null || true
+        wait "$game_wm_pid" 2>/dev/null || true
+    fi
+    kill "$display_pid" 2>/dev/null || true
+    wait "$display_pid" 2>/dev/null || true
+    sync
+    if remount_runtime_readonly; then
+        echo LIMEN_RUNTIME_ROOT_READONLY
+        if test "$status" = 0; then
+            echo LIMEN_RUNTIME_COMPLETE
+        fi
+    else
+        echo "$failure_marker:root-remount-failed"
+        test "$status" != 0 || status=125
+    fi
+    runtime_poweroff
+    exit "$status"
+fi
+
+if grep -qw limen.device_smoke=1 /proc/cmdline; then
+    if /opt/limen/input-smoke &&
+       ip link set dev eth0 up &&
+       ip address add 192.0.2.2/24 dev eth0 &&
+       /bin/busybox ping -c 1 -W 2 192.0.2.1 &&
+       dd if=/dev/zero bs=1920 count=10 2>/dev/null |
+           aplay -q -D hw:0,0 -t raw -f S16_LE -c 2 -r 48000; then
+        echo LIMEN_NETWORK_OK
+        echo LIMEN_AUDIO_OK
+        echo LIMEN_DEVICE_SMOKE_OK
+        sync
+        if remount_runtime_readonly; then
+            echo LIMEN_RUNTIME_ROOT_READONLY
+            echo LIMEN_RUNTIME_COMPLETE
+        else
+            echo LIMEN_DEVICE_SMOKE_FAILED:root-remount-failed
+            runtime_poweroff
+            exit 1
+        fi
+        runtime_poweroff
+        exit 0
+    else
+        status=$?
+    fi
+    echo "LIMEN_DEVICE_SMOKE_FAILED:$status"
+    sync
+    runtime_poweroff
+    exit "$status"
+fi
+
+echo LIMEN_RUNTIME_IDLE
+sync
+runtime_poweroff

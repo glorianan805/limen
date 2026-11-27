@@ -1,0 +1,114 @@
+Subject: [PATCH] Preserve fan/strip input assembly through mesh geometry draws
+
+Opt-in UTM geometry candidate; apply after 0025 through 0028.
+Zink's GLX BGRA-to-RGBA meta blit uses a triangle fan. The GPU converter
+previously dispatched zero object threadgroups for fans, and the object
+vertex shader only assembled triangle lists. Carry the Vulkan topology in
+the existing topoStrip byte and assemble fans/strips before index lookup.
+Invalidate archives because the generated object shader changes.
+
+Checked 2026-10-09: Khronos MoltenVK main
+67b2682699d7903606b97a0392061d85d27d49e6, PRs 2812 and 2029 discussions;
+no matching upstream geometry/readback fix. This depends on the experimental
+UTM mesh geometry fork and is not a standalone upstream-main patch.
+Assisted-by: LLM
+
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+@@ -188,7 +188,8 @@
+ 		case VK_PRIMITIVE_TOPOLOGY_LINE_LIST: return count / 2;
+ 		case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP: return count > 1 ? count - 1 : 0;
+ 		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: return count / 3;
+-		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP: return count > 2 ? count - 2 : 0;
++		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:
++        case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN: return count > 2 ? count - 2 : 0;
+ 		case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY: return count / 4;
+ 		case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY: return count > 3 ? count - 3 : 0;
+ 		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY: return count / 6;
+@@ -502,6 +503,7 @@
+                 } else if (pipeline->isGeometryPipeline()) {
+ 					DrawInfo drawInfo = {};
+                     geometryVertexStrides(cmdEncoder, drawInfo.vertexStrides);
++                    drawInfo.topoStrip = uint8_t(cmdEncoder->getVkGraphics().getPrimitiveTopology());
+ 					if (cmdEncoder->_transformFeedbackBinding.mtlBuffer) {
+ 						const auto& xfb = cmdEncoder->_transformFeedbackBinding;
+ 						MVKResourceBinder::Mesh().setBuffer(cmdEncoder->_mtlRenderEncoder,
+@@ -797,6 +799,7 @@
+                 } else if (pipeline->isGeometryPipeline()) {
+ 					DrawInfo drawInfo = {};
+                     geometryVertexStrides(cmdEncoder, drawInfo.vertexStrides);
++                    drawInfo.topoStrip = uint8_t(cmdEncoder->getVkGraphics().getPrimitiveTopology());
+ 					if (cmdEncoder->_transformFeedbackBinding.mtlBuffer) {
+ 						const auto& xfb = cmdEncoder->_transformFeedbackBinding;
+ 						MVKResourceBinder::Mesh().setBuffer(cmdEncoder->_mtlRenderEncoder,
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
+@@ -365,7 +365,8 @@
+ 		case 1: return vertexCount / 2;
+ 		case 2: return vertexCount > 1 ? vertexCount - 1 : 0;
+ 		case 3: return vertexCount / 3;
+-		case 4: return vertexCount > 2 ? vertexCount - 2 : 0;
++		case 4:
++        case 5: return vertexCount > 2 ? vertexCount - 2 : 0;
+ 		case 6: return vertexCount / 4;
+ 		case 7: return vertexCount > 3 ? vertexCount - 3 : 0;
+ 		case 8: return vertexCount / 6;
+@@ -387,7 +388,7 @@
+ 	dispatchBuff[idx].threadgroupsPerGrid[0] = meshThreadgroupCount(src.vertexCount, primitiveType);
+ 	dispatchBuff[idx].threadgroupsPerGrid[1] = src.instanceCount;
+ 	dispatchBuff[idx].threadgroupsPerGrid[2] = 1;
+-	drawInfoBuff[idx] = { false, 0, 0, 0, src.vertexCount, src.vertexStart, src.baseInstance, {} };
++	drawInfoBuff[idx] = { false, 0, 0, uint8_t(primitiveType), src.vertexCount, src.vertexStart, src.baseInstance, {} };
+     for (uint i = 0; i < 32; ++i) drawInfoBuff[idx].vertexStrides[i] = vertexStrides[i];
+ }
+ 
+@@ -406,7 +407,7 @@
+ 	dispatchBuff[idx].threadgroupsPerGrid[0] = meshThreadgroupCount(src.indexCount, primitiveType);
+ 	dispatchBuff[idx].threadgroupsPerGrid[1] = src.instanceCount;
+ 	dispatchBuff[idx].threadgroupsPerGrid[2] = 1;
+-	drawInfoBuff[idx] = { true, int32_t(indexSize), indexBuffer + uint64_t(src.indexStart) * indexSize, 0, src.indexCount, uint32_t(src.baseVertex), src.baseInstance, {} };
++	drawInfoBuff[idx] = { true, int32_t(indexSize), indexBuffer + uint64_t(src.indexStart) * indexSize, uint8_t(primitiveType), src.indexCount, uint32_t(src.baseVertex), src.baseInstance, {} };
+     for (uint i = 0; i < 32; ++i) drawInfoBuff[idx].vertexStrides[i] = vertexStrides[i];
+ }
+ 
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -2116,12 +2116,12 @@
+ 		}
+ 		else if (msl_options.input_primitive_type == Options::PrimitiveTopology::Triangles)
+ 		{
+-			statement("int startingIndex = positionInGrid.x * 3;");
++			statement("int startingIndex = drawInfo->topoStrip == 4 || drawInfo->topoStrip == 5 ? positionInGrid.x : positionInGrid.x * 3;");
+ 			statement("int vertexCount = 3;");
+ 		}
+ 		else if (msl_options.input_primitive_type == Options::PrimitiveTopology::Lines)
+ 		{
+-			statement("int startingIndex = positionInGrid.x * 2;");
++			statement("int startingIndex = drawInfo->topoStrip == 2 ? positionInGrid.x : positionInGrid.x * 2;");
+ 			statement("int vertexCount = 2;");
+ 		}
+ 		else if (msl_options.input_primitive_type == Options::PrimitiveTopology::LineStrip)
+@@ -2187,6 +2187,11 @@
+ 			statement("uint inputIndex = inputIndices[i];");
+ 		else
+ 			statement("uint inputIndex = startingIndex + i;");
++            if (msl_options.input_primitive_type == Options::PrimitiveTopology::Triangles) {
++                statement("if (drawInfo->topoStrip == 5) inputIndex = i == 0 ? 0 : startingIndex + i;");
++                statement("else if (drawInfo->topoStrip == 4 && (positionInGrid.x & 1) && i < 2) inputIndex = startingIndex + (1 - i);");
++            }
++
+ 
+ 		statement("if (drawInfo->indexed)");
+ 		begin_scope();
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -3298,7 +3298,7 @@
+ 	uuidComponentOffset += sizeof(mtlFeatures);
+ 
+ 	// Limen archive schema: reject caches missing fork/depth-clip options.
+-	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d0005);
++	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d0006);
+ }
+ 
+ // Combine OS major (8 bits), OS minor (8 bits), Mac GPU family (8 bits), and
+

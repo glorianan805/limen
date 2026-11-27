@@ -1,0 +1,278 @@
+#!/usr/bin/python3
+"""Searchable guest app catalogue using installed desktop entries."""
+
+from __future__ import annotations
+
+import sys
+
+import gi
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+
+INTERNAL_LAUNCHERS = {
+    "debian-uxterm.desktop", "debian-xterm.desktop", "firefox-esr.desktop", "chromium.desktop",
+    "foot.desktop", "foot-server.desktop", "footclient.desktop",
+    "pcmanfm.desktop", "pcmanfm-qt.desktop", "pcmanfm-desktop-pref.desktop",
+    "pcmanfm-qt-desktop-pref.desktop", "picom.desktop", "plank.desktop",
+    "tint2.desktop", "tint2conf.desktop",
+}
+CATEGORIES = ("All", "Games", "Internet", "Work", "Utilities", "Other")
+CATEGORY_KEYS = (
+    ("Games", {"Game"}),
+    ("Internet", {"Network", "WebBrowser", "Email"}),
+    ("Work", {"Office", "Graphics", "AudioVideo", "Development", "Education"}),
+    ("Utilities", {"Utility", "System", "Settings"}),
+)
+
+
+def app_category(app: Gio.AppInfo) -> str:
+    # DesktopAppInfo returns an unparsed, optional Categories string.
+    values = set((getattr(app, "get_categories", lambda: "")() or "").split(";"))
+    return next((label for label, keys in CATEGORY_KEYS if values & keys), "Other")
+
+
+def visible_apps(apps) -> list:
+    found = []
+    seen = set()
+    for app in apps:
+        identifier = app.get_id()
+        if not app.should_show() or identifier in INTERNAL_LAUNCHERS:
+            continue
+        if identifier and identifier in seen:
+            continue
+        if identifier:
+            seen.add(identifier)
+        found.append(app)
+    return sorted(found, key=lambda app: (app.get_display_name().casefold(), app.get_id() or ""))
+
+
+def matching_apps(apps, query: str, category: str) -> list:
+    words = query.casefold().split()
+    matches = []
+    for app in apps:
+        if category != "All" and app_category(app) != category:
+            continue
+        keywords = getattr(app, "get_keywords", lambda: [])() or []
+        text = " ".join((app.get_display_name(), app.get_description() or "",
+                         app.get_id() or "", *keywords)).casefold()
+        if all(word in text for word in words):
+            matches.append(app)
+    return matches
+
+
+def catalog_size(width: int, height: int) -> tuple[int, int]:
+    return max(240, min(820, width - 32)), max(240, min(620, height - 64))
+
+
+class AppCatalog(Gtk.ApplicationWindow):
+    def __init__(self, application: Gtk.Application) -> None:
+        super().__init__(application=application, title="Apps")
+        self.set_name("limen-apps")
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.connect("key-press-event", self.on_key)
+        screen = Gdk.Screen.get_default()
+        monitor = screen.get_primary_monitor()
+        bounds = screen.get_monitor_workarea(monitor if monitor >= 0 else 0)
+        self.set_default_size(*catalog_size(bounds.width, bounds.height))
+        self.apps = visible_apps(Gio.AppInfo.get_all())
+
+        css = Gtk.CssProvider()
+        css.load_from_data(b"""
+            #limen-apps { background: #151f30; color: #f2f5fa; }
+            #limen-apps label { color: #f2f5fa; }
+            #limen-apps .secondary { color: #a9b8cb; font-size: 12px; }
+            #limen-apps entry { background: rgba(255, 255, 255, 0.08); color: #fff;
+                border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 10px;
+                padding: 8px 12px; font-size: 15px; min-height: 22px; }
+            #limen-apps entry:focus { border-color: #6fb0ea; }
+            #limen-apps button { background: transparent; color: #dce6f1; box-shadow: none;
+                border: 1px solid transparent; border-radius: 8px; padding: 4px 8px; }
+            #limen-apps button:hover { background: rgba(255, 255, 255, 0.10); }
+            #limen-apps button.pill { border-radius: 14px; padding: 4px 14px;
+                background: rgba(255, 255, 255, 0.06); }
+            #limen-apps button.pill:checked { background: #3b6ea5; color: #ffffff; }
+            #limen-apps flowbox { background: transparent; }
+            #limen-apps flowboxchild { border-radius: 12px; padding: 10px 6px; }
+            #limen-apps flowboxchild:hover { background: rgba(255, 255, 255, 0.08); }
+            #limen-apps flowboxchild:selected { background: rgba(111, 176, 234, 0.28); }
+            #limen-apps flowboxchild:focus { outline: none; }
+            #limen-apps .app-name { font-size: 12px; }
+        """)
+        Gtk.StyleContext.add_provider_for_screen(
+            screen, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        Gtk.Settings.get_default().set_property("gtk-icon-theme-name", "Papirus")
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        outer.set_border_width(18)
+        self.add(outer)
+
+        # Search first, as in Launchpad: typing filters immediately.
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.search = Gtk.SearchEntry()
+        self.search.set_placeholder_text("Search apps")
+        self.search.get_accessible().set_name("Search apps")
+        self.search.connect("search-changed", self.refresh)
+        self.search.connect("activate", self.activate_selected)
+        self.search.connect("key-press-event", self.search_key)
+        header.pack_start(self.search, True, True, 0)
+        outer.pack_start(header, False, False, 0)
+
+        filters = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.category_name = CATEGORIES[0]
+        group = None
+        for label in CATEGORIES:
+            pill = Gtk.RadioButton.new_with_label_from_widget(group, label)
+            pill.set_mode(False)  # A button, not a radio dot.
+            pill.get_style_context().add_class("pill")
+            pill.connect("toggled", self.category_toggled, label)
+            group = group or pill
+            filters.pack_start(pill, False, False, 0)
+        self.count = Gtk.Label(xalign=1)
+        self.count.get_style_context().add_class("secondary")
+        filters.pack_end(self.count, False, False, 0)
+        outer.pack_start(filters, False, False, 0)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        outer.pack_start(scroll, True, True, 0)
+        stack = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        scroll.add(stack)
+        self.rows = Gtk.FlowBox()
+        self.rows.set_homogeneous(True)
+        self.rows.set_valign(Gtk.Align.START)
+        self.rows.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.rows.set_activate_on_single_click(True)
+        self.rows.set_min_children_per_line(3)
+        self.rows.set_max_children_per_line(8)
+        self.rows.set_row_spacing(6)
+        self.rows.set_column_spacing(6)
+        self.rows.connect("child-activated", self.launch)
+        stack.pack_start(self.rows, False, False, 0)
+        self.empty = Gtk.Label(label="No matching apps.")
+        self.empty.set_line_wrap(True)
+        self.empty.set_margin_top(32)
+        self.empty.set_no_show_all(True)
+        self.empty.get_style_context().add_class("secondary")
+        stack.pack_start(self.empty, False, False, 0)
+        self.refresh()
+        self.app_monitor = Gio.AppInfoMonitor.get()
+        self.monitor_handler = self.app_monitor.connect("changed", self.apps_changed)
+        self.connect("destroy", self.on_destroy)
+        GLib.idle_add(self.search.grab_focus)
+
+    def apps_changed(self, *_args: object) -> None:
+        self.apps = visible_apps(Gio.AppInfo.get_all())
+        self.refresh()
+
+    def on_destroy(self, *_args: object) -> None:
+        self.app_monitor.disconnect(self.monitor_handler)
+
+    def category_toggled(self, button: Gtk.RadioButton, label: str) -> None:
+        if button.get_active():
+            self.category_name = label
+            self.refresh()
+
+    def selected_tile(self):
+        selected = self.rows.get_selected_children()
+        return selected[0] if selected else None
+
+    def refresh(self, *_args: object) -> None:
+        selected = self.selected_tile()
+        selected_id = selected.app.get_id() if selected is not None else None
+        for child in self.rows.get_children():
+            self.rows.remove(child)
+        query = self.search.get_text()
+        matches = matching_apps(self.apps, query, self.category_name)
+        self.count.set_text(f"{len(matches)} of {len(self.apps)} apps")
+        selected_tile = None
+        for app in matches:
+            tile = Gtk.FlowBoxChild()
+            # The app reference belongs to this visible tile. Reordered or
+            # filtered entries cannot change the target of a pending activation.
+            tile.app = app
+            tile.set_size_request(112, 104)
+            content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            content.set_valign(Gtk.Align.START)
+            icon = app.get_icon()
+            image = (Gtk.Image.new_from_gicon(icon, Gtk.IconSize.DIALOG) if icon else
+                     Gtk.Image.new_from_icon_name("application-x-executable", Gtk.IconSize.DIALOG))
+            image.set_pixel_size(56)
+            image.set_size_request(56, 56)
+            content.pack_start(image, False, False, 0)
+            name = Gtk.Label(label=app.get_display_name(), justify=Gtk.Justification.CENTER)
+            name.set_line_wrap(True)
+            name.set_lines(2)
+            name.set_max_width_chars(14)
+            name.set_ellipsize(Pango.EllipsizeMode.END)
+            name.get_style_context().add_class("app-name")
+            content.pack_start(name, False, False, 0)
+            tile.add(content)
+            tile.set_tooltip_text(app.get_display_name() + "\n" +
+                                  (app.get_description() or app_category(app)))
+            self.rows.add(tile)
+            if selected_id and app.get_id() == selected_id:
+                selected_tile = tile
+        first = selected_tile or self.rows.get_child_at_index(0)
+        if first is not None:
+            self.rows.select_child(first)
+        self.empty.set_visible(not matches)
+        self.rows.show_all()
+
+    def activate_selected(self, *_args: object) -> None:
+        tile = self.selected_tile()
+        if tile is not None:
+            self.launch(self.rows, tile)
+
+    def launch(self, _grid: Gtk.FlowBox, tile: Gtk.FlowBoxChild) -> None:
+        app = tile.app
+        try:
+            app.launch([], None)
+        except GLib.Error as error:
+            dialog = Gtk.MessageDialog(
+                transient_for=self, modal=True, message_type=Gtk.MessageType.ERROR,
+                buttons=Gtk.ButtonsType.CLOSE, text=f"Couldn’t open {app.get_display_name()}",
+            )
+            print(f"Limen Apps launch failed: {error.message}", file=sys.stderr)
+            dialog.format_secondary_text("Try again. If it keeps happening, choose Help → Report a Problem… in Limen.")
+            dialog.run()
+            dialog.destroy()
+            return
+        self.destroy()
+
+    def search_key(self, _entry: Gtk.Entry, event: Gdk.EventKey) -> bool:
+        if event.keyval == Gdk.KEY_Down:
+            tile = self.selected_tile()
+            if tile is not None:
+                tile.grab_focus()
+            return True
+        return False
+
+    def on_key(self, _window: Gtk.Window, event: Gdk.EventKey) -> bool:
+        if event.keyval == Gdk.KEY_Escape:
+            self.destroy()
+            return True
+        if event.keyval == Gdk.KEY_f and event.state & Gdk.ModifierType.CONTROL_MASK:
+            self.search.grab_focus()
+            return True
+        return False
+
+
+def activate_catalog(application: Gtk.Application) -> None:
+    window = application.get_active_window()
+    if window is None:
+        window = AppCatalog(application)
+        window.show_all()
+    # Gtk.Application forwards a second launch to this process, including when
+    # the catalogue was minimized. An old file lock only silently refused it.
+    window.present()
+
+
+def main() -> int:
+    application = Gtk.Application(application_id="org.limen.Apps")
+    application.connect("activate", activate_catalog)
+    return application.run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

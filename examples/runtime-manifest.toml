@@ -1,0 +1,46 @@
+schema_version = 1
+id = "baseline-2026-09"
+
+[components.fex-linux]
+version = "2609"
+source_repository = "https://github.com/FEX-Emu/FEX"
+source_revision = "395b132"
+
+[[components.fex-linux.artifacts]]
+path = "/usr/bin/FEX"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[components.mesa]
+version = "example"
+source_repository = "https://gitlab.freedesktop.org/mesa/mesa"
+source_revision = "replace-with-pinned-commit"
+
+[[components.mesa.artifacts]]
+path = "/usr/lib/aarch64-linux-gnu/libvulkan_virtio.so"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[backends.neptune-dxmt]
+implementation_version = "example"
+translators = ["dxmt"]
+features = ["d3d11"]
+
+[[backends.neptune-dxmt.artifacts]]
+path = "/usr/local/lib/limen/neptune/d3d11.dll"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[[backends.neptune-dxmt.artifacts]]
+path = "/usr/local/lib/limen/neptune/dxgi.dll"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[[backends.neptune-dxmt.artifacts]]
+path = "/usr/local/lib/limen/neptune/nptunix.so"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[backends.venus-molten-vk]
+implementation_version = "example"
+translators = ["dxvk", "native-vulkan"]
+features = ["vulkan"]
+
+[[backends.venus-molten-vk.artifacts]]
+path = "/usr/lib/aarch64-linux-gnu/libvulkan.so.1"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"

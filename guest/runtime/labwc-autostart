@@ -1,0 +1,108 @@
+#!/bin/sh
+set -eu
+# Keep library diagnostics in the compositor/XWayland log, not client terminals.
+unset LD_DEBUG
+
+log_dir="${XDG_CACHE_HOME:-$HOME/.cache}/limen/log"
+mkdir -p "$log_dir"
+/usr/local/bin/limen-shader-cache serve > "$log_dir/shader-capture-recovery.log" 2>&1 &
+/usr/local/bin/limen-prepared-shaders > "$log_dir/prepared-shaders.log" 2>&1 &
+/usr/local/bin/limen-window-control > "$log_dir/window-control.log" 2>&1 &
+/usr/local/bin/limen-game-diagnostics serve-retries > "$log_dir/crash-retries.log" 2>&1 &
+/usr/local/bin/limen-memory-notices > "$log_dir/memory-notices.log" 2>&1 &
+# The desktop icon layer spans the whole output under the bars, so keep its
+# icons clear of the top bar and dock. pcmanfm-qt writes its stock
+# 12px margins into the player file on first run; replace only that stock value.
+desktop_settings="${XDG_CONFIG_HOME:-$HOME/.config}/pcmanfm-qt/limen/settings.conf"
+/usr/local/bin/limen-steam-icons > "$log_dir/steam-icons.log" 2>&1 || true
+/usr/local/bin/limen-steam-icons --watch >> "$log_dir/steam-icons.log" 2>&1 &
+if test -f "$desktop_settings"; then
+    sed -i 's/^WorkAreaMargins=12, 12, 12, 12$/WorkAreaMargins=12, 46, 12, 66/' "$desktop_settings"
+    # Older settings files hold the stock QuickExec=false, which asks
+    # Open/Execute for every desktop shortcut. Switch it once, so a player
+    # who later turns the question back on in Preferences keeps that choice.
+    quick_exec_marker="${XDG_CONFIG_HOME:-$HOME/.config}/pcmanfm-qt/limen/.limen-quick-exec"
+    if ! test -e "$quick_exec_marker"; then
+        sed 's/^QuickExec=false$/QuickExec=true/' "$desktop_settings" \
+            > "$desktop_settings.limen-new" &&
+            mv "$desktop_settings.limen-new" "$desktop_settings" &&
+            : > "$quick_exec_marker"
+    fi
+fi
+QT_QPA_PLATFORM=wayland pcmanfm-qt --desktop --profile=limen \
+    > "$log_dir/desktop-icons.log" 2>&1 &
+desktop_pid=$!
+/usr/local/bin/limen-display-dimmer --serve \
+    > "$log_dir/display-dimmer.log" 2>&1 &
+dimmer_pid=$!
+waybar -c /etc/xdg/waybar/limen-top.json -s /etc/xdg/waybar/limen.css \
+    > "$log_dir/waybar-top.log" 2>&1 &
+top_pid=$!
+/usr/local/bin/limen-dock > "$log_dir/dock.log" 2>&1 &
+dock_pid=$!
+/usr/local/bin/limen-wayland-display-follow \
+    > "$log_dir/display-follow-wayland.log" 2>&1 &
+display_follow_pid=$!
+
+if test "${LIMEN_DESKTOP_SCALE:-1}" = 2; then
+    wlr-randr | awk '/^[^[:space:]]/ { print $1 }' | while IFS= read -r output; do
+        wlr-randr --output "$output" --scale 2 || exit 1
+    done || echo LIMEN_DESKTOP_DEGRADED:output-scale >&2
+fi
+
+ready=0
+for _attempt in $(seq 1 50); do
+    if wlr-randr 2>/dev/null | grep -q '^[^[:space:]]' &&
+       kill -0 "$desktop_pid" "$dimmer_pid" "$top_pid" "$dock_pid" "$display_follow_pid" 2>/dev/null; then
+        ready=1
+        break
+    fi
+    sleep 0.1
+done
+if test "$ready" != 1 || ! kill -0 "$desktop_pid" "$dimmer_pid" "$display_follow_pid" 2>/dev/null; then
+    # Missing decorations or a slow helper must not take every client down.
+    echo LIMEN_DESKTOP_DEGRADED:labwc-components >&2
+fi
+# Readiness means that the compositor answers, independent of optional panels.
+# A loaded host can take longer than five seconds to finish output setup.
+until wlr-randr > "$log_dir/display-wayland.log" 2>&1 &&
+      grep -q '^[^[:space:]]' "$log_dir/display-wayland.log"; do
+    test ! -e /run/limen/control.shutdown || exit 0
+    sleep 1
+done
+printf '%s\n' ready > "$XDG_RUNTIME_DIR/limen-desktop.ready"
+printf 'LIMEN_DESKTOP_READY:labwc,xwayland,waybar,dock,desktop-icons,dimmer\n'
+
+if grep -qw limen.linux_shell_test=1 /proc/cmdline; then
+    if grep -qw limen.xwayland_frames=1 /proc/cmdline; then
+        rm -f "$log_dir/xwayland-frames.done"
+        python3 /usr/local/bin/xwayland-frames.py > "$log_dir/xwayland-frames.log" 2>&1 &
+    fi
+    if grep -qw limen.desktop_probe=1 /proc/cmdline; then
+        vulkaninfo --summary > "$log_dir/vulkan-probe.log" 2>&1 &
+        # Force the normally lazy XWayland server and its glamor allocation.
+        xterm -fa 'DejaVu Sans Mono' -fs 12 -title 'Limen XWayland allocation probe' -e /bin/sh -c \
+            'i=0; while test "$i" -lt 70; do printf "\rXWayland frame %s" "$i"; i=$((i+1)); sleep 0.1; done; sleep 3' \
+            > "$log_dir/xwayland-probe.log" 2>&1 &
+    fi
+    foot --title='Limen Linux Test' /bin/sh -c '
+        count=0
+        while test "$count" -lt 50; do
+            printf "\rLimen Wayland test %02d" "$count"
+            count=$((count + 1))
+            sleep 0.1
+        done
+        sleep 2
+    ' \
+        > "$log_dir/foot-smoke.log" 2>&1 &
+fi
+if test -e "$XDG_RUNTIME_DIR/limen-desktop.restore-steam"; then
+    # Restore the client, never the last game's startup URL after a crash.
+    rm -f "$XDG_RUNTIME_DIR/limen-desktop.restore-steam"
+    /usr/local/bin/limen-steam > "$log_dir/steam-autostart.log" 2>&1 &
+elif grep -qw limen.launch_steam=1 /proc/cmdline; then
+    /usr/local/bin/limen-steam-autostart > "$log_dir/steam-autostart.log" 2>&1 &
+fi
+if grep -qw limen.linux_browser=1 /proc/cmdline; then
+    limen-browser https://example.com > "$log_dir/browser-autostart.log" 2>&1 &
+fi

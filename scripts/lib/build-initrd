@@ -1,0 +1,76 @@
+# Shared by the bootstrap and release initrd recipes; caller owns staging.
+(
+    cd "$init_stage"
+    gzip -dc "$boot_dir/initramfs-virt" | cpio -idm --quiet
+)
+7z x -y -o"$module_stage" "$boot_dir/modloop-virt" \
+    "modules/$kernel_release/modules.*" \
+    "modules/$kernel_release/kernel/fs/ext4/ext4.ko" \
+    "modules/$kernel_release/kernel/fs/jbd2/jbd2.ko" \
+    "modules/$kernel_release/kernel/fs/mbcache.ko" \
+    "modules/$kernel_release/kernel/lib/crc/crc16.ko" \
+    "modules/$kernel_release/kernel/drivers/virtio/virtio_dma_buf.ko" \
+    "modules/$kernel_release/kernel/drivers/gpu/drm/drm.ko" \
+    "modules/$kernel_release/kernel/drivers/gpu/drm/drm_kms_helper.ko" \
+    "modules/$kernel_release/kernel/drivers/gpu/drm/drm_shmem_helper.ko" \
+    "modules/$kernel_release/kernel/drivers/gpu/drm/drm_panel_orientation_quirks.ko" \
+    "modules/$kernel_release/kernel/drivers/gpu/drm/clients/drm_client_lib.ko" \
+    "modules/$kernel_release/kernel/drivers/gpu/drm/virtio/virtio-gpu.ko" \
+    "modules/$kernel_release/kernel/drivers/video/backlight/backlight.ko" \
+    "modules/$kernel_release/kernel/drivers/video/fbdev/core/*.ko" \
+    "modules/$kernel_release/kernel/drivers/i2c/i2c-core.ko" \
+    >/dev/null
+module_destination="$init_stage/usr/lib/modules/$kernel_release"
+cp "$module_stage/modules/$kernel_release"/modules.* "$module_destination/"
+install -d \
+    "$module_destination/kernel/fs/ext4" \
+    "$module_destination/kernel/fs/jbd2" \
+    "$module_destination/kernel/fs" \
+    "$module_destination/kernel/lib/crc"
+install -d \
+    "$module_destination/kernel/drivers/virtio" \
+    "$module_destination/kernel/drivers/gpu/drm/clients" \
+    "$module_destination/kernel/drivers/gpu/drm/virtio" \
+    "$module_destination/kernel/drivers/video/backlight" \
+    "$module_destination/kernel/drivers/video/fbdev/core" \
+    "$module_destination/kernel/drivers/i2c"
+cp "$module_stage/modules/$kernel_release/kernel/fs/ext4/ext4.ko" \
+    "$module_destination/kernel/fs/ext4/ext4.ko"
+cp "$module_stage/modules/$kernel_release/kernel/fs/jbd2/jbd2.ko" \
+    "$module_destination/kernel/fs/jbd2/jbd2.ko"
+cp "$module_stage/modules/$kernel_release/kernel/fs/mbcache.ko" \
+    "$module_destination/kernel/fs/mbcache.ko"
+cp "$module_stage/modules/$kernel_release/kernel/lib/crc/crc16.ko" \
+    "$module_destination/kernel/lib/crc/crc16.ko"
+cp "$module_stage/modules/$kernel_release/kernel/drivers/virtio/virtio_dma_buf.ko" \
+    "$module_destination/kernel/drivers/virtio/virtio_dma_buf.ko"
+cp "$module_stage/modules/$kernel_release/kernel/drivers/gpu/drm/drm.ko" \
+    "$module_destination/kernel/drivers/gpu/drm/drm.ko"
+cp "$module_stage/modules/$kernel_release/kernel/drivers/gpu/drm/drm_kms_helper.ko" \
+    "$module_destination/kernel/drivers/gpu/drm/drm_kms_helper.ko"
+cp "$module_stage/modules/$kernel_release/kernel/drivers/gpu/drm/drm_shmem_helper.ko" \
+    "$module_destination/kernel/drivers/gpu/drm/drm_shmem_helper.ko"
+cp "$module_stage/modules/$kernel_release/kernel/drivers/gpu/drm/drm_panel_orientation_quirks.ko" \
+    "$module_destination/kernel/drivers/gpu/drm/drm_panel_orientation_quirks.ko"
+cp "$module_stage/modules/$kernel_release/kernel/drivers/gpu/drm/clients/drm_client_lib.ko" \
+    "$module_destination/kernel/drivers/gpu/drm/clients/drm_client_lib.ko"
+cp "$module_stage/modules/$kernel_release/kernel/drivers/gpu/drm/virtio/virtio-gpu.ko" \
+    "$module_destination/kernel/drivers/gpu/drm/virtio/virtio-gpu.ko"
+cp "$module_stage/modules/$kernel_release/kernel/drivers/video/backlight/backlight.ko" \
+    "$module_destination/kernel/drivers/video/backlight/backlight.ko"
+cp "$module_stage/modules/$kernel_release/kernel/drivers/video/fbdev/core"/*.ko \
+    "$module_destination/kernel/drivers/video/fbdev/core/"
+cp "$module_stage/modules/$kernel_release/kernel/drivers/i2c/i2c-core.ko" \
+    "$module_destination/kernel/drivers/i2c/i2c-core.ko"
+
+printf '%s\n' \
+    '#!/bin/sh' \
+    'echo LIMEN_DIRECT_BOOT_OK' \
+    'exec /bin/sh' \
+    >"$init_stage/direct-init"
+chmod 0755 "$init_stage/direct-init"
+
+(
+    cd "$init_stage"
+    find . -print | LC_ALL=C sort | cpio -o -H newc --quiet | gzip -9n
+) >"$initrd_temporary"

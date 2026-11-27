@@ -1,0 +1,120 @@
+Limen local fix: defer unsatisfied semaphore dependencies before Metal submission.
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 plus builder patches through 0034.
+Upstream checked 2026-10-06: main 0b2fa0445c2cdf6ab5e3a00214954670f0e0d2af;
+kk:/sync/timeline/fence searches and public discussions for !42268, !43697,
+!39067. No matching fix; main still advertises WAIT_BEFORE_SIGNAL and sends
+unsatisfied dependencies to MTL4CommandQueue waitForEvent.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/43697
+https://developer.apple.com/documentation/metal/mtlevent
+
+Generated-by: LLM
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -290,6 +290,10 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+    if (result != VK_SUCCESS)
+       goto fail_alloc;
+ 
++   /* Unsatisfied semaphore dependencies must not reach Metal's timed GPU
++    * waits, including when MESA_VK_ENABLE_SUBMIT_THREAD=0 is set. */
++   vk_device_enable_threaded_submit(&dev->vk);
++
+    dev->vk.shader_ops = &kk_device_shader_ops;
+    dev->mtl_handle = pdev->mtl_dev_handle;
+    dev->vk.command_buffer_ops = &kk_cmd_buffer_ops;
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -187,6 +187,10 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+         wait != end; ++wait) {
+-      struct kk_sync_timeline *sync =
++      ASSERTED struct kk_sync_timeline *sync =
+          container_of(wait->sync, struct kk_sync_timeline, base);
+-      mtl_wait_for_event(queue->mtl_handle, sync->mtl_handle, wait->wait_value);
++      /* Assisted submission waits for completion before calling us. Metal
++       * queue waits can time out and run dependent work without satisfying
++       * the dependency, so never enqueue them for Vulkan semaphores. */
++      assert(mtl_shared_event_get_signaled_value(sync->mtl_handle) >=
++             wait->wait_value);
+    }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_sync.c b/src/kosmickrisp/vulkan/kk_sync.c
+--- a/src/kosmickrisp/vulkan/kk_sync.c
++++ b/src/kosmickrisp/vulkan/kk_sync.c
+@@ -87,7 +87,10 @@ const struct vk_sync_type kk_sync_type = {
+    .features = VK_SYNC_FEATURE_TIMELINE | VK_SYNC_FEATURE_GPU_WAIT |
+                VK_SYNC_FEATURE_CPU_WAIT | VK_SYNC_FEATURE_CPU_SIGNAL |
+-               VK_SYNC_FEATURE_WAIT_PENDING |
+-               VK_SYNC_FEATURE_WAIT_BEFORE_SIGNAL,
++               /* WAIT_PENDING is conservatively implemented as completion.
++                * Omitting WAIT_BEFORE_SIGNAL selects assisted submission:
++                * Metal 4 queue waits time out and unblock later commands,
++                * which is not Vulkan wait-before-signal behaviour. */
++               VK_SYNC_FEATURE_WAIT_PENDING,
+    .init = kk_timeline_init,
+    .finish = kk_timeline_finish,
+    .signal = kk_timeline_signal,
+diff --git a/src/kosmickrisp/vulkan/kk_sync.c b/src/kosmickrisp/vulkan/kk_sync.c
+--- a/src/kosmickrisp/vulkan/kk_sync.c
++++ b/src/kosmickrisp/vulkan/kk_sync.c
+@@ -8,6 +8,7 @@
+ #include "kk_sync.h"
+ 
+ #include "kk_device.h"
++#include "vk_sync_binary.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ 
+@@ -26,6 +27,31 @@ kk_timeline_init(struct vk_device *device, struct vk_sync *sync,
+    return VK_SUCCESS;
+ }
+ 
++VkResult
++kk_sync_binary_move(struct vk_device *device, struct vk_sync *dst,
++                    struct vk_sync *src)
++{
++   struct kk_device *dev = container_of(device, struct kk_device, vk);
++   struct vk_sync_binary *bdst = vk_sync_as_binary(dst);
++   struct vk_sync_binary *bsrc = vk_sync_as_binary(src);
++   struct kk_sync_timeline *tdst =
++      container_of(&bdst->timeline, struct kk_sync_timeline, base);
++   struct kk_sync_timeline *tsrc =
++      container_of(&bsrc->timeline, struct kk_sync_timeline, base);
++   mtl_shared_event *replacement = mtl_new_shared_event(dev->mtl_handle);
++   if (!replacement)
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   /* The temporary owns the producer's event until its pending wait finishes.
++    * The application semaphore can immediately start a new signal cycle. */
++   mtl_release(tdst->mtl_handle);
++   tdst->mtl_handle = tsrc->mtl_handle;
++   bdst->next_point = bsrc->next_point;
++   tsrc->mtl_handle = replacement;
++   bsrc->next_point = 1;
++   return VK_SUCCESS;
++}
++
+ static void
+ kk_timeline_finish(struct vk_device *device, struct vk_sync *sync)
+ {
+diff --git a/src/kosmickrisp/vulkan/kk_sync.h b/src/kosmickrisp/vulkan/kk_sync.h
+--- a/src/kosmickrisp/vulkan/kk_sync.h
++++ b/src/kosmickrisp/vulkan/kk_sync.h
+@@ -23,4 +23,7 @@ struct kk_sync_timeline {
+ 
+ extern const struct vk_sync_type kk_sync_type;
+ 
++VkResult kk_sync_binary_move(struct vk_device *device, struct vk_sync *dst,
++                            struct vk_sync *src);
++
+ #endif
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -1213,3 +1213,4 @@ kk_physical_device_init(struct kk_physical_device *pdev,
+    pdev->sync_binary_type = vk_sync_binary_get_type(&kk_sync_type);
++   pdev->sync_binary_type.sync.move = kk_sync_binary_move;
+    unsigned st_idx = 0;
+    pdev->sync_types[st_idx++] = &kk_sync_type;

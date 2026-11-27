@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""Offscreen signed integer wrapping, using the owned candidate compiler."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+root = Path(__file__).resolve().parent.parent
+component = Path(os.environ.get('LIMEN_MOLTENVK_OUTPUT_DIR', root / 'build/runtime/moltenvk')).resolve()
+if len(sys.argv) != 2:
+    raise SystemExit('usage: check-moltenvk-wrapping-integers NEW_RESULT_DIRECTORY')
+out = Path(sys.argv[1]).resolve()
+out.mkdir(parents=True, exist_ok=False)
+subprocess.run(['clang++', '-std=c++17', '-arch', 'arm64', '-DSPIRV_CROSS_NAMESPACE_OVERRIDE=MVK_spirv_cross',
+                '-I', str(component / 'compiler/include'), str(root / 'tools/tests/msl_reserved_types.cpp'),
+                str(component / 'compiler/libSPIRVCross.a'), '-o', str(out / 'compiler')], check=True)
+subprocess.run(['clang', '-arch', 'arm64', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated-declarations',
+                '-fobjc-arc', '-framework', 'Foundation', '-framework', 'Metal',
+                str(root / 'tools/tests/msl_wrapping_integer.m'), '-o', str(out / 'gpu')], check=True)
+subprocess.run(['glslangValidator', '-V', str(root / 'tools/tests/msl_wrapping_integer.comp'),
+                '-o', str(out / 'fixture.spv')], check=True)
+subprocess.run(['spirv-val', str(out / 'fixture.spv')], check=True)
+subprocess.run([str(out / 'compiler'), str(out / 'fixture.spv'), str(out / 'fixture')], check=True)
+with (out / 'results.log').open('w') as log:
+    status = subprocess.run([str(out / 'gpu'), str(out / 'fixture-direct.metal')],
+                            stdout=log, stderr=log).returncode
+print((out / 'results.log').read_text(), end='')
+raise SystemExit(status)

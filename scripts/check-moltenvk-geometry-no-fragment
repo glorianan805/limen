@@ -1,0 +1,23 @@
+#!/bin/sh
+# Reproduce the KSl mesh-pipeline shape without a VM: geometry lowering,
+# rasterization to a real color attachment, and deliberately no fragment stage.
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+source_dir=${LIMEN_MOLTENVK_SOURCE_DIR:-"$project_dir/build/upstream/moltenvk-utm"}
+runtime_dir=${LIMEN_MOLTENVK_RUNTIME_DIR:-"$project_dir/build/runtime/moltenvk"}
+output_dir=${LIMEN_MOLTENVK_GEOMETRY_OUTPUT_DIR:-"$project_dir/build/results/geometry-no-fragment-color"}
+mkdir -p "$output_dir"
+
+glslangValidator -V tools/tests/geometry_xfb.vert \
+    -o "$output_dir/vertex.spv"
+glslangValidator -V tools/tests/geometry_xfb.geom \
+    -o "$output_dir/geometry.spv"
+xcrun clang -std=c11 -Wall -Wextra -Werror \
+    -I"$source_dir/External/Vulkan-Headers/include" \
+    tools/tests/geometry_no_fragment_color.c \
+    -L"$runtime_dir" -lMoltenVK -Wl,-rpath,"$runtime_dir" \
+    -o "$output_dir/geometry-no-fragment-color"
+
+exec "$output_dir/geometry-no-fragment-color" \
+    "$output_dir/vertex.spv" "$output_dir/geometry.spv"

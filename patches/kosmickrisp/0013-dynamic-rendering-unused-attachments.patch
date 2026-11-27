@@ -1,0 +1,326 @@
+Tracks-upstream: none (no matching KosmicKrisp VK_EXT_dynamic_rendering_unused_attachments MR found; checked 2026-09-29)
+Related-upstream: Mesa !38250 (unused color outputs), !37550 (common D/S state), !25813 (NVK), !23294 (ANV)
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/bridge/mtl_device.h b/src/kosmickrisp/bridge/mtl_device.h
+index 26365c1..3e34975 100644
+--- a/src/kosmickrisp/bridge/mtl_device.h
++++ b/src/kosmickrisp/bridge/mtl_device.h
+@@ -66,6 +66,10 @@ struct mtl_size mtl_sparse_tile_count(mtl_device *device,
+ /* Resource creation */
+ mtl_buffer *mtl_new_buffer_with_bytes_no_copy(mtl_device *device, void *ptr,
+                                               uint64_t size_B);
++mtl_texture *mtl_new_render_target_texture(mtl_device *device,
++                                                  enum mtl_pixel_format format,
++                                                  uint32_t width, uint32_t height,
++                                                  uint32_t layers, uint32_t samples);
+ mtl_command_allocator *mtl_new_command_allocator(mtl_device *device);
+ mtl_command_buffer *mtl_new_command_buffer(mtl_device *device);
+ 
+diff --git a/src/kosmickrisp/bridge/mtl_device.m b/src/kosmickrisp/bridge/mtl_device.m
+index 753cda3..f6e220b 100644
+--- a/src/kosmickrisp/bridge/mtl_device.m
++++ b/src/kosmickrisp/bridge/mtl_device.m
+@@ -13,6 +13,7 @@
+ #include <Metal/MTL4Counters.h>
+ #include <Metal/MTLCaptureManager.h>
+ #include <Metal/MTLDevice.h>
++#include <Metal/MTLTexture.h>
+ 
+ /* Device creation */
+ mtl_device *
+@@ -331,6 +332,31 @@ mtl_sparse_tile_count(mtl_device *device, struct kk_image_layout *layout,
+ }
+ 
+ /* Resource creation */
++mtl_texture *
++mtl_new_render_target_texture(mtl_device *device, enum mtl_pixel_format format,
++                              uint32_t width, uint32_t height, uint32_t layers,
++                              uint32_t samples)
++{
++   @autoreleasepool {
++      id<MTLDevice> dev = (id<MTLDevice>)device;
++      MTLTextureDescriptor *desc = [[MTLTextureDescriptor new] autorelease];
++      desc.pixelFormat = (MTLPixelFormat)format;
++      desc.width = width;
++      desc.height = height;
++      desc.mipmapLevelCount = 1;
++      desc.sampleCount = samples;
++      desc.arrayLength = layers;
++      desc.textureType = samples > 1
++                            ? (layers > 1 ? MTLTextureType2DMultisampleArray
++                                          : MTLTextureType2DMultisample)
++                            : (layers > 1 ? MTLTextureType2DArray
++                                          : MTLTextureType2D);
++      desc.usage = MTLTextureUsageRenderTarget;
++      desc.storageMode = MTLStorageModePrivate;
++      return [dev newTextureWithDescriptor:desc];
++   }
++}
++
+ mtl_buffer *
+ mtl_new_buffer_with_bytes_no_copy(mtl_device *device, void* ptr,
+                                   uint64_t size_B)
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_device.c b/src/kosmickrisp/bridge/stubs/mtl_device.c
+index 68faa46..92886f3 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_device.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_device.c
+@@ -150,6 +150,14 @@ mtl_sparse_tile_count(mtl_device *device, struct kk_image_layout *layout,
+ }
+ 
+ /* Resource creation */
++mtl_texture *
++mtl_new_render_target_texture(mtl_device *device, enum mtl_pixel_format format,
++                              uint32_t width, uint32_t height, uint32_t layers,
++                              uint32_t samples)
++{
++   return NULL;
++}
++
+ mtl_buffer *
+ mtl_new_buffer_with_bytes_no_copy(mtl_device *device, void *ptr,
+                                   uint64_t size_B)
+diff --git a/src/kosmickrisp/vulkan/kk_bo.c b/src/kosmickrisp/vulkan/kk_bo.c
+index 5562b61..a3b30a8 100644
+--- a/src/kosmickrisp/vulkan/kk_bo.c
++++ b/src/kosmickrisp/vulkan/kk_bo.c
+@@ -86,7 +86,7 @@ kk_destroy_bo(struct kk_device *dev, struct kk_bo *bo)
+    if (bo->mtl_handle)
+       kk_device_remove_heap_from_residency_set(dev, bo->mtl_handle);
+    else
+-      kk_device_remove_buffer_from_residency_set(dev, bo->map);
++      kk_device_remove_allocation_from_residency_set(dev, (mtl_allocation *)bo->map);
+ 
+    mtl_release(bo->map);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 808cc51..106320e 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -56,7 +56,7 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
+ 
+    util_dynarray_foreach(&cmd->transient_allocations, mtl_allocation *,
+                          allocation) {
+-      kk_device_remove_buffer_from_residency_set(dev, (mtl_buffer *)*allocation);
++      kk_device_remove_allocation_from_residency_set(dev, *allocation);
+       mtl_release(*allocation);
+    }
+    util_dynarray_clear(&cmd->transient_allocations);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index b9cb8d2..1635897 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -139,6 +139,8 @@ struct kk_rendering_state {
+    uint32_t color_att_count;
+    struct kk_attachment color_att[KK_MAX_RTS];
+    uint8_t color_map[KK_MAX_RTS];
++   mtl_texture *dummy_color_att[KK_MAX_RTS];
++   enum mtl_pixel_format dummy_color_format[KK_MAX_RTS];
+    struct kk_attachment depth_att;
+    struct kk_attachment stencil_att;
+    struct kk_attachment fsr_att;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 7b01cf0..82e6ab0 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1087,6 +1087,63 @@ kk_flush_sample_locations(struct kk_cmd_buffer *cmd)
+    return needs_update;
+ }
+ 
++static bool
++kk_fill_unused_color_attachments(struct kk_cmd_buffer *cmd)
++{
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   struct kk_graphics_state *gfx = &cmd->state.gfx;
++   struct kk_rendering_state *render = &gfx->render;
++   struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
++   bool occupied[KK_MAX_RTS] = {false};
++   bool changed = false;
++
++   if (!vs || !gfx->render_pass_descriptor)
++      return false;
++
++   for (uint32_t i = 0; i < render->color_att_count; ++i) {
++      uint8_t logical_index = render->color_map[i];
++      if (render->color_att[i].iview && logical_index != MESA_VK_ATTACHMENT_UNUSED)
++         occupied[logical_index] = true;
++   }
++
++   const uint32_t width = render->area.offset.x + render->area.extent.width;
++   const uint32_t height = render->area.offset.y + render->area.extent.height;
++   const uint32_t layers = render->view_mask ? util_last_bit(render->view_mask)
++                                             : MAX2(render->layer_count, 1u);
++   const uint32_t samples = MAX2(gfx->pipeline_sample_count, 1u);
++
++   for (uint32_t i = 0; i < KK_MAX_RTS; ++i) {
++      enum mtl_pixel_format format = vs->info.vs.rt_formats[i];
++      const bool pipeline_unused =
++         vs->info.vs.unused_rt_mask & BITFIELD_BIT(i);
++      if ((!pipeline_unused && occupied[i]) || format == MTL_PIXEL_FORMAT_INVALID)
++         continue;
++
++      if (!render->dummy_color_att[i] || render->dummy_color_format[i] != format) {
++         mtl_texture *dummy = mtl_new_render_target_texture(
++            dev->mtl_handle, format, MAX2(width, 1u), MAX2(height, 1u), layers,
++            samples);
++         if (!dummy) {
++            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++            return changed;
++         }
++         kk_device_add_allocation_to_residency_set(dev, (mtl_allocation *)dummy);
++         util_dynarray_append(&cmd->transient_allocations, (mtl_allocation *)dummy);
++         render->dummy_color_att[i] = dummy;
++         render->dummy_color_format[i] = format;
++         changed = true;
++      }
++
++      mtl_render_pass_attachment_descriptor *att =
++         mtl_render_pass_descriptor_get_color_attachment(gfx->render_pass_descriptor, i);
++      mtl_render_pass_attachment_descriptor_set_texture(att, render->dummy_color_att[i]);
++      mtl_render_pass_attachment_descriptor_set_load_action(att, MTL_LOAD_ACTION_DONT_CARE);
++      mtl_render_pass_attachment_descriptor_set_store_action(att, MTL_STORE_ACTION_DONT_CARE);
++   }
++
++   return changed;
++}
++
+ static void
+ kk_flush_render_pass(struct kk_cmd_buffer *cmd)
+ {
+@@ -1110,6 +1167,8 @@ kk_flush_render_pass(struct kk_cmd_buffer *cmd)
+          color_attachment_map_changed = true;
+       }
+    }
++   needs_restart |= kk_fill_unused_color_attachments(cmd);
++
+    /* If render pass state changes and the pass is currently active, end the
+     * current encoder and prepare to restart it */
+    bool active_render = cmd->metal.render != NULL;
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index ba5961b..c9cc4f4 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -532,19 +532,20 @@ kk_device_remove_heap_from_residency_set(struct kk_device *dev, mtl_heap *heap)
+ }
+ 
+ void
+-kk_device_add_buffer_to_residency_set(struct kk_device *dev, mtl_buffer *buffer)
++kk_device_add_allocation_to_residency_set(struct kk_device *dev,
++                                           mtl_allocation *allocation)
+ {
+    simple_mtx_lock(&dev->residency_set.mutex);
+-   mtl_residency_set_add_allocation(dev->residency_set.handle, buffer);
++   mtl_residency_set_add_allocation(dev->residency_set.handle, allocation);
+    simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+ 
+ void
+-kk_device_remove_buffer_from_residency_set(struct kk_device *dev,
+-                                           mtl_buffer *buffer)
++kk_device_remove_allocation_from_residency_set(struct kk_device *dev,
++                                               mtl_allocation *allocation)
+ {
+    simple_mtx_lock(&dev->residency_set.mutex);
+-   mtl_residency_set_remove_allocation(dev->residency_set.handle, buffer);
++   mtl_residency_set_remove_allocation(dev->residency_set.handle, allocation);
+    simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index e3795ba..0f6bd0d 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -120,10 +120,10 @@ void kk_device_finish_lib(struct kk_device *dev);
+ void kk_device_add_heap_to_residency_set(struct kk_device *dev, mtl_heap *heap);
+ void kk_device_remove_heap_from_residency_set(struct kk_device *dev,
+                                               mtl_heap *heap);
+-void kk_device_add_buffer_to_residency_set(struct kk_device *dev,
+-                                           mtl_buffer *buffer);
+-void kk_device_remove_buffer_from_residency_set(struct kk_device *dev,
+-                                                mtl_buffer *buffer);
++void kk_device_add_allocation_to_residency_set(struct kk_device *dev,
++                                                mtl_allocation *allocation);
++void kk_device_remove_allocation_from_residency_set(
++   struct kk_device *dev, mtl_allocation *allocation);
+ void kk_device_make_resources_resident(struct kk_device *dev);
+ 
+ /* Required to create a sampler */
+diff --git a/src/kosmickrisp/vulkan/kk_device_memory.c b/src/kosmickrisp/vulkan/kk_device_memory.c
+index 3b3ef69..c0663af 100644
+--- a/src/kosmickrisp/vulkan/kk_device_memory.c
++++ b/src/kosmickrisp/vulkan/kk_device_memory.c
+@@ -186,7 +186,7 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
+       if (mem->bo->mtl_handle)
+          kk_device_add_heap_to_residency_set(dev, mem->bo->mtl_handle);
+       else
+-         kk_device_add_buffer_to_residency_set(dev, mem->bo->map);
++         kk_device_add_allocation_to_residency_set(dev, (mtl_allocation *)mem->bo->map);
+    } else {
+       result =
+          kk_alloc_bo(dev, &dev->vk.base, aligned_size, alignment, &mem->bo);
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 0536fa4..da1acd7 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -179,6 +179,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
+       .EXT_debug_marker = true,
+       .EXT_depth_clip_control = true,
+       .EXT_depth_clip_enable = true,
++      .EXT_dynamic_rendering_unused_attachments = true,
+       .EXT_extended_dynamic_state3 = true,
+       .EXT_external_memory_metal = true,
+       .EXT_external_memory_host = true,
+@@ -467,6 +468,9 @@ kk_get_device_features(
+       /* VK_EXT_depth_clip_enable */
+       .depthClipEnable = true,
+ 
++      /* VK_EXT_dynamic_rendering_unused_attachments */
++      .dynamicRenderingUnusedAttachments = true,
++
+       /* VK_EXT_extended_dynamic_state3 */
+       .extendedDynamicState3DepthClampEnable = true,
+       .extendedDynamicState3DepthClipEnable = true,
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 7129982..b198a7b 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1783,6 +1783,7 @@ gather_graphics_pipeline_create_info(
+    bool has_stencil = rp->stencil_attachment_format != VK_FORMAT_UNDEFINED;
+    {
+       info->vs.color_attachment_count = rp->color_attachment_count;
++      info->vs.unused_rt_mask = 0;
+       for (uint8_t i = 0u; i < MAX_DRAW_BUFFERS; ++i) {
+          info->vs.rt_formats[i] = MTL_PIXEL_FORMAT_INVALID;
+       }
+@@ -1792,10 +1793,15 @@ gather_graphics_pipeline_create_info(
+             continue;
+          }
+          VkFormat format = state->rp->color_attachment_formats[i];
+-         info->vs.rt_formats[logical_index] =
+-            format == VK_FORMAT_UNDEFINED
+-               ? MTL_PIXEL_FORMAT_INVALID
+-               : vk_format_to_mtl_pixel_format(format);
++         if (format == VK_FORMAT_UNDEFINED) {
++            /* Metal compacts invalid render-target slots. Keep a concrete
++             * discard-only slot so later Vulkan outputs retain locations. */
++            info->vs.rt_formats[logical_index] = MTL_PIXEL_FORMAT_R8G8B8A8_UNORM;
++            info->vs.unused_rt_mask |= BITFIELD_BIT(logical_index);
++         } else {
++            info->vs.rt_formats[logical_index] =
++               vk_format_to_mtl_pixel_format(format);
++         }
+       }
+       info->vs.d_format =
+          has_depth ? vk_format_to_mtl_pixel_format(rp->depth_attachment_format)
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+index 8a17ae3..d8d9734 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -72,6 +72,7 @@ struct kk_shader_info {
+          /* Data needed for serialization. */
+          enum mtl_primitive_topology_class topology;
+          enum mtl_pixel_format rt_formats[MAX_DRAW_BUFFERS];
++         uint8_t unused_rt_mask;
+          enum mtl_pixel_format d_format;
+          enum mtl_pixel_format s_format;
+          uint32_t view_mask;

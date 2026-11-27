@@ -1,0 +1,16 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer Data {
+    uint values[];
+} data;
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    uint value = data.values[index];
+    for (uint round = 0; round < 64; ++round) {
+        value = value * 1664525u + 1013904223u + index + round;
+    }
+    data.values[index] = value;
+}

@@ -1,0 +1,37 @@
+Reference-commit: 9b8e8c73516369b2ad929a153c8e71d26ef49838
+
+Subject: [PATCH] kk: preserve cube gradients through image-view LOD lowering
+
+Apply after 0101-msc-sampler-image-view-lod-order.patch. Keep the original
+cube gradients available to the sampler/image-view footprint calculation,
+then retain the existing MSL cube gradient-to-LOD backend lowering.
+
+
+
+Generated-by: LLM
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/compiler/msl_nir_lower_common.c
++++ b/src/kosmickrisp/compiler/msl_nir_lower_common.c
+@@ -235,7 +235,6 @@
+ 
+       /* Metal does not natively support offsets for texture.read operations */
+       .lower_txf_offset = true,
+-      .lower_txd_cube_map = true,
+    };
+ 
+    NIR_PASS(progress, nir, nir_lower_tex, &lower_tex_options);
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -971,6 +971,11 @@
+ 
+    if (features & KK_FEAT_IMAGE_VIEW_MIN_LOD)
+       NIR_PASS(_, nir, kk_nir_lower_image_view_min_lod);
++
++   const nir_lower_tex_options cube_options = {
++      .lower_txd_cube_map = true,
++   };
++   NIR_PASS(_, nir, nir_lower_tex, &cube_options);
+ 
+    /* Apply view clamps to lambda, not to the individual integer-level fetches.
+     * Border emulation then operates on those point samples. */

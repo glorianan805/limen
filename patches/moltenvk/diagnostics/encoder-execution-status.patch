@@ -1,0 +1,32 @@
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
+@@ -169,9 +169,7 @@
+ 
+ 	MTLCommandBufferDescriptor* mtlCmdBuffDesc = [MTLCommandBufferDescriptor new];	// temp retain
+ 	mtlCmdBuffDesc.retainedReferences = retainRefs;
+-	if (getMVKConfig().debugMode) {
+-		mtlCmdBuffDesc.errorOptions |= MTLCommandBufferErrorOptionEncoderExecutionStatus;
+-	}
++	mtlCmdBuffDesc.errorOptions |= MTLCommandBufferErrorOptionEncoderExecutionStatus;
+ 	mtlCmdBuff = [_mtlQueue commandBufferWithDescriptor: mtlCmdBuffDesc];
+ 	[mtlCmdBuffDesc release];														// temp release
+ 
+@@ -257,14 +255,14 @@
+ 				 (mtlCmdBuff.label ? mtlCmdBuff.label.UTF8String : ""),
+ 				 mtlCmdBuff.error.code, mtlCmdBuff.error.localizedDescription.UTF8String);
+ 
++	MVKLogError("LIMEN_MVK_ERROR_USERINFO %s", mtlCmdBuff.error.userInfo.description.UTF8String);
+ 	if (NSArray<id<MTLCommandBufferEncoderInfo>>* mtlEncInfo = mtlCmdBuff.error.userInfo[MTLCommandBufferEncoderInfoErrorKey]) {
+-		MVKLogInfo("Encoders for %p \"%s\":", mtlCmdBuff, mtlCmdBuff.label ? mtlCmdBuff.label.UTF8String : "");
++		MVKLogError("LIMEN_MVK_ENCODERS command_buffer=%p label=\"%s\" count=%lu", mtlCmdBuff, mtlCmdBuff.label ? mtlCmdBuff.label.UTF8String : "", (unsigned long)mtlEncInfo.count);
+ 		for (id<MTLCommandBufferEncoderInfo> enc in mtlEncInfo) {
+-			MVKLogInfo(" - %s: %s", enc.label.UTF8String, mvkStringFromMTLCommandEncoderErrorState(enc.errorState));
++			MVKLogError("LIMEN_MVK_ENCODER label=\"%s\" state=%s", enc.label ? enc.label.UTF8String : "", mvkStringFromMTLCommandEncoderErrorState(enc.errorState));
+ 			if (enc.debugSignposts.count > 0) {
+-				MVKLogInfo("   Debug signposts:");
+ 				for (NSString* signpost in enc.debugSignposts) {
+-					MVKLogInfo("    - %s", signpost.UTF8String);
++					MVKLogError("LIMEN_MVK_ENCODER_SIGNPOST %s", signpost.UTF8String);
+ 				}
+ 			}
+ 		}

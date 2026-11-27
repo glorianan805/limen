@@ -1,0 +1,45 @@
+Local opt-in TCS-once prerequisite for the domain/TES adapter.
+Checked upstream PR 2820 at 7e5c9b443e22ebff7b7182f1b4d0b346ccdebd7a on 2026-10-11.
+PR 2820 fixes counts/record layout but its padded TCS dispatch executes duplicate
+side effects because SPIRV-Cross clamps padded patch IDs to the last real patch.
+Use one complete output patch per indirect threadgroup, without CPU argument
+readback. This is correctness work; throughput comparison remains quiet.
+No generated MSL or archive layout change. Tessellation XFB remains rejected.
+
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+@@ -871,12 +871,10 @@
+         tcLevelBuff = cmdEncoder->getTempMTLBuffer(patchCount * sizeof(MTLQuadTessellationFactorsHalf), true);
+ 
+         vtxThreadExecWidth = pipeline->getTessVertexStageState().threadExecutionWidth;
+-        NSUInteger sgSize = pipeline->getTessControlStageState().threadExecutionWidth;
+-        tcWorkgroupSize = mvkLeastCommonMultiple(outControlPointCount, sgSize);
+-        while (tcWorkgroupSize > dvcLimits.maxComputeWorkGroupSize[0]) {
+-            sgSize >>= 1;
+-            tcWorkgroupSize = mvkLeastCommonMultiple(outControlPointCount, sgSize);
+-        }
++        // Indirect dispatch cannot encode a partial threadgroup. Dispatch one
++        // complete patch so padding cannot repeat the last patch's side effects.
++        // Shader barriers stay within a patch; TCS executes only once per patch.
++        tcWorkgroupSize = outControlPointCount;
+     } else if (needsInstanceAdjustment) {
+         // In this case, we need to adjust the instance count for the views being drawn.
+         VkDeviceSize indirectSize = sizeof(MTLDrawPrimitivesIndirectArguments) * _drawCount;
+@@ -1179,12 +1177,10 @@
+         vtxState = ibb.mtlIndexType == MTLIndexTypeUInt16 ? pipeline->getTessVertexStageIndex16State() : pipeline->getTessVertexStageIndex32State();
+         vtxThreadExecWidth = vtxState.threadExecutionWidth;
+ 
+-        NSUInteger sgSize = pipeline->getTessControlStageState().threadExecutionWidth;
+-        tcWorkgroupSize = mvkLeastCommonMultiple(outControlPointCount, sgSize);
+-        while (tcWorkgroupSize > dvcLimits.maxComputeWorkGroupSize[0]) {
+-            sgSize >>= 1;
+-            tcWorkgroupSize = mvkLeastCommonMultiple(outControlPointCount, sgSize);
+-        }
++        // Indirect dispatch cannot encode a partial threadgroup. Dispatch one
++        // complete patch so padding cannot repeat the last patch's side effects.
++        // Shader barriers stay within a patch; TCS executes only once per patch.
++        tcWorkgroupSize = outControlPointCount;
+     } else if (vtxAdjmts.needsAdjustment()) {
+         // In this case, we need to adjust the instance count for the views being drawn.
+         VkDeviceSize indirectSize = sizeof(MTLDrawIndexedPrimitivesIndirectArguments) * _drawCount;

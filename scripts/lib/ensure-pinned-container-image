@@ -1,0 +1,15 @@
+#!/bin/sh
+# A digest-pinned OCI image may be used from Docker's local cache.  Fetch only
+# when it is absent, then prove that the immutable repo digest is exact.
+
+ensure_pinned_container_image() {
+    image=$1
+    if ! docker image inspect "$image" >/dev/null 2>&1; then
+        docker pull "$image" >/dev/null
+    fi
+    resolved=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")
+    test "$resolved" = "$image" || {
+        printf '%s\n' "container image resolved to $resolved; expected $image" >&2
+        return 1
+    }
+}

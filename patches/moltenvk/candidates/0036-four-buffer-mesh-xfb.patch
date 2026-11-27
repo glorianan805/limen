@@ -1,0 +1,367 @@
+Opt-in four-buffer mesh XFB investigation. GPU-address table in reserved slot
+19; four counters, capacities and bases at the existing slots. Archive schema
+4c4d000f after aggregate lowering. Fixed-output mesh geometry only; do not advertise a four-buffer limit
+until vertex/tessellation and variable-emission primitive assembly pass.
+
+Upstream: MoltenVK PR 1943/2786, SPIRV-Cross PR 2169/2654 and issue 1573,
+Mesa KK !44928 checked 2026-10-10. No upstream submission.
+Assisted-by: LLM
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -7108,11 +7108,12 @@
+ 
+ 		case SPVFuncImplWriteXfb:
+ 			statement("template<metal::primitive_type Prim, typename Type>");
+-			statement("void spvWriteTranformFeedback(device uchar *xfbBuffer, uint32_t vertexIndex, Type value, uint32_t offset, uint32_t stride)");
++			statement("void spvWriteTranformFeedback(device uchar *xfbTable, uint32_t bufferIndex, uint32_t byteOffset, Type value, uint32_t offset)");
+ 			begin_scope();
+ 			statement("if (Prim == metal::primitive_type::point || Prim == metal::primitive_type::line || Prim == metal::primitive_type::triangle)");
+ 			begin_scope();
+-			statement("*(device Type *)(xfbBuffer + offset + stride * vertexIndex) = value;");
++			statement("device uchar *xfbBuffer = reinterpret_cast<device uchar*>(((device ulong*)xfbTable)[bufferIndex]);");
++			statement("*(device Type *)(xfbBuffer + offset + byteOffset) = value;");
+ 			end_scope();
+ 			end_scope();
+ 			break;
+@@ -12030,39 +12031,48 @@
+ 		if (get_execution_model() == ExecutionModelGeometry && xfb_buffer_id && xfb_counter_buffer_id &&
+ 		    xfb_capacity_buffer_id && xfb_base_buffer_id)
+ 		{
+-			uint32_t xfb_stride = 0;
+-			ir.for_each_typed_id<SPIRVariable>([this, &xfb_stride](uint32_t var_id, SPIRVariable &var) {
+-				if (xfb_stride == 0 && var.storage == StorageClassOutput && has_decoration(var_id, DecorationXfbBuffer))
+-					xfb_stride = get_decoration(var_id, DecorationXfbStride);
++			uint32_t strides[4] = {};
++			ir.for_each_typed_id<SPIRVariable>([this, &strides](uint32_t id, SPIRVariable &var) {
++				if (var.storage == StorageClassOutput && has_decoration(id, DecorationXfbBuffer)) {
++					uint32_t b = get_decoration(id, DecorationXfbBuffer);
++					if (b >= 4) SPIRV_CROSS_THROW("XFB buffer index exceeds four-buffer candidate");
++					strides[b] = get_decoration(id, DecorationXfbStride);
++				}
+ 			});
+-			statement("uint spvXfbBase = atomic_load_explicit(&", to_name(xfb_base_buffer_id),
+-			          ", memory_order_relaxed);");
+-			statement("uint spvXfbCapacity = atomic_load_explicit(&", to_name(xfb_capacity_buffer_id),
+-			          ", memory_order_relaxed);");
+ 			statement("uint spvXfbVertexOrdinal = spvPrimitiveIndex * ",
+ 			          std::to_string(get_entry_point().output_vertices), "u + uint(meshStream.currentVertex);");
+-			statement("uint spvXfbByteOffset = spvXfbBase + spvXfbVertexOrdinal * ",
+-			          std::to_string(xfb_stride), "u;");
+-			statement("uint spvXfbNextByteOffset = spvXfbByteOffset + ", std::to_string(xfb_stride), "u;");
+-			statement("if (spvXfbByteOffset <= spvXfbCapacity && ",
+-			          std::to_string(xfb_stride), "u <= spvXfbCapacity - spvXfbByteOffset)");
++			string fits = "true";
++			for (uint32_t b = 0; b < 4; ++b) {
++				if (!strides[b]) continue;
++				string n = std::to_string(b), stride = std::to_string(strides[b]) + "u";
++				statement("uint spvXfbBase", n, " = atomic_load_explicit(((device atomic_uint*)&",
++				          to_name(xfb_base_buffer_id), ") + ", n, ", memory_order_relaxed);");
++				statement("uint spvXfbCapacity", n, " = atomic_load_explicit(((device atomic_uint*)&",
++				          to_name(xfb_capacity_buffer_id), ") + ", n, ", memory_order_relaxed);");
++				fits += " && spvXfbBase" + n + " <= spvXfbCapacity" + n +
++				        " && spvXfbVertexOrdinal < (spvXfbCapacity" + n + " - spvXfbBase" + n + ") / " + stride;
++				statement("uint spvXfbByteOffset", n, " = spvXfbBase", n, " + spvXfbVertexOrdinal * ", stride, ";");
++			}
++			statement("if (", fits, ")");
+ 			begin_scope();
+-			statement("uint spvXfbVertexIndex = spvXfbByteOffset / ", std::to_string(xfb_stride), "u;");
+-			ir.for_each_typed_id<SPIRVariable>([this](uint32_t var_id, SPIRVariable &var) {
+-				if (var.storage != StorageClassOutput || !has_decoration(var_id, DecorationXfbBuffer))
+-					return;
++			ir.for_each_typed_id<SPIRVariable>([this](uint32_t id, SPIRVariable &var) {
++				if (var.storage != StorageClassOutput || !has_decoration(id, DecorationXfbBuffer)) return;
+ 				SPIRType type = get<SPIRType>(var.basetype);
+ 				type = get<SPIRType>(type.parent_type);
+ 				string cast;
+ 				if (type.basetype != SPIRType::Boolean && (is_vector(type) || is_matrix(type)))
+ 					cast = "(packed_" + type_to_glsl(type, 0) + ")";
+-				statement("spvWriteTranformFeedback<metal::primitive_type::triangle>(" + to_name(xfb_buffer_id) + ", spvXfbVertexIndex, ", cast, to_expression(var_id), ", ",
+-				          std::to_string(get_decoration(var_id, DecorationOffset)), ", ",
+-				          std::to_string(get_decoration(var_id, DecorationXfbStride)), ");");
++				string b = std::to_string(get_decoration(id, DecorationXfbBuffer));
++				statement("spvWriteTranformFeedback<metal::primitive_type::triangle>(", to_name(xfb_buffer_id),
++				          ", ", b, "u, spvXfbByteOffset", b, ", ", cast, to_expression(id), ", ",
++				          std::to_string(get_decoration(id, DecorationOffset)), ");");
+ 				add_spv_func_and_recompile(SPVFuncImplWriteXfb);
+ 			});
+-			statement("atomic_fetch_max_explicit(&", to_name(xfb_counter_buffer_id),
+-			          ", spvXfbNextByteOffset, memory_order_relaxed);");
++			for (uint32_t b = 0; b < 4; ++b)
++				if (strides[b])
++					statement("atomic_fetch_max_explicit(((device atomic_uint*)&", to_name(xfb_counter_buffer_id),
++					          ") + ", std::to_string(b), ", spvXfbByteOffset", std::to_string(b), " + ",
++					          std::to_string(strides[b]), "u, memory_order_relaxed);");
+ 			end_scope();
+ 		}
+ 		add_spv_func_and_recompile(SPVFuncImplEmitVertex);
+@@ -18023,9 +18033,10 @@
+ 				}
+ 				if (declare_geometry_xfb_vertex_index)
+ 					statement("int gl_VertexIndex = spvPrimitiveIndex; // one XFB record per geometry invocation");
+-				statement("spvWriteTranformFeedback<metal::primitive_type::triangle>(" + to_name(xfb_buffer_id) + ", gl_VertexIndex, ", cast, to_expression(var_id), ", ",
+-				std::to_string(get_decoration(var_id, DecorationOffset)),
+-					", ", std::to_string(get_decoration(var_id, DecorationXfbStride)), ");");
++				statement("spvWriteTranformFeedback<metal::primitive_type::triangle>(", to_name(xfb_buffer_id), ", ",
++				          std::to_string(get_decoration(var_id, DecorationXfbBuffer)), "u, uint(gl_VertexIndex) * ",
++				          std::to_string(get_decoration(var_id, DecorationXfbStride)), "u, ", cast, to_expression(var_id), ", ",
++				          std::to_string(get_decoration(var_id, DecorationOffset)), ");");
+ 				add_spv_func_and_recompile(SPVFuncImplWriteXfb);
+ 			});
+ 		}
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.h b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.h
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.h
+@@ -514,6 +514,7 @@
+ 	uint32_t _transformFeedbackCapacityBufferIndex = 16;
+ 	uint32_t _transformFeedbackBaseBufferIndex = 15;
+ 	MVKMTLBufferBinding _transformFeedbackBinding;
++	MVKMTLBufferBinding _transformFeedbackOutputs[4];
+ 	MVKMTLBufferBinding _transformFeedbackCounterBinding;
+ 	MVKMTLBufferBinding _transformFeedbackCapacityBinding;
+ 	MVKMTLBufferBinding _transformFeedbackBaseBinding;
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
+@@ -971,6 +971,16 @@
+         encodeStoreActions(true);
+     }
+ 	if (stage == kMVKGraphicsStageRasterization) {
++		if (_transformFeedbackEnabled && _transformFeedbackCounterBinding.mtlBuffer) {
++			// Snapshot the last draw's GPU counters, never CPU-read them. Each draw
++			// appends in primitive order from its own immutable base.
++			id<MTLBlitCommandEncoder> blit = getMTLBlitEncoder(kMVKCommandUseCopyBuffer);
++			[blit copyFromBuffer:_transformFeedbackCounterBinding.mtlBuffer
++				sourceOffset:_transformFeedbackCounterBinding.offset
++				toBuffer:_transformFeedbackBaseBinding.mtlBuffer
++				destinationOffset:_transformFeedbackBaseBinding.offset size:4 * sizeof(uint32_t)];
++			beginMetalRenderPass(kMVKCommandUseRestartSubpass);
++		}
+ 		prepareDraw();
+ 		_occlusionQueryState.encode(_mtlRenderEncoder, this);
+ 	} else {
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdRendering.mm b/MoltenVK/MoltenVK/Commands/MVKCmdRendering.mm
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdRendering.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdRendering.mm
+@@ -603,45 +603,50 @@
+ 	memcpy(_counterBuffers.data(), pCounterBuffers, counterBufferCount * sizeof(MVKBuffer *));
+ 
+ 	_counterBufferOffsets.resize(counterBufferCount);
+-	memcpy(_counterBufferOffsets.data(), pCounterBufferOffsets, counterBufferCount * sizeof(VkDeviceSize));
++	for (uint32_t i = 0; i < counterBufferCount; ++i)
++		_counterBufferOffsets[i] = pCounterBufferOffsets ? pCounterBufferOffsets[i] : 0;
+ 
+ 	return VK_SUCCESS;
+ }
+ 
+ void MVKCmdBeginTransformFeedback::encode(MVKCommandEncoder* cmdEncoder) {
+-	const uint32_t counterState[] = { 0, cmdEncoder->_transformFeedbackBinding.size, 0 };
++	uint32_t counterState[12] = {};
++	for (uint32_t b = 0; b < 4; ++b)
++		counterState[4 + b] = cmdEncoder->_transformFeedbackOutputs[b].size;
+ 	const MVKMTLBufferAllocation* allocation =
+ 		cmdEncoder->copyToTempMTLBufferAllocation(counterState, sizeof(counterState));
+ 	MVKMTLBufferBinding counterBinding;
+ 	counterBinding.mtlBuffer = allocation->_mtlBuffer;
+ 	counterBinding.offset = allocation->_offset;
+-	counterBinding.size = sizeof(uint32_t);
+-	if (_counterBuffers.size() && _counterBuffers[0]) {
+-		MVKBuffer* source = _counterBuffers[0];
++	counterBinding.size = 4 * sizeof(uint32_t);
++	for (uint32_t i = 0; i < _counterBuffers.size(); ++i) {
++		uint32_t b = _firstCounterBuffer + i;
++		if (b >= 4 || !_counterBuffers[i]) continue;
++		MVKBuffer* source = _counterBuffers[i];
+ 		id<MTLBlitCommandEncoder> mtlBlitEnc = cmdEncoder->getMTLBlitEncoder(kMVKCommandUseCopyBuffer);
+ 		[mtlBlitEnc copyFromBuffer: source->getMTLBuffer()
+-					  sourceOffset: source->getMTLBufferOffset() + _counterBufferOffsets[0]
++					  sourceOffset: source->getMTLBufferOffset() + _counterBufferOffsets[i]
+ 						  toBuffer: counterBinding.mtlBuffer
+-				 destinationOffset: counterBinding.offset
++				 destinationOffset: counterBinding.offset + b * sizeof(uint32_t)
+ 							  size: sizeof(uint32_t)];
+ 		[mtlBlitEnc copyFromBuffer: source->getMTLBuffer()
+-					  sourceOffset: source->getMTLBufferOffset() + _counterBufferOffsets[0]
++					  sourceOffset: source->getMTLBufferOffset() + _counterBufferOffsets[i]
+ 						  toBuffer: counterBinding.mtlBuffer
+-				 destinationOffset: counterBinding.offset + 2 * sizeof(uint32_t)
++				 destinationOffset: counterBinding.offset + (8 + b) * sizeof(uint32_t)
+ 							  size: sizeof(uint32_t)];
+ 	}
+ 	cmdEncoder->_transformFeedbackCounterBinding.index = cmdEncoder->_transformFeedbackCounterBufferIndex;
+ 	cmdEncoder->_transformFeedbackCounterBinding.update(counterBinding);
+ 	MVKMTLBufferBinding capacityBinding;
+ 	capacityBinding.mtlBuffer = allocation->_mtlBuffer;
+-	capacityBinding.offset = allocation->_offset + sizeof(uint32_t);
+-	capacityBinding.size = sizeof(uint32_t);
++	capacityBinding.offset = allocation->_offset + 4 * sizeof(uint32_t);
++	capacityBinding.size = 4 * sizeof(uint32_t);
+ 	cmdEncoder->_transformFeedbackCapacityBinding.index = cmdEncoder->_transformFeedbackCapacityBufferIndex;
+ 	cmdEncoder->_transformFeedbackCapacityBinding.update(capacityBinding);
+ 	MVKMTLBufferBinding baseBinding;
+ 	baseBinding.mtlBuffer = allocation->_mtlBuffer;
+-	baseBinding.offset = allocation->_offset + 2 * sizeof(uint32_t);
+-	baseBinding.size = sizeof(uint32_t);
++	baseBinding.offset = allocation->_offset + 8 * sizeof(uint32_t);
++	baseBinding.size = 4 * sizeof(uint32_t);
+ 	cmdEncoder->_transformFeedbackBaseBinding.index = cmdEncoder->_transformFeedbackBaseBufferIndex;
+ 	cmdEncoder->_transformFeedbackBaseBinding.update(baseBinding);
+ 	cmdEncoder->_transformFeedbackEnabled = true;
+@@ -662,23 +667,34 @@
+ 	memcpy(_counterBuffers.data(), pCounterBuffers, counterBufferCount * sizeof(MVKBuffer *));
+ 
+ 	_counterBufferOffsets.resize(counterBufferCount);
+-	memcpy(_counterBufferOffsets.data(), pCounterBufferOffsets, counterBufferCount * sizeof(VkDeviceSize));
++	for (uint32_t i = 0; i < counterBufferCount; ++i)
++		_counterBufferOffsets[i] = pCounterBufferOffsets ? pCounterBufferOffsets[i] : 0;
+ 
+ 	return VK_SUCCESS;
+ }
+ 
+ void MVKCmdEndTransformFeedback::encode(MVKCommandEncoder* cmdEncoder) {
+ 	cmdEncoder->_transformFeedbackEnabled = false;
+-	if (_counterBuffers.size() && _counterBuffers[0] && cmdEncoder->_transformFeedbackCounterBinding.mtlBuffer) {
++	for (uint32_t i = 0; i < _counterBuffers.size(); ++i) {
++		uint32_t b = _firstCounterBuffer + i;
++		if (b >= 4 || !_counterBuffers[i] || !cmdEncoder->_transformFeedbackCounterBinding.mtlBuffer) continue;
+ 		const auto& counter = cmdEncoder->_transformFeedbackCounterBinding;
+-		MVKBuffer* destination = _counterBuffers[0];
++		MVKBuffer* destination = _counterBuffers[i];
+ 		id<MTLBlitCommandEncoder> mtlBlitEnc = cmdEncoder->getMTLBlitEncoder(kMVKCommandUseCopyBuffer);
+ 		[mtlBlitEnc copyFromBuffer: counter.mtlBuffer
+-					  sourceOffset: counter.offset
++					  sourceOffset: counter.offset + b * sizeof(uint32_t)
+ 						  toBuffer: destination->getMTLBuffer()
+-				 destinationOffset: destination->getMTLBufferOffset() + _counterBufferOffsets[0]
++				 destinationOffset: destination->getMTLBufferOffset() + _counterBufferOffsets[i]
+ 							  size: sizeof(uint32_t)];
+ 	}
++	// Keep shaders with XFB outputs safe while capture is paused.
++	const uint32_t disabled[4] = {};
++	const auto* allocation = cmdEncoder->copyToTempMTLBufferAllocation(disabled, sizeof(disabled));
++	MVKMTLBufferBinding capacity;
++	capacity.mtlBuffer = allocation->_mtlBuffer;
++	capacity.offset = allocation->_offset;
++	capacity.size = sizeof(disabled);
++	cmdEncoder->_transformFeedbackCapacityBinding.update(capacity);
+ }
+ 
+ 
+@@ -697,6 +713,7 @@
+ 	_offsets.resize(bindingCount);
+ 	memcpy(_offsets.data(), pOffsets, bindingCount * sizeof(VkDeviceSize));
+ 
++	_sizes.clear();
+ 	if (pSizes) {
+ 		_sizes.resize(bindingCount);
+ 		memcpy(_sizes.data(), pSizes, bindingCount * sizeof(VkDeviceSize));
+@@ -708,16 +725,29 @@
+ }
+ 
+ void MVKCmdBindTransformFeedbackBuffers::encode(MVKCommandEncoder* cmdEncoder) {
+-	if (_buffers.size()) {
++	for (uint32_t i = 0; i < _buffers.size(); ++i) {
++		uint32_t b = _firstBinding + i;
++		if (b >= 4) continue;
+ 		MVKMTLBufferBinding binding;
+-		binding.mtlBuffer = _buffers[0]->getMTLBuffer();
+-		binding.offset = _buffers[0]->getMTLBufferOffset() + _offsets[0];
+-		VkDeviceSize size = _sizes.size() ? _sizes[0] : VK_WHOLE_SIZE;
++		binding.mtlBuffer = _buffers[i]->getMTLBuffer();
++		binding.offset = _buffers[i]->getMTLBufferOffset() + _offsets[i];
++		VkDeviceSize size = _sizes.size() ? _sizes[i] : VK_WHOLE_SIZE;
+ 		if (size == VK_WHOLE_SIZE)
+-			size = _buffers[0]->getByteCount() - _offsets[0];
++			size = _buffers[i]->getByteCount() - _offsets[i];
+ 		binding.size = (uint32_t)std::min<VkDeviceSize>(size, UINT32_MAX);
+-
+-		cmdEncoder->_transformFeedbackBinding.index = cmdEncoder->_transformFeedbackBufferIndex;
+-		cmdEncoder->_transformFeedbackBinding.update(binding);
+-	}
+-}
++		cmdEncoder->_transformFeedbackOutputs[b].update(binding);
++	}
++	// Four addresses share one Metal argument slot; actual outputs are made resident at draw.
++	uint64_t addresses[4] = {};
++	for (uint32_t b = 0; b < 4; ++b) {
++		const auto& output = cmdEncoder->_transformFeedbackOutputs[b];
++		if (output.mtlBuffer) addresses[b] = output.mtlBuffer.gpuAddress + output.offset;
++	}
++	const auto* allocation = cmdEncoder->copyToTempMTLBufferAllocation(addresses, sizeof(addresses));
++	MVKMTLBufferBinding table;
++	table.mtlBuffer = allocation->_mtlBuffer;
++	table.offset = allocation->_offset;
++	table.size = sizeof(addresses);
++	cmdEncoder->_transformFeedbackBinding.index = cmdEncoder->_transformFeedbackBufferIndex;
++	cmdEncoder->_transformFeedbackBinding.update(table);
++}
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+@@ -254,12 +254,16 @@
+ 	cmdEncoder->beginMetalRenderPass(kMVKCommandUseRestartSubpass);
+ 	cmdEncoder->finalizeDrawState(kMVKGraphicsStageRasterization);
+ 	if (!pipeline->hasValidMTLPipelineStates()) { return; }
++					for (const auto& output : cmdEncoder->_transformFeedbackOutputs)
++						if (output.mtlBuffer)
++							[cmdEncoder->_mtlRenderEncoder useResource:output.mtlBuffer
++								usage:MTLResourceUsageWrite stages:MTLRenderStageMesh];
+ 					if (cmdEncoder->_transformFeedbackBinding.mtlBuffer) {
+ 						const auto& xfb = cmdEncoder->_transformFeedbackBinding;
+ 						MVKResourceBinder::Mesh().setBuffer(cmdEncoder->_mtlRenderEncoder,
+ 																	   xfb.mtlBuffer, xfb.offset, xfb.index);
+ 						[cmdEncoder->_mtlRenderEncoder useResource:xfb.mtlBuffer
+-																 usage:MTLResourceUsageWrite stages:MTLRenderStageMesh];
++																 usage:MTLResourceUsageRead stages:MTLRenderStageMesh];
+ 					}
+ 					if (cmdEncoder->_transformFeedbackCounterBinding.mtlBuffer) {
+ 						const auto& counter = cmdEncoder->_transformFeedbackCounterBinding;
+@@ -504,12 +508,16 @@
+ 					DrawInfo drawInfo = {};
+                     geometryVertexStrides(cmdEncoder, drawInfo.vertexStrides);
+                     drawInfo.topoStrip = uint8_t(cmdEncoder->getVkGraphics().getPrimitiveTopology());
++					for (const auto& output : cmdEncoder->_transformFeedbackOutputs)
++						if (output.mtlBuffer)
++							[cmdEncoder->_mtlRenderEncoder useResource:output.mtlBuffer
++								usage:MTLResourceUsageWrite stages:MTLRenderStageMesh];
+ 					if (cmdEncoder->_transformFeedbackBinding.mtlBuffer) {
+ 						const auto& xfb = cmdEncoder->_transformFeedbackBinding;
+ 						MVKResourceBinder::Mesh().setBuffer(cmdEncoder->_mtlRenderEncoder,
+ 																	   xfb.mtlBuffer, xfb.offset, xfb.index);
+ 						[cmdEncoder->_mtlRenderEncoder useResource:xfb.mtlBuffer
+-																 usage:MTLResourceUsageWrite stages:MTLRenderStageMesh];
++																 usage:MTLResourceUsageRead stages:MTLRenderStageMesh];
+ 					}
+ 					if (cmdEncoder->_transformFeedbackCounterBinding.mtlBuffer) {
+ 						const auto& counter = cmdEncoder->_transformFeedbackCounterBinding;
+@@ -800,12 +808,16 @@
+ 					DrawInfo drawInfo = {};
+                     geometryVertexStrides(cmdEncoder, drawInfo.vertexStrides);
+                     drawInfo.topoStrip = uint8_t(cmdEncoder->getVkGraphics().getPrimitiveTopology());
++					for (const auto& output : cmdEncoder->_transformFeedbackOutputs)
++						if (output.mtlBuffer)
++							[cmdEncoder->_mtlRenderEncoder useResource:output.mtlBuffer
++								usage:MTLResourceUsageWrite stages:MTLRenderStageMesh];
+ 					if (cmdEncoder->_transformFeedbackBinding.mtlBuffer) {
+ 						const auto& xfb = cmdEncoder->_transformFeedbackBinding;
+ 						MVKResourceBinder::Mesh().setBuffer(cmdEncoder->_mtlRenderEncoder,
+ 																	   xfb.mtlBuffer, xfb.offset, xfb.index);
+ 						[cmdEncoder->_mtlRenderEncoder useResource:xfb.mtlBuffer
+-																 usage:MTLResourceUsageWrite stages:MTLRenderStageMesh];
++																 usage:MTLResourceUsageRead stages:MTLRenderStageMesh];
+ 					}
+ 					if (cmdEncoder->_transformFeedbackCounterBinding.mtlBuffer) {
+ 						const auto& counter = cmdEncoder->_transformFeedbackCounterBinding;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -3299,7 +3299,7 @@
+ 	uuidComponentOffset += sizeof(mtlFeatures);
+ 
+ 	// Limen archive schema: reject caches missing fork/depth-clip options.
+-	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d000e);
++	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d000f);
+ }
+ 
+ // Combine OS major (8 bits), OS minor (8 bits), Mac GPU family (8 bits), and

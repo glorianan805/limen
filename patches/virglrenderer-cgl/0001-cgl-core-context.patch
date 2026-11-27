@@ -1,0 +1,578 @@
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e
+Upstream-reference: https://gitlab.freedesktop.org/virgl/virglrenderer
+
+From: Limen local integration
+Subject: [PATCH] Add explicit macOS CGL core contexts and IOSurface scanout
+
+
+
+CGLTexImageIOSurface2D requires rectangle storage on the tested Apple driver.
+Lower normalized single-level views and use rectangle-compatible samplers.
+Nearest repeat/mirror wrap is lowered; repeating linear-filtered scanout
+views and derivative/gather operations fail explicitly rather than misrender.
+GL context switches flush shared writes; no glFinish is introduced.
+
+Assisted-by: LLM
+---
+diff --git a/meson.build b/meson.build
+--- a/meson.build
++++ b/meson.build
+@@ -461,6 +461,9 @@
+ if with_tests
+  conf_data.set('ENABLE_TESTS', 1)
+ endif
++
++with_cgl = with_host_darwin and not have_egl
++conf_data.set('ENABLE_CGL', with_cgl)
+ 
+ configure_file(input : 'config.h.meson',
+                output : 'config.h',
+diff --git a/config.h.meson b/config.h.meson
+--- a/config.h.meson
++++ b/config.h.meson
+@@ -41,6 +41,7 @@
+ #mesondefine ENABLE_VULKAN_PRELOAD
+ #mesondefine ENABLE_GBM
+ #mesondefine ENABLE_METAL
++#mesondefine ENABLE_CGL
+ #mesondefine ENABLE_DRM
+ #mesondefine ENABLE_DRM_MSM
+ #mesondefine ENABLE_DRM_AMDGPU
+diff --git a/src/meson.build b/src/meson.build
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -207,6 +207,11 @@
+    dl_dep,
+ ]
+ 
++if with_cgl
++   virglrenderer_sources += 'vrend/vrend_cgl.m'
++   virgl_depends += dependency('appleframeworks', modules: ['OpenGL', 'IOSurface'])
++endif
++
+ if with_tracing == 'perfetto'
+    virgl_depends += [vperfetto_min_dep]
+ endif
+diff --git a/src/virglrenderer.c b/src/virglrenderer.c
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -26,6 +26,10 @@
+ #include <time.h>
+ 
+ #include <epoxy/gl.h>
++#ifdef ENABLE_CGL
++#include "vrend/vrend_cgl.h"
++static struct virgl_renderer_callbacks cgl_callbacks;
++#endif
+ 
+ #include <sys/stat.h>
+ #include <fcntl.h>
+@@ -825,6 +829,10 @@
+    /* vkr_allocator_init is called on-demand upon the first map */
+    vkr_allocator_fini();
+ 
++#ifdef ENABLE_CGL
++   virgl_cgl_cleanup();
++#endif
++
+    memset(&state, 0, sizeof(state));
+ }
+ 
+@@ -834,6 +842,21 @@
+    TRACE_FUNC();
+ 
+    int ret;
++
++#ifdef ENABLE_CGL
++   if (!(flags & VIRGL_RENDERER_NO_VIRGL)) {
++      if (!cbs || cbs->version < 1 || cbs->version > VIRGL_RENDERER_CALLBACKS_VERSION)
++         return -EINVAL;
++      flags &= ~(VIRGL_RENDERER_USE_GLES | VIRGL_RENDERER_USE_EGL |
++                 VIRGL_RENDERER_USE_SURFACELESS);
++      if (!state.client_initialized) {
++         cgl_callbacks = *cbs;
++         if (virgl_cgl_install_callbacks(&cgl_callbacks))
++            return -EINVAL;
++      }
++      cbs = &cgl_callbacks;
++   }
++#endif
+ 
+    /* VIRGL_RENDERER_THREAD_SYNC is a hint and can be silently ignored.
+     * The proxy path only needs a fence signalling channel, which
+diff --git a/src/vrend/vrend_cgl.h b/src/vrend/vrend_cgl.h
+new file mode 100644
+--- /dev/null
++++ b/src/vrend/vrend_cgl.h
+@@ -0,0 +1,9 @@
++#ifndef VREND_CGL_H
++#define VREND_CGL_H
++#include "virglrenderer.h"
++int virgl_cgl_install_callbacks(struct virgl_renderer_callbacks *callbacks);
++void virgl_cgl_cleanup(void);
++int virgl_cgl_allocate_scanout(unsigned width, unsigned height, unsigned format,
++                               void **surface, void **texture);
++void virgl_cgl_release_surface(void *surface);
++#endif
+diff --git a/src/vrend/vrend_cgl.m b/src/vrend/vrend_cgl.m
+new file mode 100644
+--- /dev/null
++++ b/src/vrend/vrend_cgl.m
+@@ -0,0 +1,120 @@
++/* Local macOS core-profile backend. No automatic EGL or software fallback. */
++#define GL_SILENCE_DEPRECATION
++#include <OpenGL/OpenGL.h>
++#include <OpenGL/gl3.h>
++#include <IOSurface/IOSurface.h>
++#include <Foundation/Foundation.h>
++#include <Metal/Metal.h>
++#include <stdio.h>
++#include "vrend_cgl.h"
++#include "virgl_hw.h"
++
++static CGLContextObj share_root;
++
++static void *create_context(void *cookie, int scanout,
++                           struct virgl_renderer_gl_ctx_param *param)
++{
++   (void)cookie;
++   (void)scanout;
++   if (param->compat_ctx || param->major_ver > 4 ||
++       (param->major_ver == 4 && param->minor_ver > 1))
++      return NULL;
++   CGLPixelFormatAttribute attributes[] = {
++      kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_GL4_Core,
++      kCGLPFAAccelerated, kCGLPFANoRecovery, 0,
++   };
++   CGLPixelFormatObj format = NULL;
++   CGLContextObj context = NULL;
++   GLint count = 0;
++   CGLError status = CGLChoosePixelFormat(attributes, &format, &count);
++   if (status || !format)
++      return NULL;
++   /* VirGL resources are renderer-global, including ctx0 scanout images. */
++   status = CGLCreateContext(format, share_root, &context);
++   CGLDestroyPixelFormat(format);
++   if (status) {
++      fprintf(stderr, "CGL: context creation failed: %s\n", CGLErrorString(status));
++      return NULL;
++   }
++   return context;
++}
++
++static void destroy_context(void *cookie, void *context)
++{
++   (void)cookie;
++   if (CGLGetCurrentContext() == context)
++      CGLSetCurrentContext(NULL);
++   CGLDestroyContext(context);
++}
++
++static int make_current(void *cookie, int scanout, void *context)
++{
++   (void)cookie;
++   (void)scanout;
++   if (CGLGetCurrentContext() && CGLGetCurrentContext() != context)
++      glFlush();
++   return CGLSetCurrentContext(context);
++}
++
++int virgl_cgl_install_callbacks(struct virgl_renderer_callbacks *callbacks)
++{
++   struct virgl_renderer_gl_ctx_param param = {
++      .version = 2, .major_ver = 4, .minor_ver = 1,
++   };
++   share_root = create_context(NULL, 0, &param);
++   if (!share_root)
++      return -1;
++   callbacks->create_gl_context = create_context;
++   callbacks->destroy_gl_context = destroy_context;
++   callbacks->make_current = make_current;
++   callbacks->get_egl_display = NULL;
++   fprintf(stderr, "CGL: accelerated OpenGL 4.1 core context backend selected\n");
++   return 0;
++}
++
++void virgl_cgl_cleanup(void)
++{
++   if (share_root) {
++      CGLDestroyContext(share_root);
++      share_root = NULL;
++   }
++}
++
++int virgl_cgl_allocate_scanout(unsigned width, unsigned height, unsigned format,
++                               void **surface, void **texture)
++{
++   switch (format) {
++   case VIRGL_FORMAT_B8G8R8A8_UNORM:
++   case VIRGL_FORMAT_B8G8R8X8_UNORM:
++   case VIRGL_FORMAT_R8G8B8A8_UNORM:
++   case VIRGL_FORMAT_R8G8B8X8_UNORM: break;
++   default: return -1;
++   }
++   IOSurfaceRef backing = IOSurfaceCreate((CFDictionaryRef)@{
++      (id)kIOSurfaceWidth: @(width), (id)kIOSurfaceHeight: @(height),
++      (id)kIOSurfaceBytesPerElement: @4,
++      (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA'),
++   });
++   if (!backing)
++      return -1;
++   CGLError error = CGLTexImageIOSurface2D(CGLGetCurrentContext(), GL_TEXTURE_RECTANGLE,
++      GL_RGBA8, width, height, GL_BGRA,
++      GL_UNSIGNED_INT_8_8_8_8_REV, backing, 0);
++   if (error) { CFRelease(backing); return -1; }
++   id<MTLDevice> device = MTLCreateSystemDefaultDevice();
++   MTLTextureDescriptor *descriptor = [MTLTextureDescriptor
++      texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
++      width:width height:height mipmapped:NO];
++   descriptor.storageMode = MTLStorageModeShared;
++   descriptor.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
++   id<MTLTexture> native = [device newTextureWithDescriptor:descriptor iosurface:backing plane:0];
++   if (!native) { CFRelease(backing); return -1; }
++   *surface = backing;
++   *texture = native;
++   return 0;
++}
++
++void virgl_cgl_release_surface(void *surface)
++{
++   if (surface) CFRelease(surface);
++}
+diff --git a/src/vrend/vrend_renderer.h b/src/vrend/vrend_renderer.h
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -112,6 +112,9 @@
+ #endif
+ #ifdef ENABLE_METAL
+    MTLTexture_id metal_texture;
++#ifdef ENABLE_CGL
++   void *cgl_surface;
++#endif
+    /* Backed by a Metal texture whose MTLPixelFormat already matches the virgl
+     * format (e.g. BGRA -> MTLPixelFormatBGRA8Unorm). Such resources are sampled
+     * in the correct channel order, so the red/blue compensation swizzle that
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -50,6 +50,9 @@
+ #include "vrend_shader.h"
+ 
+ #include "vrend_renderer.h"
++#ifdef ENABLE_CGL
++#include "vrend_cgl.h"
++#endif
+ #include "vrend_blitter.h"
+ #include "vrend_debug.h"
+ #include "vrend_winsys.h"
+@@ -553,7 +556,11 @@
+ struct vrend_sampler_state {
+    struct pipe_sampler_state base;
+    struct vrend_sub_context *sub_ctx;
++#ifdef ENABLE_CGL
++   GLuint ids[4]; /* regular and rectangle-compatible, each with two sRGB modes */
++#else
+    GLuint ids[2];
++#endif
+ };
+ 
+ struct vrend_depth_stencil_alpha_state {
+@@ -2578,7 +2585,7 @@
+    struct vrend_sampler_state *state = obj_ptr;
+ 
+    if (has_feature(feat_samplers))
+-      glDeleteSamplers(2, state->ids);
++      glDeleteSamplers(ARRAY_SIZE(state->ids), state->ids);
+ 
+    if (state->sub_ctx) {
+       struct vrend_sub_context *sub_ctx = state->sub_ctx;
+@@ -2704,9 +2711,9 @@
+    state->base = *templ;
+ 
+    if (has_feature(feat_samplers)) {
+-      glGenSamplers(2, state->ids);
+-
+-      for (int i = 0; i < 2; ++i) {
++      glGenSamplers(ARRAY_SIZE(state->ids), state->ids);
++
++      for (unsigned i = 0; i < ARRAY_SIZE(state->ids); ++i) {
+          glSamplerParameteri(state->ids[i], GL_TEXTURE_WRAP_S, convert_wrap(ctx, templ->wrap_s));
+          glSamplerParameteri(state->ids[i], GL_TEXTURE_WRAP_T, convert_wrap(ctx, templ->wrap_t));
+          glSamplerParameteri(state->ids[i], GL_TEXTURE_WRAP_R, convert_wrap(ctx, templ->wrap_r));
+@@ -2735,14 +2742,24 @@
+          apply_sampler_border_color(state->ids[i], templ->border_color.ui);
+          if (has_feature(feat_texture_srgb_decode))
+             glSamplerParameteri(state->ids[i], GL_TEXTURE_SRGB_DECODE_EXT,
+-                                i == 0 ? GL_SKIP_DECODE_EXT : GL_DECODE_EXT);
++                                i % 2 == 0 ? GL_SKIP_DECODE_EXT : GL_DECODE_EXT);
++#ifdef ENABLE_CGL
++         if (i >= 2) {
++            glSamplerParameteri(state->ids[i], GL_TEXTURE_WRAP_S,
++               templ->wrap_s == PIPE_TEX_WRAP_CLAMP_TO_BORDER || templ->wrap_s == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_BORDER ? GL_CLAMP_TO_BORDER : GL_CLAMP_TO_EDGE);
++            glSamplerParameteri(state->ids[i], GL_TEXTURE_WRAP_T,
++               templ->wrap_t == PIPE_TEX_WRAP_CLAMP_TO_BORDER || templ->wrap_t == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_BORDER ? GL_CLAMP_TO_BORDER : GL_CLAMP_TO_EDGE);
++            glSamplerParameteri(state->ids[i], GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
++            glSamplerParameteri(state->ids[i], GL_TEXTURE_MIN_FILTER, convert_mag_filter(templ->min_img_filter));
++         }
++#endif
+       }
+    }
+    ret_handle = vrend_renderer_object_insert(ctx, state, handle,
+                                              VIRGL_OBJECT_SAMPLER_STATE);
+    if (!ret_handle) {
+       if (has_feature(feat_samplers))
+-         glDeleteSamplers(2, state->ids);
++         glDeleteSamplers(ARRAY_SIZE(state->ids), state->ids);
+       FREE(state);
+       return ENOMEM;
+    }
+@@ -2809,6 +2826,10 @@
+       view->emulated_rect = true;
+       view->target = GL_TEXTURE_2D;
+    }
++#ifdef ENABLE_CGL
++   if (res->cgl_surface)
++      view->target = GL_TEXTURE_RECTANGLE;
++#endif
+ 
+    vrend_resource_reference(&view->texture, res);
+ 
+@@ -4449,6 +4470,20 @@
+       if (view->emulated_rect) {
+          vrend_shader_sampler_views_mask_set(key->sampler_views_emulated_rect_mask, i);
+       }
++#ifdef ENABLE_CGL
++      if (view->texture->cgl_surface && view->texture->base.target == PIPE_TEXTURE_2D) {
++         vrend_shader_sampler_views_mask_set(key->sampler_views_cgl_rect_mask, i);
++         struct vrend_sampler_state *sampler = sub_ctx->views[type].samplers[i];
++         if (sampler) {
++            key->cgl_wrap[i][0] = sampler->base.wrap_s;
++            key->cgl_wrap[i][1] = sampler->base.wrap_t;
++            bool repeating = sampler->base.wrap_s == PIPE_TEX_WRAP_REPEAT || sampler->base.wrap_t == PIPE_TEX_WRAP_REPEAT ||
++               sampler->base.wrap_s == PIPE_TEX_WRAP_MIRROR_REPEAT || sampler->base.wrap_t == PIPE_TEX_WRAP_MIRROR_REPEAT;
++            if (repeating && (sampler->base.min_img_filter != PIPE_TEX_FILTER_NEAREST || sampler->base.mag_img_filter != PIPE_TEX_FILTER_NEAREST))
++               vrend_shader_sampler_views_mask_set(key->cgl_unsupported_filter_mask, i);
++         }
++      }
++#endif
+ 
+       if (view->texture->target == GL_TEXTURE_BUFFER) {
+          enum pipe_swizzle swizzle[4];
+@@ -7230,6 +7265,10 @@
+    bool is_emulated_alpha = vrend_format_is_emulated_alpha(tview->format);
+    if (has_feature(feat_samplers)) {
+       int sampler = sampler_state->ids[tview->srgb_decode == GL_SKIP_DECODE_EXT ? 0 : 1];
++#ifdef ENABLE_CGL
++      if (tview->texture->cgl_surface)
++         sampler = sampler_state->ids[2 + (tview->srgb_decode == GL_SKIP_DECODE_EXT ? 0 : 1)];
++#endif
+       if (is_emulated_alpha) {
+          union pipe_color_union border_color;
+          border_color = state->border_color;
+@@ -8913,6 +8952,29 @@
+    }
+ 
+    glGenTextures(1, &gr->gl_id);
++#ifdef ENABLE_CGL
++   if ((gr->base.bind & VIRGL_RES_BIND_SCANOUT) &&
++       gr->base.target == PIPE_TEXTURE_2D && gr->base.last_level == 0 &&
++       gr->base.nr_samples <= 1) {
++      gr->target = GL_TEXTURE_RECTANGLE;
++      glBindTexture(gr->target, gr->gl_id);
++      if (virgl_cgl_allocate_scanout(pr->width0, pr->height0, format,
++                                    &gr->cgl_surface, &gr->metal_texture)) {
++         virgl_error("CGL: IOSurface scanout allocation failed\n");
++         glDeleteTextures(1, &gr->gl_id);
++         return EINVAL;
++      }
++      glTexParameteri(gr->target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++      glTexParameteri(gr->target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++      glTexParameteri(gr->target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++      glTexParameteri(gr->target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++      glTexParameteri(gr->target, GL_TEXTURE_MAX_LEVEL, 0);
++      gr->metal_native = true;
++      gr->storage_bits &= ~VREND_STORAGE_GL_IMMUTABLE;
++      gr->storage_bits |= VREND_STORAGE_NATIVE_TEXTURE;
++      goto texture_allocated;
++   }
++#endif
+    glBindTexture(gr->target, gr->gl_id);
+ 
+    debug_texture(__func__, gr);
+@@ -9052,6 +9114,9 @@
+       }
+    }
+ 
++#ifdef ENABLE_CGL
++texture_allocated:
++#endif
+    glBindTexture(gr->target, 0);
+ 
+    if (image_oes && gr->gbm_bo) {
+@@ -9168,6 +9233,9 @@
+ #ifdef ENABLE_METAL
+    if (res->metal_texture)
+       virgl_metal_release_texture(res->metal_texture);
++#endif
++#ifdef ENABLE_CGL
++   virgl_cgl_release_surface(res->cgl_surface);
+ #endif
+    free(res);
+ }
+diff --git a/src/vrend/vrend_shader.h b/src/vrend/vrend_shader.h
+--- a/src/vrend/vrend_shader.h
++++ b/src/vrend/vrend_shader.h
+@@ -219,6 +219,9 @@
+ 
+    uint64_t sampler_views_lower_swizzle_mask[VREND_SHADER_SAMPLER_VIEWS_MASK_LENGTH];
+    uint64_t sampler_views_emulated_rect_mask[VREND_SHADER_SAMPLER_VIEWS_MASK_LENGTH];
++   uint64_t sampler_views_cgl_rect_mask[VREND_SHADER_SAMPLER_VIEWS_MASK_LENGTH];
++   uint64_t cgl_unsupported_filter_mask[VREND_SHADER_SAMPLER_VIEWS_MASK_LENGTH];
++   uint8_t cgl_wrap[PIPE_MAX_SHADER_SAMPLER_VIEWS][2];
+    uint16_t tex_swizzle[PIPE_MAX_SHADER_SAMPLER_VIEWS];
+ 
+    uint8_t ssbo_binding_offset;
+diff --git a/src/vrend/vrend_shader.c b/src/vrend/vrend_shader.c
+--- a/src/vrend/vrend_shader.c
++++ b/src/vrend/vrend_shader.c
+@@ -2771,6 +2771,14 @@
+    const int sampler_index = 1;
+    enum vrend_type_qualifier dtypeprefix = INT_BITS_TO_FLOAT;
+ 
++   if (vrend_shader_sampler_views_mask_get(ctx->key->sampler_views_cgl_rect_mask, sreg_index)) {
++      ctx->samplers[sreg_index].tgsi_sampler_type = TGSI_TEXTURE_RECT;
++      ctx->shader_req_bits |= SHADER_REQ_SAMPLER_RECT;
++      emit_buff(&ctx->glsl_strbufs, "%s = intBitsToFloat(ivec4(textureSize(%s), 0, 1))%s;\n",
++                dst, srcs[sampler_index], writemask);
++      return;
++   }
++
+    set_texture_reqs(ctx, inst, sreg_index);
+ 
+    /* No LOD for these texture types, but on GLES we emulate RECT by using
+@@ -3092,6 +3100,11 @@
+           const char *dst,
+           const char *writemask)
+ {
++   if (vrend_shader_sampler_views_mask_get(ctx->key->sampler_views_cgl_rect_mask, sinfo->sreg_index)) {
++      emit_buff(&ctx->glsl_strbufs, "%s = %s(vec4(0.0)%s);\n",
++                dst, get_string(dinfo->dstconv), writemask);
++      return;
++   }
+    ctx->shader_req_bits |= SHADER_REQ_LODQ;
+ 
+    set_texture_reqs(ctx, inst, sinfo->sreg_index);
+@@ -3143,6 +3156,33 @@
+                           const char *dst,
+                           const char *writemask)
+ {
++   struct tgsi_full_instruction cgl_instruction;
++   bool cgl_rectangle = vrend_shader_sampler_views_mask_get(
++      ctx->key->sampler_views_cgl_rect_mask, sinfo->sreg_index);
++   if (cgl_rectangle) {
++      if (vrend_shader_sampler_views_mask_get(ctx->key->cgl_unsupported_filter_mask, sinfo->sreg_index)) {
++         virgl_error("CGL: repeating linear-filtered IOSurface views are not supported\n");
++         set_buf_error(&ctx->glsl_strbufs);
++         return;
++      }
++      if (inst->Texture.Texture != TGSI_TEXTURE_2D ||
++          inst->Instruction.Opcode == TGSI_OPCODE_TXD ||
++          inst->Instruction.Opcode == TGSI_OPCODE_TG4) {
++         set_buf_error(&ctx->glsl_strbufs);
++         return;
++      }
++      cgl_instruction = *inst;
++      cgl_instruction.Texture.Texture = TGSI_TEXTURE_RECT;
++      /* IOSurface scanouts have exactly one level, so bias/LOD selects level 0. */
++      switch (cgl_instruction.Instruction.Opcode) {
++      case TGSI_OPCODE_TXB: case TGSI_OPCODE_TXL:
++         cgl_instruction.Instruction.Opcode = TGSI_OPCODE_TEX; break;
++      case TGSI_OPCODE_TXB2: case TGSI_OPCODE_TXL2:
++         cgl_instruction.Instruction.Opcode = TGSI_OPCODE_TEX2; break;
++      default: break;
++      }
++      inst = &cgl_instruction;
++   }
+    enum vrend_type_qualifier txfi = TYPE_CONVERSION_NONE;
+    const char *src_swizzle;
+    enum vrend_type_qualifier dtypeprefix = TYPE_CONVERSION_NONE;
+@@ -3384,6 +3424,20 @@
+    const char *tex_ext = get_tex_inst_ext(inst);
+    const char *bias = exchange_bias_offset ? offset_buf.buf : bias_buf.buf;
+    const char *offset = exchange_bias_offset ? bias_buf.buf : offset_buf.buf;
++
++   if (cgl_rectangle && inst->Instruction.Opcode != TGSI_OPCODE_TXF) {
++      char coordinate[2][256];
++      for (unsigned axis = 0; axis < 2; ++axis) {
++         unsigned wrap = ctx->key->cgl_wrap[sinfo->sreg_index][axis];
++         const char *expression = wrap == PIPE_TEX_WRAP_REPEAT ? "fract((%s).%c)" :
++            wrap == PIPE_TEX_WRAP_MIRROR_REPEAT ? "(1.0-abs(mod((%s).%c,2.0)-1.0))" :
++            wrap >= PIPE_TEX_WRAP_MIRROR_CLAMP ? "abs((%s).%c)" : "(%s).%c";
++         snprintf(coordinate[axis], sizeof(coordinate[axis]), expression, srcs[0], axis ? 'y' : 'x');
++      }
++      snprintf(buf, sizeof(buf), "(vec4(vec2(%s,%s),(%s).zw)*vec4(textureSize(%s), 1, 1))",
++               coordinate[0], coordinate[1], srcs[0], srcs[sampler_index]);
++      srcs = new_srcs;
++   }
+ 
+    /* We have to unnormalize the coordinate for all but the texel fetch instruction */
+    if (inst->Instruction.Opcode != TGSI_OPCODE_TXF &&
+@@ -6487,6 +6541,8 @@
+ 
+    ptc = vrend_shader_samplerreturnconv(sampler->tgsi_sampler_return);
+    stc = vrend_shader_samplertypeconv(ctx->cfg->use_gles, sampler->tgsi_sampler_type);
++   if (vrend_shader_sampler_views_mask_get(ctx->key->sampler_views_cgl_rect_mask, i))
++      stc = "2DRect";
+    is_shad = samplertype_is_shadow(sampler->tgsi_sampler_type);
+ 
+    if (range)
+@@ -8600,4 +8656,3 @@
+       return true;
+    }
+ }
+-
+diff --git a/src/vrend/vrend_blitter.c b/src/vrend/vrend_blitter.c
+--- a/src/vrend/vrend_blitter.c
++++ b/src/vrend/vrend_blitter.c
+@@ -528,7 +528,7 @@
+                           int x1, int y1, int x2, int y2,
+                           float out[4])
+ {
+-   bool normalized = (src_res->base.target != PIPE_TEXTURE_RECT || blit_ctx->use_gles) &&
++   bool normalized = (src_res->target != GL_TEXTURE_RECTANGLE || blit_ctx->use_gles) &&
+                      src_res->base.nr_samples < 1;
+ 
+    if (normalized) {
+@@ -811,7 +811,8 @@
+    GLuint prog_id;
+ 
+    if (blit_depth) {
+-      prog_id = blit_get_frag_tex_writedepth(blit_ctx, src_res->base.target,
++      prog_id = blit_get_frag_tex_writedepth(blit_ctx,
++                                           src_res->target == GL_TEXTURE_RECTANGLE ? PIPE_TEXTURE_RECT : src_res->base.target,
+                                              src_res->base.nr_samples);
+    } else {
+       VREND_DEBUG(dbg_blit, ctx, "BLIT: applying swizzle during blit: (%d %d %d %d)\n",
+@@ -832,7 +833,8 @@
+       uint32_t flags = 0;
+       flags |= info->needs_manual_srgb_decode ? BLIT_MANUAL_SRGB_DECODE : 0;
+       flags |= info->needs_manual_srgb_encode ? BLIT_MANUAL_SRGB_ENCODE : 0;
+-      prog_id = blit_get_frag_tex_col(blit_ctx, src_res->base.target,
++      prog_id = blit_get_frag_tex_col(blit_ctx,
++                                     src_res->target == GL_TEXTURE_RECTANGLE ? PIPE_TEXTURE_RECT : src_res->base.target,
+                                       src_res->base.nr_samples,
+                                       orig_src_entry,
+                                       info->swizzle,
+@@ -895,6 +897,7 @@
+                             src0.x, src0.y, src1.x, src1.y);
+ 
+       glBufferData(GL_ARRAY_BUFFER, sizeof(blit_ctx->vertices), blit_ctx->vertices, GL_STATIC_DRAW);
++
+       glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+    }
+ 
+@@ -919,4 +922,3 @@
+    vrend_clicbs->destroy_gl_context(vrend_blit_ctx.gl_context);
+    memset(&vrend_blit_ctx, 0, sizeof(vrend_blit_ctx));
+ }
+-

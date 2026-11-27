@@ -1,0 +1,109 @@
+From: Limen local patches
+Subject: [LOCAL] labwc: associate foreign handles with socket peers or XIDs
+
+Pinned labwc 0.9.8, checked upstream 2026-10-19:
+https://github.com/labwc/labwc/pull/3519
+Review recommends extending protocols for missing PID metadata. This is a
+local read-only prototype, not proposed upstream; no signal operation is
+exposed. Sources and XML ship separately with hashes in the build lock.
+Native peers require Linux SO_PEERPIDFD to reject dead/reused peer PIDs.
+X11 uses the exact view XID plus independent XRes, never _NET_WM_PID.
+Assisted-by: LLM
+
+--- a/include/foreign-toplevel/foreign.h
++++ b/include/foreign-toplevel/foreign.h
+@@ -1,10 +1,17 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ #ifndef LABWC_FOREIGN_TOPLEVEL_H
+ #define LABWC_FOREIGN_TOPLEVEL_H
++#include <stdbool.h>
+ 
+ struct view;
+ struct foreign_toplevel;
++struct wl_resource;
++struct server;
+ 
++void limen_toplevel_process_init(struct server *server);
++bool foreign_toplevel_has_resource(struct foreign_toplevel *toplevel,
++	struct wl_resource *resource);
++
+ struct foreign_toplevel *foreign_toplevel_create(struct view *view);
+ void foreign_toplevel_set_parent(struct foreign_toplevel *toplevel,
+ 	struct foreign_toplevel *parent);
+--- a/src/foreign-toplevel/foreign.c
++++ b/src/foreign-toplevel/foreign.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ #include "foreign-toplevel/foreign.h"
+ #include <assert.h>
++#include <wlr/types/wlr_foreign_toplevel_management_v1.h>
+ #include "common/mem.h"
+ #include "foreign-toplevel/ext-foreign.h"
+ #include "foreign-toplevel/wlr-foreign.h"
+@@ -14,6 +15,22 @@
+ 	/* TODO: add struct xdg_x11_mapped_toplevel at some point */
+ };
+ 
++bool
++foreign_toplevel_has_resource(struct foreign_toplevel *toplevel,
++		struct wl_resource *selected)
++{
++	if (!toplevel || !toplevel->wlr_toplevel.handle) {
++		return false;
++	}
++	struct wl_resource *resource;
++	wl_resource_for_each(resource, &toplevel->wlr_toplevel.handle->resources) {
++		if (resource == selected) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ struct foreign_toplevel *
+ foreign_toplevel_create(struct view *view)
+ {
+--- a/src/server.c
++++ b/src/server.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ #define _POSIX_C_SOURCE 200809L
+ #include "config.h"
++#include "foreign-toplevel/foreign.h"
+ #include <signal.h>
+ #include <string.h>
+ #include <sys/wait.h>
+@@ -224,6 +225,7 @@
+ 		"ext_idle_notifier_v1",
+ 		"zcosmic_workspace_manager_v1",
+ 		"zwlr_foreign_toplevel_manager_v1",
++		"limen_toplevel_process_manager_v1",
+ 		"ext_foreign_toplevel_list_v1",
+ 		"ext_session_lock_manager_v1",
+ 		"zwlr_layer_shell_v1",
+@@ -681,6 +683,7 @@
+ 
+ 	server->foreign_toplevel_manager =
+ 		wlr_foreign_toplevel_manager_v1_create(server->wl_display);
++	limen_toplevel_process_init(server);
+ 
+ 	server->foreign_toplevel_list =
+ 		wlr_ext_foreign_toplevel_list_v1_create(
+--- a/protocols/meson.build
++++ b/protocols/meson.build
+@@ -14,6 +14,7 @@
+ )
+ 
+ server_protocols = [
++	'limen-toplevel-process-v1.xml',
+ 	wl_protocol_dir / 'stable/xdg-shell/xdg-shell.xml',
+ 	wl_protocol_dir / 'unstable/pointer-constraints/pointer-constraints-unstable-v1.xml',
+ 	wl_protocol_dir / 'stable/tablet/tablet-v2.xml',
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -1,4 +1,5 @@
+ labwc_sources = files(
++  'limen-toplevel-process.c',
+   'action.c',
+   'buffer.c',
+   'debug.c',

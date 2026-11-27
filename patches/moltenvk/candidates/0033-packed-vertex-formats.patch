@@ -1,0 +1,187 @@
+Subject: [LOCAL CANDIDATE] Narrow 10:10:10:2 vertex unpacking in stage-in and object shaders
+
+Upstream checked 2026-10-09: MoltenVK PR 2029 and SPIRV-Cross PR 2204
+remain open; the broad vertex loader has unresolved maintainer objections.
+This candidate implements only eight normalized/scaled packed formats.
+Shader input format carries 1000 + VkFormat in the existing cache key.
+Archive schema 4c4d0008 rejects old generated MSL; keep patch 0020.
+Assisted-by: LLM
+
+--- a/External/SPIRV-Cross/spirv_msl.hpp
++++ b/External/SPIRV-Cross/spirv_msl.hpp
+@@ -52,6 +52,16 @@
+ 
+ 	MSL_SHADER_VARIABLE_FORMAT_ANY16 = 9,
+ 	MSL_SHADER_VARIABLE_FORMAT_ANY32 = 10,
++
++	// Local candidate encoding: 1000 + VkFormat, kept in the existing cache key.
++	MSL_SHADER_VARIABLE_FORMAT_A2R10_UNORM = 1058,
++	MSL_SHADER_VARIABLE_FORMAT_A2R10_SNORM = 1059,
++	MSL_SHADER_VARIABLE_FORMAT_A2R10_USCALED = 1060,
++	MSL_SHADER_VARIABLE_FORMAT_A2R10_SSCALED = 1061,
++	MSL_SHADER_VARIABLE_FORMAT_A2B10_UNORM = 1064,
++	MSL_SHADER_VARIABLE_FORMAT_A2B10_SNORM = 1065,
++	MSL_SHADER_VARIABLE_FORMAT_A2B10_USCALED = 1066,
++	MSL_SHADER_VARIABLE_FORMAT_A2B10_SSCALED = 1067,
+ 
+ 	// Deprecated aliases.
+ 	MSL_VERTEX_FORMAT_OTHER = MSL_SHADER_VARIABLE_FORMAT_OTHER,
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -2017,6 +2017,30 @@
+ 	return 1;
+ }
+ 
++// Candidate-private shader input formats are 1000 + VkFormat. The existing
++// format field participates in shader-cache matching; no IR type is changed.
++static string packed_vertex_value(const string &raw, uint32_t format, uint32_t components)
++{
++	uint32_t vk_format = format - 1000;
++	uint32_t mode = vk_format - (vk_format < 64 ? 58 : 64);
++	string word = "(" + raw + ")";
++	string result;
++	if (mode & 1)
++		result = "float4((int(" + word + " << 22) >> 22), (int(" + word +
++		         " << 12) >> 22), (int(" + word + " << 2) >> 22), (int(" + word + ") >> 30))";
++	else
++		result = "float4(" + word + " & 1023u, (" + word + " >> 10) & 1023u, (" +
++		         word + " >> 20) & 1023u, " + word + " >> 30)";
++	if (mode == 0)
++		result = "(" + result + " / float4(1023, 1023, 1023, 3))";
++	else if (mode == 1)
++		result = "max(" + result + " / float4(511, 511, 511, 1), float4(-1))";
++	result = "(" + result + ")";
++	if (vk_format < 64) result += ".zyxw";
++	if (components < 4) result = "(" + result + ")." + string("xyzw", components);
++	return result;
++}
++
+ void CompilerMSL::emit_mesh_wrapper()
+ {
+ 	auto &execution = get_entry_point();
+@@ -2259,6 +2283,15 @@
+ 			std::string parent_type_str = type_to_glsl(get<SPIRType>(type.parent_type), var.self);
+ 			uint32_t load_elements = std::min<uint32_t>(variable.vecsize, parent_type.vecsize);
+ 
++			// Packed formats use one word, never a four-component raw float load.
++			if (uint32_t(variable.format) >= 1058 && uint32_t(variable.format) <= 1067)
++			{
++				string raw = "*(device uint *)(vb" + std::to_string(variable.binding) + " + " +
++				             std::to_string(variable.offset) + " + vertexIndex * drawInfo->vertexStrides[" +
++				             std::to_string(variable.binding) + "])";
++				statement(to_name(var.self), " = ", packed_vertex_value(raw, uint32_t(variable.format), parent_type.vecsize), ";");
++				return;
++			}
+ 			std::string type_name = get_variable_format_string(variable.format);
+ 			std::string component = type_name + get_vertex_loader_component_suffix(load_elements);
+ 			std::string packed = variable.vecsize > 1 ? "packed_" : "";
+@@ -3924,6 +3957,17 @@
+ 				ib_type.member_types[ib_mbr_idx] = build_msl_interpolant_type(type_id, is_noperspective);
+ 			else
+ 				ib_type.member_types[ib_mbr_idx] = type_id;
++			if (get_execution_model() == ExecutionModelVertex && !msl_options.for_mesh_pipeline)
++			{
++				auto input = inputs_by_location.find({locn, comp});
++				if (input != inputs_by_location.end() && uint32_t(input->second.format) >= 1058 &&
++				    uint32_t(input->second.format) <= 1067)
++				{
++					ib_type.member_types[ib_mbr_idx] = build_extended_vector_type(type_id, 1, SPIRType::UInt);
++					ir.meta[var.self].decoration.qualified_alias = packed_vertex_value(
++					    qual_var_name, uint32_t(input->second.format), get<SPIRType>(type_id).vecsize);
++				}
++			}
+ 		}
+ 		set_member_decoration(ib_type.self, ib_mbr_idx, DecorationLocation, locn);
+ 		if (comp)
+@@ -4086,6 +4130,7 @@
+ 		string mbr_name = ensure_valid_name(join(to_expression(var.self), "_", i), "m");
+ 		set_member_name(ib_type.self, ib_mbr_idx, mbr_name);
+ 
++		string vertex_value = ib_var_ref + "." + mbr_name;
+ 		// There is no qualified alias since we need to flatten the internal array on return.
+ 		if (get_decoration_bitset(var.self).get(DecorationLocation))
+ 		{
+@@ -4099,6 +4144,16 @@
+ 					ib_type.member_types[ib_mbr_idx] = build_msl_interpolant_type(mbr_type_id, is_noperspective);
+ 				else
+ 					ib_type.member_types[ib_mbr_idx] = mbr_type_id;
++			}
++			if (storage == StorageClassInput && get_execution_model() == ExecutionModelVertex && !msl_options.for_mesh_pipeline)
++			{
++				auto input = inputs_by_location.find({locn, comp});
++				if (input != inputs_by_location.end() && uint32_t(input->second.format) >= 1058 &&
++				    uint32_t(input->second.format) <= 1067)
++				{
++					ib_type.member_types[ib_mbr_idx] = build_extended_vector_type(usable_type->self, 1, SPIRType::UInt);
++					vertex_value = packed_vertex_value(vertex_value, uint32_t(input->second.format), usable_type->vecsize);
++				}
+ 			}
+ 			set_member_decoration(ib_type.self, ib_mbr_idx, DecorationLocation, locn);
+ 			if (comp)
+@@ -4165,7 +4220,7 @@
+ 					}
+ 					else
+ 					{
+-						statement(to_name(var.self), "[", i, "] = ", ib_var_ref, ".", mbr_name, ";");
++						statement(to_name(var.self), "[", i, "] = ", vertex_value, ";");
+ 					}
+ 				});
+ 				break;
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -2659,6 +2659,16 @@
+ 			}
+ 		}
+ 
++        // The candidate uses a uint stage-in word and explicit unpacking for
++        // all normalized/scaled 10:10:10:2 formats, including object shaders.
++        if ((pVKVA->format >= VK_FORMAT_A2R10G10B10_UNORM_PACK32 &&
++             pVKVA->format <= VK_FORMAT_A2R10G10B10_SSCALED_PACK32) ||
++            (pVKVA->format >= VK_FORMAT_A2B10G10R10_UNORM_PACK32 &&
++             pVKVA->format <= VK_FORMAT_A2B10G10R10_SSCALED_PACK32)) {
++            si.shaderVar.format = static_cast<MSLShaderVariableFormat>(1000 + pVKVA->format);
++            si.shaderVar.vecsize = 4;
++            si.shaderVar.normalized = false;
++        }
+         shaderConfig.shaderInputs.push_back(si);
+     }
+ }
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -3298,7 +3298,7 @@
+ 	uuidComponentOffset += sizeof(mtlFeatures);
+ 
+ 	// Limen archive schema: reject caches missing fork/depth-clip options.
+-	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d0007);
++	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d0008);
+ }
+ 
+ // Combine OS major (8 bits), OS minor (8 bits), Mac GPU family (8 bits), and
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPixelFormats.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPixelFormats.mm
+@@ -821,17 +821,17 @@
+ 	addVkFormatDesc( A8B8G8R8_SINT_PACK32, RGBA8Sint, Invalid, Char4, Invalid, 1, 1, 4, ColorInt8 );
+ 	addVkFormatDesc( A8B8G8R8_SRGB_PACK32, RGBA8Unorm_sRGB, Invalid, UChar4Normalized, Invalid, 1, 1, 4, ColorFloat );
+ 
+-	addVkFormatDesc( A2R10G10B10_UNORM_PACK32, BGR10A2Unorm, Invalid, Invalid, Invalid, 1, 1, 4, ColorFloat );
+-	addVkFormatDesc( A2R10G10B10_SNORM_PACK32, Invalid, Invalid, Invalid, Invalid, 1, 1, 4, ColorFloat );
+-	addVkFormatDesc( A2R10G10B10_USCALED_PACK32, Invalid, Invalid, Invalid, Invalid, 1, 1, 4, ColorFloat );
+-	addVkFormatDesc( A2R10G10B10_SSCALED_PACK32, Invalid, Invalid, Invalid, Invalid, 1, 1, 4, ColorFloat );
++	addVkFormatDesc( A2R10G10B10_UNORM_PACK32, BGR10A2Unorm, Invalid, UInt, Invalid, 1, 1, 4, ColorFloat );
++	addVkFormatDesc( A2R10G10B10_SNORM_PACK32, Invalid, Invalid, UInt, Invalid, 1, 1, 4, ColorFloat );
++	addVkFormatDesc( A2R10G10B10_USCALED_PACK32, Invalid, Invalid, UInt, Invalid, 1, 1, 4, ColorFloat );
++	addVkFormatDesc( A2R10G10B10_SSCALED_PACK32, Invalid, Invalid, UInt, Invalid, 1, 1, 4, ColorFloat );
+ 	addVkFormatDesc( A2R10G10B10_UINT_PACK32, Invalid, Invalid, Invalid, Invalid, 1, 1, 4, ColorUInt16 );
+ 	addVkFormatDesc( A2R10G10B10_SINT_PACK32, Invalid, Invalid, Invalid, Invalid, 1, 1, 4, ColorInt16 );
+ 
+-	addVkFormatDesc( A2B10G10R10_UNORM_PACK32, RGB10A2Unorm, Invalid, UInt1010102Normalized, Invalid, 1, 1, 4, ColorFloat );
+-	addVkFormatDesc( A2B10G10R10_SNORM_PACK32, Invalid, Invalid, Int1010102Normalized, Invalid, 1, 1, 4, ColorFloat );
+-	addVkFormatDesc( A2B10G10R10_USCALED_PACK32, Invalid, Invalid, Invalid, Invalid, 1, 1, 4, ColorFloat );
+-	addVkFormatDesc( A2B10G10R10_SSCALED_PACK32, Invalid, Invalid, Invalid, Invalid, 1, 1, 4, ColorFloat );
++	addVkFormatDesc( A2B10G10R10_UNORM_PACK32, RGB10A2Unorm, Invalid, UInt, Invalid, 1, 1, 4, ColorFloat );
++	addVkFormatDesc( A2B10G10R10_SNORM_PACK32, Invalid, Invalid, UInt, Invalid, 1, 1, 4, ColorFloat );
++	addVkFormatDesc( A2B10G10R10_USCALED_PACK32, Invalid, Invalid, UInt, Invalid, 1, 1, 4, ColorFloat );
++	addVkFormatDesc( A2B10G10R10_SSCALED_PACK32, Invalid, Invalid, UInt, Invalid, 1, 1, 4, ColorFloat );
+ 	addVkFormatDesc( A2B10G10R10_UINT_PACK32, RGB10A2Uint, Invalid, Invalid, Invalid, 1, 1, 4, ColorUInt16 );
+ 	addVkFormatDesc( A2B10G10R10_SINT_PACK32, Invalid, Invalid, Invalid, Invalid, 1, 1, 4, ColorInt16 );
+ 

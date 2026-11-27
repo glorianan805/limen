@@ -1,0 +1,323 @@
+Wake an idle guest CPU on time for its timers, and let it poll before it
+halts (local patch for Linux 6.18.52).
+
+Hypervisor.framework parks a vCPU that executes WFI on a pthread condition
+variable inside the framework. Two costs follow, both measured in the guest
+on an M5 Max in 2026-11:
+
+- Timer wakes are late. The framework waits for a halted vCPU's next timer
+  with a timed condition wait, which macOS ends late by a share of the
+  interval: a 1 ms sleep on an idle CPU took 1.14 to 1.5 ms and a 4 ms
+  sleep 4.4 to 5.2 ms. Only realtime host threads are exempt.
+- Wakes from another CPU are slow. The sender's IPI becomes a
+  pthread_cond_signal: a pipe ping-pong between two pinned CPUs costs
+  16 us per round trip, against 1.2 us when neither CPU halts.
+
+arm64 has no TIF_POLLING_NRFLAG, so an idle CPU can only be woken by IPI
+and the haltpoll cpuidle driver cannot be built. This patch:
+
+- defines TIF_POLLING_NRFLAG for arm64, builds the generic poll state
+  (ARCH_HAS_CPU_RELAX), and lets the haltpoll driver and governor load on
+  arm64 without the x86 KVM hints;
+- makes timer wakes precise: the halt state halts for three quarters of the
+  time to the next timer, and spins through the last 60 us with interrupts
+  on (cpuidle_haltpoll.timer_spin_ns, timer_early_shift,
+  timer_precise_max_ns; timer_spin_ns=0 turns it off). On by default:
+  1 ms sleeps end 7 us late on an idle guest; during a DX12 game the 90th
+  percentile fell from 185 to 31 us; host CPU rose 2% in the game and not
+  measurably on an idle desktop;
+- leaves polling before a halt off by default on arm64
+  (haltpoll.guest_halt_poll_ns=0). A 20 us poll cut the ping-pong to
+  2.6 us, but in the Shadow of the Tomb Raider benchmark it bought 1%
+  (DX11) to 3% (DX12) frame rate for 7 to 14% more host CPU, and a 200 us
+  poll 34% more CPU for nothing. Boot with
+  haltpoll.guest_halt_poll_ns=20000 to turn it on;
+- keeps the tick when the governor halts right after a poll, because a
+  non-zero poll limit means the last halts were short
+  (haltpoll.guest_halt_poll_keep_tick).
+
+Upstream checked 2026-11-13: mainline (7.4-rc2) still restricts haltpoll
+to x86 and has no arm64 TIF_POLLING_NRFLAG. Ankur Arora's
+"barrier: Add smp_cond_load_{relaxed,acquire}_timeout()" (v14, 2026-07)
+is the prerequisite for the arm64 poll_idle() work, which is to be posted
+after it. Replace the polling half of this patch with that series when it
+lands; the timer half is specific to this host.
+https://lkml.iu.edu/2607.2/00219.html
+https://lkml.iu.edu/hypermail/linux/kernel/2502.2/04065.html
+
+Assisted-by: LLM
+
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -310,6 +310,9 @@
+ config 64BIT
+ 	def_bool y
+ 
++config ARCH_HAS_CPU_RELAX
++	def_bool y
++
+ config MMU
+ 	def_bool y
+ 
+--- a/arch/arm64/include/asm/thread_info.h
++++ b/arch/arm64/include/asm/thread_info.h
+@@ -71,6 +71,7 @@
+ #define TIF_SECCOMP		11	/* syscall secure computing */
+ #define TIF_SYSCALL_EMU		12	/* syscall emulation active */
+ #define TIF_PATCH_PENDING	13	/* pending live patching update */
++#define TIF_POLLING_NRFLAG	17	/* idle is polling for TIF_NEED_RESCHED */
+ #define TIF_MEMDIE		18	/* is terminating due to OOM killer */
+ #define TIF_FREEZE		19
+ #define TIF_RESTORE_SIGMASK	20
+@@ -98,6 +99,7 @@
+ #define _TIF_SECCOMP		(1 << TIF_SECCOMP)
+ #define _TIF_SYSCALL_EMU	(1 << TIF_SYSCALL_EMU)
+ #define _TIF_PATCH_PENDING	(1 << TIF_PATCH_PENDING)
++#define _TIF_POLLING_NRFLAG	(1 << TIF_POLLING_NRFLAG)
+ #define _TIF_UPROBE		(1 << TIF_UPROBE)
+ #define _TIF_SINGLESTEP		(1 << TIF_SINGLESTEP)
+ #define _TIF_32BIT		(1 << TIF_32BIT)
+--- a/drivers/cpuidle/Kconfig
++++ b/drivers/cpuidle/Kconfig
+@@ -35,7 +35,7 @@
+ 
+ config CPU_IDLE_GOV_HALTPOLL
+ 	bool "Haltpoll governor (for virtualized systems)"
+-	depends on KVM_GUEST
++	depends on KVM_GUEST || ARM64
+ 	help
+ 	  This governor implements haltpoll idle state selection, to be
+ 	  used in conjunction with the haltpoll cpuidle driver, allowing
+@@ -73,7 +73,7 @@
+ 
+ config HALTPOLL_CPUIDLE
+ 	tristate "Halt poll cpuidle driver"
+-	depends on X86 && KVM_GUEST
++	depends on (X86 && KVM_GUEST) || ARM64
+ 	select CPU_IDLE_GOV_HALTPOLL
+ 	default y
+ 	help
+--- a/drivers/cpuidle/cpuidle-haltpoll.c
++++ b/drivers/cpuidle/cpuidle-haltpoll.c
+@@ -17,6 +17,12 @@
+ #include <linux/sched/idle.h>
+ #include <linux/kvm_para.h>
+ #include <linux/cpuidle_haltpoll.h>
++#ifdef CONFIG_ARM64
++#include <linux/hrtimer.h>
++#include <linux/ktime.h>
++#include <linux/sched/clock.h>
++#include <linux/tick.h>
++#endif
+ 
+ static bool force __read_mostly;
+ module_param(force, bool, 0444);
+@@ -25,6 +31,94 @@
+ static struct cpuidle_device __percpu *haltpoll_cpuidle_devices;
+ static enum cpuhp_state haltpoll_hp_state;
+ 
++#ifdef CONFIG_ARM64
++/*
++ * The host wakes a halted CPU for its next timer late, by a share of the
++ * time it was asked to wait: a sleep of 1 ms ends 130 to 500 us late and one
++ * of 16 ms up to 6 ms late. A running CPU gets its timer interrupt on time.
++ * So halt for only part of the wait, and spin through the last stretch.
++ */
++
++/* Spin instead of halting when the next timer is at most this far away. */
++static unsigned int timer_spin_ns __read_mostly = 60000;
++module_param(timer_spin_ns, uint, 0644);
++
++/* Halt for the time to the next timer less this fraction (1 >> shift). */
++static unsigned int timer_early_shift __read_mostly = 2;
++module_param(timer_early_shift, uint, 0644);
++
++/* Timers further away than this are left to the host. */
++static unsigned int timer_precise_max_ns __read_mostly = 100000000;
++module_param(timer_precise_max_ns, uint, 0644);
++
++static DEFINE_PER_CPU(struct hrtimer, haltpoll_early_timer);
++
++static enum hrtimer_restart haltpoll_early_wake(struct hrtimer *timer)
++{
++	return HRTIMER_NORESTART;
++}
++
++static __cpuidle void haltpoll_halt(void)
++{
++	ct_cpuidle_enter();
++	arch_cpu_idle();
++	ct_cpuidle_exit();
++}
++
++static void haltpoll_spin(u64 limit_ns)
++{
++	u64 start = local_clock();
++	unsigned int loops = 0;
++
++	raw_local_irq_enable();
++	if (!current_set_polling_and_test()) {
++		while (!need_resched()) {
++			cpu_relax();
++			if (loops++ < 200)
++				continue;
++			loops = 0;
++			if (local_clock() - start > limit_ns)
++				break;
++		}
++	}
++	raw_local_irq_disable();
++	current_clr_polling();
++}
++
++static int default_enter_idle(struct cpuidle_device *dev,
++			      struct cpuidle_driver *drv, int index)
++{
++	unsigned int spin_ns = READ_ONCE(timer_spin_ns);
++	struct hrtimer *early = NULL;
++	s64 remaining;
++
++	if (current_clr_polling_and_test())
++		return index;
++
++	if (spin_ns) {
++		unsigned int shift = READ_ONCE(timer_early_shift);
++
++		remaining = ktime_to_ns(ktime_sub(tick_nohz_get_next_hrtimer(),
++						  ktime_get()));
++		if (remaining <= (s64)spin_ns) {
++			/* Past the timer too, in case it wakes nothing here. */
++			haltpoll_spin(max_t(s64, remaining, 0) + 20000);
++			return index;
++		}
++		if (shift && remaining <= (s64)READ_ONCE(timer_precise_max_ns)) {
++			early = this_cpu_ptr(&haltpoll_early_timer);
++			hrtimer_start(early,
++				      ns_to_ktime(remaining - (remaining >> shift)),
++				      HRTIMER_MODE_REL_PINNED_HARD);
++		}
++	}
++
++	haltpoll_halt();
++	if (early)
++		hrtimer_try_to_cancel(early);
++	return index;
++}
++#else
+ static __cpuidle int default_enter_idle(struct cpuidle_device *dev,
+ 					struct cpuidle_driver *drv, int index)
+ {
+@@ -34,6 +128,7 @@
+ 	arch_cpu_idle();
+ 	return index;
+ }
++#endif
+ 
+ static struct cpuidle_driver haltpoll_driver = {
+ 	.name = "haltpoll",
+@@ -42,6 +137,10 @@
+ 		{ /* entry 0 is for polling */ },
+ 		{
+ 			.enter			= default_enter_idle,
++#ifdef CONFIG_ARM64
++			/* default_enter_idle() runs code before it stops RCU. */
++			.flags			= CPUIDLE_FLAG_RCU_IDLE,
++#endif
+ 			.exit_latency		= 1,
+ 			.target_residency	= 1,
+ 			.power_usage		= -1,
+@@ -60,6 +159,11 @@
+ 	dev = per_cpu_ptr(haltpoll_cpuidle_devices, cpu);
+ 	if (!dev->registered) {
+ 		dev->cpu = cpu;
++#ifdef CONFIG_ARM64
++		hrtimer_setup(per_cpu_ptr(&haltpoll_early_timer, cpu),
++			      haltpoll_early_wake, CLOCK_MONOTONIC,
++			      HRTIMER_MODE_REL_PINNED_HARD);
++#endif
+ 		if (cpuidle_register_device(dev)) {
+ 			pr_notice("cpuidle_register_device %d failed!\n", cpu);
+ 			return -EIO;
+@@ -93,22 +197,26 @@
+ 	haltpoll_cpuidle_devices = NULL;
+ }
+ 
++#ifdef CONFIG_X86
+ static bool haltpoll_want(void)
+ {
+ 	return kvm_para_has_hint(KVM_HINTS_REALTIME) || force;
+ }
++#endif
+ 
+ static int __init haltpoll_init(void)
+ {
+ 	int ret;
+ 	struct cpuidle_driver *drv = &haltpoll_driver;
+ 
++#ifdef CONFIG_X86
+ 	/* Do not load haltpoll if idle= is passed */
+ 	if (boot_option_idle_override != IDLE_NO_OVERRIDE)
+ 		return -ENODEV;
+ 
+ 	if (!kvm_para_available() || !haltpoll_want())
+ 		return -ENODEV;
++#endif
+ 
+ 	cpuidle_poll_state_init(drv);
+ 
+--- a/drivers/cpuidle/governors/haltpoll.c
++++ b/drivers/cpuidle/governors/haltpoll.c
+@@ -21,7 +21,14 @@
+ #include <linux/kvm_para.h>
+ #include <trace/events/power.h>
+ 
+-static unsigned int guest_halt_poll_ns __read_mostly = 200000;
++/*
++ * Off by default on arm64, where the host is Limen. Polling for 20 us before
++ * a halt cuts a cross-CPU wake from 16.6 to 2.6 us, but in games it bought
++ * 1 to 3% frame rate for 7 to 14% more host CPU. To turn it on, boot with
++ * haltpoll.guest_halt_poll_ns=20000.
++ */
++static unsigned int guest_halt_poll_ns __read_mostly =
++	IS_ENABLED(CONFIG_ARM64) ? 0 : 200000;
+ module_param(guest_halt_poll_ns, uint, 0644);
+ 
+ /* division factor to shrink halt_poll_ns */
+@@ -40,6 +47,10 @@
+ static bool guest_halt_poll_allow_shrink __read_mostly = true;
+ module_param(guest_halt_poll_allow_shrink, bool, 0644);
+ 
++/* keep the tick when halting after a poll that recent short halts justified */
++static bool guest_halt_poll_keep_tick __read_mostly = true;
++module_param(guest_halt_poll_keep_tick, bool, 0644);
++
+ /**
+  * haltpoll_select - selects the next idle state to enter
+  * @drv: cpuidle driver containing state data
+@@ -63,8 +74,16 @@
+ 	/* Last state was poll? */
+ 	if (dev->last_state_idx == 0) {
+ 		/* Halt if no event occurred on poll window */
+-		if (dev->poll_time_limit == true)
++		if (dev->poll_time_limit == true) {
++			/*
++			 * A non-zero poll limit means recent halts were short.
++			 * Stopping and restarting the tick around another short
++			 * one costs more than the halt itself.
++			 */
++			if (guest_halt_poll_keep_tick)
++				*stop_tick = false;
+ 			return 1;
++		}
+ 
+ 		*stop_tick = false;
+ 		/* Otherwise, poll again */
+@@ -148,7 +167,7 @@
+ 
+ static int __init init_haltpoll(void)
+ {
+-	if (kvm_para_available())
++	if (IS_ENABLED(CONFIG_ARM64) || kvm_para_available())
+ 		return cpuidle_register_governor(&haltpoll_governor);
+ 
+ 	return 0;

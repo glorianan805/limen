@@ -1,0 +1,320 @@
+Opt-in GPU-derived fixed-pool ordered XFB pages. No CPU draw-argument readback.
+Archive 4c4d0012 for page-aware DrawInfo and local scratch indices.
+Upstream checked 2026-10-10: MoltenVK 1943/2775 and Mesa kk !44928.
+Fixed encoder command pool is intentional first integration; GPU-created ICB
+commands remain separate research. Assisted-by: LLM
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -2096,6 +2096,8 @@
+ 		statement("uint32_t vertexOffset;");
+ 		statement("uint32_t firstInstance;");
+ 		statement("uint32_t vertexStrides[32];");
++		statement("uint64_t invocationBase;");
++		statement("uint32_t paged;");
+ 
+ 		end_scope(";");
+ 
+@@ -2132,14 +2134,18 @@
+ 		statement("uint3 positionInGrid [[thread_position_in_grid]])");
+ 
+ 		begin_scope();
+-		statement("payload.primitiveIndex = positionInGrid.x;");
++        statement("uint pageCaptureIndex = positionInGrid.x;");
+         statement("uint primitiveCount = drawInfo->vertexCount;");
+         statement("switch (drawInfo->topoStrip) {");
+         statement("case 1: primitiveCount /= 2; break; case 2: primitiveCount = primitiveCount > 1 ? primitiveCount - 1 : 0; break;");
+         statement("case 3: primitiveCount /= 3; break; case 4: case 5: primitiveCount = primitiveCount > 2 ? primitiveCount - 2 : 0; break;");
+         statement("case 6: primitiveCount /= 4; break; case 7: primitiveCount = primitiveCount > 3 ? primitiveCount - 3 : 0; break;");
+         statement("case 8: primitiveCount /= 6; break; case 9: primitiveCount = primitiveCount > 5 ? (primitiveCount - 4) / 2 : 0; break; }");
+-        statement("payload.captureIndex = positionInGrid.y * primitiveCount + positionInGrid.x;");
++        statement("if (drawInfo->paged) {");
++        statement("ulong invocation = drawInfo->invocationBase + positionInGrid.x;");
++        statement("positionInGrid = uint3(uint(invocation % primitiveCount), uint(invocation / primitiveCount), 0); }");
++        statement("payload.primitiveIndex = positionInGrid.x;");
++        statement("payload.captureIndex = drawInfo->paged ? pageCaptureIndex : positionInGrid.y * primitiveCount + positionInGrid.x;");
+ 
+ 		if (msl_options.input_primitive_type == Options::PrimitiveTopology::TriangleStrip)
+ 		{
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+@@ -169,8 +169,10 @@
+ 	uint32_t vertexOffset;
+ 	uint32_t firstInstance;
+ 	uint32_t vertexStrides[32];
++	uint64_t invocationBase;
++	uint32_t paged;
+ };
+-static_assert(sizeof(DrawInfo) == 160);
++static_assert(sizeof(DrawInfo) == 176);
+ 
+ static void geometryVertexStrides(MVKCommandEncoder* cmdEncoder, uint32_t* strides) {
+     auto* pipeline = cmdEncoder->getGraphicsPipeline();
+@@ -203,12 +205,12 @@
+     const MVKMTLBufferAllocation* scratch = nullptr;
+     uint32_t params[71] = {};
+ };
+-static OrderedXfbDraw prepareOrderedXfb(MVKCommandEncoder* enc, uint32_t vertices, uint32_t instances) {
++static OrderedXfbDraw prepareOrderedXfb(MVKCommandEncoder* enc, uint32_t vertices, uint32_t instances, uint32_t pageInvocations = 0) {
+     OrderedXfbDraw draw;
+     if (!enc->_transformFeedbackEnabled || !enc->_transformFeedbackCounterBinding.mtlBuffer) return draw;
+     auto* pipeline = enc->getGraphicsPipeline();
+     if (!pipeline->getOrderedXfbLayout(draw.params + 3, draw.params + 7, draw.params[1], draw.params[2])) return draw;
+-    uint64_t invocations = meshPrimitiveCount(enc->getVkGraphics().getPrimitiveTopology(), vertices) * uint64_t(instances);
++    uint64_t invocations = pageInvocations ? pageInvocations : meshPrimitiveCount(enc->getVkGraphics().getPrimitiveTopology(), vertices) * uint64_t(instances);
+     uint64_t records = invocations * draw.params[1];
+     uint64_t bytes = (invocations + records) * sizeof(uint32_t);
+     uint64_t addresses[10] = {};
+@@ -216,6 +218,7 @@
+     if (!invocations || invocations > UINT32_MAX || bytes > enc->getMTLDevice().maxBufferLength) return draw;
+     draw.params[0] = uint32_t(invocations);
+     draw.scratch = enc->getTempMTLBuffer(NSUInteger(bytes));
++    if (!draw.scratch) return draw;
+     uint64_t address = draw.scratch->_mtlBuffer.gpuAddress + draw.scratch->_offset;
+     addresses[4] = address; addresses[5] = address + invocations * sizeof(uint32_t);
+     uint64_t offset = (invocations + records) * sizeof(uint32_t);
+@@ -250,7 +253,7 @@
+     state.bindBuffer(compute, counter.mtlBuffer, counter.offset, 1);
+     state.bindBuffer(compute, capacity.mtlBuffer, capacity.offset, 2);
+     state.bindBytes(compute, draw.params, sizeof(draw.params), 3);
+-    [compute useResource:draw.scratch->_mtlBuffer usage:MTLResourceUsageRead];
++    [compute useResource:draw.scratch->_mtlBuffer usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+     for (const auto& output : enc->_transformFeedbackOutputs)
+         if (output.mtlBuffer) [compute useResource:output.mtlBuffer usage:MTLResourceUsageWrite];
+     [compute dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+@@ -268,6 +271,97 @@
+ 	}
+ }
+ 
++static void pagedXfbError(MVKCommandEncoder* enc, const char* message) {
++    enc->_cmdBuffer->setConfigurationResult(enc->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "%s", message));
++    enc->getDevice()->markLost();
++}
++
++// Pool size does not depend on CPU-visible arguments. The GPU masks inactive
++// pages, supplies global IDs and checks the pool budget before any draw executes.
++static void encodePagedGeometryIndirect(MVKCommandEncoder* enc, id<MTLBuffer> arguments,
++                                       VkDeviceSize offset, uint32_t stride, uint32_t draws,
++                                       const MVKIndexMTLBufferBinding* index) {
++    constexpr uint32_t pageSize = 1024, maxPages = 64;
++    auto* pipeline = enc->getGraphicsPipeline();
++    uint32_t layout[71] = {};
++    if (!pipeline->getOrderedXfbLayout(layout + 3, layout + 7, layout[1], layout[2])) {
++        pagedXfbError(enc, "Paged XFB has no supported capture layout; no fallback."); return;
++    }
++    uint64_t records = uint64_t(pageSize) * layout[1];
++    uint64_t bytes = (pageSize + records) * sizeof(uint32_t);
++    for (uint32_t b = 0; b < 4; ++b) bytes += records * layout[3+b];
++    uint64_t budget = 64ull * 1024 * 1024;
++    if (const char* configured = getenv("LIMEN_MOLTENVK_XFB_SCRATCH_BYTES")) {
++        char* end = nullptr;
++        budget = strtoull(configured, &end, 10);
++        if (!*configured || *end || !budget) {
++            pagedXfbError(enc, "Invalid paged XFB scratch budget."); return;
++        }
++    }
++    if (bytes > budget || bytes > enc->getMTLDevice().maxBufferLength) {
++        pagedXfbError(enc, "Paged XFB scratch budget exhausted; no fallback or partial capture."); return;
++    }
++    auto page = prepareOrderedXfb(enc, 0, 0, pageSize);
++    if (!page.table || !page.scratch) {
++        pagedXfbError(enc, "Paged XFB scratch allocation failed; no fallback."); return;
++    }
++    auto* dispatch = enc->getTempMTLBuffer(maxPages * sizeof(MTLDispatchThreadgroupsIndirectArguments), true);
++    auto* infos = enc->getTempMTLBuffer(maxPages * sizeof(DrawInfo), true);
++    if (!dispatch || !infos) { pagedXfbError(enc, "Paged XFB metadata allocation failed."); return; }
++    DrawInfo prototype = {};
++    prototype.indexed = index != nullptr;
++    prototype.indexSize = index ? mvkMTLIndexTypeSizeInBytes((MTLIndexType)index->mtlIndexType) : 0;
++    prototype.indexBuffer = index ? index->mtlBuffer.gpuAddress + index->offset : 0;
++    prototype.topoStrip = enc->getVkGraphics().getPrimitiveTopology();
++    geometryVertexStrides(enc, prototype.vertexStrides);
++    uint32_t config[2] = {pageSize, maxPages};
++    for (uint32_t draw = 0; draw < draws; ++draw) {
++        id<MTLBuffer> status = [enc->getMTLDevice() newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
++        if (!status) { pagedXfbError(enc, "Paged XFB status allocation failed."); return; }
++        *(uint32_t*)status.contents = 0;
++        enc->encodeStoreActions(true);
++        auto compute = enc->getMTLComputeEncoder(kMVKCommandUseDrawIndirectConvertBuffers);
++        auto& state = enc->getMtlCompute();
++        state.bindPipeline(compute, enc->getCommandEncodingPool()->getPagedXfbMTLComputePipelineState());
++        state.bindBuffer(compute, arguments, offset + uint64_t(draw) * stride, 0);
++        state.bindBuffer(compute, dispatch->_mtlBuffer, dispatch->_offset, 1);
++        state.bindBuffer(compute, infos->_mtlBuffer, infos->_offset, 2);
++        state.bindBytes(compute, &prototype, sizeof(prototype), 3);
++        state.bindBuffer(compute, status, 0, 4);
++        state.bindBytes(compute, config, sizeof(config), 5);
++        [compute dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
++        auto* device = enc->getDevice();
++        [enc->_mtlCmdBuffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
++            if (completed.status == MTLCommandBufferStatusCompleted && *(uint32_t*)status.contents) {
++                device->reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "Paged XFB GPU command budget exhausted; draw rejected without fallback.");
++                device->markLost();
++            }
++        }];
++        [status release]; // Completion block owns the status; no draw-argument readback.
++        enc->beginMetalRenderPass(kMVKCommandUseRestartSubpass);
++        for (uint32_t p = 0; p < maxPages; ++p) {
++            enc->finalizeDrawState(kMVKGraphicsStageRasterization);
++            if (!pipeline->hasValidMTLPipelineStates()) return;
++            bindGeometryVertexBuffers(enc, pipeline);
++            if (index) [enc->_mtlRenderEncoder useResource:index->mtlBuffer usage:MTLResourceUsageRead stages:MTLRenderStageObject];
++            bindOrderedXfb(enc, page);
++            for (const auto* binding : {&enc->_transformFeedbackCounterBinding,
++                                       &enc->_transformFeedbackCapacityBinding,
++                                       &enc->_transformFeedbackBaseBinding}) {
++                if (binding->mtlBuffer) {
++                    MVKResourceBinder::Mesh().setBuffer(enc->_mtlRenderEncoder, binding->mtlBuffer, binding->offset, binding->index);
++                    [enc->_mtlRenderEncoder useResource:binding->mtlBuffer usage:MTLResourceUsageRead | MTLResourceUsageWrite stages:MTLRenderStageMesh];
++                }
++            }
++            [enc->_mtlRenderEncoder setObjectBuffer:infos->_mtlBuffer offset:infos->_offset + p * sizeof(DrawInfo) atIndex:pipeline->getDrawInfoBufferIndex()];
++            [enc->_mtlRenderEncoder drawMeshThreadgroupsWithIndirectBuffer:dispatch->_mtlBuffer
++                indirectBufferOffset:dispatch->_offset + p * sizeof(MTLDispatchThreadgroupsIndirectArguments)
++                threadsPerObjectThreadgroup:MTLSizeMake(1,1,1) threadsPerMeshThreadgroup:MTLSizeMake(1,1,1)];
++            finishOrderedXfb(enc, page);
++        }
++    }
++}
++
+ static void encodeGeometryIndirect(MVKCommandEncoder* cmdEncoder,
+ 										 id<MTLBuffer> indirectBuffer,
+ 										 VkDeviceSize indirectBufferOffset,
+@@ -275,6 +369,11 @@
+ 										 uint32_t drawCount,
+ 										 const MVKIndexMTLBufferBinding* indexBuffer) {
+ 	if (!drawCount) { return; }
++    if (cmdEncoder->_transformFeedbackEnabled) {
++        encodePagedGeometryIndirect(cmdEncoder, indirectBuffer, indirectBufferOffset,
++                                    indirectBufferStride, drawCount, indexBuffer);
++        return;
++    }
+ 
+ 	auto* pipeline = cmdEncoder->getGraphicsPipeline();
+ 	auto* dispatchBuffer = cmdEncoder->getTempMTLBuffer(sizeof(MTLDispatchThreadgroupsIndirectArguments) * drawCount, true);
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.h b/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.h
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.h
+@@ -125,6 +125,7 @@
+ 	id<MTLComputePipelineState> getCmdDrawIndirectConvertBuffersMTLComputePipelineState(bool indexed);
+     id<MTLComputePipelineState> getCmdDrawIndirectCountConvertBuffersMTLComputePipelineState(bool indexed);
+ 	id<MTLComputePipelineState> getOrderedXfbMTLComputePipelineState();
++	id<MTLComputePipelineState> getPagedXfbMTLComputePipelineState();
+ 	id<MTLComputePipelineState> getCmdDrawIndirectMeshConvertBuffersMTLComputePipelineState(bool indexed);
+ 
+ 	/** Returns a MTLComputePipelineState for converting an indirect buffer for use in a tessellated draw. */
+@@ -180,6 +181,7 @@
+ 	id<MTLComputePipelineState> _mtlDrawIndirectCountConvertBuffersComputePipelineState[2] = {nil, nil};
+ 	id<MTLComputePipelineState> _mtlDrawIndirectConvertBuffersComputePipelineState[2] = {nil, nil};
+ 	id<MTLComputePipelineState> _mtlOrderedXfbComputePipelineState = nil;
++	id<MTLComputePipelineState> _mtlPagedXfbComputePipelineState = nil;
+ 	id<MTLComputePipelineState> _mtlDrawIndirectMeshConvertBuffersComputePipelineState[2] = {nil, nil};
+ 	id<MTLComputePipelineState> _mtlDrawIndirectTessConvertBuffersComputePipelineState[2] = {nil, nil};
+ 	id<MTLComputePipelineState> _mtlDrawIndexedCopyIndexBufferComputePipelineState[2] = {nil, nil};
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.mm b/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.mm
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.mm
+@@ -251,6 +251,8 @@
+ 
+     [_mtlOrderedXfbComputePipelineState release];
+     _mtlOrderedXfbComputePipelineState = nil;
++    [_mtlPagedXfbComputePipelineState release];
++    _mtlPagedXfbComputePipelineState = nil;
+     [_mtlDrawIndirectMeshConvertBuffersComputePipelineState[0] release];
+     [_mtlDrawIndirectMeshConvertBuffersComputePipelineState[1] release];
+     _mtlDrawIndirectMeshConvertBuffersComputePipelineState[0] = nil;
+@@ -283,3 +285,4 @@
+ 
+ 
+ id<MTLComputePipelineState> MVKCommandEncodingPool::getOrderedXfbMTLComputePipelineState() { MVK_ENC_REZ_ACCESS(_mtlOrderedXfbComputePipelineState, newOrderedXfbMTLComputePipelineState(_commandPool)); }
++id<MTLComputePipelineState> MVKCommandEncodingPool::getPagedXfbMTLComputePipelineState() { MVK_ENC_REZ_ACCESS(_mtlPagedXfbComputePipelineState, newPagedXfbMTLComputePipelineState(_commandPool)); }
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h b/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
+@@ -74,6 +74,11 @@
+         }
+     }
+     for (uint b = 0; b < 4; ++b) if (params[3 + b]) counters[b] = cursor[b];
++    // Reused pages must not retain output counts/strip ends from earlier work.
++    device uint* writableCounts = reinterpret_cast<device uint*>(table[4]);
++    device uint* writableEnds = reinterpret_cast<device uint*>(table[5]);
++    for (uint i = 0; i < invocationCount; ++i) writableCounts[i] = 0;
++    for (uint i = 0; i < invocationCount * maxVertices; ++i) writableEnds[i] = 0;
+ }
+ 
+ 
+@@ -431,6 +436,8 @@
+ 	uint32_t vertexOffset;
+ 	uint32_t firstInstance;
+ 	uint32_t vertexStrides[32];
++	uint64_t invocationBase;
++	uint32_t paged;
+ };
+ 
+ static uint32_t meshThreadgroupCount(uint32_t vertexCount, uint32_t primitiveType) {
+@@ -447,6 +454,32 @@
+ 		case 9: return vertexCount > 5 ? (vertexCount - 4) / 2 : 0;
+ 		default: return 0;
+ 	}
++}
++
++// Fixed command pool, GPU-owned active ranges. Never read draw arguments on host.
++kernel void mvkPagedXfbDraw(const device uint* args [[buffer(0)]],
++                          device MTLDispatchThreadgroupsIndirectArguments* dispatch [[buffer(1)]],
++                          device MVKMeshDrawInfo* info [[buffer(2)]],
++                          constant MVKMeshDrawInfo& prototype [[buffer(3)]],
++                          device uint* status [[buffer(4)]],
++                          constant uint2& config [[buffer(5)]]) {
++    uint primitives = meshThreadgroupCount(args[0], prototype.topoStrip);
++    ulong invocations = ulong(primitives) * ulong(args[1]);
++    // A 32x32 product fits in 64 bits; the pool product is likewise wide.
++    bool exhausted = invocations > ulong(config.x) * config.y;
++    status[0] = exhausted ? 1u : 0u;
++    for (uint page = 0; page < config.y; ++page) {
++        ulong first = ulong(page) * config.x;
++        uint length = exhausted || first >= invocations ? 0u : uint(min(ulong(config.x), invocations-first));
++        dispatch[page] = {length, 1, 1};
++        info[page] = prototype;
++        info[page].vertexCount = args[0];
++        info[page].vertexOffset = prototype.indexed ? args[3] : args[2];
++        info[page].firstInstance = prototype.indexed ? args[4] : args[3];
++        if (prototype.indexed) info[page].indexBuffer += ulong(args[2]) * prototype.indexSize;
++        info[page].invocationBase = first;
++        info[page].paged = 1;
++    }
+ }
+ 
+ kernel void cmdDrawIndirectMeshConvertBuffers(const device char* srcBuff [[buffer(0)]],
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.h b/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.h
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.h
+@@ -360,6 +360,7 @@
+ 
+ 	/** Returns a new MTLComputePipelineState for converting the contents of an indirect buffer. */
+ 	id<MTLComputePipelineState> newOrderedXfbMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
++	id<MTLComputePipelineState> newPagedXfbMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+ 	id<MTLComputePipelineState> newCmdDrawIndirectMeshConvertBuffersMTLComputePipelineState(bool indexed, MVKVulkanAPIDeviceObject* owner);
+ 	id<MTLComputePipelineState> newCmdDrawIndirectCountConvertBuffersMTLComputePipelineState(bool indexed, MVKVulkanAPIDeviceObject* owner);
+ 	id<MTLComputePipelineState> newCmdDrawIndirectConvertBuffersMTLComputePipelineState(bool indexed,
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.mm b/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.mm
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.mm
+@@ -714,3 +714,4 @@
+ }
+ 
+ id<MTLComputePipelineState> MVKCommandResourceFactory::newOrderedXfbMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) { return newMTLComputePipelineState("mvkOrderedXfb", owner); }
++id<MTLComputePipelineState> MVKCommandResourceFactory::newPagedXfbMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) { return newMTLComputePipelineState("mvkPagedXfbDraw", owner); }
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -3299,7 +3299,7 @@
+ 	uuidComponentOffset += sizeof(mtlFeatures);
+ 
+ 	// Limen archive schema: reject caches missing fork/depth-clip options.
+-	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d0011);
++	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d0012);
+ }
+ 
+ // Combine OS major (8 bits), OS minor (8 bits), Mac GPU family (8 bits), and

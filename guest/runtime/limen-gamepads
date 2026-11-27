@@ -1,0 +1,180 @@
+#!/usr/bin/python3
+"""Root-owned uinput bridge. Four replace-all slots, no arbitrary evdev codes.
+
+Only the control agent can reach the 0600 socket. Closing a uinput descriptor
+removes its device; one second without a snapshot removes every pad. No FF
+capability is advertised until a return channel for rumble exists.
+"""
+import fcntl
+import glob
+import json
+import os
+from pathlib import Path
+import select
+import socket
+import struct
+import time
+
+SOCKET = '/run/limen/gamepads.sock'
+BUTTONS = (0x130, 0x131, 0x134, 0x133, 0x136, 0x137,
+           0x13a, 0x13b, 0x13c, 0x13d, 0x13e)
+AXES = (0, 1, 3, 4, 2, 5, 16, 17)
+
+
+def validate(pads):
+    if not isinstance(pads, list) or len(pads) != 4:
+        raise ValueError('four controller slots required')
+    for pad in pads:
+        if pad is None:
+            continue
+        if not isinstance(pad, dict) or set(pad) != {'buttons', 'sticks', 'triggers', 'hat'}:
+            raise ValueError('invalid controller fields')
+        if type(pad['buttons']) is not int or not 0 <= pad['buttons'] <= 0x7ff:
+            raise ValueError('invalid buttons')
+        for name, count, low, high in [('sticks', 4, -32768, 32767),
+                                      ('triggers', 2, 0, 65535), ('hat', 2, -1, 1)]:
+            values = pad[name]
+            if (not isinstance(values, list) or len(values) != count
+                    or any(type(v) is not int or not low <= v <= high for v in values)):
+                raise ValueError('invalid ' + name)
+    return pads
+
+
+def events(pad):
+    return ([(1, code, int(bool(pad['buttons'] & (1 << bit))))
+             for bit, code in enumerate(BUTTONS)]
+            + [(3, code, value) for code, value in zip(
+                AXES, pad['sticks'] + pad['triggers'] + pad['hat'])]
+            + [(0, 0, 0)])
+
+
+class Device:
+    def __init__(self, slot):
+        self.fd = os.open('/dev/uinput', os.O_WRONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            for kind in (1, 3):
+                fcntl.ioctl(self.fd, 0x40045564, kind)  # UI_SET_EVBIT
+            for code in BUTTONS:
+                fcntl.ioctl(self.fd, 0x40045565, code)  # UI_SET_KEYBIT
+            for code in AXES:
+                fcntl.ioctl(self.fd, 0x40045567, code)  # UI_SET_ABSBIT
+                low, high = ((-1, 1) if code >= 16 else
+                             (0, 65535) if code in (2, 5) else (-32768, 32767))
+                fcntl.ioctl(self.fd, 0x401c5504, struct.pack(
+                    '=H2x6i', code, 0, low, high, 0, 0, 0))  # UI_ABS_SETUP
+            # Linux's standard gamepad buttons/axes, with our own virtual ID.
+            fcntl.ioctl(self.fd, 0x405c5503, struct.pack(
+                '=4H80sI', 6, 0x1209, 0x4c4d, 1,
+                f'Limen Controller {slot + 1}'.encode(), 0))  # UI_DEV_SETUP
+            fcntl.ioctl(self.fd, 0x5501)  # UI_DEV_CREATE
+            name = bytearray(256)
+            fcntl.ioctl(self.fd, 0x8100552c, name, True)  # UI_GET_SYSNAME
+            sysname = name.split(b'\0', 1)[0].decode('ascii')
+            # This minimal desktop has no logind seat ACLs. Give only this
+            # device's event/joystick nodes to the desktop account.
+            self.sysfs = Path('/sys/devices/virtual/input') / sysname
+            self.access_until = time.monotonic() + 2
+            self.access_next = 0
+            self.grant_access()
+        except Exception:
+            self.close()
+            raise
+
+    def grant_access(self):
+        now = time.monotonic()
+        if now < self.access_next or now > self.access_until:
+            return
+        self.access_next = now + 0.1
+        for kind in ('event*', 'js*'):
+            for entry in glob.glob(str(self.sysfs / kind)):
+                node = Path('/dev/input') / Path(entry).name
+                if node.exists():
+                    os.chown(node, 1000, 1000)
+                    os.chmod(node, 0o600)
+
+    def update(self, pad):
+        self.grant_access()
+        data = b''.join(struct.pack('=qqHHi', 0, 0, *event) for event in events(pad))
+        if os.write(self.fd, data) != len(data):
+            raise OSError('short controller write')
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+
+class Bridge:
+    def __init__(self, factory=Device):
+        self.devices = [None] * 4
+        self.factory = factory
+        self.last = time.monotonic()
+
+    def update(self, pads):
+        validate(pads)  # Validate the whole message before changing any device.
+        try:
+            for slot, pad in enumerate(pads):
+                if pad is None:
+                    if self.devices[slot] is not None:
+                        self.devices[slot].close()
+                        self.devices[slot] = None
+                else:
+                    if self.devices[slot] is None:
+                        self.devices[slot] = self.factory(slot)
+                    self.devices[slot].update(pad)
+            self.last = time.monotonic()
+        except Exception:
+            self.close()
+            raise
+
+    def expire(self, now):
+        if now - self.last >= 1:
+            self.close()
+
+    def close(self):
+        for device in self.devices:
+            if device is not None:
+                device.close()
+        self.devices = [None] * 4
+
+
+def serve():
+    Path(SOCKET).parent.mkdir(parents=True, exist_ok=True)
+    # The service owns this socket for the lifetime of one control session.
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(SOCKET)
+        os.chmod(SOCKET, 0o600)
+        server.listen(1)
+        bridge = Bridge()
+        try:
+            while True:
+                bridge.expire(time.monotonic())
+                if not select.select([server], [], [], 0.1)[0]:
+                    continue
+                conn, _ = server.accept()
+                with conn:
+                    conn.settimeout(0.05)
+                    try:
+                        payload = bytearray()
+                        while len(payload) <= 4096:
+                            chunk = conn.recv(min(4097 - len(payload), 4096))
+                            if not chunk:
+                                break
+                            payload.extend(chunk)
+                        if len(payload) > 4096:
+                            raise ValueError('controller message too large')
+                        bridge.update(json.loads(payload))
+                        conn.sendall(b'ok')
+                    except (ValueError, OSError) as error:
+                        bridge.close()
+                        try:
+                            conn.sendall(str(error).encode()[:512])
+                        except OSError:
+                            pass
+        finally:
+            bridge.close()
+            os.unlink(SOCKET)
+
+
+if __name__ == '__main__':
+    serve()

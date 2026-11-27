@@ -1,0 +1,67 @@
+From: Limen local research
+Subject: [PATCH] Reject tessellation XFB visibly until the ordered adapter exists
+
+Opt-in XFB4 only. Rechecked MoltenVK #2820 (open, no reviews), #1943,
+SPIRV-Cross tessellation/XFB work and KK !44928 on 2026-10-10.
+TES+GS currently succeeds without capturing any output. TES-only emits invalid
+MSL. Fail the selected XFB entry point explicitly instead. No generated MSL
+or shader archive layout changes; schema stays 4c4d0013.
+
+2026-10-11: native CTS tessellation.invariance.primitive_set also finds zero
+GS primitives in a non-XFB TES+GS pipeline. Reject that unsupported pipeline
+visibly too; a successful pipeline must not silently skip the geometry stage.
+Rechecked MoltenVK #2820/#1943, SPIRV-Cross #2200 and KK !44928 discussion.
+
+Assisted-by: LLM
+---
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -879,6 +879,28 @@
+ 	return false;
+ }
+ 
++// Match the selected entry point, not an unrelated entry in a multi-entry module.
++static bool mvkEntryPointUsesXfb(const std::vector<uint32_t>& words, const char* name, spv::ExecutionModel model) {
++    uint32_t entry = 0;
++    for (size_t i = 5; i < words.size();) {
++        uint32_t count = words[i] >> 16, opcode = words[i] & 0xffff;
++        if (!count || count > words.size() - i) return false;
++        if (opcode == spv::OpEntryPoint && count >= 4 && words[i+1] == model) {
++            size_t bytes = (count-3) * sizeof(uint32_t), length = strlen(name)+1;
++            if (length <= bytes && !memcmp(words.data()+i+3, name, length)) entry = words[i+2];
++        }
++        i += count;
++    }
++    if (!entry) return false;
++    for (size_t i = 5; i < words.size();) {
++        uint32_t count = words[i] >> 16, opcode = words[i] & 0xffff;
++        if (!count || count > words.size() - i) return false;
++        if (opcode == spv::OpExecutionMode && count >= 3 && words[i+1] == entry && words[i+2] == spv::ExecutionModeXfb) return true;
++        i += count;
++    }
++    return false;
++}
++
+ MVKGraphicsPipeline::MVKGraphicsPipeline(MVKDevice* device,
+ 										 MVKPipelineCache* pipelineCache,
+ 										 MVKPipeline* parent,
+@@ -1018,6 +1040,18 @@
+ 	std::string reflectErrorLog;
+ 	if (pTessCtlSS && pTessEvalSS) {
+ 		_isTessellationPipeline = true;
++        if (mvkEntryPointUsesXfb(_tessEvalModule->getSPIRV(), pTessEvalSS->pName, spv::ExecutionModelTessellationEvaluation) ||
++            (pGeometrySS && mvkEntryPointUsesXfb(_geometryModule->getSPIRV(), pGeometrySS->pName, spv::ExecutionModelGeometry))) {
++            setConfigurationResult(reportError(VK_ERROR_FEATURE_NOT_PRESENT,
++                "Ordered tessellation XFB requires the unimplemented domain/TES adapter; capture is not discarded or reordered."));
++            return;
++        }
++        if (pGeometrySS) {
++            setConfigurationResult(reportError(VK_ERROR_FEATURE_NOT_PRESENT,
++                "Tessellation followed by geometry requires the unimplemented domain/TES adapter; the geometry stage is not silently skipped."));
++            return;
++        }
++
+ 
+ 		if (!getTessReflectionData(_tessCtlModule->getSPIRV(), pTessCtlSS->pName, _tessEvalModule->getSPIRV(), pTessEvalSS->pName, reflectData, reflectErrorLog) ) {
+ 			setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED, "Failed to reflect tessellation shaders: %s", reflectErrorLog.c_str()));

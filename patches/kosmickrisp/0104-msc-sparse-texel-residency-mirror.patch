@@ -1,0 +1,469 @@
+Reference-commit: 69f1f21f0258a77046dbaeb8ed7a8ad37a683006
+
+Subject: [PATCH] kk: lower sparse texel residency through an immutable mirror
+
+Apply after 0102, before the 0120 worker successors. Preserve 0090's
+consumed-status rejection for image sampling and unrepresented result shapes.
+
+The pinned converter returns incorrect CheckAccessFullyMapped status even
+for dense and mapped sparse resources. For 32-bit texel fetch/read, keep the
+ordinary data operation and read an independent R8Uint sparse mirror. Every
+resident tile aliases one immutable byte-one heap page; unmapped tiles read
+zero. Application data, including zero data and alias writes, cannot set the
+mirror value. BindSparse orders both mappings through the existing queue
+separator and sparse encoder barrier. The legacy MSL residency texture is
+unchanged.
+
+Reuse the existing eight-byte image-minLOD metadata slot only for texel
+descriptors; copy/push snapshots already copy it, and null writes clear it.
+No per-draw upload or compilation is introduced. One 64 KiB page is shared
+per MSC device, plus one virtual texture and heap descriptor per sparse
+buffer. Mapping updates need one single-tile entry per changed page because
+all entries alias heap page zero.
+
+Public API basis:
+https://developer.apple.com/documentation/metal/reading-and-writing-to-sparse-textures
+https://registry.khronos.org/vulkan/specs/latest/html/vkspec.html#sparsememory
+
+
+
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_buffer_view.h b/src/kosmickrisp/vulkan/kk_buffer_view.h
+--- a/src/kosmickrisp/vulkan/kk_buffer_view.h
++++ b/src/kosmickrisp/vulkan/kk_buffer_view.h
+@@ -41,6 +41,8 @@
+    uint64_t residency_gpu_id;
+    uint32_t residency_page_shift;
+    uint32_t residency_last_page;
++   /* Packed MSC-only mirror slot/page geometry; 0 for dense/null views. */
++   uint64_t msc_residency_metadata;
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(kk_buffer_view, vk.base, VkBufferView,
+diff --git a/src/kosmickrisp/vulkan/kk_msc.h b/src/kosmickrisp/vulkan/kk_msc.h
+--- a/src/kosmickrisp/vulkan/kk_msc.h
++++ b/src/kosmickrisp/vulkan/kk_msc.h
+@@ -21,6 +21,8 @@
+    void *cache;
+    struct kk_bo *heap;
+    struct kk_bo *null_table;
++   /* Immutable byte-one page shared by sparse texel residency mirrors. */
++   struct kk_bo *sparse_ones;
+    struct util_vma_heap slots;
+    simple_mtx_t lock;
+    struct list_head address_buffers;
+@@ -44,6 +46,9 @@
+ const unsigned char *kk_msc_identity(void);
+ VkResult kk_msc_device_init(struct kk_device *dev);
+ void kk_msc_device_finish(struct kk_device *dev);
++VkResult kk_msc_sparse_texture_init(struct kk_device *dev, mtl_texture *texture,
++                                    uint64_t pages, uint32_t *slot_out);
++void kk_msc_sparse_texture_finish(struct kk_device *dev, uint32_t slot);
+ VkResult kk_msc_sampler_lod_init(struct kk_device *dev,
+                                 const struct kk_rc_sampler *original,
+                                 const struct kk_rc_sampler *min_filter,
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -51,6 +51,8 @@
+ #include "kk_msc_address_runtime.h"
+ #include "kk_msc_address_nir.h"
+ #include "kk_msc_buffer_pointers.h"
++#define KK_MSC_SPARSE_WITH_NIR
++#include "kk_msc_sparse.h"
+ #define MSC_API(X) \
+  X(IRCompilerCreate) X(IRCompilerDestroy) X(IRCompilerSetMinimumGPUFamily) X(IRCompilerSetCompatibilityFlags) \
+  X(IRCompilerSetEntryPointName) X(IRObjectCreateFromDXIL) X(IRObjectDestroy) \
+@@ -189,7 +191,7 @@
+    id<MTLDevice> metal = (id<MTLDevice>)dev->mtl_handle;
+    struct blob b;
+    blob_init(&b);
+-   const char abi[] = "limen-msc-cache-v6-sm66-val18-root32-runtime256-metal3-bounds-minlod-bias-naninf-pullv2-bdav1-coherentv1-sparsestatusv1-minlodv3-samplerorder";
++   const char abi[] = "limen-msc-cache-v6-sm66-val18-root32-runtime256-metal3-bounds-minlod-bias-naninf-pullv2-bdav1-coherentv1-sparsestatusv1-minlodv3-samplerorder-texelmirrorv1";
+    blob_write_bytes(&b, abi, sizeof(abi));
+    blob_write_bytes(&b, pdev->vk.properties.pipelineCacheUUID, VK_UUID_SIZE);
+    blob_write_bytes(&b, pdev->vk.properties.deviceUUID, VK_UUID_SIZE);
+@@ -500,10 +502,67 @@
+    msc_address_unref_locked(dev, dev->msc->address_snapshot);
+    kk_destroy_bo(dev, dev->msc->heap);
+    kk_destroy_bo(dev, dev->msc->null_table);
++   if (dev->msc->sparse_ones)
++      kk_destroy_bo(dev, dev->msc->sparse_ones);
+    util_vma_heap_finish(&dev->msc->slots);
+    simple_mtx_destroy(&dev->msc->lock);
+    free(dev->msc);
+    dev->msc = NULL;
++}
++
++/* The descriptor and constant page are immutable while a sparse buffer/view
++ * owns them. Only the mirror's GPU mappings change, ordered by BindSparse.
++ * No upload is needed at draw/dispatch recording or descriptor copy.
++ */
++VkResult
++kk_msc_sparse_texture_init(struct kk_device *dev, mtl_texture *texture,
++                           uint64_t pages, uint32_t *slot_out)
++{
++   *slot_out = 0;
++   if (!dev->msc)
++      return VK_SUCCESS;
++   if (!pages || pages > KK_MSC_SPARSE_MAX_PAGES)
++      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                       "MSC sparse texel mirror page count is not representable");
++   static_assert(MSC_SLOTS <= KK_MSC_SPARSE_SLOT_MASK + 1u,
++                 "MSC sparse metadata holds every heap slot");
++   simple_mtx_lock(&dev->msc->lock);
++   VkResult result = VK_SUCCESS;
++   if (!dev->msc->sparse_ones) {
++      result = kk_alloc_sparse_bo(dev, &dev->vk.base,
++                                  KK_SPARSE_PAGE_SIZE_B,
++                                  &dev->msc->sparse_ones);
++      if (result != VK_SUCCESS)
++         goto unlock;
++      memset(dev->msc->sparse_ones->cpu, 1, KK_SPARSE_PAGE_SIZE_B);
++   }
++   uint32_t slot = util_vma_heap_alloc(&dev->msc->slots, 1, 1);
++   if (!slot) {
++      result = vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                         "MSC sparse texel mirror descriptor allocation");
++      goto unlock;
++   }
++   ((struct kk_msc_entry *)dev->msc->heap->cpu)[slot] =
++      (struct kk_msc_entry){.texture = mtl_texture_get_gpu_resource_id(texture)};
++   uint64_t *metadata = (void *)((char *)dev->msc->heap->cpu + MSC_MIN_LOD_OFFSET);
++   metadata[slot] = pages - 1;
++   *slot_out = slot;
++unlock:
++   simple_mtx_unlock(&dev->msc->lock);
++   return result;
++}
++
++void
++kk_msc_sparse_texture_finish(struct kk_device *dev, uint32_t slot)
++{
++   if (!dev->msc || !slot)
++      return;
++   simple_mtx_lock(&dev->msc->lock);
++   ((struct kk_msc_entry *)dev->msc->heap->cpu)[slot] = (struct kk_msc_entry){0};
++   uint64_t *metadata = (void *)((char *)dev->msc->heap->cpu + MSC_MIN_LOD_OFFSET);
++   metadata[slot] = 0;
++   util_vma_heap_free(&dev->msc->slots, slot, 1);
++   simple_mtx_unlock(&dev->msc->lock);
+ }
+ 
+ static struct msc_sampler_lod *
+@@ -818,6 +877,10 @@
+       heap[index].metadata = (view->vk.range & UINT32_MAX) | BITFIELD64_BIT(63);
+    }
+    uint32_t logical = index - set->msc_base;
++   uint64_t *metadata = set->msc_shadow ? set->msc_shadow->msc_min_lod :
++      (void *)((char *)set->msc_device->msc->heap->cpu + MSC_MIN_LOD_OFFSET);
++   metadata[set->msc_shadow ? logical : index] =
++      view ? view->msc_residency_metadata : 0;
+    uint32_t *aux = set->msc_shadow ? &set->msc_shadow->msc_aux[logical] :
+       &((uint32_t *)set->msc_table->cpu)[logical * 2 + 1];
+    *aux = view ? view->texel_offset : 0;
+@@ -1074,7 +1137,8 @@
+       nir_foreach_block(block, impl) {
+          nir_foreach_instr(instr, block) {
+             nir_def *sparse = msc_sparse_result(instr);
+-            if (sparse && (nir_def_components_read(sparse) &
++            if (sparse && !msc_sparse_texel_shape(instr) &&
++                (nir_def_components_read(sparse) &
+                            BITFIELD_BIT(sparse->num_components - 1))) {
+                *reason = "native sparse residency status unsupported by converter";
+                return false;
+@@ -1370,6 +1434,8 @@
+       .remap_binding = msc_remap, .callback_context = &layout,
+    };
+    dxil_spirv_nir_lower_bindless(nir, &bindless);
++   NIR_PASS(_, nir, nir_shader_instructions_pass, msc_lower_sparse_texel,
++            nir_metadata_none, NULL);
+    NIR_PASS(_, nir, nir_shader_tex_pass, msc_lower_image_view_min_lod,
+             nir_metadata_none, NULL);
+    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+diff --git a/src/kosmickrisp/vulkan/kk_msc_sparse.h b/src/kosmickrisp/vulkan/kk_msc_sparse.h
+new file mode 100644
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_msc_sparse.h
+@@ -0,0 +1,157 @@
++/* SPDX-License-Identifier: MIT */
++/* Assisted-by: LLM */
++#ifndef KK_MSC_SPARSE_H
++#define KK_MSC_SPARSE_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/* The existing image-minLOD table is unused by texel descriptors. A sparse
++ * texel descriptor stores the mirror slot in bits 0..23, texels-per-page shift
++ * in bits 24..31, and the first buffer page in bits 32..63. The mirror slot's
++ * own table entry stores the last buffer page. Slot 0 denotes dense/null.
++ *
++ * The R8Uint mirror has 64x64 tiles per array layer and at most 2048 layers.
++ * Each tile is 256x256 texels (one 64 KiB page); all resident tiles alias an
++ * immutable page of bytes set to 1. Ordinary reads of unmapped tiles return 0.
++ */
++#define KK_MSC_SPARSE_SLOT_BITS 24u
++#define KK_MSC_SPARSE_SLOT_MASK ((1u << KK_MSC_SPARSE_SLOT_BITS) - 1u)
++#define KK_MSC_SPARSE_MAX_PAGES (2048u * 4096u)
++
++static inline bool
++kk_msc_sparse_texel_pack(uint32_t slot, uint64_t first_page,
++                         uint64_t last_page, uint32_t page_shift,
++                         uint64_t *packed)
++{
++   if (!slot || slot > KK_MSC_SPARSE_SLOT_MASK ||
++       first_page > last_page || last_page >= KK_MSC_SPARSE_MAX_PAGES ||
++       page_shift < 12u || page_shift > 16u)
++      return false;
++   *packed = ((uint64_t)first_page << 32) |
++             ((uint64_t)page_shift << KK_MSC_SPARSE_SLOT_BITS) | slot;
++   return true;
++}
++
++static inline void
++kk_msc_sparse_page_tile(uint64_t page, uint32_t *x, uint32_t *y, uint32_t *layer)
++{
++   *x = page & 63u;
++   *y = (page >> 6u) & 63u;
++   *layer = page >> 12u;
++}
++
++#ifdef KK_MSC_SPARSE_WITH_NIR
++/* Only the exact 32-bit texel forms are admitted. Image sampling, images with
++ * filtering/LOD, and unknown sparse shapes retain their specific guard.
++ */
++static bool
++msc_sparse_texel_shape(nir_instr *instr)
++{
++   nir_def *def;
++   if (instr->type == nir_instr_type_tex) {
++      nir_tex_instr *tex = nir_instr_as_tex(instr);
++      if (!tex->is_sparse || tex->op != nir_texop_txf ||
++          tex->sampler_dim != GLSL_SAMPLER_DIM_BUF)
++         return false;
++      def = &tex->def;
++   } else if (instr->type == nir_instr_type_intrinsic) {
++      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      if ((intr->intrinsic != nir_intrinsic_image_deref_sparse_load &&
++           intr->intrinsic != nir_intrinsic_bindless_image_sparse_load) ||
++          nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_BUF)
++         return false;
++      def = &intr->def;
++   } else {
++      return false;
++   }
++   return def->num_components == 5 && def->bit_size == 32;
++}
++
++static nir_def *
++msc_sparse_texel_resident(nir_builder *b, nir_def *handle, nir_def *x)
++{
++   nir_def *table = msc_address_heap_descriptor(b,
++      nir_imm_int(b, MSC_MIN_LOD_SLOT), nir_descriptor_type_storage_buffer);
++   nir_def *meta = nir_load_ssbo(b, 2, 32, table,
++      nir_imul_imm(b, handle, sizeof(uint64_t)), .align_mul = 8,
++      .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
++   nir_def *slot = nir_iand_imm(b, nir_channel(b, meta, 0),
++                              KK_MSC_SPARSE_SLOT_MASK);
++   nir_def *dense = nir_imm_int(b, 1);
++   nir_push_if(b, nir_ine_imm(b, slot, 0));
++   nir_def *last = nir_load_ssbo(b, 1, 32, table,
++      nir_imul_imm(b, slot, sizeof(uint64_t)), .align_mul = 8,
++      .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
++   nir_def *shift = nir_ushr_imm(b, nir_channel(b, meta, 0),
++                               KK_MSC_SPARSE_SLOT_BITS);
++   nir_def *page = nir_umin(b, nir_iadd(b, nir_channel(b, meta, 1),
++                                      nir_ushr(b, nir_u2u32(b, x), shift)), last);
++   nir_def *coord = nir_vec4(b,
++      nir_ishl_imm(b, nir_iand_imm(b, page, 63u), 8u),
++      nir_ishl_imm(b, nir_iand_imm(b, nir_ushr_imm(b, page, 6u), 63u), 8u),
++      nir_ushr_imm(b, page, 12u), nir_imm_int(b, 0));
++   nir_def *zero = nir_imm_int(b, 0);
++   nir_def *read = nir_bindless_image_load(b, 4, 32, slot, coord, zero, zero,
++      .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = true,
++      .dest_type = nir_type_uint32, .format = PIPE_FORMAT_R8_UINT,
++      .access = ACCESS_NON_WRITEABLE);
++   nir_def *resident = nir_b2i32(b, nir_ine_imm(b, nir_channel(b, read, 0), 0));
++   nir_pop_if(b, NULL);
++   return nir_if_phi(b, resident, dense);
++}
++
++/* Run after bindless lowering has applied the texel-view coordinate offset.
++ * Neither the application data nor the broken DXIL feedback word determines
++ * residency. The new ordinary mirror read has no sparse status component.
++ */
++static bool
++msc_lower_sparse_texel(nir_builder *b, nir_instr *instr, void *data)
++{
++   if (!msc_sparse_texel_shape(instr))
++      return false;
++   nir_def *old, *handle, *x;
++   b->cursor = nir_before_instr(instr);
++   if (instr->type == nir_instr_type_tex) {
++      nir_tex_instr *tex = nir_instr_as_tex(instr);
++      int hi = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
++      int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
++      if (hi < 0 || ci < 0)
++         return false;
++      old = &tex->def;
++      handle = tex->src[hi].src.ssa;
++      x = tex->src[ci].src.ssa;
++   } else {
++      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      if (intr->intrinsic != nir_intrinsic_bindless_image_sparse_load)
++         return false;
++      old = &intr->def;
++      handle = intr->src[0].ssa;
++      x = nir_channel(b, intr->src[1].ssa, 0);
++   }
++   b->cursor = nir_before_instr(instr);
++   nir_def *resident = msc_sparse_texel_resident(b, handle, x);
++   nir_instr *copy = nir_instr_clone(b->shader, instr);
++   nir_def *colour;
++   if (copy->type == nir_instr_type_tex) {
++      nir_tex_instr *tex = nir_instr_as_tex(copy);
++      tex->is_sparse = false;
++      tex->def.num_components = 4;
++      colour = &tex->def;
++   } else {
++      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(copy);
++      intr->intrinsic = nir_intrinsic_bindless_image_load;
++      intr->num_components = intr->def.num_components = 4;
++      colour = &intr->def;
++   }
++   nir_builder_instr_insert(b, copy);
++   nir_def *components[5];
++   for (unsigned i = 0; i < 4; ++i)
++      components[i] = nir_channel(b, colour, i);
++   components[4] = resident;
++   nir_def_rewrite_uses(old, nir_vec(b, components, 5));
++   nir_instr_remove(instr);
++   return true;
++}
++#endif /* KK_MSC_SPARSE_WITH_NIR */
++#endif /* KK_MSC_SPARSE_H */
+diff --git a/src/kosmickrisp/vulkan/kk_sparse.c b/src/kosmickrisp/vulkan/kk_sparse.c
+--- a/src/kosmickrisp/vulkan/kk_sparse.c
++++ b/src/kosmickrisp/vulkan/kk_sparse.c
+@@ -15,6 +15,8 @@
+ #include "kk_image.h"
+ #include "kk_physical_device.h"
+ #include "kk_queue.h"
++#include "kk_msc.h"
++#include "kk_msc_sparse.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ 
+@@ -310,6 +312,9 @@
+    struct list_head views;
+    mtl_texture *residency;
+    uint64_t residency_gpu_id;
++   /* MSC reads immutable 1/0 data, never native sparse feedback. */
++   mtl_texture *msc_residency;
++   uint32_t msc_residency_slot;
+    uint64_t page_count;
+    struct kk_sparse_buffer_page pages[];
+ };
+@@ -357,7 +362,63 @@
+                        pages);
+    kk_device_add_allocation_to_residency_set(dev, sparse->residency);
+    sparse->residency_gpu_id = mtl_texture_get_gpu_resource_id(sparse->residency);
++
++   if (dev->msc) {
++      VkResult result;
++      sparse->msc_residency =
++         mtl_new_placement_sparse_texture(dev->mtl_handle, &layout);
++      if (!sparse->msc_residency) {
++         result = vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                            "MSC sparse texel residency mirror allocation");
++         goto fail_mirror;
++      }
++      kk_device_add_allocation_to_residency_set(dev, sparse->msc_residency);
++      result = kk_msc_sparse_texture_init(dev, sparse->msc_residency, pages,
++                                          &sparse->msc_residency_slot);
++      if (result != VK_SUCCESS) {
++         kk_device_remove_allocation_from_residency_set(dev, sparse->msc_residency);
++         mtl_release(sparse->msc_residency);
++         sparse->msc_residency = NULL;
++         goto fail_mirror;
++      }
++      return VK_SUCCESS;
++fail_mirror:
++      kk_device_remove_allocation_from_residency_set(dev, sparse->residency);
++      mtl_release(sparse->residency);
++      sparse->residency = NULL;
++      return result;
++   }
+    return VK_SUCCESS;
++}
++
++/* Each mapped mirror tile aliases the same immutable byte-one heap page.
++ * Do not batch a multi-tile range: Metal would advance the heap page and read
++ * past that single page. Unmapped tiles are ordinary-read zeros per Metal's
++ * documented sparse texture behavior. Application writes never alias this heap.
++ */
++static void
++kk_sparse_buffer_map_msc_residency(struct kk_queue *queue,
++                                  struct kk_sparse_buffer *sparse, bool mapped,
++                                  uint64_t first, uint64_t count)
++{
++   if (!sparse->msc_residency)
++      return;
++   struct kk_device *dev = kk_queue_device(queue);
++   mtl_heap *ones = mapped ? dev->msc->sparse_ones->mtl_handle : NULL;
++   struct mtl_sparse_texture_mapping mappings[16];
++   uint32_t n = 0;
++   for (uint64_t page = first; page < first + count; ++page) {
++      uint32_t x, y, layer;
++      kk_msc_sparse_page_tile(page, &x, &y, &layer);
++      mappings[n++] = (struct mtl_sparse_texture_mapping){
++         .unmap = !mapped, .origin = {x, y, 0}, .size = {1, 1, 1},
++         .slice = layer, .heap_offset = 0,
++      };
++      if (n == ARRAY_SIZE(mappings) || page + 1 == first + count) {
++         kk_sparse_update_texture(queue, sparse->msc_residency, ones, mappings, n);
++         n = 0;
++      }
++   }
+ }
+ 
+ /* Maps (heap) or unmaps (NULL) the residency texture tiles of count buffer
+@@ -393,6 +454,7 @@
+          n = 0u;
+       }
+    }
++   kk_sparse_buffer_map_msc_residency(queue, sparse, heap != NULL, first, count);
+ }
+ 
+ VkResult
+@@ -438,6 +500,11 @@
+       kk_device_remove_allocation_from_residency_set(dev, sparse->residency);
+       mtl_release(sparse->residency);
+    }
++   if (sparse->msc_residency) {
++      kk_msc_sparse_texture_finish(dev, sparse->msc_residency_slot);
++      kk_device_remove_allocation_from_residency_set(dev, sparse->msc_residency);
++      mtl_release(sparse->msc_residency);
++   }
+    simple_mtx_destroy(&sparse->lock);
+    vk_free(&dev->vk.alloc, sparse);
+ }
+@@ -456,6 +523,16 @@
+ {
+    struct kk_sparse_buffer *sparse = buffer->sparse;
+    const uint64_t texel_B = util_format_get_blocksize(layout->format.pipe);
++
++   if (sparse->msc_residency_slot) {
++      if (!util_is_power_of_two_nonzero64(texel_B) || texel_B > 16 ||
++          !kk_msc_sparse_texel_pack(sparse->msc_residency_slot, first_page,
++             sparse->page_count - 1u,
++             util_logbase2(KK_SPARSE_PAGE_SIZE_B) - util_logbase2_64(texel_B),
++             &view->msc_residency_metadata))
++         return vk_errorf(dev, VK_ERROR_FORMAT_NOT_SUPPORTED,
++                          "MSC sparse texel view geometry is not representable");
++   }
+ 
+    view->mtl_texel_buffer_handle =
+       mtl_new_placement_sparse_texture(dev->mtl_handle, layout);

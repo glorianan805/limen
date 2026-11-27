@@ -1,0 +1,53 @@
+Local UTM geometry wrapper correction for discrete buffer descriptor arrays.
+Upstream checked 2026-10-06: UTM main 8961682137e3db280100bb7b2b2645153610e560;
+Khronos main fae55a18779ee59da2cc5373a367a0282779c171 has no geometry wrapper.
+SPIRV-Cross PR 2654 and MoltenVK PR 2812 remain open; discussions read.
+https://github.com/KhronosGroup/SPIRV-Cross/pull/2654
+The entry-point declaration expands each fixed buffer descriptor array into
+one pointer parameter per element. Forward those same elements when calling
+the translated entry point, in both object and mesh wrappers. No robustness
+or feature changes. Native mesh_uniform_array.cpp isolates this regression.
+Assisted-by: LLM
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -2133,7 +2133,19 @@
+ 
+ 		for (auto &resource : resources)
+ 		{
+-			statement(need_comma ? ", " : "", resource.name);
++			auto &type = get_variable_data_type(*resource.var);
++			if (resource.basetype == SPIRType::Struct && !type.array.empty() &&
++			    !is_var_runtime_size_array(*resource.var) && !resource.discrete_descriptor_alias)
++			{
++				uint32_t count = get_resource_array_size(type, resource.var->self);
++				for (uint32_t i = 0; i < count; ++i)
++				{
++					statement(need_comma ? ", " : "", resource.name, "_", i);
++					need_comma = true;
++				}
++			}
++			else
++				statement(need_comma ? ", " : "", resource.name);
+ 			need_comma = true;
+ 		}
+ 		ir.for_each_typed_id<SPIRVariable>([&](uint32_t var_id, SPIRVariable &var)
+@@ -2275,5 +2287,16 @@
+ 		auto resources = get_sorted_entry_point_args(false);
+ 
+ 		for (auto &resource : resources)
+-			statement(", ", resource.name);
++		{
++			auto &type = get_variable_data_type(*resource.var);
++			if (resource.basetype == SPIRType::Struct && !type.array.empty() &&
++			    !is_var_runtime_size_array(*resource.var) && !resource.discrete_descriptor_alias)
++			{
++				uint32_t count = get_resource_array_size(type, resource.var->self);
++				for (uint32_t i = 0; i < count; ++i)
++					statement(", ", resource.name, "_", i);
++			}
++			else
++				statement(", ", resource.name);
++		}
+ 		ir.for_each_typed_id<SPIRVariable>([&](uint32_t id, SPIRVariable &var) {

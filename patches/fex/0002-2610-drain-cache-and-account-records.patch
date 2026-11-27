@@ -1,0 +1,142 @@
+Subject: [LOCAL ONLY] FEX 2610: drain Linux exit_group cache writes; enforce full record quota
+
+Assisted-by: LLM
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 9f427da..c5163b4 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -206,6 +206,9 @@ public:
+   FEXCore::CPUID::FunctionResults RunCPUIDFunctionName(uint32_t Function, uint32_t Leaf, uint32_t CPU) override;
+ 
+   virtual void InitDiskCache() override {}
++  void DrainDiskCache() override {
++    DiskCache.Drain();
++  }
+ 
+   CodeCache& GetCodeCache() override {
+     return CodeCache;
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.cpp b/FEXCore/Source/Interface/Core/DiskCache.cpp
+index cf34191..3f01e4a 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.cpp
++++ b/FEXCore/Source/Interface/Core/DiskCache.cpp
+@@ -280,8 +280,7 @@ namespace DiskCache {
+       return false;
+     }
+ 
+-    if (MaxSizeReached || CacheFileSize + Blob.size() >= MaxFileSize) {
+-      MaxSizeReached = true;
++    if (MaxSizeReached) {
+       return false;
+     }
+ 
+@@ -291,6 +290,19 @@ namespace DiskCache {
+       return false;
+     }
+ 
++    // Another process can append while we wait. Count the complete FOZ
++    // record against the current, locked file size, including key/header.
++    constexpr uint64_t Overhead = sizeof(MesaFOZ::foz_payload_key) + sizeof(MesaFOZ::foz_payload_header);
++    const auto FileSize = CacheFOZ.Size();
++    const uint64_t Limit = MaxFileSize;
++    if (FileSize < 0 || (uint64_t)FileSize > Limit || Overhead > Limit - (uint64_t)FileSize ||
++        Blob.size() > Limit - (uint64_t)FileSize - Overhead) {
++      MaxSizeReached = true;
++      CacheFOZ.Unlock();
++      IndexFOZ.Unlock();
++      return false;
++    }
++
+     // write cache side first so we get offset for index
+     std::span<const uint8_t> BlobChunks[] = {Blob};
+     uint64_t BlobOffset = 0;
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index ab0264d..383c711 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -190,6 +190,11 @@ namespace DiskCache {
+   class DiskCache {
+   public:
+     void Init(FEXCore::Context::ContextImpl* CTX);
++    void Drain() {
++      if (Writer) {
++        Writer->Drain();
++      }
++    }
+ 
+     std::optional<CodeHitData> Lookup(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP,
+                                       std::optional<uint64_t>& GuestCodeKey);
+diff --git a/FEXCore/Source/Utils/WorkQueueThread.cpp b/FEXCore/Source/Utils/WorkQueueThread.cpp
+index aba6408..8faccf4 100644
+--- a/FEXCore/Source/Utils/WorkQueueThread.cpp
++++ b/FEXCore/Source/Utils/WorkQueueThread.cpp
+@@ -9,6 +9,14 @@ WorkQueueThread::WorkQueueThread(FEXCore::Threads::Flags ThreadFlags, const char
+ }
+ 
+ WorkQueueThread::~WorkQueueThread() {
++  Drain();
++}
++
++void WorkQueueThread::Drain() {
++  std::lock_guard DrainGuard {DrainMutex};
+   {
+     std::unique_lock lk {Mutex};
++    if (Stop) {
++      return;
++    }
+     Stop = true;
+@@ -23,6 +31,9 @@ WorkQueueThread::~WorkQueueThread() {
+ void WorkQueueThread::QueueWork(fextl::unique_ptr<WorkItem> Work) {
+   {
+     std::unique_lock lk {Mutex};
++    if (Stop) {
++      return;
++    }
+     Queue.push_back(std::move(Work));
+   }
+   CV.notify_one();
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+index 8aa448e..cca16d0 100644
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -134,6 +134,7 @@ public:
+   FEX_DEFAULT_VISIBILITY virtual FEXCore::CPUID::FunctionResults RunCPUIDFunctionName(uint32_t Function, uint32_t Leaf, uint32_t CPU) = 0;
+ 
+   virtual void InitDiskCache() = 0;
++  virtual void DrainDiskCache() = 0;
+ 
+   virtual AbstractCodeCache& GetCodeCache() = 0;
+   virtual void SetCodeMapWriter(fextl::unique_ptr<CodeMapWriter>) = 0;
+diff --git a/FEXCore/include/FEXCore/Utils/WorkQueueThread.h b/FEXCore/include/FEXCore/Utils/WorkQueueThread.h
+index 49a6da5..3b53afc 100644
+--- a/FEXCore/include/FEXCore/Utils/WorkQueueThread.h
++++ b/FEXCore/include/FEXCore/Utils/WorkQueueThread.h
+@@ -22,6 +22,8 @@ public:
+   ~WorkQueueThread();
+ 
+   void QueueWork(fextl::unique_ptr<WorkItem> Work);
++  // Reject new work and finish accepted work before process-wide exit.
++  void Drain();
+ 
+ private:
+   // static function for the ::Thread to refer to
+@@ -32,6 +34,7 @@ private:
+   void ThreadProc();
+ 
+   std::mutex Mutex;
++  std::mutex DrainMutex;
+   std::condition_variable CV;
+   fextl::deque<fextl::unique_ptr<WorkItem>> Queue;
+   bool Stop = false;
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Thread.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Thread.cpp
+index 0a51b98..bc8d741 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Thread.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Thread.cpp
+@@ -566,6 +566,7 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
+   });
+ 
+   REGISTER_SYSCALL_IMPL(exit_group, [](FEXCore::Core::CpuStateFrame* Frame, int status) -> uint64_t {
++    Frame->Thread->CTX->DrainDiskCache();
+     Frame->Thread->CTX->FlushAndCloseCodeMap();
+ 
+     // Save telemetry if we're exiting.

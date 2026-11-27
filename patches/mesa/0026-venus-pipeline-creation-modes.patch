@@ -1,0 +1,452 @@
+Venus: keep synchronous creation and expose upstream async / tracked variants.
+Upstream checked 2026-10-25: Mesa main ab1502fd1606633e910212da185e92fa6bd4cde1.
+Reviewed !26838/!27347 and !40790/!21542; local tracking completes the target-ring
+TODO for this runtime's synchronous shader/layout/render-pass constructors
+(0018). Track exact submit seqnos for asynchronous primary-ring pipelines and
+cache mutations. TLS callers wait only for referenced cache, library and derivative-base
+pipeline commands. A local 64-bit submitted-byte timeline extends the existing
+32-bit wire counter without changing the protocol; old object dependencies
+remain valid across wraps. Retire completed dependencies atomically; preserve explicit-result
+flags and the no_multi_ring override. Ray tracing keeps its previous drain.
+VN_LIMEN_PIPELINE_CREATE=sync (default), upstream-async, tracked. This does not
+change the Venus wire protocol or hide renderer failures. Use together with
+0025 and its logical-device status probe when enabling deferred host creation.
+Local only; runtime and menu qualification recorded separately.
+Assisted-by: LLM
+
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -9,6 +9,7 @@
+  */
+ 
+ #include "vn_pipeline.h"
++#include "vn_pipeline_dependency.h"
+ 
+ #include "venus-protocol/vn_protocol_driver_pipeline.h"
+ #include "venus-protocol/vn_protocol_driver_pipeline_cache.h"
+@@ -475,14 +476,96 @@
+    vk_free(alloc, cache);
+ }
+ 
+-static struct vn_ring *
+-vn_get_target_ring(struct vn_device *dev)
++/* Constructors for shader modules, layouts and render passes already return
++ * synchronous host results (Limen 0018). Only primary-ring pipeline creation
++ * and pipeline-cache mutations can remain outstanding here. */
++enum vn_limen_pipeline_mode {
++   VN_LIMEN_PIPELINE_SYNC,
++   VN_LIMEN_PIPELINE_UPSTREAM_ASYNC,
++   VN_LIMEN_PIPELINE_TRACKED,
++};
++
++static enum vn_limen_pipeline_mode
++vn_limen_pipeline_mode(void)
++{
++   const char *value = debug_get_option("VN_LIMEN_PIPELINE_CREATE", "sync");
++   if (!strcmp(value, "upstream-async"))
++      return VN_LIMEN_PIPELINE_UPSTREAM_ASYNC;
++   if (!strcmp(value, "tracked"))
++      return VN_LIMEN_PIPELINE_TRACKED;
++   return VN_LIMEN_PIPELINE_SYNC;
++}
++
++void
++vn_limen_pipeline_log(struct vn_device *dev)
+ {
++   const char *names[] = { "sync", "upstream-async", "tracked" };
++   vn_log(dev->instance, "LIMEN_VENUS_PIPELINE_CREATE:mode=%s",
++          names[vn_limen_pipeline_mode()]);
++}
++
++static void
++vn_limen_dependency_record(uint64_t *dependency,
++                            const struct vn_ring_submit_command *submit)
++{
++   assert(submit->ring_seqno_valid);
++   vn_dependency_publish(dependency, submit->submission_id);
++}
++
++static void
++vn_limen_dependency_wait(struct vn_device *dev, uint64_t *dependency)
++{
++   uint64_t pending = p_atomic_read(dependency);
++   if (!pending)
++      return;
++   vn_ring_wait_submission(dev->primary_ring, pending);
++   /* Do not erase a newer mutation published by another creator. Retiring
++    * completed dependencies also prevents stale seqnos surviving a wrap. */
++   vn_dependency_retire(dependency, pending);
++}
++
++static void
++vn_limen_cache_dependency(struct vn_device *dev, VkPipelineCache handle)
++{
++   struct vn_pipeline_cache *cache = vn_pipeline_cache_from_handle(handle);
++   if (cache)
++      vn_limen_dependency_wait(dev, &cache->primary_dependency);
++}
++
++static void
++vn_limen_pipeline_dependency(struct vn_device *dev, VkPipeline handle)
++{
++   struct vn_pipeline *pipeline = vn_pipeline_from_handle(handle);
++   if (pipeline)
++      vn_limen_dependency_wait(dev, &pipeline->primary_dependency);
++}
++
++static void
++vn_limen_record_creates(VkPipelineCache cache_handle, uint32_t count,
++                        VkPipeline *pipelines,
++                        const struct vn_ring_submit_command *submit)
++{
++   for (uint32_t i = 0; i < count; i++) {
++      struct vn_pipeline *pipeline = vn_pipeline_from_handle(pipelines[i]);
++      vn_limen_dependency_record(&pipeline->primary_dependency, submit);
++   }
++   struct vn_pipeline_cache *cache = vn_pipeline_cache_from_handle(cache_handle);
++   if (cache)
++      vn_limen_dependency_record(&cache->primary_dependency, submit);
++}
++
++static struct vn_ring *
++vn_get_target_ring(struct vn_device *dev, bool tracked)
++{
++   if (vn_limen_pipeline_mode() != VN_LIMEN_PIPELINE_SYNC &&
++       vn_tls_get_async_pipeline_create())
++      return dev->primary_ring;
++
+    struct vn_ring *ring = vn_tls_get_ring(dev->instance);
+    if (!ring)
+       return NULL;
+ 
+-   if (ring != dev->primary_ring) {
++   if (ring != dev->primary_ring && !tracked) {
+       /* Ensure pipeline create and pipeline cache retrieval dependencies are
+        * ready on the renderer side.
+        *
+@@ -505,9 +588,12 @@
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+    struct vn_physical_device *physical_dev = dev->physical_device;
+-   struct vn_ring *target_ring = vn_get_target_ring(dev);
++   bool tracked = vn_limen_pipeline_mode() == VN_LIMEN_PIPELINE_TRACKED;
++   struct vn_ring *target_ring = vn_get_target_ring(dev, tracked);
+    if (!target_ring)
+       return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
++   if (tracked && target_ring != dev->primary_ring)
++      vn_limen_cache_dependency(dev, pipelineCache);
+ 
+    struct vk_pipeline_cache_header *header = pData;
+    VkResult result;
+@@ -553,8 +639,13 @@
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+ 
+-   vn_async_vkMergePipelineCaches(dev->primary_ring, device, dstCache,
+-                                  srcCacheCount, pSrcCaches);
++   struct vn_ring_submit_command submit;
++   vn_submit_vkMergePipelineCaches(dev->primary_ring, 0, device, dstCache,
++                                   srcCacheCount, pSrcCaches, &submit);
++   if (!submit.ring_seqno_valid)
++      return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
++   struct vn_pipeline_cache *cache = vn_pipeline_cache_from_handle(dstCache);
++   vn_limen_dependency_record(&cache->primary_dependency, &submit);
+ 
+    return VK_SUCCESS;
+ }
+@@ -1699,10 +1790,8 @@
+    struct vn_device *dev = vn_device_from_handle(device);
+    const VkAllocationCallbacks *alloc =
+       pAllocator ? pAllocator : &dev->base.vk.alloc;
+-   /* Host compilation can fail even for valid Vulkan input. Async creation
+-    * would return a guest handle before knowing whether the host created it.
+-    */
+-   bool want_sync = true;
++   bool tracked = vn_limen_pipeline_mode() == VN_LIMEN_PIPELINE_TRACKED;
++   bool want_sync = vn_limen_pipeline_mode() == VN_LIMEN_PIPELINE_SYNC;
+    VkResult result;
+ 
+    /* silence -Wmaybe-uninitialized false alarm on release build with gcc */
+@@ -1753,7 +1842,7 @@
+          (const VkBaseInStructure *)pCreateInfos[i].pNext);
+    }
+ 
+-   struct vn_ring *target_ring = vn_get_target_ring(dev);
++   struct vn_ring *target_ring = vn_get_target_ring(dev, tracked);
+    if (!target_ring) {
+       vk_free(alloc, fix_tmp);
+       vn_destroy_pipeline_handles(dev, createInfoCount, pPipelines, alloc);
+@@ -1761,6 +1850,20 @@
+       return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
+ 
++   if (tracked && target_ring != dev->primary_ring) {
++      vn_limen_cache_dependency(dev, pipelineCache);
++      for (uint32_t i = 0; i < createInfoCount; i++) {
++         if ((vn_pipeline_create_flags2(pCreateInfos[i].pNext, pCreateInfos[i].flags) &
++              VK_PIPELINE_CREATE_2_DERIVATIVE_BIT_KHR) && pCreateInfos[i].basePipelineIndex < 0)
++            vn_limen_pipeline_dependency(dev, pCreateInfos[i].basePipelineHandle);
++         const VkPipelineLibraryCreateInfoKHR *libs = vk_find_struct_const(
++            pCreateInfos[i].pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR);
++         if (libs)
++            for (uint32_t j = 0; j < libs->libraryCount; j++)
++               vn_limen_pipeline_dependency(dev, libs->pLibraries[j]);
++      }
++   }
++
+    if (want_sync || target_ring != dev->primary_ring) {
+       if (target_ring == dev->primary_ring) {
+          VN_TRACE_SCOPE("want sync");
+@@ -1773,10 +1876,15 @@
+          vn_destroy_failed_pipeline_handles(dev, createInfoCount, pPipelines,
+                                             alloc);
+    } else {
+-      vn_async_vkCreateGraphicsPipelines(target_ring, device, pipelineCache,
+-                                         createInfoCount, pCreateInfos, NULL,
+-                                         pPipelines);
+-      result = VK_SUCCESS;
++      struct vn_ring_submit_command submit;
++      vn_submit_vkCreateGraphicsPipelines(target_ring, 0, device, pipelineCache,
++                                          createInfoCount, pCreateInfos, NULL,
++                                          pPipelines, &submit);
++      result = submit.ring_seqno_valid ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
++      if (result == VK_SUCCESS)
++         vn_limen_record_creates(pipelineCache, createInfoCount, pPipelines, &submit);
++      else
++         vn_destroy_pipeline_handles(dev, createInfoCount, pPipelines, alloc);
+    }
+ 
+    vk_free(alloc, fix_tmp);
+@@ -1795,10 +1903,8 @@
+    struct vn_device *dev = vn_device_from_handle(device);
+    const VkAllocationCallbacks *alloc =
+       pAllocator ? pAllocator : &dev->base.vk.alloc;
+-   /* Host compilation can fail even for valid Vulkan input. Async creation
+-    * would return a guest handle before knowing whether the host created it.
+-    */
+-   bool want_sync = true;
++   bool tracked = vn_limen_pipeline_mode() == VN_LIMEN_PIPELINE_TRACKED;
++   bool want_sync = vn_limen_pipeline_mode() == VN_LIMEN_PIPELINE_SYNC;
+    VkResult result;
+ 
+    memset(pPipelines, 0, sizeof(*pPipelines) * createInfoCount);
+@@ -1825,12 +1931,20 @@
+          (const VkBaseInStructure *)pCreateInfos[i].pNext);
+    }
+ 
+-   struct vn_ring *target_ring = vn_get_target_ring(dev);
++   struct vn_ring *target_ring = vn_get_target_ring(dev, tracked);
+    if (!target_ring) {
+       vn_destroy_pipeline_handles(dev, createInfoCount, pPipelines, alloc);
+       return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
+ 
++   if (tracked && target_ring != dev->primary_ring) {
++      vn_limen_cache_dependency(dev, pipelineCache);
++      for (uint32_t i = 0; i < createInfoCount; i++)
++         if ((vn_pipeline_create_flags2(pCreateInfos[i].pNext, pCreateInfos[i].flags) &
++              VK_PIPELINE_CREATE_2_DERIVATIVE_BIT_KHR) && pCreateInfos[i].basePipelineIndex < 0)
++            vn_limen_pipeline_dependency(dev, pCreateInfos[i].basePipelineHandle);
++   }
++
+    if (want_sync || target_ring != dev->primary_ring) {
+       result = vn_call_vkCreateComputePipelines(
+          target_ring, device, pipelineCache, createInfoCount, pCreateInfos,
+@@ -1839,10 +1953,15 @@
+          vn_destroy_failed_pipeline_handles(dev, createInfoCount, pPipelines,
+                                             alloc);
+    } else {
+-      vn_async_vkCreateComputePipelines(target_ring, device, pipelineCache,
+-                                        createInfoCount, pCreateInfos, NULL,
+-                                        pPipelines);
+-      result = VK_SUCCESS;
++      struct vn_ring_submit_command submit;
++      vn_submit_vkCreateComputePipelines(target_ring, 0, device, pipelineCache,
++                                         createInfoCount, pCreateInfos, NULL,
++                                         pPipelines, &submit);
++      result = submit.ring_seqno_valid ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
++      if (result == VK_SUCCESS)
++         vn_limen_record_creates(pipelineCache, createInfoCount, pPipelines, &submit);
++      else
++         vn_destroy_pipeline_handles(dev, createInfoCount, pPipelines, alloc);
+    }
+ 
+    return vn_result(dev->instance, result);
+@@ -1912,7 +2031,7 @@
+    }
+ 
+    /* TODO take deferredOperation into consideration */
+-   struct vn_ring *target_ring = vn_get_target_ring(dev);
++   struct vn_ring *target_ring = vn_get_target_ring(dev, false);
+    if (!target_ring) {
+       vn_destroy_pipeline_handles(dev, createInfoCount, pPipelines, alloc);
+       return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+--- a/src/virtio/vulkan/vn_pipeline.h
++++ b/src/virtio/vulkan/vn_pipeline.h
+@@ -13,6 +13,8 @@
+ 
+ #include "vn_common.h"
+ 
++void vn_limen_pipeline_log(struct vn_device *dev);
++
+ struct vn_shader_module {
+    struct vn_object_base base;
+ };
+@@ -35,6 +37,7 @@
+ 
+ struct vn_pipeline_cache {
+    struct vn_object_base base;
++   uint64_t primary_dependency;
+ };
+ VK_DEFINE_NONDISP_HANDLE_CASTS(vn_pipeline_cache,
+                                base.vk,
+@@ -49,6 +52,7 @@
+ 
+ struct vn_pipeline {
+    struct vn_object_base base;
++   uint64_t primary_dependency;
+    enum vn_pipeline_type type;
+ 
+    /**
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -9,6 +9,7 @@
+  */
+ 
+ #include "vn_device.h"
++#include "vn_pipeline.h"
+ 
+ #include "util/disk_cache.h"
+ #include "util/hex.h"
+@@ -539,6 +540,7 @@
+       return result;
+ 
+    result = vn_limen_status_init(dev);
++   vn_limen_pipeline_log(dev);
+    if (result != VK_SUCCESS)
+       goto out_destroy_device;
+ 
+--- a/src/virtio/vulkan/vn_ring.c
++++ b/src/virtio/vulkan/vn_ring.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "vn_ring.h"
++#include "vn_pipeline_dependency.h"
+ 
+ #if !DETECT_OS_WINDOWS
+ #include <sys/resource.h>
+@@ -42,6 +43,7 @@
+ 
+    struct vn_ring_shared shared;
+    uint32_t cur;
++   uint64_t submitted_bytes;
+ 
+    /* This mutex ensures below:
+     * - atomic of ring submission
+@@ -142,6 +144,7 @@
+    }
+ 
+    ring->cur += size;
++   ring->submitted_bytes += size;
+ }
+ 
+ static bool
+@@ -203,6 +206,23 @@
+       }
+       vn_relax(&relax_state);
+    } while (true);
++}
++
++void
++vn_ring_wait_submission(struct vn_ring *ring, uint64_t submission)
++{
++   struct vn_relax_state relax = vn_relax_init(ring->instance,
++      VN_RELAX_REASON_RING_SEQNO);
++   for (;;) {
++      mtx_lock(&ring->mutex);
++      uint64_t completed = vn_dependency_completed_bytes(
++         ring->submitted_bytes, vn_ring_load_head(ring));
++      mtx_unlock(&ring->mutex);
++      if (completed >= submission)
++         break;
++      vn_relax(&relax);
++   }
++   vn_relax_fini(&relax);
+ }
+ 
+ void
+@@ -742,6 +762,8 @@
+       VK_SUCCESS == vn_ring_submit_locked(ring, &submit->command,
+                                           submit->reply_shmem,
+                                           &submit->ring_seqno);
++   if (submit->ring_seqno_valid)
++      submit->submission_id = ring->submitted_bytes;
+    mtx_unlock(&ring->mutex);
+ 
+    if (submit->reply_size) {
+--- a/src/virtio/vulkan/vn_ring.h
++++ b/src/virtio/vulkan/vn_ring.h
+@@ -71,6 +71,9 @@
+ void
+ vn_ring_wait_all(struct vn_ring *ring);
+ 
++void
++vn_ring_wait_submission(struct vn_ring *ring, uint64_t submission);
++
+ struct vn_ring_submit_command {
+    /* empty command implies errors */
+    struct vn_cs_encoder command;
+@@ -85,6 +88,7 @@
+    /* valid when ring submission succeeds */
+    bool ring_seqno_valid;
+    uint32_t ring_seqno;
++   uint64_t submission_id;
+ };
+ 
+ static inline struct vn_cs_encoder *
+@@ -101,6 +105,7 @@
+    submit->reply_shmem = NULL;
+ 
+    submit->ring_seqno_valid = false;
++   submit->submission_id = 0;
+ 
+    return &submit->command;
+ }
+--- /dev/null
++++ b/src/virtio/vulkan/vn_pipeline_dependency.h
+@@ -0,0 +1,34 @@
++/* SPDX-License-Identifier: MIT */
++/* Assisted-by: LLM */
++#ifndef VN_PIPELINE_DEPENDENCY_H
++#define VN_PIPELINE_DEPENDENCY_H
++
++#include <assert.h>
++#include <stdbool.h>
++#include <stdint.h>
++
++/* The producer is locked and the wire ring cannot hold 2^32 bytes. The
++ * unsigned distance therefore identifies pending bytes even across a wrap. */
++static inline uint64_t
++vn_dependency_completed_bytes(uint64_t submitted, uint32_t head)
++{
++   uint32_t pending = (uint32_t)submitted - head;
++   assert(submitted >= pending);
++   return submitted - pending;
++}
++
++static inline void
++vn_dependency_publish(uint64_t *dependency, uint64_t submission)
++{
++   uint64_t old = __atomic_load_n(dependency, __ATOMIC_ACQUIRE);
++   while (submission > old && !__atomic_compare_exchange_n(dependency, &old,
++      submission, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
++}
++
++static inline void
++vn_dependency_retire(uint64_t *dependency, uint64_t submission)
++{
++   __atomic_compare_exchange_n(dependency, &submission, 0, false,
++      __ATOMIC_RELEASE, __ATOMIC_RELAXED);
++}
++#endif

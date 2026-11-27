@@ -1,0 +1,51 @@
+Subject: [PATCH] vulkan: pass push-constant ranges to driver library compiles
+
+vk_graphics_pipeline_driver_library() built each library stage's
+vk_shader_compile_info without the pipeline layout's push-constant range,
+unlike vk_graphics_pipeline_compile_shaders(). KosmicKrisp's MSL path does not
+read the range, but the Metal Shader Converter path requires it, so every
+fragment-shader library with push constants was rejected and recompiled at
+link time.
+
+Pass the creating pipeline's layout and select the per-stage range with the
+existing get_push_range_for_stage().
+
+The exact Warframe/DXVK replay on 2026-10-22 rejected 10,026 fragment library
+stages ("invalid or missing push constant layout"); every one used a layout
+with a single 0x1f range of 224 bytes and independent sets.
+
+
+
+Assisted-by: LLM
+
+--- a/src/vulkan/runtime/vk_pipeline.c
++++ b/src/vulkan/runtime/vk_pipeline.c
+@@ -2034,6 +2034,7 @@
+ static VkResult
+ vk_graphics_pipeline_driver_library(struct vk_device *device,
+    const VkGraphicsPipelineCreateInfo *create,
++   struct vk_pipeline_layout *pipeline_layout,
+    struct vk_graphics_pipeline_compile_info *compile, void **data)
+ {
+    const struct vk_device_shader_ops *ops = device->shader_ops;
+@@ -2065,6 +2066,11 @@
+       infos[i].robustness = &stage->precomp->rs;
+       infos[i].set_layout_count = compile->set_layout_count;
+       infos[i].set_layouts = compile->set_layouts;
++      /* Same per-stage range as vk_graphics_pipeline_compile_shaders(). */
++      const VkPushConstantRange *push_range = pipeline_layout ?
++         get_push_range_for_stage(pipeline_layout, stage->stage) : NULL;
++      infos[i].push_constant_range_count = push_range != NULL;
++      infos[i].push_constant_ranges = push_range;
+       if (stage->imported)
+          continue;
+       const nir_shader_compiler_options *options =
+@@ -2246,7 +2252,7 @@
+ 
+       const int64_t library_start = os_time_get_nano();
+       result = vk_graphics_pipeline_driver_library(device, pCreateInfo,
+-         &compile_info, &pipeline->driver_library);
++         pipeline_layout, &compile_info, &pipeline->driver_library);
+       const int64_t library_duration = os_time_get_nano() - library_start;
+       if (result == VK_SUCCESS) {
+          for (uint32_t i = 0; i < compile_info.stage_count; i++) {

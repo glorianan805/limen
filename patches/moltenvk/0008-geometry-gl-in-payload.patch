@@ -1,0 +1,47 @@
+Geometry lowering turns a Vulkan geometry shader into an object/mesh pair. A
+geometry shader that reads `gl_in[].gl_Position` needs its builtin input block
+to travel through that payload as ordinary data. SPIRV-Cross previously omitted
+the block declaration and then rewrote its member access as the geometry
+output (`out.gl_Position`), neither of which describes the local reconstructed
+input.
+
+Keep the payload free of raster interface attributes, force the concrete
+builtin block declaration for the lowered path, and preserve direct member
+access for lowered geometry inputs.
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -2191,7 +2191,9 @@ void CompilerMSL::emit_mesh_wrapper()
+ 		auto &ib_var = get<SPIRVariable>(stage_in_var_id);
+ 		auto &ib_type = get_variable_data_type(ib_var);
+ 
+-		msl_options.for_mesh_pipeline = false;
++		// The payload transports data between object and mesh functions; it is
++		// not a raster stage interface and must not carry Metal attributes.
++		msl_options.for_mesh_pipeline = true;
+ 		int i = 0;
+ 		for (auto &member : ib_type.member_types)
+ 		{
+@@ -9208,7 +9210,9 @@ void CompilerMSL::emit_specialization_constants_and_structs()
+ 			mark_scalar_layout_structs(type);
+ 	});
+ 
+-	bool builtin_block_type_is_required = is_mesh_shader();
++	// Lowered geometry shaders reconstruct builtin input blocks such as
++	// gl_PerVertex from the object payload, so their concrete types are needed.
++	bool builtin_block_type_is_required = is_mesh_shader() || msl_options.for_mesh_pipeline;
+ 	// Very special case. If gl_PerVertex is initialized as an array (tessellation)
+ 	// we have to potentially emit the gl_PerVertex struct type so that we can emit a constant LUT.
+ 	ir.for_each_typed_id<SPIRConstant>([&](uint32_t, SPIRConstant &c) {
+@@ -10140,4 +10144,10 @@ bool CompilerMSL::access_chain_needs_stage_io_builtin_translation(uint32_t base)
+ {
+ 	auto *var = maybe_get_backing_variable(base);
++	// The lowered geometry input is a local value rebuilt from Payload. Its
++	// builtin members are fields, not output-stage aliases such as
++	// `out.gl_Position`.
++	if (var && get_execution_model() == ExecutionModelGeometry && msl_options.for_mesh_pipeline &&
++	    var->storage == StorageClassInput)
++		return false;
+ 	if (!var || !is_tessellation_shader())
+ 		return true;

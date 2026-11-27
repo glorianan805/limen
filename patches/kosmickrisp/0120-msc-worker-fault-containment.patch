@@ -1,0 +1,624 @@
+Assisted-by: LLM
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -319,8 +319,10 @@
+ 
+ #include "kk_msc_dump.h"
+ #include "kk_msc_push.h"
++#include "kk_msc_worker_transport.h"
+ 
+ static _Thread_local struct blob *msc_worker_result;
++static _Thread_local uint32_t msc_worker_test_fault;
+ 
+ static void
+ msc_cache_kind_key(const uint8_t key[32], uint32_t kind, uint8_t result[32])
+@@ -382,7 +384,11 @@
+    id<MTLDevice> device = (id<MTLDevice>)dev->mtl_handle;
+    id<MTLLibrary> library = [device newLibraryWithData:data error:&error];
+    *reason = "Metal library creation failed";
+-   if (!library) return false;
++   if (!library) {
++      snprintf(msc_dump_diagnostic, sizeof(msc_dump_diagnostic), "%s",
++               error.localizedDescription.UTF8String ?: "no Metal error description");
++      return false;
++   }
+    if (identity)
+       mtl_library_set_binary_identity((void *)library, msc_key_string(identity).UTF8String);
+    struct kk_shader *shader = vk_shader_zalloc(&dev->vk, &kk_shader_ops,
+@@ -1225,6 +1231,10 @@
+    };
+    struct dxil_logger logger = {.log = msc_log};
+    *reason = "NIR to DXIL failed";
++   if (msc_worker_test_fault == MSC_WORKER_FAULT_NIR_ERROR) {
++      msc_log(NULL, "injected NIR-to-DXIL failure return");
++      goto done;
++   }
+    if (!nir_to_dxil(nir, &options, &logger, &dxil)) goto done;
+    if (key && dxil.size <= KK_MSC_CACHE_MAX_PAYLOAD) {
+       struct kk_msc_cache_record record = {
+@@ -1283,10 +1293,18 @@
+       abi.explicit_root = true;
+       abi.top_size = 256;
+    }
++   if (msc_worker_test_fault == MSC_WORKER_FAULT_BAD_DXIL)
++      memset(dxil.data, 0, MIN2(dxil.size, 16));
+    input = p_IRObjectCreateFromDXIL(dxil.data, dxil.size, IRBytecodeOwnershipNone);
+    *reason = "IRObjectCreateFromDXIL failed";
+    if (!input) goto done;
+    IRError *error = NULL;
++   *reason = "MSC conversion failed";
++   if (msc_worker_test_fault == MSC_WORKER_FAULT_CONVERTER_ERROR) {
++      snprintf(msc_dump_diagnostic, sizeof(msc_dump_diagnostic),
++               "injected converter failure return");
++      goto done;
++   }
+    converted = p_IRCompilerAllocCompileAndLink(compiler, NULL, input, &error);
+    if (error) {
+       uint32_t code = p_IRErrorGetCode(error);
+@@ -1356,7 +1374,7 @@
+       const void *bytes = NULL;
+       size_t size = 0;
+       dispatch_data_t mapped = dispatch_data_create_map(air, &bytes, &size);
+-      if (mapped && size <= KK_MSC_CACHE_MAX_PAYLOAD) {
++      if (mapped && size && size <= KK_MSC_CACHE_MAX_PAYLOAD) {
+          struct kk_msc_cache_record record = {
+             .kind = KK_MSC_CACHE_AIR, .stage = info->stage,
+             .dynamic_count = abi.dynamic_count, .resource_count = abi.resource_count,
+@@ -1371,6 +1389,11 @@
+          if (msc_worker_result) {
+             size_t encoded_size;
+             uint8_t zero_key[32] = {0};
++            uint32_t invalid_air = 0;
++            if (msc_worker_test_fault == MSC_WORKER_FAULT_BAD_AIR) {
++               record.payload = &invalid_air;
++               record.payload_size = sizeof(invalid_air);
++            }
+             void *encoded = kk_msc_cache_encode(&record, zero_key, &encoded_size);
+             if (encoded) {
+                blob_write_bytes(msc_worker_result, encoded, encoded_size);
+@@ -1381,6 +1404,9 @@
+          } else {
+             msc_cache_write(cache, key, &record);
+          }
++      } else {
++         *reason = "MSC AIR serialization failed";
++         ok = false;
+       }
+       if (mapped) dispatch_release(mapped);
+    }
+diff --git a/src/kosmickrisp/vulkan/kk_msc_dump.h b/src/kosmickrisp/vulkan/kk_msc_dump.h
+--- a/src/kosmickrisp/vulkan/kk_msc_dump.h
++++ b/src/kosmickrisp/vulkan/kk_msc_dump.h
+@@ -100,7 +100,7 @@
+    }
+    struct blob nir;
+    blob_init(&nir);
+-   nir_serialize(&nir, info->nir, true);
++   nir_serialize(&nir, info->nir, false);
+    if (!nir.out_of_memory)
+       [[NSData dataWithBytes:nir.data length:nir.size]
+          writeToFile:[path stringByAppendingPathComponent:@"shader.nir"] atomically:YES];
+@@ -118,8 +118,7 @@
+    if (ok) {
+       [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+       NSString *parent = path.stringByDeletingLastPathComponent;
+-      if ([[[NSFileManager defaultManager] contentsOfDirectoryAtPath:parent error:nil] count] == 0)
+-         [[NSFileManager defaultManager] removeItemAtPath:parent error:nil];
++      rmdir(parent.fileSystemRepresentation);
+       return;
+    }
+    NSString *json_path = [path stringByAppendingPathComponent:@"failure.json"];
+diff --git a/src/kosmickrisp/vulkan/kk_msc_worker.h b/src/kosmickrisp/vulkan/kk_msc_worker.h
+--- a/src/kosmickrisp/vulkan/kk_msc_worker.h
++++ b/src/kosmickrisp/vulkan/kk_msc_worker.h
+@@ -1,78 +1,21 @@
+ #ifndef KK_MSC_WORKER_H
+ #define KK_MSC_WORKER_H
+ 
+-struct msc_worker {
+-   pid_t pid;
+-   int input, output;
+-};
+-
+-static bool msc_worker_process;
+-
+-static bool
+-msc_worker_io(int fd, void *data, size_t size, bool writing)
+-{
+-   while (size) {
+-      struct pollfd p = {.fd = fd, .events = writing ? POLLOUT : POLLIN};
+-      int ready;
+-      do { ready = poll(&p, 1, msc_worker_process ? -1 : 120000); } while (ready < 0 && errno == EINTR);
+-      if (ready <= 0) return false;
+-      ssize_t bytes = writing ? write(fd, data, size) : read(fd, data, size);
+-      if (bytes < 0 && errno == EINTR) continue;
+-      if (bytes <= 0) return false;
+-      data = (char *)data + bytes;
+-      size -= bytes;
+-   }
+-   return true;
+-}
+-
+-static bool
+-msc_worker_send(int fd, const void *data, size_t size)
+-{
+-   if (size > 2 * KK_MSC_CACHE_MAX_PAYLOAD) return false;
+-   uint32_t bytes = size;
+-   return msc_worker_io(fd, &bytes, sizeof(bytes), true) &&
+-          msc_worker_io(fd, (void *)data, bytes, true);
+-}
+-
+-static void *
+-msc_worker_receive(int fd, uint32_t *bytes)
+-{
+-   if (!msc_worker_io(fd, bytes, sizeof(*bytes), false) ||
+-       *bytes > 2 * KK_MSC_CACHE_MAX_PAYLOAD) return NULL;
+-   void *data = malloc(MAX2(*bytes, 1));
+-   if (!data) return NULL;
+-   if (!msc_worker_io(fd, data, *bytes, false)) { free(data); return NULL; }
+-   return data;
+-}
+-
+-static void
+-msc_worker_destroy(void *value)
+-{
+-   struct msc_worker *w = value;
+-   if (!w) return;
+-   close(w->input);
+-   close(w->output);
+-   int status;
+-   if (waitpid(w->pid, &status, WNOHANG) == 0) {
+-      kill(w->pid, SIGTERM);
+-      while (waitpid(w->pid, &status, 0) < 0 && errno == EINTR) {}
+-   }
+-   free(w);
+-}
+-
+ static pthread_key_t msc_worker_key;
+ static pthread_once_t msc_worker_once = PTHREAD_ONCE_INIT;
++static int msc_worker_key_error;
+ 
+ static void
+ msc_worker_make_key(void)
+ {
+-   pthread_key_create(&msc_worker_key, msc_worker_destroy);
++   msc_worker_key_error = pthread_key_create(&msc_worker_key, msc_worker_destroy);
+ }
+ 
+ static struct msc_worker *
+ msc_worker_get(void)
+ {
+-   pthread_once(&msc_worker_once, msc_worker_make_key);
++   if (pthread_once(&msc_worker_once, msc_worker_make_key) || msc_worker_key_error)
++      return NULL;
+    struct msc_worker *w = pthread_getspecific(msc_worker_key);
+    if (w) return w;
+    Dl_info image;
+@@ -80,44 +23,93 @@
+    NSString *driver = [@(image.dli_fname) stringByResolvingSymlinksInPath];
+    NSString *helper = [[driver.stringByDeletingLastPathComponent stringByDeletingLastPathComponent]
+       stringByAppendingPathComponent:@"bin/limen-msc-compile-worker"];
+-   int input[2], output[2];
+-   if (pipe(input)) return NULL;
+-   if (pipe(output)) { close(input[0]); close(input[1]); return NULL; }
++   bool inherit_std[3];
++   for (int fd = 0; fd < 3; fd++) inherit_std[fd] = fcntl(fd, F_GETFD) >= 0;
++   int input[2] = {-1, -1}, output[2] = {-1, -1};
++   int child_input = -1, child_output = -1;
++   bool actions_ready = false, attributes_ready = false;
++   posix_spawn_file_actions_t actions;
++   posix_spawnattr_t attributes;
++   if (pipe(input) || pipe(output)) goto failed;
+    for (unsigned i = 0; i < 2; i++) {
+-      fcntl(input[i], F_SETFD, FD_CLOEXEC);
+-      fcntl(output[i], F_SETFD, FD_CLOEXEC);
+-   }
+-   fcntl(input[1], F_SETNOSIGPIPE, 1);
+-   posix_spawn_file_actions_t actions;
+-   posix_spawn_file_actions_init(&actions);
+-   for (int fd = 0; fd < 3; fd++)
+-      if (fcntl(fd, F_GETFD) >= 0) posix_spawn_file_actions_addinherit_np(&actions, fd);
+-   int child_input = fcntl(input[0], F_DUPFD_CLOEXEC, 5);
+-   int child_output = fcntl(output[1], F_DUPFD_CLOEXEC, 5);
+-   if (child_input < 0 || child_output < 0) {
+-      if (child_input >= 0) close(child_input);
+-      if (child_output >= 0) close(child_output);
+-      for (unsigned i = 0; i < 2; i++) { close(input[i]); close(output[i]); }
+-      posix_spawn_file_actions_destroy(&actions);
+-      return NULL;
+-   }
+-   posix_spawn_file_actions_adddup2(&actions, child_input, 3);
+-   posix_spawn_file_actions_adddup2(&actions, child_output, 4);
++      if (fcntl(input[i], F_SETFD, FD_CLOEXEC) < 0 ||
++          fcntl(output[i], F_SETFD, FD_CLOEXEC) < 0)
++         goto failed;
++   }
++   int flags = fcntl(input[1], F_GETFL);
++   if (flags < 0 || fcntl(input[1], F_SETFL, flags | O_NONBLOCK) < 0)
++      goto failed;
++   flags = fcntl(output[0], F_GETFL);
++   if (flags < 0 || fcntl(output[0], F_SETFL, flags | O_NONBLOCK) < 0 ||
++       fcntl(input[1], F_SETNOSIGPIPE, 1) < 0 ||
++       fcntl(output[1], F_SETNOSIGPIPE, 1) < 0)
++      goto failed;
++   if (posix_spawn_file_actions_init(&actions)) goto failed;
++   actions_ready = true;
++   for (int fd = 0; fd < 3; fd++) {
++      if (inherit_std[fd] && posix_spawn_file_actions_addinherit_np(&actions, fd))
++         goto failed;
++   }
++   child_input = fcntl(input[0], F_DUPFD_CLOEXEC, 5);
++   child_output = fcntl(output[1], F_DUPFD_CLOEXEC, 5);
++   if (child_input < 0 || child_output < 0 ||
++       posix_spawn_file_actions_adddup2(&actions, child_input, 3) ||
++       posix_spawn_file_actions_adddup2(&actions, child_output, 4))
++      goto failed;
++   if (posix_spawnattr_init(&attributes)) goto failed;
++   attributes_ready = true;
++   if (posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT)) goto failed;
+    char *argv[] = {(char *)helper.fileSystemRepresentation, (char *)driver.fileSystemRepresentation, NULL};
+    extern char **environ;
+-   posix_spawnattr_t attributes;
+-   posix_spawnattr_init(&attributes);
+-   posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT);
+    w = calloc(1, sizeof(*w));
+-   int error = w ? posix_spawn(&w->pid, argv[0], &actions, &attributes, argv, environ) : ENOMEM;
++   if (!w || posix_spawn(&w->pid, argv[0], &actions, &attributes, argv, environ)) {
++      free(w);
++      goto failed;
++   }
+    posix_spawnattr_destroy(&attributes);
+    posix_spawn_file_actions_destroy(&actions);
+    close(child_input); close(child_output);
+    close(input[0]); close(output[1]);
+-   if (error) { close(input[1]); close(output[0]); free(w); return NULL; }
+    w->input = input[1]; w->output = output[0];
+    if (pthread_setspecific(msc_worker_key, w)) { msc_worker_destroy(w); return NULL; }
+    return w;
++failed:
++   if (attributes_ready) posix_spawnattr_destroy(&attributes);
++   if (actions_ready) posix_spawn_file_actions_destroy(&actions);
++   if (child_input >= 0) close(child_input);
++   if (child_output >= 0) close(child_output);
++   for (unsigned i = 0; i < 2; i++) {
++      if (input[i] >= 0) close(input[i]);
++      if (output[i] >= 0) close(output[i]);
++   }
++   return NULL;
++}
++
++static uint32_t
++msc_worker_fault_requested(void)
++{
++   const char *crash = getenv("LIMEN_KK_MSC_WORKER_TEST_CRASH");
++   if (crash && !strcmp(crash, "1")) return MSC_WORKER_FAULT_ABORT;
++   const char *fault = getenv("LIMEN_KK_MSC_WORKER_TEST_FAULT");
++   if (!fault) return MSC_WORKER_FAULT_NONE;
++   const char *names[] = {"", "abort", "timeout", "bad-frame", "bad-cache",
++      "bad-air", "bad-dxil", "nir-error", "converter-error"};
++   for (unsigned i = 1; i < ARRAY_SIZE(names); i++)
++      if (!strcmp(fault, names[i])) return i;
++   return MSC_WORKER_FAULT_NONE;
++}
++
++static int64_t
++msc_worker_deadline(void)
++{
++   unsigned timeout = 120000;
++   const char *test = getenv("LIMEN_KK_MSC_WORKER_TEST_TIMEOUT_MS");
++   if (test) {
++      char *end;
++      unsigned long parsed = strtoul(test, &end, 10);
++      if (*test && !*end && parsed >= 100 && parsed <= timeout) timeout = parsed;
++   }
++   return msc_worker_now() + (int64_t)timeout * 1000000;
+ }
+ 
+ static bool
+@@ -126,9 +118,11 @@
+                       const VkAllocationCallbacks *alloc, struct vk_shader **out,
+                       const char **reason, const uint8_t key[32], uint32_t *rejection)
+ {
++   int64_t deadline = msc_worker_deadline();
+    struct blob request;
+    blob_init(&request);
+-   blob_write_uint32(&request, 1);
++   blob_write_uint32(&request, 2);
++   blob_write_uint32(&request, msc_worker_fault_requested());
+    blob_write_uint32(&request, info->stage);
+    blob_write_uint32(&request, state != NULL);
+    blob_write_uint32(&request, state && state->ms ? state->ms->rasterization_samples : 1);
+@@ -152,7 +146,8 @@
+    blob_write_bytes(&request, info->push_constant_ranges,
+                     info->push_constant_range_count * sizeof(VkPushConstantRange));
+    nir_serialize(&request, info->nir, false);
+-   struct msc_worker *worker = request.out_of_memory ? NULL : msc_worker_get();
++   struct msc_worker *worker = request.out_of_memory || !msc_worker_remaining(deadline) ?
++      NULL : msc_worker_get();
+    *reason = "MSC compiler worker unavailable";
+    bool ok = false;
+    void *response = NULL;
+@@ -160,17 +155,14 @@
+    fprintf(stderr, "LIMEN_KK_MSC worker_request pid=%d bytes=%zu\n", worker->pid, request.size);
+    uint32_t response_size;
+    *reason = "MSC compiler worker lost or timed out";
+-   if (!msc_worker_send(worker->input, request.data, request.size) ||
+-       !(response = msc_worker_receive(worker->output, &response_size))) {
+-      int status = 0;
+-      pid_t dead = waitpid(worker->pid, &status, WNOHANG);
+-      if (dead == worker->pid) {
+-         fprintf(stderr, "LIMEN_KK_MSC worker_failed pid=%d signal=%d exit=%d\n",
+-                 worker->pid, WIFSIGNALED(status) ? WTERMSIG(status) : 0,
+-                 WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+-      }
+-      pthread_setspecific(msc_worker_key, NULL);
+-      msc_worker_destroy(worker);
++   if (!msc_worker_send(worker->input, request.data, request.size, deadline) ||
++       !(response = msc_worker_receive(worker->output, &response_size, deadline))) {
++      int error = errno;
++      *reason = error == ETIMEDOUT ? "MSC compiler worker timed out" :
++         error == EMSGSIZE ? "invalid MSC compiler worker frame" : "MSC compiler worker lost";
++      snprintf(msc_dump_diagnostic, sizeof(msc_dump_diagnostic), "pid=%d errno=%d (%s)",
++               worker->pid, error, strerror(error));
++      fprintf(stderr, "LIMEN_KK_MSC worker_failed %s reason=%s\n", msc_dump_diagnostic, *reason);
+       goto done;
+    }
+    struct blob_reader reader;
+@@ -181,18 +173,26 @@
+    uint32_t size = blob_read_uint32(&reader);
+    const void *encoded = blob_read_bytes(&reader, size);
+    *reason = "invalid MSC compiler worker response";
+-   if (reader.overrun || !failure || !diagnostic) goto done;
+-   snprintf(msc_dump_diagnostic, sizeof(msc_dump_diagnostic), "%s: %s", failure, diagnostic);
++   if (reader.overrun || reader.current != reader.end || !failure || !diagnostic ||
++       *rejection > KK_MSC_CACHE_REJECT_FP64 ||
++       (!size && !*failure) || (size && (*failure || *rejection))) goto done;
++   snprintf(msc_dump_diagnostic, sizeof(msc_dump_diagnostic), "%s%s%s",
++            failure, *failure && *diagnostic ? ": " : "", diagnostic);
+    if (!size) {
+       *reason = msc_dump_diagnostic;
+       goto done;
+    }
+    struct kk_msc_cache_record record;
+    uint8_t zero_key[32] = {0};
+-   if (!kk_msc_cache_decode(encoded, size, zero_key, info->stage, &record)) goto done;
++   if (!kk_msc_cache_decode(encoded, size, zero_key, info->stage, &record) ||
++       record.kind != KK_MSC_CACHE_AIR) goto done;
+    ok = msc_finish_cached_stage(dev, info, state, alloc, &record, key, out, reason);
+    if (ok && key) msc_cache_write(dev->msc->cache, key, &record);
+ done:
++   if (!ok && worker) {
++      pthread_setspecific(msc_worker_key, NULL);
++      msc_worker_destroy(worker);
++   }
+    free(response);
+    blob_finish(&request);
+    return ok;
+@@ -201,18 +201,21 @@
+ __attribute__((visibility("default"))) int
+ kk_msc_worker_run(int input, int output)
+ {
+-   msc_worker_process = true;
+    pthread_once(&msc_once, msc_load);
+    if (!msc_available) return 2;
+    glsl_type_singleton_init_or_ref();
+    for (;;) {
+       uint32_t size;
+-      void *request = msc_worker_receive(input, &size);
++      void *request = msc_worker_receive(input, &size, 0);
+       if (!request) return 0;
+       @autoreleasepool {
+          struct blob_reader r;
+          blob_reader_init(&r, request, size);
+-         if (blob_read_uint32(&r) != 1) { free(request); return 2; }
++         if (blob_read_uint32(&r) != 2) { free(request); return 2; }
++         msc_worker_test_fault = blob_read_uint32(&r);
++         if (msc_worker_test_fault > MSC_WORKER_FAULT_CONVERTER_ERROR) {
++            free(request); return 2;
++         }
+          struct vk_shader_compile_info info = {0};
+          info.stage = blob_read_uint32(&r);
+          bool graphics = blob_read_uint32(&r);
+@@ -258,7 +261,9 @@
+          dxil_get_nir_compiler_options(&opts, SHADER_MODEL_6_6, 16 | 32 | 64, 16 | 32 | 64);
+          if (r.overrun) { ralloc_free(ctx); free(request); return 2; }
+          info.nir = nir_deserialize(ctx, &opts, &r);
+-         if (!info.nir || r.overrun) { ralloc_free(ctx); free(request); return 2; }
++         if (!info.nir || r.overrun || r.current != r.end) {
++            ralloc_free(ctx); free(request); return 2;
++         }
+          struct kk_msc_device msc = {0};
+          struct kk_device dev = {.msc = &msc};
+          struct blob compiled, response;
+@@ -268,18 +273,35 @@
+          const char *reason = "MSC compile failed";
+          uint32_t rejection = 0;
+          struct vk_shader *unused = NULL;
+-         const char *inject = getenv("LIMEN_KK_MSC_WORKER_TEST_CRASH");
+-         if (inject && !strcmp(inject, "1")) abort();
++         if (msc_worker_test_fault == MSC_WORKER_FAULT_ABORT) abort();
++         if (msc_worker_test_fault == MSC_WORKER_FAULT_TIMEOUT) {
++            signal(SIGTERM, SIG_IGN);
++            for (;;) pause();
++         }
++         if (msc_worker_test_fault == MSC_WORKER_FAULT_BAD_FRAME) {
++            uint32_t oversized = UINT32_MAX;
++            msc_worker_io(output, &oversized, sizeof(oversized), true, 0);
++            msc_worker_result = NULL;
++            blob_finish(&compiled); blob_finish(&response);
++            ralloc_free(ctx); free(request);
++            continue;
++         }
+          bool ok = msc_compile_stage_uncached(&dev, &info, graphics ? &state : NULL,
+             NULL, &unused, &reason, NULL, &rejection, true);
+          msc_worker_result = NULL;
++         if (ok && (compiled.out_of_memory || !compiled.size)) {
++            reason = "MSC worker AIR serialization failed";
++            ok = false;
++         }
++         if (ok && msc_worker_test_fault == MSC_WORKER_FAULT_BAD_CACHE)
++            ((uint8_t *)compiled.data)[0] ^= 0xff;
+          blob_write_uint32(&response, rejection);
+          blob_write_string(&response, ok ? "" : reason);
+          blob_write_string(&response, msc_dump_diagnostic);
+          blob_write_uint32(&response, ok && !compiled.out_of_memory ? compiled.size : 0);
+          if (ok && !compiled.out_of_memory)
+             blob_write_bytes(&response, compiled.data, compiled.size);
+-         bool sent = !response.out_of_memory && msc_worker_send(output, response.data, response.size);
++         bool sent = !response.out_of_memory && msc_worker_send(output, response.data, response.size, 0);
+          blob_finish(&response); blob_finish(&compiled);
+          ralloc_free(ctx); free(request);
+          if (!sent) return 2;
+diff --git a/src/kosmickrisp/vulkan/kk_msc_worker_transport.h b/src/kosmickrisp/vulkan/kk_msc_worker_transport.h
+new file mode 100644
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_msc_worker_transport.h
+@@ -0,0 +1,145 @@
++#ifndef KK_MSC_WORKER_TRANSPORT_H
++#define KK_MSC_WORKER_TRANSPORT_H
++#include <dispatch/dispatch.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <poll.h>
++#include <signal.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <sys/wait.h>
++#include <time.h>
++#include <unistd.h>
++
++enum msc_worker_fault {
++   MSC_WORKER_FAULT_NONE,
++   MSC_WORKER_FAULT_ABORT,
++   MSC_WORKER_FAULT_TIMEOUT,
++   MSC_WORKER_FAULT_BAD_FRAME,
++   MSC_WORKER_FAULT_BAD_CACHE,
++   MSC_WORKER_FAULT_BAD_AIR,
++   MSC_WORKER_FAULT_BAD_DXIL,
++   MSC_WORKER_FAULT_NIR_ERROR,
++   MSC_WORKER_FAULT_CONVERTER_ERROR,
++};
++
++struct msc_worker {
++   pid_t pid;
++   int input, output;
++};
++
++static int64_t
++msc_worker_now(void)
++{
++   struct timespec t;
++   if (clock_gettime(CLOCK_MONOTONIC, &t)) return 0;
++   return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
++}
++
++static int
++msc_worker_remaining(int64_t deadline)
++{
++   if (!deadline) return -1;
++   int64_t remaining = deadline - msc_worker_now();
++   if (remaining <= 0) return 0;
++   remaining = (remaining + 999999) / 1000000;
++   return remaining > INT_MAX ? INT_MAX : (int)remaining;
++}
++
++static bool
++msc_worker_io(int fd, void *data, size_t size, bool writing, int64_t deadline)
++{
++   while (size) {
++      int remaining = msc_worker_remaining(deadline);
++      if (!remaining) { errno = ETIMEDOUT; return false; }
++      struct pollfd p = {.fd = fd, .events = writing ? POLLOUT : POLLIN};
++      int ready = poll(&p, 1, remaining);
++      if (ready < 0 && errno == EINTR) continue;
++      if (!ready) { errno = ETIMEDOUT; return false; }
++      if (ready < 0) return false;
++      if (p.revents & POLLNVAL) { errno = EBADF; return false; }
++      if (writing && (p.revents & (POLLERR | POLLHUP))) {
++         errno = EPIPE;
++         return false;
++      }
++      ssize_t bytes = writing ? write(fd, data, size) : read(fd, data, size);
++      if (bytes < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
++         continue;
++      if (!bytes) { errno = EPIPE; return false; }
++      if (bytes < 0) return false;
++      data = (char *)data + bytes;
++      size -= bytes;
++   }
++   return true;
++}
++
++static bool
++msc_worker_send(int fd, const void *data, size_t size, int64_t deadline)
++{
++   if (!size || size > 2 * KK_MSC_CACHE_MAX_PAYLOAD) { errno = EMSGSIZE; return false; }
++   uint32_t bytes = size;
++   return msc_worker_io(fd, &bytes, sizeof(bytes), true, deadline) &&
++          msc_worker_io(fd, (void *)data, bytes, true, deadline);
++}
++
++static void *
++msc_worker_receive(int fd, uint32_t *bytes, int64_t deadline)
++{
++   *bytes = 0;
++   if (!msc_worker_io(fd, bytes, sizeof(*bytes), false, deadline)) return NULL;
++   if (!*bytes || *bytes > 2 * KK_MSC_CACHE_MAX_PAYLOAD) { errno = EMSGSIZE; return NULL; }
++   void *data = malloc(*bytes);
++   if (!data) return NULL;
++   if (!msc_worker_io(fd, data, *bytes, false, deadline)) { free(data); return NULL; }
++   return data;
++}
++
++static void
++msc_worker_log_exit(pid_t pid, int status)
++{
++   fprintf(stderr, "LIMEN_KK_MSC worker_retired pid=%d signal=%d exit=%d\n",
++           pid, WIFSIGNALED(status) ? WTERMSIG(status) : 0,
++           WIFEXITED(status) ? WEXITSTATUS(status) : -1);
++}
++
++static bool
++msc_worker_reap(pid_t pid)
++{
++   int status;
++   pid_t reaped;
++   do { reaped = waitpid(pid, &status, WNOHANG); } while (reaped < 0 && errno == EINTR);
++   if (reaped == pid) msc_worker_log_exit(pid, status);
++   return reaped == pid || (reaped < 0 && errno == ECHILD);
++}
++
++static void
++msc_worker_destroy(void *value)
++{
++   struct msc_worker *w = value;
++   if (!w) return;
++   close(w->input);
++   close(w->output);
++   pid_t pid = w->pid;
++   free(w);
++   if (pid <= 0 || msc_worker_reap(pid)) return;
++   kill(pid, SIGTERM);
++   int64_t deadline = msc_worker_now() + 100000000;
++   do {
++      if (msc_worker_reap(pid)) return;
++      struct timespec delay = {.tv_nsec = 1000000};
++      nanosleep(&delay, NULL);
++   } while (msc_worker_remaining(deadline));
++   kill(pid, SIGKILL);
++   if (msc_worker_reap(pid)) return;
++   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++      int status;
++      pid_t reaped;
++      do { reaped = waitpid(pid, &status, 0); } while (reaped < 0 && errno == EINTR);
++      if (reaped == pid) msc_worker_log_exit(pid, status);
++   });
++}
++
++#endif

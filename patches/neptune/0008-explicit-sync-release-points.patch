@@ -1,0 +1,203 @@
+Limen local patch: report explicit-sync releases from the release timeline.
+Base: osy/virtio-win-mesa 9af316b3d8690c6f8a3026e4e88bd8035362d0b1 plus
+patches 0001-0007. Upstream checked 2026-10-14: branch `neptune` head
+694ea5e21c9b9461c59301727bca889a5e17e972 presents with binary point 0 and
+no release syncobj, relying on IdleNotify; open PRs #4 and #5 don't touch
+the WSI. This fixes a defect in Limen's own 0007.
+
+
+
+Assisted-by: LLM
+No upstream submissions or comments were made.
+
+--- a/src/virtio/neptune/nptunix/npt_unix_wsi.c
++++ b/src/virtio/neptune/nptunix/npt_unix_wsi.c
+@@ -33,6 +33,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/mman.h>
++#include <time.h>
+ #include <unistd.h>
+ 
+ #include <xcb/xcb.h>
+@@ -62,6 +63,8 @@
+       uint32_t acquire_handle;
+       uint32_t release_handle;
+       uint64_t point;
++      /* Last release point already reported to the guest. */
++      uint64_t released;
+ #endif
+    } images[NPT_WSI_MAX_IMAGES];
+    uint32_t serial;
+@@ -466,9 +469,35 @@
+ 
+ /* Per-image counts (NOT a bitmask): pending_presents = presents - releases on
+  * the host, and a single decrement cannot undo multiple lost increments. */
++static void
++log_first_retired(struct npt_wsi_session *session)
++{
++   if (!session->first_present_retired_logged) {
++      fprintf(stderr,
++              "neptune unixlib wsi: first present retired "
++              "session=0x%llx\n",
++              (unsigned long long)session->id);
++      session->first_present_retired_logged = true;
++   }
++}
++
++static bool
++session_explicit_sync(const struct npt_wsi_session *session)
++{
++#ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
++   return session->dri3_has_explicit_sync;
++#else
++   (void)session;
++   return false;
++#endif
++}
++
+ static void
+ drain_idle_notify(struct npt_wsi_session *session, uint32_t *out_counts)
+ {
++   /* A synced present's release comes from its release point, not
++    * IdleNotify; counting both could free an image twice. */
++   const bool explicit_sync = session_explicit_sync(session);
+    xcb_generic_event_t *ev;
+    while ((ev = xcb_poll_for_special_event(session->conn,
+                                             session->special_event))) {
+@@ -477,15 +506,10 @@
+          xcb_present_idle_notify_event_t *ie =
+             (xcb_present_idle_notify_event_t *)ev;
+          int idx = image_index_for_pixmap(session, ie->pixmap);
+-         if (idx >= 0 && (uint32_t)idx < NPT_WSI_MAX_IMAGES) {
++         if (!explicit_sync && idx >= 0 &&
++             (uint32_t)idx < NPT_WSI_MAX_IMAGES) {
+             out_counts[idx]++;
+-            if (!session->first_present_retired_logged) {
+-               fprintf(stderr,
+-                       "neptune unixlib wsi: first present retired "
+-                       "session=0x%llx\n",
+-                       (unsigned long long)session->id);
+-               session->first_present_retired_logged = true;
+-            }
++            log_first_retired(session);
+          }
+       }
+       free(ev);
+@@ -581,8 +605,8 @@
+          session->images[p->image_index].release_syncobj;
+ 
+       /* Separate timelines, same nonzero point: X signals the release point
+-       * once it no longer reads the pixmap.  IDLE_NOTIFY still drives host
+-       * image release. */
++       * once it no longer reads the pixmap; the drain reports that as the
++       * image's release (the server sends no IdleNotify for it). */
+       if (this_serial == 1) {
+          xcb_void_cookie_t present_cookie =
+             xcb_present_pixmap_synced_checked(
+@@ -648,8 +672,69 @@
+ out:
+    npt_wsi_release(session);
+    return STATUS_SUCCESS;
++}
++
++#ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
++/* With PresentPixmapSynced the X server signals the image's release point
++ * once it no longer reads the pixmap and sends no IdleNotify.  Report each
++ * newly signalled point as one release. */
++static void
++drain_release_points(struct npt_wsi_session *session, uint32_t *out_counts)
++{
++   if (!session->dri3_has_explicit_sync)
++      return;
++   for (uint32_t i = 0; i < session->num_images && i < NPT_WSI_MAX_IMAGES;
++        i++) {
++      if (!session->images[i].release_handle ||
++          session->images[i].point <= session->images[i].released)
++         continue;
++      uint64_t value = 0;
++      if (drmSyncobjQuery(session->drm_fd, &session->images[i].release_handle,
++                          &value, 1) != 0)
++         continue;
++      if (value > session->images[i].point)
++         value = session->images[i].point;
++      if (value > session->images[i].released) {
++         out_counts[i] += (uint32_t)(value - session->images[i].released);
++         session->images[i].released = value;
++         log_first_retired(session);
++      }
++   }
+ }
+ 
++/* Block until any outstanding release point signals or the timeout ends.
++ * Returns false when nothing is outstanding, so the caller waits on X. */
++static bool
++wait_release_points(struct npt_wsi_session *session, uint32_t timeout_ms)
++{
++   if (!session->dri3_has_explicit_sync)
++      return false;
++   uint32_t handles[NPT_WSI_MAX_IMAGES];
++   uint64_t points[NPT_WSI_MAX_IMAGES];
++   uint32_t count = 0;
++   for (uint32_t i = 0; i < session->num_images && i < NPT_WSI_MAX_IMAGES;
++        i++) {
++      if (!session->images[i].release_handle ||
++          session->images[i].point <= session->images[i].released)
++         continue;
++      handles[count] = session->images[i].release_handle;
++      points[count] = session->images[i].released + 1;
++      count++;
++   }
++   if (!count)
++      return false;
++   struct timespec now;
++   clock_gettime(CLOCK_MONOTONIC, &now);
++   const int64_t deadline = (int64_t)now.tv_sec * 1000000000ll + now.tv_nsec +
++                            (int64_t)timeout_ms * 1000000ll;
++   drmSyncobjTimelineWait(session->drm_fd, handles, points, count, deadline,
++                          /* no WAIT_ALL: any point ends the wait */
++                          DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
++                          NULL);
++   return true;
++}
++#endif /* NPT_HAVE_XCB_DRI3_SYNCOBJ */
++
+ NTSTATUS npt_do_wsi_drain(void *args)
+ {
+    struct npt_unix_wsi_drain_params *p = args;
+@@ -667,6 +752,9 @@
+ 
+    /* Steady-state path; poll below covers cold start. */
+    drain_idle_notify(session, p->released_count);
++#ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
++   drain_release_points(session, p->released_count);
++#endif
+    bool any = false;
+    for (uint32_t i = 0; i < NPT_WSI_MAX_IMAGES; i++) {
+       if (p->released_count[i]) {
+@@ -679,6 +767,15 @@
+       goto out;
+    }
+ 
++#ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
++   if (wait_release_points(session, p->timeout_ms)) {
++      drain_idle_notify(session, p->released_count);
++      drain_release_points(session, p->released_count);
++      p->result = 0;
++      goto out;
++   }
++#endif
++
+    const int conn_fd = xcb_get_file_descriptor(session->conn);
+    if (conn_fd < 0)
+       goto out;
+@@ -691,6 +788,9 @@
+       goto out;
+    }
+    drain_idle_notify(session, p->released_count);
++#ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
++   drain_release_points(session, p->released_count);
++#endif
+    p->result = 0;
+ out:
+    npt_wsi_release(session);

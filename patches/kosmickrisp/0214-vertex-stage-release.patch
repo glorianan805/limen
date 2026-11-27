@@ -1,0 +1,557 @@
+Subject: [PATCH 0214] kk: let vertex stages start before work they cannot read
+
+What: every encoder ends with barrierAfterStages:ALL beforeQueueStages:ALL, so
+the vertex stage of each later render pass waits for all earlier compute, copy
+and fragment work. With the switch on, the end barrier leaves the vertex stage
+out unless a later vertex stage could read what the encoder wrote:
+
+- a compute encoder that may have written a buffer (any copy or internal
+  command, or a dispatch whose shader writes memory with a storage buffer,
+  storage texel buffer, mutable or pushed descriptor bound, or on a device with
+  bufferDeviceAddress) keeps the full barrier. A dispatch that can only write
+  images first emits a producer barrier for the buffer writes encoded before
+  it, so vertex stages wait for those writes and not for the dispatch.
+- a render encoder keeps the full barrier when a bound shader writes memory or
+  captures transform feedback, when the driver's own compute ran inside the
+  pass, or when it rendered to an image the application did not create as an
+  attachment (internal copies to upload destinations).
+- a draw whose vertex shader reads images from a descriptor set that holds an
+  attachment or storage image gets a consumer barrier before it when images
+  were written earlier in the command buffer or it has not been checked yet.
+
+Why: Metal 3 orders stages by the resources they touch; Metal 4 leaves it to
+the caller, and the blanket barrier serialises vertex work behind fragment and
+compute work it never reads. Application barriers are not used to relax
+anything: Godot names vertex stages as consumers on nearly every barrier.
+
+Switch: LIMEN_KK_VERTEX_RELEASE=1. Default OFF; only the literal 1 enables it.
+LIMEN_KK_VERTEX_RELEASE_STATS=1 prints counters. Off on devices that enable
+sparseBinding or descriptorBuffer and while LIMEN_KK_COMPUTE_OVERLAP is on.
+Apply after 0213.
+
+Classification: runtime only. No shader output, AIR, cache key or ABI change.
+kk_shader_info gains two bytes in what was padding: whether the shader writes
+memory and which sets its vertex stage reads images from. A serialized shader
+written before this patch carries zero there, which reads as unknown and keeps
+the full barrier.
+
+Measured 2026-11-24 on the M5 Max, switch on against off, same binary:
+tools/tests/kk_vertex_sync.c 17 cases pass (the measurement switch in
+candidates/encoder-end-vertex-release.patch fails 15 of them); gfxsuite 50 of 50
+pixel checks, eleven cases 8 to 39 percent faster, none slower beyond noise;
+captured Outskirts depth and opaque passes 5.5 to 4.1 ms per frame with an
+identical depth image; Windows Outskirts 19.0 to 18.5 GPU megacycles per frame
+over seven interleaved runs.
+
+Upstream checked 2026-11-25 UTC through the GitLab API: main
+ 029c6f7ddf2845dcadce336a9074ff771432248f; local pin
+ f5cb8ee032adabef599ae892ec4e42d796b84da9. !46247 (barrier rework) is open at
+ 44f2f8021cd3dad4290cf5feec0a46401e141366 and translates application barriers;
+ !45950 changes attachment barrier visibility. No open kk: merge request orders
+ vertex stages by resource class.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46247
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45950
+Local review only. No upstream submission or comment was made. The human
+submitter must review the code and write any published prose personally.
+
+Generated-by: LLM
+---
+diff --color -ruN a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -78,6 +78,163 @@
+    kk_cmd_release_timestamps(cmd);
+ }
+ 
++static uint64_t kk_vertex_release_stats[5];
++static uint64_t kk_vertex_release_why[8];
++static bool kk_vertex_release_log;
++
++static void
++kk_vertex_release_print(void)
++{
++   fprintf(stderr,
++           "LIMEN_KK_VERTEX_RELEASE_STATS released=%llu full=%llu "
++           "draw_sync=%llu image_dispatch=%llu buffer_barrier=%llu\n",
++           (unsigned long long)kk_vertex_release_stats[0],
++           (unsigned long long)kk_vertex_release_stats[1],
++           (unsigned long long)kk_vertex_release_stats[2],
++           (unsigned long long)kk_vertex_release_stats[3],
++           (unsigned long long)kk_vertex_release_stats[4]);
++   fprintf(stderr,
++           "LIMEN_KK_VERTEX_RELEASE_WHY render_shader=%llu render_meta=%llu "
++           "internal=%llu compute_writes=%llu dispatch_bda=%llu "
++           "dispatch_nowrite=%llu dispatch_buffers=%llu copies=%llu\n",
++           (unsigned long long)kk_vertex_release_why[0],
++           (unsigned long long)kk_vertex_release_why[1],
++           (unsigned long long)kk_vertex_release_why[2],
++           (unsigned long long)kk_vertex_release_why[3],
++           (unsigned long long)kk_vertex_release_why[4],
++           (unsigned long long)kk_vertex_release_why[5],
++           (unsigned long long)kk_vertex_release_why[6],
++           (unsigned long long)kk_vertex_release_why[7]);
++}
++
++static bool
++kk_vertex_release_enabled(struct kk_cmd_buffer *cmd)
++{
++   static int cached_mode = -1;
++   int mode = __atomic_load_n(&cached_mode, __ATOMIC_RELAXED);
++   if (mode < 0) {
++      const char *value = getenv("LIMEN_KK_VERTEX_RELEASE");
++      mode = value && !strcmp(value, "1");
++      if (mode && getenv("LIMEN_KK_VERTEX_RELEASE_STATS")) {
++         atexit(kk_vertex_release_print);
++         kk_vertex_release_log = true;
++      }
++      __atomic_store_n(&cached_mode, mode, __ATOMIC_RELAXED);
++   }
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   return mode && !dev->overlap_mode &&
++          !dev->vk.enabled_features.sparseBinding &&
++          !dev->vk.enabled_features.descriptorBuffer;
++}
++
++static bool
++kk_vertex_dispatch_writes_buffers(struct kk_cmd_buffer *cmd)
++{
++   const struct kk_shader *cs = cmd->state.shaders[MESA_SHADER_COMPUTE];
++   if (!cs || kk_cmd_buffer_device(cmd)->vk.enabled_features.bufferDeviceAddress) {
++      kk_vertex_release_why[4]++;
++      return true;
++   }
++   if (cs->info.memory_access == KK_SHADER_MEMORY_READS) {
++      kk_vertex_release_why[5]++;
++      return false;
++   }
++   const struct kk_descriptor_state *desc = &cmd->state.cs.descriptors;
++   if (desc->msc_push_active || desc->push_dirty)
++      return true;
++   for (unsigned s = 0; s < KK_MAX_SETS; s++) {
++      const struct kk_descriptor_set *set = desc->sets[s];
++      if (!set)
++         continue;
++      const struct kk_descriptor_set_layout *layout = set->layout;
++      for (unsigned b = 0; b < layout->binding_count; b++) {
++         if (!layout->binding[b].array_size)
++            continue;
++         switch (layout->binding[b].type) {
++         case VK_DESCRIPTOR_TYPE_SAMPLER:
++         case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
++         case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
++         case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
++         case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
++         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
++         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
++         case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
++         case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
++            break;
++         default:
++            kk_vertex_release_why[6]++;
++            return true;
++         }
++      }
++   }
++   return false;
++}
++
++static bool
++kk_vertex_static_attachment(const struct kk_image_view *iview)
++{
++   if (!iview)
++      return false;
++   const struct kk_image *image =
++      container_of(iview->vk.image, struct kk_image, vk);
++   return !(image->app_usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
++                                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT));
++}
++
++static bool
++kk_vertex_render_writes_static_image(const struct kk_cmd_buffer *cmd)
++{
++   const struct kk_rendering_state *render = &cmd->state.gfx.render;
++   bool is_static = kk_vertex_static_attachment(render->depth_att.iview) ||
++                    kk_vertex_static_attachment(render->depth_att.resolve_iview) ||
++                    kk_vertex_static_attachment(render->stencil_att.iview) ||
++                    kk_vertex_static_attachment(render->stencil_att.resolve_iview);
++   for (uint32_t i = 0; i < render->color_att_count; i++) {
++      is_static |= kk_vertex_static_attachment(render->color_att[i].iview) ||
++                   kk_vertex_static_attachment(render->color_att[i].resolve_iview);
++   }
++   return is_static;
++}
++
++void
++kk_vertex_release_draw(struct kk_cmd_buffer *cmd, mtl_render_encoder *enc)
++{
++   if (!kk_vertex_release_enabled(cmd))
++      return;
++   for (unsigned stage = MESA_SHADER_VERTEX; stage <= MESA_SHADER_FRAGMENT;
++        stage++) {
++      const struct kk_shader *shader = cmd->state.shaders[stage];
++      if (shader && shader->info.memory_access != KK_SHADER_MEMORY_READS &&
++          !cmd->vertex_sync_at_end) {
++         cmd->vertex_sync_at_end = true;
++         kk_vertex_release_why[0]++;
++      }
++   }
++
++   const struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
++   const uint8_t image_sets =
++      vs && vs->info.memory_access == KK_SHADER_MEMORY_UNKNOWN
++         ? 0xff
++         : vs ? vs->info.image_sets : 0;
++   if (!cmd->vertex_images_written || !image_sets)
++      return;
++   const struct kk_descriptor_state *desc = &cmd->state.gfx.descriptors;
++   bool conflict = desc->msc_push_active || desc->push_dirty;
++   uint32_t sets = image_sets == 0xff ? UINT32_MAX : image_sets;
++   u_foreach_bit(s, sets) {
++      if (s >= KK_MAX_SETS)
++         break;
++      const struct kk_descriptor_set *set = desc->sets[s];
++      conflict |= set && set->dynamic_image;
++   }
++   if (!conflict)
++      return;
++   mtl_barrier_after_queue_stages(enc, MTL_STAGE_ALL, MTL_STAGE_VERTEX);
++   mtl_barrier_after_stages(enc, MTL_STAGE_ALL, MTL_STAGE_VERTEX);
++   cmd->vertex_images_written = false;
++   kk_vertex_release_stats[2]++;
++}
++
+ /* Ends Metal command buffer recording and returns allocator to pool for reuse */
+ static void
+ end_recording(struct kk_cmd_buffer *cmd)
+@@ -213,6 +370,9 @@
+    memset(&cmd->unroll_cache, 0, sizeof(cmd->unroll_cache));
+    memset(&cmd->overlap, 0, sizeof(cmd->overlap));
+    cmd->msc_raster_state_valid = false;
++   cmd->vertex_sync_at_end = false;
++   cmd->vertex_buffer_writes = false;
++   cmd->vertex_images_written = true;
+    cmd->uses_heap = false;
+ }
+ 
+@@ -278,6 +438,9 @@
+          goto fail_allocator;
+    }
+    mtl_begin_command_buffer(cmd->metal.cmd_buf, cmd->metal.allocator);
++   cmd->vertex_sync_at_end = false;
++   cmd->vertex_buffer_writes = false;
++   cmd->vertex_images_written = true;
+ 
+    return VK_SUCCESS;
+ 
+@@ -431,6 +594,26 @@
+       kk_encoder_wait_for_sparse_binds(cmd, cmd->metal.compute);
+    }
+ 
++   if (kk_vertex_release_enabled(cmd)) {
++      if (interrupted || cmd->state.gfx.render_pass_descriptor) {
++         cmd->vertex_sync_at_end = true;
++         kk_vertex_release_why[2]++;
++      } else if (direct && !kk_vertex_dispatch_writes_buffers(cmd)) {
++         if (cmd->vertex_buffer_writes) {
++            mtl_barrier_after_stages(cmd->metal.compute,
++                                     MTL_STAGE_DISPATCH | MTL_STAGE_BLIT,
++                                     MTL_STAGE_VERTEX);
++            cmd->vertex_buffer_writes = false;
++            kk_vertex_release_stats[4]++;
++         }
++         cmd->vertex_images_written = true;
++         kk_vertex_release_stats[3]++;
++      } else {
++         cmd->vertex_buffer_writes = true;
++         if (!direct)
++            kk_vertex_release_why[7]++;
++      }
++   }
+    if (kk_cmd_buffer_device(cmd)->overlap_mode && !direct)
+       cmd->overlap.unknown = true;
+    return cmd->metal.compute;
+@@ -440,8 +623,33 @@
+ end_encoder(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
+ {
+    bool skip = encoder == cmd->metal.compute && cmd->overlap.skip_end;
++   bool release_vertex = false;
++   if (kk_vertex_release_enabled(cmd)) {
++      bool render = encoder == cmd->metal.render;
++      if (render && !cmd->vertex_sync_at_end &&
++          kk_vertex_render_writes_static_image(cmd)) {
++         cmd->vertex_sync_at_end = true;
++         kk_vertex_release_why[1]++;
++      }
++      release_vertex = !cmd->vertex_sync_at_end &&
++                       (render || !cmd->vertex_buffer_writes);
++      cmd->vertex_sync_at_end = false;
++      if (render)
++         cmd->vertex_images_written = true;
++      else {
++         if (cmd->vertex_buffer_writes)
++            kk_vertex_release_why[3]++;
++         cmd->vertex_buffer_writes = false;
++      }
++      kk_vertex_release_stats[release_vertex ? 0 : 1]++;
++      if (kk_vertex_release_log &&
++          !((kk_vertex_release_stats[0] + kk_vertex_release_stats[1]) & 0xfff))
++         kk_vertex_release_print();
++   }
+    if (!skip || kk_cmd_buffer_device(cmd)->overlap_mode != 1)
+-      mtl_barrier_after_stages(encoder, MTL_STAGE_ALL, MTL_STAGE_ALL);
++      mtl_barrier_after_stages(encoder, MTL_STAGE_ALL,
++                               release_vertex ? MTL_STAGE_ALL & ~MTL_STAGE_VERTEX
++                                              : MTL_STAGE_ALL);
+    if (skip)
+       cmd->overlap.pending = true;
+    else if (kk_cmd_buffer_device(cmd)->overlap_mode)
+diff --color -ruN a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -324,6 +324,9 @@
+    /* Render encoder that last received arg/blend state from kk_msc_bind_draw. */
+    bool msc_blend_valid;
+    bool msc_raster_state_valid;
++   bool vertex_sync_at_end;
++   bool vertex_buffer_writes;
++   bool vertex_images_written;
+    /* Bumped whenever an input of kk_msc_bind_draw may have changed. */
+    uint32_t msc_bind_gen;
+    /* Bumped when only graphics push constants changed. */
+@@ -451,6 +454,8 @@
+ 
+ void cs_start_render(struct kk_cmd_buffer *cmd);
+ mtl_render_encoder *cs_get_render(struct kk_cmd_buffer *cmd);
++void kk_vertex_release_draw(struct kk_cmd_buffer *cmd,
++                            mtl_render_encoder *enc);
+ mtl_compute_encoder *cs_get_compute_at(struct kk_cmd_buffer *cmd,
+                                        const char *site, bool direct);
+ #define KK_ES_STR2(x) #x
+diff --color -ruN a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1898,6 +1898,7 @@
+    struct kk_descriptor_state *desc = &gfx->descriptors;
+    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+    mtl_render_encoder *enc = cs_get_render(cmd);
++   kk_vertex_release_draw(cmd, enc);
+    struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+    const bool polygon_point = vs && vs->info.vs.polygon_point;
+    const bool ordinary_msc = vs && vs->uses_msc && !polygon_point &&
+diff --color -ruN a/src/kosmickrisp/vulkan/kk_descriptor_set.c b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set.c
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+@@ -14,6 +14,7 @@
+ #include "kk_descriptor_set_layout.h"
+ #include "kk_device.h"
+ #include "kk_entrypoints.h"
++#include "kk_image.h"
+ #include "kk_image_view.h"
+ #include "kk_physical_device.h"
+ #include "kk_sampler.h"
+@@ -150,12 +151,29 @@
+ }
+ 
+ static void
++note_dynamic_image(struct kk_descriptor_set *set,
++                   const VkDescriptorImageInfo *info)
++{
++   if (!info || info->imageView == VK_NULL_HANDLE)
++      return;
++   VK_FROM_HANDLE(kk_image_view, view, info->imageView);
++   const struct kk_image *image =
++      container_of(view->vk.image, struct kk_image, vk);
++   if (image->app_usage &
++       ~(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++         VK_IMAGE_USAGE_TRANSFER_DST_BIT))
++      set->dynamic_image = true;
++}
++
++static void
+ write_sampled_image_view_desc(struct kk_descriptor_set *set,
+                               const VkDescriptorImageInfo *const _info,
+                               uint32_t binding, uint32_t elem,
+                               VkDescriptorType descriptor_type)
+ {
+    VkDescriptorImageInfo info = *_info;
++   if (descriptor_type != VK_DESCRIPTOR_TYPE_SAMPLER)
++      note_dynamic_image(set, _info);
+ 
+    struct kk_descriptor_set_binding_layout *binding_layout =
+       &set->layout->binding[binding];
+@@ -212,6 +230,7 @@
+    void *dst = desc_ubo_data(set, binding, elem, &dst_size);
+    struct kk_descriptor_set_binding_layout *binding_layout =
+       &set->layout->binding[binding];
++   note_dynamic_image(set, info);
+    get_storage_image_view_desc(binding_layout, info, dst, dst_size);
+    kk_msc_write(set, binding, elem, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+ }
+@@ -361,6 +380,7 @@
+       const VkCopyDescriptorSet *copy = &pDescriptorCopies[i];
+       VK_FROM_HANDLE(kk_descriptor_set, src, copy->srcSet);
+       VK_FROM_HANDLE(kk_descriptor_set, dst, copy->dstSet);
++      dst->dynamic_image |= src->dynamic_image;
+ 
+       const struct kk_descriptor_set_binding_layout *src_binding_layout =
+          &src->layout->binding[copy->srcBinding];
+diff --color -ruN a/src/kosmickrisp/vulkan/kk_descriptor_set.h b/src/kosmickrisp/vulkan/kk_descriptor_set.h
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set.h
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set.h
+@@ -46,6 +46,7 @@
+ 
+    struct kk_descriptor_set_layout *layout;
+    void *mapped_ptr;
++   bool dynamic_image;
+    struct kk_device *msc_device;
+    struct kk_bo *msc_table;
+    /* msc_table points here when its range comes from the device arena. */
+diff --color -ruN a/src/kosmickrisp/vulkan/kk_image.c b/src/kosmickrisp/vulkan/kk_image.c
+--- a/src/kosmickrisp/vulkan/kk_image.c
++++ b/src/kosmickrisp/vulkan/kk_image.c
+@@ -616,6 +616,7 @@
+               const VkImageCreateInfo *pCreateInfo)
+ {
+    vk_image_init(&dev->vk, &image->vk, pCreateInfo);
++   image->app_usage = image->vk.usage | image->vk.stencil_usage;
+ 
+    if ((image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
+diff --color -ruN a/src/kosmickrisp/vulkan/kk_image.h b/src/kosmickrisp/vulkan/kk_image.h
+--- a/src/kosmickrisp/vulkan/kk_image.h
++++ b/src/kosmickrisp/vulkan/kk_image.h
+@@ -73,6 +73,7 @@
+ 
+ struct kk_image {
+    struct vk_image vk;
++   VkImageUsageFlags app_usage;
+ 
+    /** True if the planes are bound separately
+     * * This is set based on VK_IMAGE_CREATE_DISJOINT_BIT
+diff --color -ruN a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -881,6 +881,7 @@
+       info->stage, alloc, sizeof(*shader));
+    if (!shader) { [library release]; *reason = "shader allocation failed"; return false; }
+    shader->info.stage = info->stage;
++   kk_shader_info_gather_access(&shader->info, info->nir);
+    shader->uses_msc = true;
+    abi->library = library;
+    shader->msc = *abi;
+diff --color -ruN a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1198,11 +1198,69 @@
+    return false;
+ }
+ 
++void
++kk_shader_info_gather_access(struct kk_shader_info *info,
++                             const struct nir_shader *nir)
++{
++   info->memory_access =
++      nir->info.writes_memory || nir->info.has_transform_feedback_varyings
++         ? KK_SHADER_MEMORY_WRITES
++         : KK_SHADER_MEMORY_READS;
++   info->image_sets = 0;
++   if (nir->info.stage != MESA_SHADER_VERTEX)
++      return;
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            const nir_variable *var = NULL;
++            if (instr->type == nir_instr_type_tex) {
++               nir_tex_instr *tex = nir_instr_as_tex(instr);
++               int idx =
++                  nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
++               if (idx >= 0)
++                  var = nir_deref_instr_get_variable(
++                     nir_src_as_deref(tex->src[idx].src));
++            } else if (instr->type == nir_instr_type_intrinsic) {
++               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++               switch (intr->intrinsic) {
++               case nir_intrinsic_image_deref_load:
++               case nir_intrinsic_image_deref_sparse_load:
++               case nir_intrinsic_image_deref_atomic:
++               case nir_intrinsic_image_deref_atomic_swap:
++                  var = nir_deref_instr_get_variable(
++                     nir_src_as_deref(intr->src[0]));
++                  break;
++               case nir_intrinsic_image_load:
++               case nir_intrinsic_image_sparse_load:
++               case nir_intrinsic_image_atomic:
++               case nir_intrinsic_image_atomic_swap:
++               case nir_intrinsic_bindless_image_load:
++               case nir_intrinsic_bindless_image_sparse_load:
++               case nir_intrinsic_bindless_image_atomic:
++               case nir_intrinsic_bindless_image_atomic_swap:
++                  break;
++               default:
++                  continue;
++               }
++            } else {
++               continue;
++            }
++            if (!var || var->data.descriptor_set >= 7) {
++               info->image_sets = 0xff;
++               return;
++            }
++            info->image_sets |= 1u << var->data.descriptor_set;
++         }
++      }
++   }
++}
++
+ static void
+ gather_shader_info(struct kk_shader *shader, nir_shader *nir,
+                    const struct vk_graphics_pipeline_state *state)
+ {
+    shader->info.stage = nir->info.stage;
++   kk_shader_info_gather_access(&shader->info, nir);
+    shader->info.uses_per_draw_data = msl_gather_uses_per_draw_data(nir);
+    shader->info.num_cull_distances = nir->info.cull_distance_array_size;
+    if (nir->info.stage == MESA_SHADER_VERTEX) {
+@@ -2680,6 +2738,7 @@
+       out[i] = &s->vk;
+       s->uses_msc = true;
+       s->info.stage = infos[i].stage;
++      kk_shader_info_gather_access(&s->info, infos[i].nir);
+       if (infos[i].stage == MESA_SHADER_VERTEX) {
+          s->info.vs.attribs_read = infos[i].nir->info.inputs_read >> VERT_ATTRIB_GENERIC0;
+          s->info.vs.outputs_written = infos[i].nir->info.outputs_written;
+diff --color -ruN a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -49,6 +49,12 @@
+    return out;
+ }
+ 
++enum kk_shader_memory_access {
++   KK_SHADER_MEMORY_UNKNOWN = 0,
++   KK_SHADER_MEMORY_READS = 1,
++   KK_SHADER_MEMORY_WRITES = 2,
++};
++
+ struct kk_shader_info {
+    mesa_shader_stage stage;
+    bool uses_per_draw_data;
+@@ -56,6 +62,9 @@
+    /* Required for fragment shader cull distance discards. */
+    uint8_t num_cull_distances;
+ 
++   uint8_t memory_access;
++   uint8_t image_sets;
++
+    union {
+       /* Vertex shader is the pipeline, store all relevant data here. */
+       struct {
+@@ -190,6 +199,8 @@
+                                VK_OBJECT_TYPE_SHADER_EXT);
+ 
+ extern const struct vk_device_shader_ops kk_device_shader_ops;
++void kk_shader_info_gather_access(struct kk_shader_info *info,
++                                  const struct nir_shader *nir);
+ extern _Thread_local uint64_t kk_pipeline_future_id;
+ VkResult kk_compile_shaders_now(struct vk_device *device, uint32_t count,
+    struct vk_shader_compile_info *infos,

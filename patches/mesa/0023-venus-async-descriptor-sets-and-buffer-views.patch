@@ -1,0 +1,63 @@
+Limen local change: restore upstream asynchronous descriptor-set allocation and
+buffer-view creation.
+Base: Mesa 26.2 stable 7b5c29eef7a7508d368153b5cc187ac9f73e5f7b plus 0018-0022.
+Upstream checked 2026-10-23: upstream keeps vkAllocateDescriptorSets async when
+pool accounting proves capacity (!12501, !33966) and creates buffer views async.
+!42501 (open) is the review 0018 followed; this change does not mask fatal
+ring errors.
+
+0018 turned every constructor into a synchronous host round trip to propagate
+creation errors. DXVK allocates descriptor sets per draw: Warframe made ~48,000
+blocking vkAllocateDescriptorSets and ~5,000 vkCreateBufferView calls per second,
+and the guest spent most of each frame asleep in vn_relax. Pool accounting proves
+an allocation fits, which the spec guarantees cannot fail; buffer views fail only
+on host OOM. The rest of 0018 is unchanged. Warframe heavy scene 27 -> ~100 fps.
+Assisted-by: LLM
+
+--- a/src/virtio/vulkan/vn_buffer.c
++++ b/src/virtio/vulkan/vn_buffer.c
+@@ -490,14 +490,9 @@
+    vn_object_base_init(&view->base, VK_OBJECT_TYPE_BUFFER_VIEW, &dev->base);
+ 
+    VkBufferView view_handle = vn_buffer_view_to_handle(view);
+-   VkResult result = vn_call_vkCreateBufferView(dev->primary_ring, device,
+-                                               pCreateInfo, NULL, &view_handle);
+-   if (result != VK_SUCCESS) {
+-      vn_object_base_fini(&view->base);
+-      vk_free(alloc, view);
+-      *pView = VK_NULL_HANDLE;
+-      return vn_error(dev->instance, result);
+-   }
++   /* Upstream asynchronous constructor (see header). */
++   vn_async_vkCreateBufferView(dev->primary_ring, device, pCreateInfo, NULL,
++                               &view_handle);
+ 
+    *pView = view_handle;
+ 
+--- a/src/virtio/vulkan/vn_descriptor_set.c
++++ b/src/virtio/vulkan/vn_descriptor_set.c
+@@ -695,13 +695,18 @@
+       pDescriptorSets[i] = vn_descriptor_set_to_handle(set);
+    }
+ 
+-   /* Pool accounting predicts capacity, not host allocation success. Keep
+-    * its accounting and rollback, but always wait for the native result.
++   /* Upstream behaviour. Pool accounting proves the
++    * allocation fits, which the spec guarantees cannot fail on the host.
+     */
+-   result = vn_call_vkAllocateDescriptorSets(
+-      dev->primary_ring, device, pAllocateInfo, pDescriptorSets);
+-   if (result != VK_SUCCESS)
+-      goto fail;
++   if (pool->current_state != VN_ASYNC_SET_ALLOC_NONE) {
++      vn_async_vkAllocateDescriptorSets(dev->primary_ring, device,
++                                        pAllocateInfo, pDescriptorSets);
++   } else {
++      result = vn_call_vkAllocateDescriptorSets(
++         dev->primary_ring, device, pAllocateInfo, pDescriptorSets);
++      if (result != VK_SUCCESS)
++         goto fail;
++   }
+ 
+    return VK_SUCCESS;
+ 

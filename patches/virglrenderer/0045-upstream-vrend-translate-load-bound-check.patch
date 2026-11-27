@@ -1,0 +1,33 @@
+From: Yiwei Zhang <zzyiwei@chromium.org>
+Date: Tue, 22 Sep 2026 22:15:44 -0700
+Subject: [PATCH] vrend/shader: fix bound check in translate_load
+
+Fixes: 9f1ca944 ("vrend/shader: check upper bounds of image and buffer index")
+Part-of: <https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1684>
+
+Limen backport of an upstream virglrenderer hardening commit.
+Upstream MR: https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1684 (merged 2026-09-27)
+Upstream commit: https://gitlab.freedesktop.org/virgl/virglrenderer/-/commit/a2c18780621a99d3fadc7b32b8b709bca84a1086
+Checked 2026-11-02: merged on main (head e0a1caf3b147); no revert, follow-up or
+objection in the MR discussion.
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e plus
+patches 0001-0044.
+Adaptation: none; the upstream diff applies unchanged.
+Assisted-by: LLM (backport integration)
+---
+ src/vrend/vrend_shader.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/vrend/vrend_shader.c b/src/vrend/vrend_shader.c
+index 39895cec..01de33ad 100644
+--- a/src/vrend/vrend_shader.c
++++ b/src/vrend/vrend_shader.c
+@@ -3948,7 +3948,7 @@ translate_load(const struct dump_ctx *ctx,
+    if (src->Register.File == TGSI_FILE_IMAGE) {
+ 
+       /* Bail out if we want to load from an image that is not actually used */
+-      if (sinfo->sreg_index < 0 || sinfo->sreg_index > PIPE_MAX_SHADER_IMAGES) {
++      if (sinfo->sreg_index < 0 || sinfo->sreg_index >= PIPE_MAX_SHADER_IMAGES) {
+          return false;
+       }
+ 

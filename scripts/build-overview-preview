@@ -1,0 +1,21 @@
+#!/bin/sh
+# Export only to the unqualified capture lane; never used by runtime packaging.
+set -eu
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd -P)
+output="$project_dir/build/runtime/labwc-capture-unqualified"
+test -f "$output/build.lock"
+grep -q '^qualification=unqualified$' "$output/build.lock"
+if ! grep -q 'limen-toplevel-capture-v1.xml' "$output/build.lock"; then
+    printf '%s\n' 'Rebuild the isolated capture compositor: exact thumbnail identity is required.' >&2
+    exit 1
+fi
+bin="$output/root/opt/limen/labwc-capture-unqualified/bin"
+mkdir -p "$bin"
+python3 -m py_compile "$project_dir/guest/runtime/limen-overview" "$project_dir/guest/runtime/limen-window-control"
+install -m 755 "$project_dir/guest/runtime/limen-overview" "$bin/limen-overview"
+install -m 755 "$project_dir/guest/runtime/limen-window-control" "$bin/limen-window-control"
+{
+    printf 'qualification=unqualified\nrequires=labwc-0.20.2-wlroots-0.20.1-capture-lane\n'
+    shasum -a 256 "$bin/limen-overview" "$bin/limen-window-control" "$output/build.lock"
+} > "$output/overview.lock"
+printf '%s\n' "$bin/limen-overview"

@@ -1,0 +1,753 @@
+Opt-in direct ordered XFB capture, following 0036, built only with
+LIMEN_MOLTENVK_XFB4=1. Counted scratch records, instance-major prefix/scatter,
+strip expansion, block-member offsets and whole-primitive capacity. Resource-free
+passthrough GS for vertex-only capture. Four buffers in this opt-in build only.
+GPU indirect draws retain the preceding fixed-output research path; tessellation
+and general indirect capture are not qualified. No default qualification claim.
+Archive schema 4c4d0010; canonical and ordinary candidate schemas unchanged.
+
+Upstream MoltenVK 1943/2786, SPIRV-Cross 2169/2654/1573 and KK !44928
+checked 2026-10-10. No upstream submission.
+Assisted-by: LLM
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+index 0569aeb..63df0ae 100644
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -327,7 +327,7 @@ bool CompilerMSL::builtin_translates_to_nonarray(BuiltIn builtin) const
+ 
+ void CompilerMSL::build_implicit_builtins()
+ {
+-	bool need_xfb = get_execution_mode_bitset().get(ExecutionModeXfb);
++	bool need_xfb = get_execution_mode_bitset().get(ExecutionModeXfb) && !(get_execution_model() == ExecutionModelVertex && msl_options.for_mesh_pipeline);
+ 	bool need_sample_pos = active_input_builtins.get(BuiltInSamplePosition);
+ 	bool need_vertex_params = (need_xfb || capture_output_to_buffer) && get_execution_model() == ExecutionModelVertex &&
+ 	                          !msl_options.vertex_for_tessellation;
+@@ -2060,6 +2060,7 @@ void CompilerMSL::emit_mesh_wrapper()
+ 		statement("struct Payload");
+ 		begin_scope();
+ 		statement("uint primitiveIndex;");
++		statement("uint captureIndex;");
+ 		statement("struct");
+ 		begin_scope();
+ 		statement("struct");
+@@ -2132,6 +2133,13 @@ void CompilerMSL::emit_mesh_wrapper()
+ 
+ 		begin_scope();
+ 		statement("payload.primitiveIndex = positionInGrid.x;");
++        statement("uint primitiveCount = drawInfo->vertexCount;");
++        statement("switch (drawInfo->topoStrip) {");
++        statement("case 1: primitiveCount /= 2; break; case 2: primitiveCount = primitiveCount > 1 ? primitiveCount - 1 : 0; break;");
++        statement("case 3: primitiveCount /= 3; break; case 4: case 5: primitiveCount = primitiveCount > 2 ? primitiveCount - 2 : 0; break;");
++        statement("case 6: primitiveCount /= 4; break; case 7: primitiveCount = primitiveCount > 3 ? primitiveCount - 3 : 0; break;");
++        statement("case 8: primitiveCount /= 6; break; case 9: primitiveCount = primitiveCount > 5 ? (primitiveCount - 4) / 2 : 0; break; }");
++        statement("payload.captureIndex = positionInGrid.y * primitiveCount + positionInGrid.x;");
+ 
+ 		if (msl_options.input_primitive_type == Options::PrimitiveTopology::TriangleStrip)
+ 		{
+@@ -2429,6 +2437,7 @@ void CompilerMSL::emit_mesh_wrapper()
+ 		statement("struct Payload");
+ 		begin_scope();
+ 		statement("uint primitiveIndex;");
++		statement("uint captureIndex;");
+ 		statement("struct");
+ 		begin_scope();
+ 
+@@ -2515,7 +2524,7 @@ void CompilerMSL::emit_mesh_wrapper()
+ 		end_scope();
+ 
+ 		if (xfb_buffer_id)
+-			statement(join(execution.name, "(outputMesh, payload.primitiveIndex, ", to_name(stage_in_var_id)));
++			statement(join(execution.name, "(outputMesh, payload.primitiveIndex, payload.captureIndex, ", to_name(stage_in_var_id)));
+ 		else
+ 			statement(join(execution.name, "(outputMesh, ", to_name(stage_in_var_id)));
+ 
+@@ -7169,8 +7178,12 @@ void CompilerMSL::emit_custom_templates()
+ 			statement("currentVertexInPrimitive++;");
+ 			statement("if (currentVertexInPrimitive >= VperP())");
+ 			begin_scope();
+-			statement("if (T == metal::topology::triangle) meshOut.set_index(currentIndex++, currentVertex-3);");
+-			statement("if (T == metal::topology::triangle || T == metal::topology::line) meshOut.set_index(currentIndex++, currentVertex-2);");
++			statement("if (T == metal::topology::triangle) {");
++            statement("    bool odd = (currentVertexInPrimitive - 3) & 1;");
++            statement("    meshOut.set_index(currentIndex++, currentVertex - (odd ? 2 : 3));");
++            statement("    meshOut.set_index(currentIndex++, currentVertex - (odd ? 3 : 2));");
++            statement("}");
++            statement("if (T == metal::topology::line) meshOut.set_index(currentIndex++, currentVertex-2);");
+ 			statement("meshOut.set_index(currentIndex++, currentVertex-1);");
+ 			statement("meshOut.set_primitive(currentPrimitive++, primitiveData);");
+ 			end_scope();
+@@ -12076,63 +12089,78 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 		break;
+ 	}
+ 
+-	case OpEmitVertex:
+-	{
+-		if (get_execution_model() == ExecutionModelGeometry && xfb_buffer_id && xfb_counter_buffer_id &&
+-		    xfb_capacity_buffer_id && xfb_base_buffer_id)
+-		{
+-			uint32_t strides[4] = {};
+-			ir.for_each_typed_id<SPIRVariable>([this, &strides](uint32_t id, SPIRVariable &var) {
+-				if (var.storage == StorageClassOutput && has_decoration(id, DecorationXfbBuffer)) {
+-					uint32_t b = get_decoration(id, DecorationXfbBuffer);
+-					if (b >= 4) SPIRV_CROSS_THROW("XFB buffer index exceeds four-buffer candidate");
+-					strides[b] = get_decoration(id, DecorationXfbStride);
+-				}
+-			});
+-			statement("uint spvXfbVertexOrdinal = spvPrimitiveIndex * ",
+-			          std::to_string(get_entry_point().output_vertices), "u + uint(meshStream.currentVertex);");
+-			string fits = "true";
+-			for (uint32_t b = 0; b < 4; ++b) {
+-				if (!strides[b]) continue;
+-				string n = std::to_string(b), stride = std::to_string(strides[b]) + "u";
+-				statement("uint spvXfbBase", n, " = atomic_load_explicit(((device atomic_uint*)&",
+-				          to_name(xfb_base_buffer_id), ") + ", n, ", memory_order_relaxed);");
+-				statement("uint spvXfbCapacity", n, " = atomic_load_explicit(((device atomic_uint*)&",
+-				          to_name(xfb_capacity_buffer_id), ") + ", n, ", memory_order_relaxed);");
+-				fits += " && spvXfbBase" + n + " <= spvXfbCapacity" + n +
+-				        " && spvXfbVertexOrdinal < (spvXfbCapacity" + n + " - spvXfbBase" + n + ") / " + stride;
+-				statement("uint spvXfbByteOffset", n, " = spvXfbBase", n, " + spvXfbVertexOrdinal * ", stride, ";");
+-			}
+-			statement("if (", fits, ")");
+-			begin_scope();
+-			ir.for_each_typed_id<SPIRVariable>([this](uint32_t id, SPIRVariable &var) {
+-				if (var.storage != StorageClassOutput || !has_decoration(id, DecorationXfbBuffer)) return;
+-				SPIRType type = get<SPIRType>(var.basetype);
+-				type = get<SPIRType>(type.parent_type);
+-				string cast;
+-				if (type.basetype != SPIRType::Boolean && (is_vector(type) || is_matrix(type)))
+-					cast = "(packed_" + type_to_glsl(type, 0) + ")";
+-				string b = std::to_string(get_decoration(id, DecorationXfbBuffer));
+-				statement("spvWriteTranformFeedback<metal::primitive_type::triangle>(", to_name(xfb_buffer_id),
+-				          ", ", b, "u, spvXfbByteOffset", b, ", ", cast, to_expression(id), ", ",
+-				          std::to_string(get_decoration(id, DecorationOffset)), ");");
+-				add_spv_func_and_recompile(SPVFuncImplWriteXfb);
+-			});
+-			for (uint32_t b = 0; b < 4; ++b)
+-				if (strides[b])
+-					statement("atomic_fetch_max_explicit(((device atomic_uint*)&", to_name(xfb_counter_buffer_id),
+-					          ") + ", std::to_string(b), ", spvXfbByteOffset", std::to_string(b), " + ",
+-					          std::to_string(strides[b]), "u, memory_order_relaxed);");
+-			end_scope();
+-		}
+-		add_spv_func_and_recompile(SPVFuncImplEmitVertex);
+-		statement("meshStream.EmitVertex();");
+-		break;
+-	}
++
++    case OpEmitVertex:
++    {
++        if (get_execution_model() == ExecutionModelGeometry && xfb_buffer_id && xfb_counter_buffer_id && xfb_capacity_buffer_id && xfb_base_buffer_id) {
++            struct Record { uint32_t buffer, stride, offset; SPIRType type; string expression; };
++            vector<Record> records;
++            ir.for_each_typed_id<SPIRVariable>([&](uint32_t id, SPIRVariable& var) {
++                if (var.storage != StorageClassOutput) return;
++                auto& type = get_variable_data_type(var);
++                if (type.basetype == SPIRType::Struct) {
++                    for (uint32_t m = 0; m < type.member_types.size(); ++m) {
++                        if (!has_member_decoration(type.self, m, DecorationOffset)) continue;
++                        uint32_t b = has_member_decoration(type.self, m, DecorationXfbBuffer)
++                            ? get_member_decoration(type.self, m, DecorationXfbBuffer) : get_decoration(id, DecorationXfbBuffer);
++                        uint32_t stride = has_member_decoration(type.self, m, DecorationXfbStride)
++                            ? get_member_decoration(type.self, m, DecorationXfbStride) : get_decoration(id, DecorationXfbStride);
++                        records.push_back({b, stride, get_member_decoration(type.self, m, DecorationOffset),
++                            get<SPIRType>(type.member_types[m]), to_expression(id) + "." + to_member_name(type, m)});
++                    }
++                } else if (has_decoration(id, DecorationXfbBuffer) && has_decoration(id, DecorationOffset))
++                    records.push_back({get_decoration(id, DecorationXfbBuffer), get_decoration(id, DecorationXfbStride),
++                        get_decoration(id, DecorationOffset), type, to_expression(id)});
++            });
++            uint32_t strides[4] = {};
++            for (auto& r : records) {
++                if (r.buffer >= 4 || !r.stride || r.type.basetype == SPIRType::Struct || !r.type.array.empty())
++                    SPIRV_CROSS_THROW("Unsupported ordered XFB output layout");
++                strides[r.buffer] = r.stride;
++            }
++            auto write = [&](const Record& r, const string& byteOffset) {
++                string cast;
++                if (r.type.basetype != SPIRType::Boolean && (is_vector(r.type) || is_matrix(r.type)))
++                    cast = "(packed_" + type_to_glsl(r.type, 0) + ")";
++                statement("spvWriteTranformFeedback<metal::primitive_type::triangle>(", to_name(xfb_buffer_id), ", ",
++                    std::to_string(r.buffer), "u, ", byteOffset, ", ", cast, r.expression, ", ", std::to_string(r.offset), "u);");
++                add_spv_func_and_recompile(SPVFuncImplWriteXfb);
++            };
++            statement("if (((device ulong*)", to_name(xfb_buffer_id), ")[4])"); begin_scope();
++            statement("uint spvXfbRaw = spvCaptureIndex * ", std::to_string(get_entry_point().output_vertices), "u + uint(meshStream.currentVertex);");
++            for (auto& r : records) write(r, "spvXfbRaw * " + std::to_string(r.stride) + "u");
++            statement("((device uint*)((device ulong*)", to_name(xfb_buffer_id), ")[4])[spvCaptureIndex] = uint(meshStream.currentVertex) + 1u;");
++            end_scope(); statement("else"); begin_scope();
++            statement("uint spvXfbVertexOrdinal = spvPrimitiveIndex * ", std::to_string(get_entry_point().output_vertices), "u + uint(meshStream.currentVertex);");
++            string fits = "true";
++            for (uint32_t b = 0; b < 4; ++b) {
++                if (!strides[b]) continue;
++                string n = std::to_string(b), stride = std::to_string(strides[b]) + "u";
++                statement("uint spvXfbBase", n, " = atomic_load_explicit(((device atomic_uint*)&", to_name(xfb_base_buffer_id), ") + ", n, ", memory_order_relaxed);");
++                statement("uint spvXfbCapacity", n, " = atomic_load_explicit(((device atomic_uint*)&", to_name(xfb_capacity_buffer_id), ") + ", n, ", memory_order_relaxed);");
++                fits += " && spvXfbBase" + n + " <= spvXfbCapacity" + n + " && spvXfbVertexOrdinal < (spvXfbCapacity" + n + " - spvXfbBase" + n + ") / " + stride;
++                statement("uint spvXfbByteOffset", n, " = spvXfbBase", n, " + spvXfbVertexOrdinal * ", stride, ";");
++            }
++            statement("if (", fits, ")"); begin_scope();
++            for (auto& r : records) write(r, "spvXfbByteOffset" + std::to_string(r.buffer));
++            for (uint32_t b = 0; b < 4; ++b) if (strides[b])
++                statement("atomic_fetch_max_explicit(((device atomic_uint*)&", to_name(xfb_counter_buffer_id), ") + ", std::to_string(b),
++                    ", spvXfbByteOffset", std::to_string(b), " + ", std::to_string(strides[b]), "u, memory_order_relaxed);");
++            end_scope(); end_scope();
++        }
++        add_spv_func_and_recompile(SPVFuncImplEmitVertex);
++        statement("meshStream.EmitVertex();");
++        break;
++    }
+ 
+ 	case OpEndPrimitive:
+ 	{
+ 		add_spv_func_and_recompile(SPVFuncImplEmitVertex);
++        if (xfb_buffer_id) {
++            statement("if (((device ulong*)", to_name(xfb_buffer_id), ")[4] && meshStream.currentVertex > 0)");
++            statement("    ((device uint*)((device ulong*)", to_name(xfb_buffer_id), ")[5])[spvCaptureIndex * ",
++                std::to_string(get_entry_point().output_vertices), "u + uint(meshStream.currentVertex) - 1u] = 1u;");
++        }
+ 		statement("meshStream.EndPrimitive();");
+ 		break;
+ 	}
+@@ -13714,7 +13742,7 @@ void CompilerMSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
+ 			if (!output_primitives) output_primitives = execution.output_vertices - 2;
+ 			decl += "mesh_stream_t::mesh_t spvMeshOut, ";
+ 			if (xfb_buffer_id)
+-				decl += "uint spvPrimitiveIndex, ";
++				decl += "uint spvPrimitiveIndex, uint spvCaptureIndex, ";
+ 		}
+ 
+ 		if (msl_options.argument_buffers)
+@@ -18157,7 +18185,7 @@ void CompilerMSL::fix_up_shader_inputs_outputs()
+ 		}
+ 		else if (var.storage == StorageClassOutput && has_decoration(var_id, DecorationXfbBuffer))
+ 		{
+-			if (get_execution_model() == ExecutionModelGeometry)
++			if (get_execution_model() == ExecutionModelGeometry || !xfb_buffer_id)
+ 				return;
+ 			const bool declare_geometry_xfb_vertex_index =
+ 			    get_execution_model() == ExecutionModelGeometry && !geometry_xfb_vertex_index_declared;
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+index e9b4556..ff12562 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+@@ -198,6 +198,65 @@ static NSUInteger meshPrimitiveCount(VkPrimitiveTopology topology, NSUInteger co
+ 	}
+ }
+ 
++struct OrderedXfbDraw {
++    const MVKMTLBufferAllocation* table = nullptr;
++    const MVKMTLBufferAllocation* scratch = nullptr;
++    uint32_t params[71] = {};
++};
++static OrderedXfbDraw prepareOrderedXfb(MVKCommandEncoder* enc, uint32_t vertices, uint32_t instances) {
++    OrderedXfbDraw draw;
++    if (!enc->_transformFeedbackEnabled || !enc->_transformFeedbackCounterBinding.mtlBuffer) return draw;
++    auto* pipeline = enc->getGraphicsPipeline();
++    if (!pipeline->getOrderedXfbLayout(draw.params + 3, draw.params + 7, draw.params[1], draw.params[2])) return draw;
++    uint64_t invocations = meshPrimitiveCount(enc->getVkGraphics().getPrimitiveTopology(), vertices) * uint64_t(instances);
++    uint64_t records = invocations * draw.params[1];
++    uint64_t bytes = (invocations + records) * sizeof(uint32_t);
++    uint64_t addresses[10] = {};
++    for (uint32_t b = 0; b < 4; ++b) bytes += records * draw.params[3 + b];
++    if (!invocations || invocations > UINT32_MAX || bytes > enc->getMTLDevice().maxBufferLength) return draw;
++    draw.params[0] = uint32_t(invocations);
++    draw.scratch = enc->getTempMTLBuffer(NSUInteger(bytes));
++    uint64_t address = draw.scratch->_mtlBuffer.gpuAddress + draw.scratch->_offset;
++    addresses[4] = address; addresses[5] = address + invocations * sizeof(uint32_t);
++    uint64_t offset = (invocations + records) * sizeof(uint32_t);
++    for (uint32_t b = 0; b < 4; ++b) {
++        addresses[b] = address + offset;
++        offset += records * draw.params[3 + b];
++        const auto& output = enc->_transformFeedbackOutputs[b];
++        if (output.mtlBuffer) addresses[6 + b] = output.mtlBuffer.gpuAddress + output.offset;
++    }
++    draw.table = enc->copyToTempMTLBufferAllocation(addresses, sizeof(addresses));
++    enc->encodeStoreActions(true);
++    auto blit = enc->getMTLBlitEncoder(kMVKCommandUseCopyBuffer);
++    [blit fillBuffer:draw.scratch->_mtlBuffer range:NSMakeRange(draw.scratch->_offset,
++        (invocations + records) * sizeof(uint32_t)) value:0];
++    enc->beginMetalRenderPass(kMVKCommandUseRestartSubpass);
++    return draw;
++}
++static void bindOrderedXfb(MVKCommandEncoder* enc, const OrderedXfbDraw& draw) {
++    if (!draw.table) return;
++    [enc->_mtlRenderEncoder setMeshBuffer:draw.table->_mtlBuffer offset:draw.table->_offset atIndex:enc->_transformFeedbackBufferIndex];
++    [enc->_mtlRenderEncoder useResource:draw.scratch->_mtlBuffer usage:MTLResourceUsageRead | MTLResourceUsageWrite stages:MTLRenderStageMesh];
++}
++static void finishOrderedXfb(MVKCommandEncoder* enc, const OrderedXfbDraw& draw) {
++    if (!draw.table) return;
++    enc->encodeStoreActions(true);
++    auto compute = enc->getMTLComputeEncoder(kMVKCommandUseDrawIndirectConvertBuffers);
++    auto& state = enc->getMtlCompute();
++    state.bindPipeline(compute, enc->getCommandEncodingPool()->getOrderedXfbMTLComputePipelineState());
++    state.bindBuffer(compute, draw.table->_mtlBuffer, draw.table->_offset, 0);
++    const auto& counter = enc->_transformFeedbackCounterBinding;
++    const auto& capacity = enc->_transformFeedbackCapacityBinding;
++    state.bindBuffer(compute, counter.mtlBuffer, counter.offset, 1);
++    state.bindBuffer(compute, capacity.mtlBuffer, capacity.offset, 2);
++    state.bindBytes(compute, draw.params, sizeof(draw.params), 3);
++    [compute useResource:draw.scratch->_mtlBuffer usage:MTLResourceUsageRead];
++    for (const auto& output : enc->_transformFeedbackOutputs)
++        if (output.mtlBuffer) [compute useResource:output.mtlBuffer usage:MTLResourceUsageWrite];
++    [compute dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
++    enc->beginMetalRenderPass(kMVKCommandUseRestartSubpass);
++}
++
+ #if MVK_XCODE_14
+ static void bindGeometryVertexBuffers(MVKCommandEncoder* cmdEncoder, MVKGraphicsPipeline* pipeline) {
+ 	const auto& vkGraphics = cmdEncoder->getVkGraphics();
+@@ -377,7 +436,7 @@ void MVKCmdDraw::encode(MVKCommandEncoder* cmdEncoder) {
+ 	auto& dvcLimits = cmdEncoder->getDeviceProperties().limits;
+ 
+ 	// Metal doesn't support triangle fans, so encode it as triangles via an indexed indirect triangles command instead.
+-	if (cmdEncoder->getVkGraphics().getPrimitiveTopology() == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) {
++	if (!pipeline->isGeometryPipeline() && cmdEncoder->getVkGraphics().getPrimitiveTopology() == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) {
+ 		encodeIndexedIndirect(cmdEncoder);
+ 		return;
+ 	}
+@@ -403,6 +462,9 @@ void MVKCmdDraw::encode(MVKCommandEncoder* cmdEncoder) {
+     }
+     for (uint32_t s : stages) {
+         auto stage = MVKGraphicsStage(s);
++        OrderedXfbDraw orderedXfb;
++        if (stage == kMVKGraphicsStageRasterization && pipeline->isGeometryPipeline())
++            orderedXfb = prepareOrderedXfb(cmdEncoder, _vertexCount, _instanceCount);
+         cmdEncoder->finalizeDrawState(stage);	// Ensure all updated state has been submitted to Metal
+ 
+ 		if ( !pipeline->hasValidMTLPipelineStates() ) { return; }	// Abort if this pipeline stage could not be compiled.
+@@ -547,9 +609,11 @@ void MVKCmdDraw::encode(MVKCommandEncoder* cmdEncoder) {
+ 					[cmdEncoder->_mtlRenderEncoder setObjectBytes: &drawInfo length: sizeof(drawInfo) atIndex: pipeline->getDrawInfoBufferIndex()];
+ 					auto threadCount = meshPrimitiveCount(cmdEncoder->getVkGraphics().getPrimitiveTopology(), _vertexCount);
+ 
+-					[cmdEncoder->_mtlRenderEncoder drawMeshThreadgroups: MTLSizeMake(threadCount, _instanceCount, 1)
++					bindOrderedXfb(cmdEncoder, orderedXfb);
++                    [cmdEncoder->_mtlRenderEncoder drawMeshThreadgroups: MTLSizeMake(threadCount, _instanceCount, 1)
+ 											threadsPerObjectThreadgroup: MTLSizeMake(1, 1, 1)
+ 											  threadsPerMeshThreadgroup: MTLSizeMake(1, 1, 1)];
++                    finishOrderedXfb(cmdEncoder, orderedXfb);
+ #endif
+                 } else {
+                     MVKRenderSubpass* subpass = cmdEncoder->getSubpass();
+@@ -636,7 +700,7 @@ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
+ 	auto& dvcLimits = cmdEncoder->getDeviceProperties().limits;
+ 
+ 	// Metal doesn't support triangle fans, so encode it as triangles via an indexed indirect triangles command instead.
+-	if (cmdEncoder->getVkGraphics().getPrimitiveTopology() == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) {
++	if (!pipeline->isGeometryPipeline() && cmdEncoder->getVkGraphics().getPrimitiveTopology() == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) {
+ 		encodeIndexedIndirect(cmdEncoder);
+ 		return;
+ 	}
+@@ -699,6 +763,9 @@ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
+     for (uint32_t s : stages) {
+         auto stage = MVKGraphicsStage(s);
+         id<MTLComputeCommandEncoder> mtlTessCtlEncoder = nil;
++        OrderedXfbDraw orderedXfb;
++        if (stage == kMVKGraphicsStageRasterization && pipeline->isGeometryPipeline())
++            orderedXfb = prepareOrderedXfb(cmdEncoder, _indexCount, _instanceCount);
+         cmdEncoder->finalizeDrawState(stage);	// Ensure all updated state has been submitted to Metal
+ 
+ 		if ( !pipeline->hasValidMTLPipelineStates() ) { return; }	// Abort if this pipeline stage could not be compiled.
+@@ -851,9 +918,11 @@ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
+ 					[cmdEncoder->_mtlRenderEncoder setObjectBytes: &drawInfo length: sizeof(drawInfo) atIndex: pipeline->getDrawInfoBufferIndex()];
+ 					auto threadCount = meshPrimitiveCount(cmdEncoder->getVkGraphics().getPrimitiveTopology(), _indexCount);
+ 
+-					[cmdEncoder->_mtlRenderEncoder drawMeshThreadgroups:MTLSizeMake(threadCount, _instanceCount, 1)
++					bindOrderedXfb(cmdEncoder, orderedXfb);
++                    [cmdEncoder->_mtlRenderEncoder drawMeshThreadgroups:MTLSizeMake(threadCount, _instanceCount, 1)
+ 											threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+ 											  threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
++                    finishOrderedXfb(cmdEncoder, orderedXfb);
+ #endif
+                 } else {
+                     MVKRenderSubpass* subpass = cmdEncoder->getSubpass();
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdRendering.mm b/MoltenVK/MoltenVK/Commands/MVKCmdRendering.mm
+index 1108687..87ec574 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdRendering.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdRendering.mm
+@@ -738,7 +738,7 @@ void MVKCmdBindTransformFeedbackBuffers::encode(MVKCommandEncoder* cmdEncoder) {
+ 		cmdEncoder->_transformFeedbackOutputs[b].update(binding);
+ 	}
+ 	// Four addresses share one Metal argument slot; actual outputs are made resident at draw.
+-	uint64_t addresses[4] = {};
++	uint64_t addresses[10] = {};
+ 	for (uint32_t b = 0; b < 4; ++b) {
+ 		const auto& output = cmdEncoder->_transformFeedbackOutputs[b];
+ 		if (output.mtlBuffer) addresses[b] = output.mtlBuffer.gpuAddress + output.offset;
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.h b/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.h
+index 6955b5a..dd6d935 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.h
+@@ -123,6 +123,7 @@ public:
+ 
+ 	/** Returns a MTLComputePipelineState for converting the contents of an indirect buffer. */
+ 	id<MTLComputePipelineState> getCmdDrawIndirectConvertBuffersMTLComputePipelineState(bool indexed);
++	id<MTLComputePipelineState> getOrderedXfbMTLComputePipelineState();
+ 	id<MTLComputePipelineState> getCmdDrawIndirectMeshConvertBuffersMTLComputePipelineState(bool indexed);
+ 
+ 	/** Returns a MTLComputePipelineState for converting an indirect buffer for use in a tessellated draw. */
+@@ -176,6 +177,7 @@ protected:
+ 	id<MTLComputePipelineState> _mtlClearColorImageComputePipelineState[kColorImageCount] = {nil, nil, nil, nil, nil, nil};
+ 	id<MTLComputePipelineState> _mtlResolveColorImageComputePipelineState[kColorImageCount] = {nil, nil, nil, nil, nil, nil};
+ 	id<MTLComputePipelineState> _mtlDrawIndirectConvertBuffersComputePipelineState[2] = {nil, nil};
++	id<MTLComputePipelineState> _mtlOrderedXfbComputePipelineState = nil;
+ 	id<MTLComputePipelineState> _mtlDrawIndirectMeshConvertBuffersComputePipelineState[2] = {nil, nil};
+ 	id<MTLComputePipelineState> _mtlDrawIndirectTessConvertBuffersComputePipelineState[2] = {nil, nil};
+ 	id<MTLComputePipelineState> _mtlDrawIndexedCopyIndexBufferComputePipelineState[2] = {nil, nil};
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.mm b/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.mm
+index c81b2e8..c49d287 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.mm
+@@ -245,6 +245,8 @@ void MVKCommandEncodingPool::destroyMetalResources() {
+ 		_mtlResolveColorImageComputePipelineState[i] = nil;
+ 	}
+ 
++    [_mtlOrderedXfbComputePipelineState release];
++    _mtlOrderedXfbComputePipelineState = nil;
+     [_mtlDrawIndirectMeshConvertBuffersComputePipelineState[0] release];
+     [_mtlDrawIndirectMeshConvertBuffersComputePipelineState[1] release];
+     _mtlDrawIndirectMeshConvertBuffersComputePipelineState[0] = nil;
+@@ -274,3 +276,5 @@ void MVKCommandEncodingPool::destroyMetalResources() {
+     _mtlConvertUint8IndicesComputePipelineState = nil;
+ }
+ 
++
++id<MTLComputePipelineState> MVKCommandEncodingPool::getOrderedXfbMTLComputePipelineState() { MVK_ENC_REZ_ACCESS(_mtlOrderedXfbComputePipelineState, newOrderedXfbMTLComputePipelineState(_commandPool)); }
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h b/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
+index 0277138..280991e 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
+@@ -31,6 +31,52 @@ using namespace metal;
+ // Returning normally preserves depth/stencil and occlusion operations.
+ fragment void mvkMeshDepthOnlyFragment() {}
+ 
++kernel void mvkOrderedXfb(const device ulong* table [[buffer(0)]],
++                         device uint* counters [[buffer(1)]],
++                         const device uint* capacities [[buffer(2)]],
++                         constant uint* params [[buffer(3)]]) {
++    uint invocationCount = params[0], maxVertices = params[1], vpp = params[2];
++    const device uint* counts = reinterpret_cast<const device uint*>(table[4]);
++    const device uint* ends = reinterpret_cast<const device uint*>(table[5]);
++    uint cursor[4];
++    for (uint b = 0; b < 4; ++b) cursor[b] = counters[b];
++    bool full = false;
++    for (uint invocation = 0; invocation < invocationCount && !full; ++invocation) {
++        uint length = min(counts[invocation], maxVertices), stripStart = 0;
++        for (uint v = 0; v < length && !full; ++v) {
++            if (v - stripStart + 1 >= vpp) {
++                bool fits = true;
++                for (uint b = 0; b < 4; ++b) {
++                    uint stride = params[3 + b];
++                    if (stride) fits &= table[6 + b] != 0 && cursor[b] <= capacities[b] &&
++                        vpp <= (capacities[b] - cursor[b]) / stride;
++                }
++                if (!fits) { full = true; break; }
++                for (uint k = 0; k < vpp; ++k) {
++                    uint sourceVertex = v - vpp + 1 + k;
++                    // Vulkan triangle strips alternate winding; capture lists
++                    // use the same primitive ordering as rasterization.
++                    if (vpp == 3 && ((v - stripStart - 2) & 1) && k < 2)
++                        sourceVertex = v - 1 - k;
++                    uint raw = invocation * maxVertices + sourceVertex;
++                    for (uint b = 0; b < 4; ++b) {
++                        uint stride = params[3 + b];
++                        if (!stride) continue;
++                        const device uchar* src = reinterpret_cast<const device uchar*>(table[b]) + raw * stride;
++                        device uchar* dst = reinterpret_cast<device uchar*>(table[6 + b]) + cursor[b];
++                        for (uint byte = 0; byte < stride; ++byte)
++                            if (params[7 + b * 16 + byte / 32] & (1u << (byte % 32))) dst[byte] = src[byte];
++                        cursor[b] += stride;
++                    }
++                }
++            }
++            if (ends[invocation * maxVertices + v]) stripStart = v + 1;
++        }
++    }
++    for (uint b = 0; b < 4; ++b) if (params[3 + b]) counters[b] = cursor[b];
++}
++
++
+ typedef struct {
+ 	float2 a_position [[attribute(0)]];
+ 	float3 a_texCoord [[attribute(1)]];
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.h b/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.h
+index c538633..7aa57a3 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.h
+@@ -359,6 +359,7 @@ public:
+ 	id<MTLComputePipelineState> newCmdDrawIndirectByteCountMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+ 
+ 	/** Returns a new MTLComputePipelineState for converting the contents of an indirect buffer. */
++	id<MTLComputePipelineState> newOrderedXfbMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+ 	id<MTLComputePipelineState> newCmdDrawIndirectMeshConvertBuffersMTLComputePipelineState(bool indexed, MVKVulkanAPIDeviceObject* owner);
+ 	id<MTLComputePipelineState> newCmdDrawIndirectConvertBuffersMTLComputePipelineState(bool indexed,
+ 																						MVKVulkanAPIDeviceObject* owner);
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.mm b/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.mm
+index d71462c..5b74ef7 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.mm
+@@ -708,3 +708,5 @@ MVKCommandResourceFactory::~MVKCommandResourceFactory() {
+ 	_mtlLibrary = nil;
+ 	if (_transferImageMemory) { _transferImageMemory->destroy(); }
+ }
++
++id<MTLComputePipelineState> MVKCommandResourceFactory::newOrderedXfbMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) { return newMTLComputePipelineState("mvkOrderedXfb", owner); }
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+index ceb313b..5f97473 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -1317,7 +1317,7 @@ void MVKPhysicalDevice::getProperties(VkPhysicalDeviceProperties2* properties) {
+ 			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT: {
+ 				// Incomplete!
+ 				auto* xfbProps = (VkPhysicalDeviceTransformFeedbackPropertiesEXT*)next;
+-				xfbProps->maxTransformFeedbackBuffers = 1;
++				xfbProps->maxTransformFeedbackBuffers = 4;
+ 				xfbProps->maxTransformFeedbackStreams = 1;
+ 				xfbProps->transformFeedbackDraw = true;
+ 				break;
+@@ -3299,7 +3299,7 @@ void MVKPhysicalDevice::initPipelineCacheUUID() {
+ 	uuidComponentOffset += sizeof(mtlFeatures);
+ 
+ 	// Limen archive schema: reject caches missing fork/depth-clip options.
+-	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d000f);
++	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d0010);
+ }
+ 
+ // Combine OS major (8 bits), OS minor (8 bits), Mac GPU family (8 bits), and
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
+index 3ac8bba..67e679d 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
+@@ -265,6 +265,7 @@ public:
+ 
+     /** Returns whether this pipeline has geometry shaders. */
+     bool isGeometryPipeline() { return _isGeometryPipeline; }
++    bool getOrderedXfbLayout(uint32_t* strides, uint32_t* masks, uint32_t& maxVertices, uint32_t& verticesPerPrimitive);
+ 
+ 	/** Returns the MTLComputePipelineState object for the vertex stage of a tessellated draw with no indices. */
+ 	id<MTLComputePipelineState> getTessVertexStageState() { return _mtlTessVertexStageState; }
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index 251ac3f..3af0564 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -28,6 +28,8 @@
+ #include "mvk_datatypes.hpp"
+ #include <sys/stat.h>
+ #include <sstream>
++#include <set>
++#include <map>
+ 
+ #ifndef MVK_USE_CEREAL
+ #define MVK_USE_CEREAL (1)
+@@ -45,6 +47,140 @@ using namespace mvk;
+ using namespace SPIRV_CROSS_NAMESPACE;
+ 
+ 
++
++// Capture must follow input primitive assembly. Generate a resource-free GS
++// which copies the VS output interface; user VS code still executes once.
++static vector<uint32_t> makeXfbPassthrough(const vector<uint32_t>& vertex, const char* entry, VkPrimitiveTopology topology) {
++    Compiler reflect(vertex); reflect.set_entry_point(entry, spv::ExecutionModelVertex);
++    reflect.update_active_builtins();
++    if (!reflect.get_execution_mode_bitset().get(spv::ExecutionModeXfb)) return {};
++    uint32_t n = 0, inputMode = 0, outputMode = 0;
++    switch (topology) {
++        case VK_PRIMITIVE_TOPOLOGY_POINT_LIST: n = 1; inputMode = spv::ExecutionModeInputPoints; outputMode = spv::ExecutionModeOutputPoints; break;
++        case VK_PRIMITIVE_TOPOLOGY_LINE_LIST: case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
++            n = 2; inputMode = spv::ExecutionModeInputLines; outputMode = spv::ExecutionModeOutputLineStrip; break;
++        case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP: case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN:
++            n = 3; inputMode = spv::ExecutionModeTriangles; outputMode = spv::ExecutionModeOutputTriangleStrip; break;
++        default: SPIRV_CROSS_THROW("XFB passthrough primitive topology not implemented");
++    }
++    uint32_t next = vertex[3];
++    auto id = [&]() { return next++; };
++    vector<uint32_t> types, annotations, debug, variables, body, interfaces;
++    auto emit = [](vector<uint32_t>& dst, uint32_t op, initializer_list<uint32_t> operands) {
++        dst.push_back((uint32_t(operands.size() + 1) << 16) | op);
++        dst.insert(dst.end(), operands.begin(), operands.end());
++    };
++    set<uint32_t> outputs, kept;
++    auto resources = reflect.get_shader_resources();
++    for (auto& v : resources.stage_outputs) outputs.insert(v.id);
++    for (auto& v : resources.builtin_outputs) outputs.insert(v.resource.id);
++    // Preserve the original type IDs and constants, including array lengths.
++    for (size_t at = 5; at < vertex.size();) {
++        uint32_t op = vertex[at] & 0xffffu, words = vertex[at] >> 16;
++        if ((op >= spv::OpTypeVoid && op <= spv::OpTypeForwardPointer) ||
++            (op >= spv::OpConstantTrue && op <= spv::OpSpecConstantOp)) {
++            types.insert(types.end(), vertex.begin() + at, vertex.begin() + at + words);
++            if (op >= spv::OpTypeVoid && op <= spv::OpTypeForwardPointer) kept.insert(vertex[at + 1]);
++            else kept.insert(vertex[at + 2]);
++        }
++        at += words;
++    }
++    map<vector<uint32_t>, uint32_t> typeIDs;
++    for (size_t at = 0; at < types.size();) {
++        uint32_t op = types[at] & 0xffffu, words = types[at] >> 16;
++        if (op >= spv::OpTypeVoid && op < spv::OpTypeForwardPointer) {
++            vector<uint32_t> key = {op}; key.insert(key.end(), types.begin() + at + 2, types.begin() + at + words);
++            typeIDs[key] = types[at + 1];
++        }
++        at += words;
++    }
++    auto typeID = [&](uint32_t op, initializer_list<uint32_t> operands) {
++        vector<uint32_t> key = {op}; key.insert(key.end(), operands.begin(), operands.end());
++        auto found = typeIDs.find(key); if (found != typeIDs.end()) return found->second;
++        uint32_t result = id(); typeIDs[key] = result;
++        types.push_back((uint32_t(operands.size() + 2) << 16) | op); types.push_back(result);
++        types.insert(types.end(), operands.begin(), operands.end()); return result;
++    };
++    uint32_t u32 = typeID(spv::OpTypeInt, {32, 0}), voidType = typeID(spv::OpTypeVoid, {});
++    uint32_t fnType = typeID(spv::OpTypeFunction, {voidType}), fn = id(), label = id(), length = id();
++    emit(types, spv::OpConstant, {u32, length, n});
++    vector<uint32_t> indices;
++    for (uint32_t i = 0; i < n; ++i) { indices.push_back(id()); emit(types, spv::OpConstant, {u32, indices.back(), i}); }
++    struct Varying { uint32_t output, input, type, inputPointer; };
++    vector<Varying> varyings;
++    for (uint32_t output : outputs) {
++        auto& variableType = reflect.get_type_from_variable(output);
++        uint32_t dataType = variableType.parent_type;
++        uint32_t array = typeID(spv::OpTypeArray, {dataType, length});
++        uint32_t arrayPointer = typeID(spv::OpTypePointer, {spv::StorageClassInput, array});
++        uint32_t inputPointer = typeID(spv::OpTypePointer, {spv::StorageClassInput, dataType}), input = id();
++        emit(variables, spv::OpVariable, {arrayPointer, input, spv::StorageClassInput});
++        interfaces.push_back(output); interfaces.push_back(input);
++        varyings.push_back({output, input, dataType, inputPointer});
++        kept.insert(output);
++    }
++    for (size_t at = 5; at < vertex.size();) {
++        uint32_t op = vertex[at] & 0xffffu, words = vertex[at] >> 16;
++        if (op == spv::OpVariable && outputs.count(vertex[at + 2]))
++            variables.insert(variables.end(), vertex.begin() + at, vertex.begin() + at + words);
++        if ((op == spv::OpName || op == spv::OpMemberName) && kept.count(vertex[at + 1]))
++            debug.insert(debug.end(), vertex.begin() + at, vertex.begin() + at + words);
++        if ((op == spv::OpDecorate || op == spv::OpMemberDecorate) && kept.count(vertex[at + 1])) {
++            annotations.insert(annotations.end(), vertex.begin() + at, vertex.begin() + at + words);
++            if (op == spv::OpDecorate) {
++                uint32_t decoration = vertex[at + 2];
++                if (decoration != spv::DecorationXfbBuffer && decoration != spv::DecorationXfbStride && decoration != spv::DecorationOffset)
++                    for (auto& v : varyings) if (v.output == vertex[at + 1]) {
++                        auto copy = vector<uint32_t>(vertex.begin() + at, vertex.begin() + at + words);
++                        copy[1] = v.input; annotations.insert(annotations.end(), copy.begin(), copy.end());
++                    }
++            }
++        }
++        at += words;
++    }
++    emit(body, spv::OpFunction, {voidType, fn, 0, fnType}); emit(body, spv::OpLabel, {label});
++    for (uint32_t i = 0; i < n; ++i) {
++        for (auto& v : varyings) {
++            auto& type = reflect.get_type(v.type);
++            if (type.basetype == SPIRType::Struct) {
++                for (uint32_t m = 0; m < type.member_types.size(); ++m) {
++                    if (reflect.has_member_decoration(type.self, m, spv::DecorationBuiltIn) &&
++                        !reflect.has_active_builtin(spv::BuiltIn(reflect.get_member_decoration(type.self, m, spv::DecorationBuiltIn)), spv::StorageClassOutput)) continue;
++                    uint32_t memberIndex = id(); emit(types, spv::OpConstant, {u32, memberIndex, m});
++                    uint32_t inputPtrType = typeID(spv::OpTypePointer, {spv::StorageClassInput, type.member_types[m]});
++                    uint32_t outputPtrType = typeID(spv::OpTypePointer, {spv::StorageClassOutput, type.member_types[m]});
++                    uint32_t inputPtr = id(), outputPtr = id(), value = id();
++                    emit(body, spv::OpAccessChain, {inputPtrType, inputPtr, v.input, indices[i], memberIndex});
++                    emit(body, spv::OpAccessChain, {outputPtrType, outputPtr, v.output, memberIndex});
++                    emit(body, spv::OpLoad, {type.member_types[m], value, inputPtr});
++                    emit(body, spv::OpStore, {outputPtr, value});
++                }
++            } else {
++                uint32_t pointer = id(), value = id();
++                emit(body, spv::OpAccessChain, {v.inputPointer, pointer, v.input, indices[i]});
++                emit(body, spv::OpLoad, {v.type, value, pointer});
++                emit(body, spv::OpStore, {v.output, value});
++            }
++        }
++        emit(body, spv::OpEmitVertex, {});
++    }
++    emit(body, spv::OpEndPrimitive, {}); emit(body, spv::OpReturn, {}); emit(body, spv::OpFunctionEnd, {});
++    vector<uint32_t> result = {spv::MagicNumber, 0x00010000, 0, next, 0};
++    emit(result, spv::OpCapability, {spv::CapabilityShader});
++    emit(result, spv::OpCapability, {spv::CapabilityGeometry});
++    emit(result, spv::OpCapability, {spv::CapabilityTransformFeedback});
++    emit(result, spv::OpMemoryModel, {spv::AddressingModelLogical, spv::MemoryModelGLSL450});
++    // "main" plus its NUL consumes two SPIR-V words.
++    result.push_back((uint32_t(5 + interfaces.size()) << 16) | spv::OpEntryPoint);
++    result.insert(result.end(), {spv::ExecutionModelGeometry, fn, 0x6e69616d, 0});
++    result.insert(result.end(), interfaces.begin(), interfaces.end());
++    emit(result, spv::OpExecutionMode, {fn, inputMode}); emit(result, spv::OpExecutionMode, {fn, outputMode});
++    emit(result, spv::OpExecutionMode, {fn, spv::ExecutionModeOutputVertices, n});
++    emit(result, spv::OpExecutionMode, {fn, spv::ExecutionModeXfb});
++    for (auto* section : {&debug, &annotations, &types, &variables, &body}) result.insert(result.end(), section->begin(), section->end());
++    return result;
++}
++
+ #pragma mark - MVKPipelineLayout
+ 
+ bool MVKPipelineLayout::stageUsesPushConstants(MVKShaderStage stage) const {
+@@ -852,6 +988,24 @@ MVKGraphicsPipeline::MVKGraphicsPipeline(MVKDevice* device,
+ 	_tessEvalModule = getOrCreateShaderModule(device, pTessEvalSS, _ownsTessEvalModule);
+ 	_geometryModule = getOrCreateShaderModule(device, pGeometrySS, _ownsGeometryModule);
+ 	_fragmentModule = getOrCreateShaderModule(device, pFragmentSS, _ownsFragmentModule);
++    VkPipelineShaderStageCreateInfo xfbPassthroughStage = {};
++    if (!pGeometrySS && !pTessCtlSS && !pTessEvalSS && _vertexModule) {
++        vector<uint32_t> spirv;
++        try { spirv = makeXfbPassthrough(_vertexModule->getSPIRV(), pVertexSS->pName, pCreateInfo->pInputAssemblyState->topology); }
++        catch (const std::exception& error) {
++            reportError(VK_ERROR_FEATURE_NOT_PRESENT, "XFB passthrough lowering: %s", error.what()); return;
++        }
++        if (!spirv.empty()) {
++            VkShaderModuleCreateInfo info = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
++            info.codeSize = spirv.size() * sizeof(uint32_t); info.pCode = spirv.data();
++            _geometryModule = new MVKShaderModule(device, &info);
++            _ownsGeometryModule = true; _isGeometryPipeline = true;
++            xfbPassthroughStage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
++            xfbPassthroughStage.stage = VK_SHADER_STAGE_GEOMETRY_BIT; xfbPassthroughStage.pName = "main";
++            pGeometrySS = &xfbPassthroughStage;
++        }
++    }
++
+ 
+ 	warnIfUnsupportedRobustnessEnabled(this, pVertexSS);
+ 	warnIfUnsupportedRobustnessEnabled(this, pTessCtlSS);
+@@ -3632,3 +3786,45 @@ void mvkValidateCeralArchiveDefinitions() {
+ 	missingBytes += mvkValidateCerealArchiveSize<MVKCompressor<std::string>>(20);				// Contains collection
+ 	assert(missingBytes == 0 && "Cereal Archive definitions incomplete. See previous logged errors.");
+ }
++
++// Candidate-only direct ordered capture; four buffers in this opt-in build.
++bool MVKGraphicsPipeline::getOrderedXfbLayout(uint32_t* strides, uint32_t* masks, uint32_t& maxVertices, uint32_t& verticesPerPrimitive) {
++    if (!_geometryModule || !_isGeometryPipeline) return false;
++    Compiler compiler(_geometryModule->getSPIRV());
++    for (auto& ep : compiler.get_entry_points_and_stages()) {
++        if (ep.execution_model == spv::ExecutionModelGeometry) {
++            compiler.set_entry_point(ep.name, ep.execution_model); break;
++        }
++    }
++    maxVertices = compiler.get_execution_mode_argument(spv::ExecutionModeOutputVertices);
++    auto modes = compiler.get_execution_mode_bitset();
++    verticesPerPrimitive = modes.get(spv::ExecutionModeOutputTriangleStrip) ? 3 :
++        modes.get(spv::ExecutionModeOutputLineStrip) ? 2 : 1;
++    bool found = false;
++
++    auto add = [&](uint32_t b, uint32_t stride, uint32_t offset, const SPIRType& type) {
++        if (b >= 4 || !stride || stride > 512 || type.basetype == SPIRType::Struct || !type.array.empty()) return false;
++        uint32_t bytes = type.width / 8 * type.vecsize * type.columns;
++        if (offset > stride || bytes > stride - offset) return false;
++        strides[b] = stride;
++        for (uint32_t byte = offset; byte < offset + bytes; ++byte) masks[b * 16 + byte / 32] |= 1u << (byte % 32);
++        found = true; return true;
++    };
++    for (auto& r : compiler.get_shader_resources().stage_outputs) {
++        auto& type = compiler.get_type(r.base_type_id);
++        if (type.basetype == SPIRType::Struct) {
++            for (uint32_t m = 0; m < type.member_types.size(); ++m) {
++                if (!compiler.has_member_decoration(type.self, m, spv::DecorationOffset)) continue;
++                uint32_t b = compiler.has_member_decoration(type.self, m, spv::DecorationXfbBuffer)
++                    ? compiler.get_member_decoration(type.self, m, spv::DecorationXfbBuffer) : compiler.get_decoration(r.id, spv::DecorationXfbBuffer);
++                uint32_t stride = compiler.has_member_decoration(type.self, m, spv::DecorationXfbStride)
++                    ? compiler.get_member_decoration(type.self, m, spv::DecorationXfbStride) : compiler.get_decoration(r.id, spv::DecorationXfbStride);
++                if (!add(b, stride, compiler.get_member_decoration(type.self, m, spv::DecorationOffset), compiler.get_type(type.member_types[m]))) return false;
++            }
++        } else if (compiler.has_decoration(r.id, spv::DecorationXfbBuffer) && compiler.has_decoration(r.id, spv::DecorationOffset)) {
++            if (!add(compiler.get_decoration(r.id, spv::DecorationXfbBuffer), compiler.get_decoration(r.id, spv::DecorationXfbStride),
++                compiler.get_decoration(r.id, spv::DecorationOffset), type)) return false;
++        }
++    }
++    return found && maxVertices;
++}

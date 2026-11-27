@@ -1,0 +1,336 @@
+Wine-base: dc26e61847081a1b5cb0733dc30feba6ee575482 (Proton 11.0-2c)
+Upstream-checked: 2026-10-13; Wine a312fc87a501a447576effe8b02444558f9bbf30 still groups AMD64 and ARM64.
+Precedent: https://gitlab.winehq.org/wine/wine/-/merge_requests/6598
+Upstream-related: https://gitlab.winehq.org/wine/wine/-/commit/7dd800b328a372894627466eb3fd5ae0ddd59aeb (pipe creation failure)
+Purpose: Separate AMD64 custom actions on ARM64 using the existing ARM64X msiexec and machine attribute.
+Local-only: User reviews and rewrites any upstream submission; no upstream post.
+Generated-by: LLM
+
+diff --git a/dlls/msi/custom.c b/dlls/msi/custom.c
+index 54e1897..d94c48e 100644
+--- a/dlls/msi/custom.c
++++ b/dlls/msi/custom.c
+@@ -43,6 +43,13 @@ WINE_DEFAULT_DEBUG_CHANNEL(msi);
+ 
+ #define CUSTOM_ACTION_TYPE_MASK 0x3F
+ 
++enum custom_server_arch
++{
++    CUSTOM_SERVER_32,
++    CUSTOM_SERVER_64,
++    CUSTOM_SERVER_AMD64
++};
++
+ struct running_action
+ {
+     struct list entry;
+@@ -590,62 +597,118 @@ static HANDLE get_admin_token(void)
+ 
+ static DWORD custom_start_server(MSIPACKAGE *package, DWORD arch)
+ {
+-    WCHAR path[MAX_PATH], cmdline[MAX_PATH + 23];
++    WCHAR path[MAX_PATH], cmdline[MAX_PATH + 40];
+     PROCESS_INFORMATION pi = {0};
+-    STARTUPINFOW si = {0};
+-    WCHAR buffer[24];
++    STARTUPINFOEXW si = {{0}};
++    WCHAR buffer[32];
++    USHORT machine = 0, process_machine, native_machine;
++    DWORD flags = 0, error, pipe_id = arch == CUSTOM_SERVER_32 ? 32 : 64;
++    SIZE_T attr_size = 0;
++    BOOL created;
+     HANDLE token;
+     void *cookie;
+     HANDLE pipe;
+ 
+-    if ((arch == SCS_32BIT_BINARY && package->custom_server_32_process) ||
+-        (arch == SCS_64BIT_BINARY && package->custom_server_64_process))
++    if (package->custom_server_process[arch])
+         return ERROR_SUCCESS;
+ 
++    if (arch == CUSTOM_SERVER_AMD64) pipe_id = IMAGE_FILE_MACHINE_AMD64;
+     swprintf(buffer, ARRAY_SIZE(buffer), L"\\\\.\\pipe\\msica_%x_%d",
+-             GetCurrentProcessId(), arch == SCS_32BIT_BINARY ? 32 : 64);
++             GetCurrentProcessId(), pipe_id);
+     pipe = CreateNamedPipeW(buffer, PIPE_ACCESS_DUPLEX, 0, 1, sizeof(DWORD64),
+         sizeof(GUID), 0, NULL);
+     if (pipe == INVALID_HANDLE_VALUE)
++    {
+         ERR("failed to create custom action client pipe: %lu\n", GetLastError());
++        return GetLastError();
++    }
+ 
+-    if ((sizeof(void *) == 8 || is_wow64) && arch == SCS_32BIT_BINARY)
++    if ((sizeof(void *) == 8 || is_wow64) && arch == CUSTOM_SERVER_32)
+         GetSystemWow64DirectoryW(path, MAX_PATH - ARRAY_SIZE(L"\\msiexec.exe"));
+     else
+         wcscpy(path, sysdir);
+     lstrcatW(path, L"\\msiexec.exe");
+-    swprintf(cmdline, ARRAY_SIZE(cmdline), L"%s -Embedding %d", path, GetCurrentProcessId());
++    swprintf(cmdline, ARRAY_SIZE(cmdline), L"\"%s\" -Embedding %d %d", path, GetCurrentProcessId(), pipe_id);
++
++    si.StartupInfo.cb = sizeof(si.StartupInfo);
++    if (arch != CUSTOM_SERVER_32 &&
++        IsWow64Process2(GetCurrentProcess(), &process_machine, &native_machine) &&
++        native_machine == IMAGE_FILE_MACHINE_ARM64)
++    {
++        /* ARM64X msiexec defaults to native ARM64. Select its EC personality
++         * for AMD64 DLLs, and keep ARM64 DLLs in the native personality even
++         * when the installer itself runs as ARM64EC. */
++        machine = arch == CUSTOM_SERVER_AMD64 ? IMAGE_FILE_MACHINE_AMD64 : IMAGE_FILE_MACHINE_ARM64;
++        InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
++        if (!(si.lpAttributeList = malloc(attr_size)))
++        {
++            CloseHandle(pipe);
++            return ERROR_OUTOFMEMORY;
++        }
++        if (!InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &attr_size))
++        {
++            error = GetLastError();
++            free(si.lpAttributeList);
++            CloseHandle(pipe);
++            return error;
++        }
++        if (!UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_MACHINE_TYPE,
++                                       &machine, sizeof(machine), NULL, NULL))
++        {
++            error = GetLastError();
++            DeleteProcThreadAttributeList(si.lpAttributeList);
++            free(si.lpAttributeList);
++            CloseHandle(pipe);
++            return error;
++        }
++        si.StartupInfo.cb = sizeof(si);
++        flags = EXTENDED_STARTUPINFO_PRESENT;
++    }
+ 
+     token = get_admin_token();
+ 
+-    if (is_wow64 && arch == SCS_64BIT_BINARY)
++    if (is_wow64 && arch != CUSTOM_SERVER_32)
+     {
+         Wow64DisableWow64FsRedirection(&cookie);
+-        CreateProcessAsUserW(token, path, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
++        created = CreateProcessAsUserW(token, path, cmdline, NULL, NULL, FALSE, flags, NULL, NULL, &si.StartupInfo, &pi);
++        error = GetLastError();
+         Wow64RevertWow64FsRedirection(cookie);
+     }
+     else
+-        CreateProcessAsUserW(token, path, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+-
+-    if (token) CloseHandle(token);
+-
+-    CloseHandle(pi.hThread);
++    {
++        created = CreateProcessAsUserW(token, path, cmdline, NULL, NULL, FALSE, flags, NULL, NULL, &si.StartupInfo, &pi);
++        error = GetLastError();
++    }
+ 
+-    if (arch == SCS_32BIT_BINARY)
++    if (si.lpAttributeList)
+     {
+-        package->custom_server_32_process = pi.hProcess;
+-        package->custom_server_32_pipe = pipe;
++        DeleteProcThreadAttributeList(si.lpAttributeList);
++        free(si.lpAttributeList);
+     }
+-    else
++
++    if (token) CloseHandle(token);
++    if (!created)
+     {
+-        package->custom_server_64_process = pi.hProcess;
+-        package->custom_server_64_pipe = pipe;
++        ERR("failed to start custom action server for machine %04x: %lu\n", machine, error);
++        CloseHandle(pipe);
++        return error;
+     }
+ 
++    CloseHandle(pi.hThread);
++    package->custom_server_process[arch] = pi.hProcess;
++    package->custom_server_pipe[arch] = pipe;
++    if (IsWow64Process2(pi.hProcess, &process_machine, &native_machine))
++        TRACE("custom action server pid %lu slot %lu machine %04x native %04x pipe %lu\n",
++              pi.dwProcessId, arch, process_machine, native_machine, pipe_id);
++
+     if (!ConnectNamedPipe(pipe, NULL))
+     {
+-        ERR("failed to connect to custom action server: %lu\n", GetLastError());
+-        return GetLastError();
++        error = GetLastError();
++        if (error != ERROR_PIPE_CONNECTED)
++        {
++            ERR("failed to connect to custom action server: %lu\n", error);
++            return error;
++        }
+     }
+ 
+     return ERROR_SUCCESS;
+@@ -673,16 +736,8 @@ static DWORD WINAPI custom_client_thread(void *arg)
+ 
+     CoInitializeEx(NULL, COINIT_MULTITHREADED); /* needed to marshal streams */
+ 
+-    if (info->arch == SCS_32BIT_BINARY)
+-    {
+-        process = info->package->custom_server_32_process;
+-        pipe = info->package->custom_server_32_pipe;
+-    }
+-    else
+-    {
+-        process = info->package->custom_server_64_process;
+-        pipe = info->package->custom_server_64_pipe;
+-    }
++    process = info->package->custom_server_process[info->arch];
++    pipe = info->package->custom_server_pipe[info->arch];
+ 
+     EnterCriticalSection(&custom_action_cs);
+ 
+@@ -721,6 +776,9 @@ static BOOL get_binary_type( const WCHAR *name, DWORD *type )
+ {
+     HANDLE hfile, mapping;
+     NTSTATUS status;
++    USHORT process_machine, native_machine = 0;
++
++    IsWow64Process2(GetCurrentProcess(), &process_machine, &native_machine);
+ 
+     hfile = CreateFileW( name, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0 );
+     if (hfile == INVALID_HANDLE_VALUE)
+@@ -743,18 +801,20 @@ static BOOL get_binary_type( const WCHAR *name, DWORD *type )
+             {
+             case IMAGE_FILE_MACHINE_I386:
+             case IMAGE_FILE_MACHINE_ARMNT:
+-                *type = SCS_32BIT_BINARY;
++                *type = CUSTOM_SERVER_32;
+                 return TRUE;
+             case IMAGE_FILE_MACHINE_AMD64:
++                *type = native_machine == IMAGE_FILE_MACHINE_ARM64 ? CUSTOM_SERVER_AMD64 : CUSTOM_SERVER_64;
++                return TRUE;
+             case IMAGE_FILE_MACHINE_ARM64:
+-                *type = SCS_64BIT_BINARY;
++                *type = CUSTOM_SERVER_64;
+                 return TRUE;
+             default:
+                 return FALSE;
+             }
+         }
+     case STATUS_INVALID_IMAGE_WIN_64:
+-        *type = SCS_64BIT_BINARY;
++        *type = native_machine == IMAGE_FILE_MACHINE_ARM64 ? CUSTOM_SERVER_AMD64 : CUSTOM_SERVER_64;
+         return TRUE;
+     default:
+         return FALSE;
+@@ -810,16 +870,20 @@ static custom_action_info *do_msidbCustomActionTypeDll(
+ 
+     ret = get_binary_type(source, &info->arch);
+     if (!ret)
+-        info->arch = (sizeof(void *) == 8 ? SCS_64BIT_BINARY : SCS_32BIT_BINARY);
++        info->arch = (sizeof(void *) == 8 ? CUSTOM_SERVER_64 : CUSTOM_SERVER_32);
+ 
+-    if (info->arch == SCS_64BIT_BINARY && sizeof(void *) == 4 && !is_wow64)
++    if (info->arch != CUSTOM_SERVER_32 && sizeof(void *) == 4 && !is_wow64)
+     {
+         ERR("Attempt to run a 64-bit custom action inside a 32-bit WINEPREFIX.\n");
+         free_custom_action_data( info );
+         return NULL;
+     }
+ 
+-    custom_start_server(package, info->arch);
++    if (custom_start_server(package, info->arch))
++    {
++        free_custom_action_data(info);
++        return NULL;
++    }
+ 
+     info->handle = CreateThread(NULL, 0, custom_client_thread, info, 0, NULL);
+     if (!info->handle)
+diff --git a/dlls/msi/msipriv.h b/dlls/msi/msipriv.h
+index 0efc367..a6729ab 100644
+--- a/dlls/msi/msipriv.h
++++ b/dlls/msi/msipriv.h
+@@ -445,10 +445,8 @@ typedef struct tagMSIPACKAGE
+ 
+     struct list RunningActions;
+ 
+-    HANDLE custom_server_32_process;
+-    HANDLE custom_server_64_process;
+-    HANDLE custom_server_32_pipe;
+-    HANDLE custom_server_64_pipe;
++    HANDLE custom_server_process[3]; /* 32-bit, native 64-bit, AMD64 on ARM64 */
++    HANDLE custom_server_pipe[3];
+ 
+     LPWSTR PackagePath;
+     LPWSTR ProductCode;
+diff --git a/dlls/msi/package.c b/dlls/msi/package.c
+index 6b33cf3..3477d6c 100644
+--- a/dlls/msi/package.c
++++ b/dlls/msi/package.c
+@@ -331,6 +331,7 @@ static void free_package_structures( MSIPACKAGE *package )
+ static void MSI_FreePackage( MSIOBJECTHDR *arg)
+ {
+     MSIPACKAGE *package = (MSIPACKAGE *)arg;
++    unsigned int i;
+ 
+     if( package->dialog )
+         msi_dialog_destroy( package->dialog );
+@@ -342,10 +343,9 @@ static void MSI_FreePackage( MSIOBJECTHDR *arg)
+         RpcServerUnregisterIf(s_IWineMsiRemote_v0_0_s_ifspec, NULL, FALSE);
+     if (rpc_handle)
+         RpcBindingFree(&rpc_handle);
+-    if (package->custom_server_32_process)
+-        custom_stop_server(package->custom_server_32_process, package->custom_server_32_pipe);
+-    if (package->custom_server_64_process)
+-        custom_stop_server(package->custom_server_64_process, package->custom_server_64_pipe);
++    for (i = 0; i < ARRAY_SIZE(package->custom_server_process); i++)
++        if (package->custom_server_process[i])
++            custom_stop_server(package->custom_server_process[i], package->custom_server_pipe[i]);
+ 
+     if (package->delete_on_close) DeleteFileW( package->localfile );
+     free( package->localfile );
+diff --git a/programs/msiexec/msiexec.c b/programs/msiexec/msiexec.c
+index b4fe9a7..6c1ce4a 100644
+--- a/programs/msiexec/msiexec.c
++++ b/programs/msiexec/msiexec.c
+@@ -407,14 +407,15 @@ static DWORD CALLBACK custom_action_thread(void *arg)
+     return __wine_msi_call_dll_function(client_pid, &guid);
+ }
+ 
+-static int custom_action_server(const WCHAR *arg)
++static int custom_action_server(const WCHAR *arg, const WCHAR *pipe_arg)
+ {
+     GUID guid, *thread_guid;
+     DWORD64 thread64;
+-    WCHAR buffer[24];
++    WCHAR buffer[32];
+     HANDLE thread;
+     HANDLE pipe;
+     DWORD size;
++    DWORD pipe_id = sizeof(void *) * 8;
+ 
+     TRACE("%s\n", debugstr_w(arg));
+ 
+@@ -424,7 +425,12 @@ static int custom_action_server(const WCHAR *arg)
+         return 1;
+     }
+ 
+-    swprintf(buffer, ARRAY_SIZE(buffer), L"\\\\.\\pipe\\msica_%x_%d", client_pid, sizeof(void *) * 8);
++    if (pipe_arg)
++    {
++        pipe_id = wcstol(pipe_arg, NULL, 10);
++        if (pipe_id != 32 && pipe_id != 64 && pipe_id != IMAGE_FILE_MACHINE_AMD64) return 1;
++    }
++    swprintf(buffer, ARRAY_SIZE(buffer), L"\\\\.\\pipe\\msica_%x_%d", client_pid, pipe_id);
+     pipe = CreateFileW(buffer, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+     if (pipe == INVALID_HANDLE_VALUE)
+     {
+@@ -704,8 +710,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
+ 			return 1;
+ 	}
+ 
+-	if (argc == 3 && msi_option_equal(argvW[1], "Embedding"))
+-        return custom_action_server(argvW[2]);
++	if ((argc == 3 || argc == 4) && msi_option_equal(argvW[1], "Embedding"))
++        return custom_action_server(argvW[2], argc == 4 ? argvW[3] : NULL);
+ 
+ 	for(i = 1; i < argc; i++)
+ 	{
+

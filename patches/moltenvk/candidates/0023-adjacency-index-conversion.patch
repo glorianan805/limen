@@ -1,0 +1,211 @@
+Subject: [LOCAL CANDIDATE] GPU assembly of adjacency draws without geometry
+
+Base: UTM MoltenVK ef1c5461774f5fbd224ddcfd91fd2c0ea23f0384 plus
+the builder's existing local patches. Apply with LIMEN_MOLTENVK_EXTRA_PATCH.
+Checked 2026-10-06: Khronos main fae55a18779ee59da2cc5373a367a0282779c171;
+no matching adjacency implementation. PR 2851 (effective triangle-fan topology)
+and PR 2858 (experimental vertex capture/replay) remain open and do not
+replace this conversion. https://github.com/KhronosGroup/MoltenVK/pull/2851
+
+
+
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+index ea656405..156ac7fb 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+@@ -161,2 +161,47 @@
++static bool needsAdjacencyConversion(MVKCommandEncoder* enc) {
++    auto* pipeline = enc->getGraphicsPipeline();
++    auto topology = enc->getVkGraphics().getPrimitiveTopology();
++    return !pipeline->isGeometryPipeline() && topology >= VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY
++        && topology <= VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY;
++}
++
++// All data-dependent assembly happens on the GPU, after the application has
++// finished producing its indices and indirect arguments. Temp allocations are
++// owned by the command encoder until Metal completes the command buffer.
++static void encodeAdjacencyDraw(MVKCommandEncoder* enc, id<MTLBuffer> args, NSUInteger argsOffset,
++                                const MVKIndexMTLBufferBinding* source, uint32_t capacity,
++                                uint32_t firstInstance) {
++    if (!capacity) { return; }
++    auto* pipeline = enc->getGraphicsPipeline();
++    uint32_t topology = enc->getVkGraphics().getPrimitiveTopology();
++    auto* indices = enc->getTempMTLBuffer(NSUInteger(capacity) * 2 * sizeof(uint32_t), true);
++    auto* converted = enc->getTempMTLBuffer(sizeof(MTLDrawIndexedPrimitivesIndirectArguments), true);
++    uint32_t info[4] = {topology, source ? uint32_t(mvkMTLIndexTypeSizeInBytes((MTLIndexType)source->mtlIndexType)) : 0,
++        uint32_t(source && enc->getState().vkGraphics().isPrimitiveRestartEnabled()) |
++        (uint32_t(enc->getState().vkGraphics().getProvokingVertexMode()) << 1) |
++        uint32_t(source && source->vkIndexType == VK_INDEX_TYPE_UINT8 ? 4 : 0), capacity};
++    uint32_t viewCount = enc->getSubpass()->isMultiview() ?
++        enc->getSubpass()->getViewCountInMetalPass(enc->getMultiviewPassIndex()) : 1;
++    enc->encodeStoreActions(true);
++    auto compute = enc->getMTLComputeEncoder(kMVKCommandUseDrawIndirectConvertBuffers);
++    auto& state = enc->getMtlCompute();
++    state.bindPipeline(compute, enc->getCommandEncodingPool()->getAdjacencyIndexConversionMTLComputePipelineState());
++    state.bindBuffer(compute, source ? source->mtlBuffer : indices->_mtlBuffer, source ? source->offset : indices->_offset, 0);
++    state.bindBuffer(compute, indices->_mtlBuffer, indices->_offset, 1);
++    state.bindBuffer(compute, args, argsOffset, 2);
++    state.bindBuffer(compute, converted->_mtlBuffer, converted->_offset, 3);
++    state.bindBytes(compute, info, sizeof(info), 4);
++    state.bindStructBytes(compute, &viewCount, 5);
++    [compute dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
++    enc->beginMetalRenderPass(kMVKCommandUseRestartSubpass);
++    enc->_isIndexedDraw = true;
++    enc->finalizeDrawState(kMVKGraphicsStageRasterization);
++    if (!pipeline->hasValidMTLPipelineStates()) { return; }
++    enc->getState().offsetZeroDivisorVertexBuffers(*enc, kMVKGraphicsStageRasterization, pipeline, firstInstance);
++    [enc->_mtlRenderEncoder drawIndexedPrimitives:topology <= 7 ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle
++        indexType:MTLIndexTypeUInt32 indexBuffer:indices->_mtlBuffer indexBufferOffset:indices->_offset
++        indirectBuffer:converted->_mtlBuffer indirectBufferOffset:converted->_offset];
++}
++
+ /* Describes the draw parameters for mesh pipelines. */
+ struct DrawInfo {
+@@ -236,2 +279,9 @@ void MVKCmdDraw::encode(MVKCommandEncoder* cmdEncoder) {
+ 
++    if (needsAdjacencyConversion(cmdEncoder)) {
++        auto* args = cmdEncoder->getTempMTLBuffer(sizeof(MTLDrawIndexedPrimitivesIndirectArguments));
++        *(MTLDrawIndexedPrimitivesIndirectArguments*)args->getContents() = {_vertexCount, _instanceCount, _firstVertex, 0, _firstInstance};
++        encodeAdjacencyDraw(cmdEncoder, args->_mtlBuffer, args->_offset, nullptr, _vertexCount, _firstInstance);
++        return;
++    }
++
+ 	auto* pipeline = cmdEncoder->getGraphicsPipeline();
+@@ -478,2 +528,12 @@ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
+ 
++    if (needsAdjacencyConversion(cmdEncoder)) {
++        const auto& source = cmdEncoder->getVkGraphics()._indexBuffer;
++        auto* args = cmdEncoder->getTempMTLBuffer(sizeof(MTLDrawIndexedPrimitivesIndirectArguments));
++        *(MTLDrawIndexedPrimitivesIndirectArguments*)args->getContents() = {_indexCount, _instanceCount, _firstIndex, _vertexOffset, _firstInstance};
++        uint32_t capacity = source.vkIndexType == VK_INDEX_TYPE_UINT8 ? source.size :
++            source.size / mvkMTLIndexTypeSizeInBytes((MTLIndexType)source.mtlIndexType);
++        encodeAdjacencyDraw(cmdEncoder, args->_mtlBuffer, args->_offset, &source, capacity, _firstInstance);
++        return;
++    }
++
+ 	auto* pipeline = cmdEncoder->getGraphicsPipeline();
+@@ -1093,2 +1153,13 @@ void MVKCmdDrawIndexedIndirect::encode(MVKCommandEncoder* cmdEncoder, const MVKI
+ 
++    if (needsAdjacencyConversion(cmdEncoder)) {
++        uint32_t capacity = ibbOrig.vkIndexType == VK_INDEX_TYPE_UINT8 ? ibbOrig.size :
++            ibbOrig.size / mvkMTLIndexTypeSizeInBytes((MTLIndexType)ibbOrig.mtlIndexType);
++        for (uint32_t draw = 0; draw < _drawCount; ++draw) {
++            encodeAdjacencyDraw(cmdEncoder, _mtlIndirectBuffer,
++                _mtlIndirectBufferOffset + VkDeviceSize(draw) * _mtlIndirectBufferStride,
++                &ibbOrig, capacity, _directCmdFirstInstance);
++        }
++        return;
++    }
++
+     cmdEncoder->_isIndexedDraw = true;
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.h b/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.h
+index 304e4052..c247e113 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.h
+@@ -122,2 +122,3 @@ public:
+ 	id<MTLComputePipelineState> getCmdDrawIndirectConvertBuffersMTLComputePipelineState(bool indexed);
++	id<MTLComputePipelineState> getAdjacencyIndexConversionMTLComputePipelineState();
+ 
+@@ -167,2 +168,3 @@ protected:
+ 	id<MTLComputePipelineState> _mtlFillBufferComputePipelineState = nil;
++	id<MTLComputePipelineState> _mtlAdjacencyIndexConversionComputePipelineState = nil;
+ 	id<MTLComputePipelineState> _mtlDrawIndirectPopulateIndexesComputePipelineState = nil;
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.mm b/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.mm
+index 08927f60..0a241090 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncodingPool.mm
+@@ -143,2 +143,6 @@ id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdDrawIndirectPopulateIn
+ 
++id<MTLComputePipelineState> MVKCommandEncodingPool::getAdjacencyIndexConversionMTLComputePipelineState() {
++	MVK_ENC_REZ_ACCESS(_mtlAdjacencyIndexConversionComputePipelineState, newAdjacencyIndexConversionMTLComputePipelineState(_commandPool));
++}
++
+ id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdDrawIndirectConvertBuffersMTLComputePipelineState(bool indexed) {
+@@ -226,2 +230,4 @@ void MVKCommandEncodingPool::destroyMetalResources() {
+ 	[_mtlDrawIndirectPopulateIndexesComputePipelineState release];
++	[_mtlAdjacencyIndexConversionComputePipelineState release];
++	_mtlAdjacencyIndexConversionComputePipelineState = nil;
+ 	_mtlDrawIndirectPopulateIndexesComputePipelineState = nil;
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h b/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
+index 4f1e8ace..26726ced 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
+@@ -264,2 +264,59 @@ static inline void populateTriIndxsFromTriFan(device T* triIdxs,
+ 
++// One thread per draw. Segment boundaries include neighbour positions: restart
++// resets adjacency assembly even when the restart index would not rasterize.
++kernel void convertAdjacencyIndexes(const device uchar* input [[buffer(0)]],
++                                   device uint* output [[buffer(1)]],
++                                   const device MTLDrawIndexedPrimitivesIndirectArguments& src [[buffer(2)]],
++                                   device MTLDrawIndexedPrimitivesIndirectArguments& dst [[buffer(3)]],
++                                   constant uint4& info [[buffer(4)]],
++                                   constant uint& viewCount [[buffer(5)]]) {
++    // info: topology, index bytes (0 for synthetic), restart/last flags, capacity.
++    uint count = src.indexCount;
++    if (info.y && (src.indexStart > info.w || count > info.w - src.indexStart)) {
++        dst = src; dst.indexCount = 0; return;
++    }
++    uint restart = info.y == 1 ? 0xffu : (info.y == 2 ? 0xffffu : 0xffffffffu);
++    uint out = 0;
++    uint start = 0;
++    for (uint end = 0; end <= count; ++end) {
++        uint raw = 0;
++        if (end < count && info.y) {
++            uint position = src.indexStart + end;
++            raw = info.y == 1 ? input[position] : (info.y == 2 ?
++                reinterpret_cast<const device ushort*>(input)[position] :
++                reinterpret_cast<const device uint*>(input)[position]);
++        }
++        if (end < count && !(info.y && (info.z & 1) && raw == restart)) { continue; }
++        uint length = end - start;
++        uint primitiveCount = info.x == 6 ? length / 4 : info.x == 7 ?
++            (length >= 4 ? length - 3 : 0) : info.x == 8 ? length / 6 :
++            (length >= 6 ? length / 2 - 2 : 0);
++        uint width = info.x <= 7 ? 2 : 3;
++        for (uint p = 0; p < primitiveCount; ++p) {
++            uint a = info.x == 6 ? 4 * p + 1 : info.x == 7 ? p + 1 :
++                info.x == 8 ? 6 * p : 2 * p;
++            uint b = a + (width == 2 ? 1 : 2);
++            uint c = a + 4;
++            // Keep the first strip vertex provoking, including odd primitives.
++            if (info.x == 9 && (p & 1)) {
++                if (info.z & 2) { uint tmp = a; a = b; b = tmp; }
++                else { uint tmp = b; b = c; c = tmp; }
++            }
++            for (uint v = 0; v < width; ++v) {
++                uint position = src.indexStart + start + (v == 0 ? a : v == 1 ? b : c);
++                uint value = info.y == 0 ? position : info.y == 1 ? input[position] :
++                    info.y == 2 ? reinterpret_cast<const device ushort*>(input)[position] :
++                    reinterpret_cast<const device uint*>(input)[position];
++                if ((info.z & 4) && !(info.z & 1) && value == 0xffff) value = 0xff;
++                output[out++] = value;
++            }
++        }
++        start = end + 1;
++    }
++    dst = src;
++    dst.indexCount = out;
++    dst.indexStart = 0;
++    dst.instanceCount *= viewCount;
++}
++
+ kernel void cmdDrawIndirectPopulateIndexes(const device char* srcBuff [[buffer(0)]],
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.h b/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.h
+index 8b207ba1..2afb1875 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.h
+@@ -355,2 +355,3 @@ public:
+ 	/** Returns a new MTLComputePipelineState for converting the contents of an indirect buffer. */
++	id<MTLComputePipelineState> newAdjacencyIndexConversionMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+ 	id<MTLComputePipelineState> newCmdDrawIndirectConvertBuffersMTLComputePipelineState(bool indexed,
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.mm b/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.mm
+index c09f1368..90b27278 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.mm
+@@ -554,2 +554,6 @@ id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdResolveColorImageMT
+ 
++id<MTLComputePipelineState> MVKCommandResourceFactory::newAdjacencyIndexConversionMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
++	return newMTLComputePipelineState("convertAdjacencyIndexes", owner);
++}
++
+ id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdDrawIndirectConvertBuffersMTLComputePipelineState(bool indexed,

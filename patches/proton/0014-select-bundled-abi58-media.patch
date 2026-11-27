@@ -1,0 +1,15 @@
+Subject: [Limen] Select the bundled ABI-58 media libraries before Steam's video directory
+
+Steam's ABI-58 library omits the Annex-B filters required by winedmo.
+The runtime builder ships matching LGPL FFmpeg 4.4.8 libraries separately;
+this path contains only that coherent media family, not other Proton libraries.
+No Wine ABI or system/desktop GStreamer selection changes.
+
+diff --git a/proton b/proton
+--- a/proton
++++ b/proton
+@@ -1237,3 +1237,4 @@
+             # add Steam ffmpeg libraries to path
+             prepend_to_env_str(g_session.env, ld_path_var, steamdir + "/ubuntu12_64/video/:" + steamdir + "/ubuntu12_32/video/:" + steamdir + "/steamrtarm64/video/", ":")
++            prepend_to_env_str(g_session.env, ld_path_var, g_proton.path("files/lib/limen-media"), ":")
+ 

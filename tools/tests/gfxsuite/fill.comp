@@ -1,0 +1,17 @@
+#version 450
+/* Integer arithmetic makes both drivers' output exactly comparable, including
+ * heavy iteration counts. The old floating-point recurrence amplified harmless
+ * rounding differences into unrelated pixels. Suite version 2. Assisted-by: LLM. */
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rgba16f) uniform image2D img;
+layout(push_constant) uniform P { uint iters; } pc;
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy;
+    uvec4 v = uvec4(p, p.x ^ p.y, p.x + 17u * p.y + 1u);
+    for (uint i = 0u; i < pc.iters; i++) {
+        v ^= v.yzwx << uvec4(7, 9, 13, 5);
+        v = v * uvec4(1664525u, 22695477u, 1103515245u, 214013u) + 1013904223u;
+        v ^= v >> uvec4(11, 15, 17, 19);
+    }
+    imageStore(img, ivec2(p), vec4(v & 1023u) / 1024.0);
+}

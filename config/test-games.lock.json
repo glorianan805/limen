@@ -1,0 +1,90 @@
+{
+  "directx-sdk-june-2010": {
+    "DXSDK_Jun10.exe": {
+      "sha256": "705271dc83bfee54d9b94e028426e288d5f070784b7446d164f48ecfbb2a02cb",
+      "size": 599455936
+    }
+  },
+  "outskirts-godot": {
+    "OutskirtsEnvironment_windows.rar": {
+      "sha256": "ccb58ac9f0bb9394e465274602f56b6d6dbeefbb69a496df3502cf3486b68367",
+      "size": 333000922
+    }
+  },
+  "quakespasm-librequake": {
+    "LibreQuake-v0.09-beta-full.zip": {
+      "sha256": "623e463b35811216244f9ba15e0c45abc1765288650b5e3d36a899b35e4bcf3d",
+      "size": 115678161
+    },
+    "quakespasm-0.96.3_win64.zip": {
+      "sha256": "ea041cb535cd38fba0bc0b5668da6c8a605b187067606c4da1d9644a13b19b5d",
+      "size": 2544415
+    },
+    "quakespasm-0.96.3_windows.zip": {
+      "sha256": "979ccc8f54ac3b3f701168b629bfb14cf2debe3f7a23d481f31c07bb933d79c3",
+      "size": 2323429
+    }
+  },
+  "spelunky-classic": {
+    "spelunky_1_1.zip": {
+      "sha256": "572f0a1976e76ebbd295daae651b8b6f00c6b9cf960d3e1c2cc57128d6437727",
+      "size": 10012564
+    }
+  },
+  "stuntrally-3.3": {
+    "StuntRally-3.3-windows.zip": {
+      "sha256": "d27cf91b1a752f498c33dd72008804dad6eef90575f968901a1376deb42b8672",
+      "size": 2189124075
+    }
+  },
+  "supertuxkart-1.5": {
+    "SuperTuxKart-1.5-win.zip": {
+      "sha256": "9df7e2d67e8562127a3bb633030f1bd4ee77fa9e7f0ae110897473025af8acdc",
+      "size": 922430727
+    }
+  },
+  "trackmania-nations-forever": {
+    "tmnationsforever_setup.exe": {
+      "sha256": "2f659138ed4409da404970841e18f03d29921beaf6a424824c8312ddb20f6355",
+      "size": 530600781
+    }
+  },
+  "unigine-heaven-4": {
+    "Unigine_Heaven-4.0.exe": {
+      "sha256": "497865a09af205a7d2e8812bfc2dd54870216cc1e95541b63cef89a4433b0e5f",
+      "size": 259708359
+    }
+  },
+  "unigine-superposition": {
+    "Unigine_Superposition-1.1.exe": {
+      "sha256": "de5dbf4f7ad284b709c5db318dbedc1b025a41e50326595a444ee9cbd4a17182",
+      "size": 1339177360
+    }
+  },
+  "unigine-valley": {
+    "Unigine_Valley-1.0.exe": {
+      "sha256": "312b2a4363da3e7e4401ab97a3329d656cb0c00a9ae4e84b189653676c5eed75",
+      "size": 359278792
+    }
+  },
+  "uzdoom-freedoom": {
+    "Windows-UZDoom-Release-x86_64.zip": {
+      "sha256": "3a41131845415bc4bb5474f8de301a77736bd858e2ab489926325a2675e8263f",
+      "size": 29337585
+    },
+    "freedoom-0.13.0.zip": {
+      "sha256": "3f9b264f3e3ce503b4fb7f6bdcb1f419d93c7b546f4df3e874dd878db9688f59",
+      "size": 24143781
+    }
+  },
+  "vkquake-librequake": {
+    "LibreQuake-v0.09-beta-full.zip": {
+      "sha256": "623e463b35811216244f9ba15e0c45abc1765288650b5e3d36a899b35e4bcf3d",
+      "size": 115678161
+    },
+    "vkQuake-1.36.0_windows_x64.zip": {
+      "sha256": "243d8c7cd5fb4c2e876bbe927d909dcc89e86d9737f2bf6cebc093f15f5012c3",
+      "size": 5471848
+    }
+  }
+}

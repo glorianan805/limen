@@ -1,0 +1,121 @@
+Tracks-upstream: none (Limen local integration patch)
+
+diff --git a/src/neptune/npt_context.c b/src/neptune/npt_context.c
+index 90dbb6e9..4881c388 100644
+--- a/src/neptune/npt_context.c
++++ b/src/neptune/npt_context.c
+@@ -888,6 +888,12 @@ npt_context_dispatch_one_command(struct npt_context *ctx,
+       npt_event_unpin_dispatched(ctx);
+    }
+ 
++   /* A fence that outran its ARM is only ever paired by that ARM. If it
++    * never decodes, the guest waits forever, so give a parked fence a
++    * bounded life. Sweeping here ties the check to the guest still
++    * submitting work, and it costs one empty-list test per command. */
++   npt_event_expire_parked(ctx);
++
+    return !npt_cs_decoder_get_fatal(dec);
+ }
+ 
+diff --git a/src/neptune/npt_event.c b/src/neptune/npt_event.c
+index 98adef31..e69689d9 100644
+--- a/src/neptune/npt_event.c
++++ b/src/neptune/npt_event.c
+@@ -8,6 +8,7 @@
+ #include "npt_context.h"
+ #include "npt_library.h"
+ #include "npt_renderer.h"
++#include "npt_profile.h"
+ #include "npt_transport_defs.h"
+ 
+ #include "util/hash_table.h"
+@@ -21,6 +22,12 @@
+ #include <sys/eventfd.h>
+ #endif
+ 
++/* How long a fence may sit parked before it is retired as device-lost.
++ * Matches NPT_QUEUE_DEVICE_LOST_SEC: a gate that never reaches and an ARM
++ * that never decodes are the same failure to the guest, and both should
++ * surface rather than hang. */
++#define NPT_EVENT_PARK_LOST_SEC 30u
++
+ static int
+ event_fd_create(struct npt_event_fd *out)
+ {
+@@ -612,6 +619,8 @@ npt_event_pop_arm_or_park_fence(struct npt_context *ctx, uint32_t ring_idx,
+       }
+       f->ring_idx = ring_idx;
+       f->fence_id = fence_id;
++      f->deadline_ns = npt_profile_now_ns() +
++         (uint64_t)NPT_EVENT_PARK_LOST_SEC * 1000000000ull;
+       list_addtail(&f->head, &ctx->event_pending_fences);
+       static int parked_logged;
+       if (parked_logged < 8) {
+@@ -666,6 +675,40 @@ npt_event_drain_parked_ring(struct npt_context *ctx, uint32_t ring_idx)
+    npt_event_drain_parked(ctx, ring_idx, /*all=*/false);
+ }
+ 
++void
++npt_event_expire_parked(struct npt_context *ctx)
++{
++   struct list_head doomed;
++   list_inithead(&doomed);
++
++   mtx_lock(&ctx->event_mutex);
++   if (list_is_empty(&ctx->event_pending_fences)) {
++      mtx_unlock(&ctx->event_mutex);
++      return;
++   }
++   const uint64_t now = npt_profile_now_ns();
++   list_for_each_entry_safe(struct npt_event_pending_fence, f,
++                            &ctx->event_pending_fences, head) {
++      if (now < f->deadline_ns)
++         continue;
++      list_del(&f->head);
++      list_addtail(&f->head, &doomed);
++   }
++   mtx_unlock(&ctx->event_mutex);
++
++   /* retire_fence reaches back into the renderer, so run it unlocked,
++    * exactly as npt_event_drain_parked does. */
++   list_for_each_entry_safe(struct npt_event_pending_fence, f, &doomed,
++                            head) {
++      npt_log("event: parked fence (ring=%u id=%" PRIu64 ") never paired "
++              "in %us, retiring as device-lost", f->ring_idx, f->fence_id,
++              NPT_EVENT_PARK_LOST_SEC);
++      ctx->retire_fence(ctx->ctx_id, f->ring_idx, f->fence_id);
++      list_del(&f->head);
++      free(f);
++   }
++}
++
+ /* Decode-time pins.  A substituted handle is used by the D3D call for
+  * the rest of the dispatched command, but the proxy's other references
+  * can all drop concurrently: the guest waiter's RELEASE_EVENT may
+diff --git a/src/neptune/npt_event.h b/src/neptune/npt_event.h
+index 3bb1c7b7..4fa78a83 100644
+--- a/src/neptune/npt_event.h
++++ b/src/neptune/npt_event.h
+@@ -77,6 +77,11 @@ struct npt_event_pending_fence {
+    struct list_head head;
+    uint32_t ring_idx;
+    uint64_t fence_id;
++   /* Retire the fence if no ARM pairs it by this point.  A parked fence
++    * is otherwise resolved only by a matching ARM, a ring drain, or
++    * context teardown, so a lost ARM strands the guest's waiter forever
++    * instead of surfacing as a failure. */
++   uint64_t deadline_ns;
+ };
+ 
+ bool npt_event_init(struct npt_context *ctx);
+@@ -92,6 +97,10 @@ bool npt_event_arm(struct npt_context *ctx, uint64_t token,
+ 
+ void npt_event_release(struct npt_context *ctx, uint64_t token);
+ 
++/* Retire parked fences whose ARM never decoded.  Cheap when nothing is
++ * parked, so it can be called from the per-command dispatch path. */
++void npt_event_expire_parked(struct npt_context *ctx);
++
+ /* Drop a proxy reference held by pointer (an AUTO_RELEASE arm's
+  * transferred reference in a sync-queue entry). */
+ void npt_event_release_proxy(struct npt_context *ctx,

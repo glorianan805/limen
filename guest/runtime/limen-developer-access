@@ -1,0 +1,141 @@
+#!/usr/bin/python3
+"""Supervise explicitly requested developer services; never log credentials."""
+import json
+import os
+import pwd
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import time
+
+
+def event(name, **fields):
+    print(name + ':' + json.dumps(fields, separators=(',', ':')), flush=True)
+
+
+def run(*args):
+    subprocess.run(args, check=True, stdout=subprocess.DEVNULL)
+
+
+def start_ssh(port):
+    runtime = Path('/run/limen/ssh')
+    runtime.mkdir(parents=True, exist_ok=True)
+    os.chown(runtime, 0, 0)
+    runtime.chmod(0o755)
+    public = Path('/mnt/mac/Shared/LimenSettings/developer-ssh.pub').read_text()
+    parts = public.strip().split()
+    if len(public) > 1024 or len(public.strip().splitlines()) != 1 or len(parts) < 2 or parts[0] != 'ssh-ed25519':
+        raise ValueError('invalid developer public key')
+    authorized = runtime / 'authorized_keys'
+    authorized.write_text(' '.join(parts[:2]) + '\n')
+    os.chown(authorized, 0, 0)
+    authorized.chmod(0o644)
+    run('/usr/bin/ssh-keygen', '-l', '-f', str(authorized))
+    # sshd StrictModes silently refuses keys under a group/world-writable or
+    # foreign-owned parent (a 1777 /run did this). Fail visibly instead.
+    for parent in [authorized, *authorized.parents]:
+        status = parent.stat()
+        if status.st_uid != 0 or status.st_mode & 0o022:
+            raise ValueError(f'unsafe owner or mode on {parent} '
+                             f'(uid {status.st_uid}, mode {status.st_mode & 0o7777:o})')
+    host = Path('/var/lib/limen/ssh')
+    host.mkdir(parents=True, exist_ok=True)
+    os.chown(host, 0, 0)
+    host.chmod(0o700)
+    key = host / 'ssh_host_ed25519_key'
+    if not key.exists():
+        run('/usr/bin/ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(key))
+    os.chown(key, 0, 0)
+    key.chmod(0o600)
+    # OpenSSH's privilege separation account is shipped in /etc/passwd.
+    # Runtime refresh preserves account files, so create it on older disks.
+    try:
+        pwd.getpwnam('sshd')
+    except KeyError:
+        run('/usr/sbin/useradd', '--system', '--no-create-home', '--home-dir',
+            '/run/sshd', '--gid', 'nogroup', '--shell', '/usr/sbin/nologin', 'sshd')
+    Path('/run/sshd').mkdir(mode=0o755, exist_ok=True)
+    run('/usr/sbin/sshd', '-t', '-f', '/etc/limen/sshd_config')
+    process = subprocess.Popen(['/usr/sbin/sshd', '-D', '-e', '-f', '/etc/limen/sshd_config'])
+    try:
+        for _ in range(100):
+            if process.poll() is not None:
+                raise RuntimeError('sshd exited during startup')
+            try:
+                with socket.create_connection(('10.0.2.15', 22), timeout=0.2) as connection:
+                    connection.settimeout(1)
+                    if connection.recv(256).startswith(b'SSH-2.0-'):
+                        event('LIMEN_SSH_READY', port=port)
+                        return process
+            except OSError:
+                pass
+            time.sleep(0.1)
+        raise RuntimeError('sshd did not become ready')
+    except Exception:
+        process.terminate()
+        process.wait(timeout=5)
+        raise
+
+
+def main():
+    arguments = Path('/proc/cmdline').read_text().split()
+    port = next((int(arg.split('=', 1)[1]) for arg in arguments if arg.startswith('limen.ssh_port=')), None)
+    console = 'limen.developer_console=1' in arguments
+    children = {}
+    console_started = 0
+
+    def start_console():
+        return subprocess.Popen(['/usr/sbin/agetty', '--noclear', '--skip-login',
+            '--login-program', '/usr/local/lib/limen/console-login', 'hvc2', '115200', 'vt100'])
+
+    def stop(_signal, _frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    try:
+        if port is not None:
+            try:
+                if not 1 <= port <= 65535:
+                    raise ValueError('invalid forwarded SSH port')
+                children['SSH'] = start_ssh(port)
+            except Exception as error:
+                event('LIMEN_SSH_FAILED', message=str(error))
+        if console:
+            try:
+                for _ in range(100):
+                    if Path('/dev/hvc2').exists():
+                        break
+                    time.sleep(0.1)
+                if not Path('/dev/hvc2').exists():
+                    raise RuntimeError('recovery console /dev/hvc2 is missing')
+                children['CONSOLE'] = start_console()
+                console_started = time.monotonic()
+                event('LIMEN_CONSOLE_READY', device='hvc2')
+            except Exception as error:
+                event('LIMEN_CONSOLE_FAILED', message=str(error))
+        while children:
+            for service, process in list(children.items()):
+                if process.poll() is not None:
+                    if service == 'CONSOLE' and (process.returncode == 0 or time.monotonic() - console_started > 1):
+                        children[service] = start_console()
+                        console_started = time.monotonic()
+                        continue
+                    event('LIMEN_' + service + '_FAILED', message='service exited', status=process.returncode)
+                    del children[service]
+            time.sleep(0.5)
+    finally:
+        for process in children.values():
+            if process.poll() is None:
+                process.terminate()
+        for process in children.values():
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+
+if __name__ == '__main__':
+    main()

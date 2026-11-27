@@ -1,0 +1,40 @@
+#version 450
+layout(local_size_x=8) in;
+#if TEST_RGBA
+#define TEXEL_FORMAT rgba32ui
+#else
+#define TEXEL_FORMAT r32ui
+#endif
+#if TEST_STORAGE
+layout(TEXEL_FORMAT,binding=0) uniform readonly uimageBuffer source_values;
+#define FETCH imageLoad
+#define SIZE imageSize
+#else
+layout(binding=0) uniform usamplerBuffer source_values;
+#define FETCH texelFetch
+#define SIZE textureSize
+#endif
+layout(std430,binding=1) buffer Results { uint words[]; } results;
+layout(TEXEL_FORMAT,binding=2) uniform uimageBuffer alias_values;
+layout(push_constant) uniform Parameters {
+    uint action;
+    uint count;
+    uint alias_index;
+    uint reserved;
+} parameters;
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    if(parameters.action==1u) {
+        if(i==0u) imageStore(alias_values,int(parameters.alias_index),
+                            uvec4(0xace10000u,0xace10001u,0xace10002u,0xace10003u));
+        return;
+    }
+    if(i<parameters.count) {
+        uvec4 value=FETCH(source_values,int(i));
+        uint residency=1u;
+        for(uint component=0u;component<4u;component++)
+            results.words[i*4u+component]=value[component];
+        results.words[64u+i]=residency;
+    }
+    if(i==0u) results.words[96]=uint(SIZE(source_values));
+}

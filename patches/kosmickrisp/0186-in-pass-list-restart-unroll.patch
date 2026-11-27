@@ -1,0 +1,296 @@
+From: Limen contributors
+Subject: [PATCH] kk: unroll indexed list restart inside the render pass
+
+Local patch. Applies after 0185.
+
+Zink enables primitive restart on list topologies whenever GL primitive
+restart is on, and WebGL 2 always has fixed-index restart on. KK then
+sends every indexed list draw through kk_unroll_geometry(), a compute
+dispatch that ends the render encoder. Slow Roads in guest Chromium hit
+this about 3,500 times a second (unroll_restart 17,518 per 5 s, all
+compute interrupts at kk_cmd_draw.c:1366). Metal does not honour a restart
+index in list primitives by default (checked with a standalone Metal test:
+the restart value is drawn as a vertex), so the draws cannot go to Metal
+unchanged.
+
+For direct single indexed point, line and triangle list draws with
+restart, run two raster-disabled vertex draws in the same render encoder:
+the first finds the first restart index with an atomic minimum, and after
+a vertex-to-vertex barrier the second copies every primitive before it in
+parallel, while one thread assembles the rest exactly and writes the final
+index count into an indirect draw. A draw without restart indices pays
+two small vertex draws and no serial work. Outputs are reused within one
+render encoder until the next barrier, like 0185's.
+
+Upstream: draft !39602 removes the emulation through private Metal API
+(openGLModeEnabled, setPrimitiveRestartEnabled) and still has CTS failures
+(checked 2026-11-11). Mesa main f2ccbe6bf47 still unrolls list restart.
+
+Assisted-by: LLM
+---
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index b7cc941..9d1151a 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -342,8 +342,10 @@ struct kk_cmd_buffer {
+       uint32_t epoch;
+       uint32_t next;
+       struct {
+-         uint64_t in, out;
++         uint64_t in, out, ind;
+          uint32_t epoch, in_size, range_el, mode, prims, first;
++         uint32_t count, restart, instances, first_instance;
++         int32_t vertex_offset;
+       } e[8];
+    } unroll_cache;
+    void *msc_draw_uploads;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 8ae78e3..60668e1 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -3357,6 +3357,77 @@ kk_init_unroll_vertex(const void *data)
+    mtl_release(lib);
+ }
+ 
++static void
++kk_init_unroll_restart(const void *data)
++{
++   struct kk_device *dev = (struct kk_device *)data;
++   const char *source =
++      "#include <metal_stdlib>\nusing namespace metal;\n"
++      "struct Args { device uint *out; const device uchar *in; "
++      "device atomic_uint *scan; device uint *cmd; uint in_size; "
++      "uint range_el; uint per; uint slots; uint count; uint first_provoking; "
++      "uint restart; uint pad; };\n"
++      "static uint load(constant Args &p, uint j) {\n"
++      " if (j >= p.range_el) return 0;\n"
++      " if (p.in_size == 1) return p.in[j];\n"
++      " if (p.in_size == 2) return ((const device ushort *)p.in)[j];\n"
++      " return ((const device uint *)p.in)[j];\n"
++      "}\n"
++      "static void put(constant Args &p, uint k, thread const uint *a) {\n"
++      " bool first = p.first_provoking != 0;\n"
++      " for (uint v = 0; v < p.per; ++v) {\n"
++      "  uint o = v;\n"
++      "  if (!first && p.per == 2) o = 1 - v;\n"
++      "  if (!first && p.per == 3) o = (v == 2) ? 0 : v + 1;\n"
++      "  p.out[k * p.per + o] = a[v];\n"
++      " }\n"
++      "}\n"
++      "vertex void restart_scan(constant Args &p [[buffer(0)]], "
++      "uint i [[vertex_id]]) {\n"
++      " if (i < p.count && i < p.range_el && load(p, i) == p.restart)\n"
++      "  atomic_fetch_min_explicit(p.scan, i, memory_order_relaxed);\n"
++      "}\n"
++      "vertex void restart_emit(constant Args &p [[buffer(0)]], "
++      "uint i [[vertex_id]]) {\n"
++      " if (i >= p.slots) return;\n"
++      " uint f = atomic_load_explicit(p.scan, memory_order_relaxed);\n"
++      " uint a[3] = {0, 0, 0};\n"
++      " if ((i + 1) * p.per <= f) {\n"
++      "  for (uint v = 0; v < p.per; ++v) a[v] = load(p, i * p.per + v);\n"
++      "  put(p, i, a);\n"
++      "  return;\n"
++      " }\n"
++      " if (i != f / p.per) return;\n"
++      " uint k = i, n = 0;\n"
++      " for (uint j = i * p.per; j < p.count; ++j) {\n"
++      "  uint x = load(p, j);\n"
++      "  if (j < p.range_el && x == p.restart) { n = 0; continue; }\n"
++      "  a[n++] = x;\n"
++      "  if (n == p.per) { put(p, k++, a); n = 0; }\n"
++      " }\n"
++      " p.cmd[0] = k * p.per;\n"
++      "}\n";
++   mtl_library *lib = mtl_new_library(
++      dev->mtl_compiler_handle, source, kk_device_physical(dev)->info.msl_version,
++      MTL_MATH_MODE_SAFE, MTL_MATH_FLOATING_POINT_FUNCTIONS_PRECISE);
++   if (!lib)
++      return;
++   const char *names[2] = {"restart_scan", "restart_emit"};
++   mtl_render_pipeline_state **out[2] = {&dev->unroll_restart_scan_pipeline,
++                                         &dev->unroll_restart_emit_pipeline};
++   for (unsigned i = 0; i < 2; ++i) {
++      mtl_function_descriptor *fn =
++         mtl_new_library_function_descriptor(lib, names[i]);
++      mtl_render_pipeline_descriptor *desc = mtl_new_render_pipeline_descriptor();
++      mtl_render_pipeline_descriptor_set_vertex_shader(desc, fn);
++      mtl_render_pipeline_descriptor_set_rasterization_enabled(desc, false);
++      *out[i] = mtl_new_render_pipeline(dev->mtl_compiler_handle, desc);
++      mtl_release(desc);
++      mtl_release(fn);
++   }
++   mtl_release(lib);
++}
++
+ /* CPU copy of the unroll_vertex mapping above, for non-indexed draws. */
+ static void
+ kk_unroll_vertex_cpu(uint32_t *out, uint32_t mode, uint32_t prims, bool first)
+@@ -3448,8 +3519,10 @@ kk_unroll_vertex(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+     * restart natively when restart is enabled, so a list conversion would have
+     * to find restarts first. */
+    bool strip_like = mode == 2 || mode >= 4;
++   bool list_restart = data->indexed && data->restart && !strip_like &&
++                       requires_unroll_restart(cmd, data);
+    if (requires_unroll_robustness(cmd, data) ||
+-       requires_unroll_restart(cmd, data) ||
++       (requires_unroll_restart(cmd, data) && !list_restart) ||
+        (data->indexed && data->restart && strip_like)) {
+       kk_es_add(KK_ES_UNROLL_VERTEX_FALLBACK_STATE);
+       return false;
+@@ -3500,6 +3573,97 @@ kk_unroll_vertex(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+    }
+ 
+    uint32_t out_count = prims * per;
++   if (list_restart && out_count) {
++      util_call_once_data(&dev->unroll_restart_once, kk_init_unroll_restart,
++                          dev);
++      if (!dev->unroll_restart_scan_pipeline ||
++          !dev->unroll_restart_emit_pipeline) {
++         kk_es_add(KK_ES_UNROLL_VERTEX_FALLBACK_PIPELINE);
++         return false;
++      }
++      uint32_t el = data->index_buffer_el_size_B;
++      uint32_t total = data->index_buffer.range / el;
++      uint64_t in = data->index_buffer.addr + (uint64_t)first * el;
++      uint32_t range_el = first < total ? total - first : 0;
++      mtl_render_encoder *enc = cs_get_render(cmd);
++      uint64_t out_addr = 0, ind_addr = 0;
++      for (unsigned c = 0; c < ARRAY_SIZE(cmd->unroll_cache.e); ++c) {
++         const __typeof__(cmd->unroll_cache.e[0]) *e = &cmd->unroll_cache.e[c];
++         if (e->out && e->ind && e->epoch == cmd->unroll_cache.epoch &&
++             e->in == in && e->in_size == el && e->range_el == range_el &&
++             e->mode == mode && e->count == count &&
++             e->restart == data->restart_index &&
++             e->first == (uint32_t)data->flatshade_first &&
++             e->instances == instances && e->vertex_offset == vertex_offset &&
++             e->first_instance == first_instance) {
++            out_addr = e->out;
++            ind_addr = e->ind;
++            break;
++         }
++      }
++      if (ind_addr) {
++         kk_es_add(KK_ES_UNROLL_VERTEX_REUSE);
++      } else {
++         struct {
++            uint32_t scan;
++            VkDrawIndexedIndirectCommand draw;
++         } init = {UINT32_MAX,
++                   {out_count, instances, 0, vertex_offset, first_instance}};
++         struct kk_ptr state = kk_pool_upload(cmd, &init, sizeof(init), 4);
++         struct kk_ptr out = kk_pool_alloc(cmd, (size_t)out_count * 4u, 4u);
++         if (!state.gpu || !out.gpu)
++            return false;
++         struct {
++            uint64_t out, in, scan, cmd;
++            uint32_t in_size, range_el, per, slots, count, first_provoking,
++               restart, pad;
++         } args = {out.gpu, in, state.gpu, state.gpu + 4, el, range_el, per,
++                   prims, count, data->flatshade_first, data->restart_index,
++                   0};
++         struct kk_ptr params = kk_pool_upload(cmd, &args, sizeof(args), 8);
++         if (!params.gpu)
++            return false;
++         mtl_set_address(cmd->argument_table, params.gpu, 0);
++         mtl_render_set_pipeline_state(enc, dev->unroll_restart_scan_pipeline);
++         mtl_draw_primitives(enc, MTL_PRIMITIVE_TYPE_POINT, 0, count, 1, 0);
++         mtl_barrier_after_encoder_stages(enc, MTL_STAGE_VERTEX,
++                                          MTL_STAGE_VERTEX);
++         mtl_render_set_pipeline_state(enc, dev->unroll_restart_emit_pipeline);
++         mtl_draw_primitives(enc, MTL_PRIMITIVE_TYPE_POINT, 0, prims, 1, 0);
++         mtl_barrier_after_encoder_stages(enc, MTL_STAGE_VERTEX,
++                                          MTL_STAGE_VERTEX);
++         mtl_set_address(cmd->argument_table, cmd->state.root_addr, 0);
++         cmd->state.dirty_shaders |= BITFIELD_BIT(MESA_SHADER_VERTEX);
++         kk_flush_gfx_state(cmd);
++         out_addr = out.gpu;
++         ind_addr = state.gpu + 4;
++         __typeof__(cmd->unroll_cache.e[0]) *slot =
++            &cmd->unroll_cache.e[cmd->unroll_cache.next++ %
++                                 ARRAY_SIZE(cmd->unroll_cache.e)];
++         *slot = (__typeof__(*slot)){
++            .in = in, .out = out_addr, .ind = ind_addr,
++            .epoch = cmd->unroll_cache.epoch, .in_size = el,
++            .range_el = range_el, .mode = mode, .prims = prims,
++            .first = data->flatshade_first, .count = count,
++            .restart = data->restart_index, .instances = instances,
++            .first_instance = first_instance, .vertex_offset = vertex_offset,
++         };
++      }
++      data->prim = out_prim;
++      data->index_buffer.addr = out_addr;
++      data->index_buffer.range = out_count * 4u;
++      data->index_buffer_el_size_B = 4u;
++      data->indexed = true;
++      data->restart = false;
++      data->restart_index = UINT32_MAX;
++      data->flatshade_first = true;
++      data->indirect = true;
++      data->indirect_command.addr = ind_addr;
++      data->indirect_command.stride = sizeof(VkDrawIndexedIndirectCommand);
++      kk_es_add(KK_ES_UNROLL_VERTEX_RESTART);
++      kk_es_add(KK_ES_UNROLL_VERTEX);
++      return true;
++   }
+    if (out_count && !data->indexed && out_count <= 4096u) {
+       /* Non-indexed vertex order is a fixed pattern: write it while
+        * recording, with no GPU work, barrier or pipeline rebind. */
+@@ -3525,7 +3689,8 @@ kk_unroll_vertex(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+       uint64_t reused = 0;
+       for (unsigned c = 0; c < ARRAY_SIZE(cmd->unroll_cache.e); ++c) {
+          const __typeof__(cmd->unroll_cache.e[0]) *e = &cmd->unroll_cache.e[c];
+-         if (e->out && e->epoch == cmd->unroll_cache.epoch && e->in == in &&
++         if (e->out && !e->ind && e->epoch == cmd->unroll_cache.epoch &&
++             e->in == in &&
+              e->in_size == in_size && e->range_el == range_el &&
+              e->mode == mode && e->prims == prims &&
+              e->first == (uint32_t)data->flatshade_first) {
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index 54f92af..d3318fb 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -109,6 +109,9 @@ struct kk_device {
+    mtl_render_pipeline_state *count_vertex_pipeline;
+    util_once_flag unroll_vertex_once;
+    mtl_render_pipeline_state *unroll_vertex_pipeline;
++   util_once_flag unroll_restart_once;
++   mtl_render_pipeline_state *unroll_restart_scan_pipeline;
++   mtl_render_pipeline_state *unroll_restart_emit_pipeline;
+ };
+ 
+ VK_DEFINE_HANDLE_CASTS(kk_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
+diff --git a/src/kosmickrisp/vulkan/kk_device_lib.c b/src/kosmickrisp/vulkan/kk_device_lib.c
+index 0e659de..f673503 100644
+--- a/src/kosmickrisp/vulkan/kk_device_lib.c
++++ b/src/kosmickrisp/vulkan/kk_device_lib.c
+@@ -84,6 +84,8 @@ kk_device_finish_lib(struct kk_device *dev)
+ {
+    mtl_release(dev->count_vertex_pipeline);
+    mtl_release(dev->unroll_vertex_pipeline);
++   mtl_release(dev->unroll_restart_scan_pipeline);
++   mtl_release(dev->unroll_restart_emit_pipeline);
+    for (uint32_t i = 0; i < LIBKK_NUM_PROGRAMS; ++i)
+       mtl_release(dev->precompiled_cache.shaders[i].pipeline);
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_encoder_stats.h b/src/kosmickrisp/vulkan/kk_encoder_stats.h
+index b9a1c2a..5c6e5d1 100644
+--- a/src/kosmickrisp/vulkan/kk_encoder_stats.h
++++ b/src/kosmickrisp/vulkan/kk_encoder_stats.h
+@@ -74,6 +74,7 @@ enum kk_es {
+    KK_ES_UNROLL_VERTEX_FALLBACK_PIPELINE,
+    KK_ES_UNROLL_VERTEX_CPU,
+    KK_ES_UNROLL_VERTEX_REUSE,
++   KK_ES_UNROLL_VERTEX_RESTART,
+    KK_ES_COUNT
+ };
+ 
+@@ -193,7 +194,7 @@ kk_es_maybe_print(void)
+       "unroll_vertex", "unroll_vertex_fallback_off",
+       "unroll_vertex_fallback_indirect", "unroll_vertex_fallback_state",
+       "unroll_vertex_fallback_pipeline", "unroll_vertex_cpu",
+-      "unroll_vertex_reuse",
++      "unroll_vertex_reuse", "unroll_vertex_restart",
+    };
+    if (!kk_es_enabled())
+       return;

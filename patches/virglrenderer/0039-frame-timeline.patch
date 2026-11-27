@@ -1,0 +1,252 @@
+Subject: [PATCH] local opt-in frame timeline instrumentation
+
+Checked upstream 2026-10-29: Mesa 77452b9092cc; virgl e0a1caf3b147.
+Ring offsets join transport without changing the guest wire ABI. The bundled
+host private protocol preserves session tags and original fence IDs. No synchronization
+policy changes. One isolated synchronous clock probe per second when enabled.
+Assisted-by: LLM
+
+--- a/server/render_protocol.h
++++ b/server/render_protocol.h
+@@ -82,7 +82,9 @@
+     * where a backend is confined to one architecture, the worker's slice of a
+     * universal binary) before the worker is spawned */
+    uint32_t capset_id;
+-   char ctx_name[32];
++   /* Private host protocol: preserve lane plus the full trace session UUID.
++    * Client and server are built and bundled together. */
++   char ctx_name[128];
+ };
+ 
+ struct render_client_op_create_context_reply {
+@@ -218,6 +220,7 @@
+    /* TODO fix virgl_renderer_context_create_fence to use ring_index */
+    uint32_t ring_index;
+    uint32_t seqno;
++   uint64_t original_fence_id;
+ };
+ 
+ /* Attach a side channel dedicated to fence submission.
+--- a/server/render_context.h
++++ b/server/render_context.h
+@@ -52,7 +52,7 @@
+    uint32_t init_flags;
+ 
+    uint32_t ctx_id;
+-   char ctx_name[32];
++   char ctx_name[128];
+ 
+    /* render_context_main always takes ownership even on errors */
+    int ctx_fd;
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -256,7 +256,7 @@
+ proxy_context_fence_oob_submit(struct proxy_context *ctx,
+                                uint32_t flags,
+                                uint32_t ring_idx,
+-                               uint32_t seqno)
++                               uint32_t seqno, uint64_t original_fence_id)
+ {
+    if (ctx->fence_socket_fd == -1 && !proxy_context_fence_socket_attach(ctx))
+       ctx->fence_socket_fd = -2;
+@@ -268,6 +268,7 @@
+       .flags = flags,
+       .ring_index = ring_idx,
+       .seqno = seqno,
++      .original_fence_id = original_fence_id,
+    };
+    const uint8_t *cur = (const uint8_t *)&req;
+    size_t left = sizeof(req);
+@@ -324,7 +325,7 @@
+     * pays no reply round trip.  Any channel failure falls through to
+     * the ordered synchronous path below. */
+    if (proxy_context_fence_ring_is_oob(ctx, ring_idx) &&
+-       proxy_context_fence_oob_submit(ctx, flags, ring_idx, fence->seqno))
++       proxy_context_fence_oob_submit(ctx, flags, ring_idx, fence->seqno, fence_id))
+       return 0;
+ 
+    const struct render_context_op_submit_fence_request req = {
+@@ -332,6 +333,7 @@
+       .flags = flags,
+       .ring_index = ring_idx,
+       .seqno = fence->seqno,
++      .original_fence_id = fence_id,
+    };
+    if (proxy_socket_send_request(&ctx->socket, &req, sizeof(req)))
+       return 0;
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -3,6 +3,9 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#ifdef ENABLE_VENUS
++#include "vkr_queue.h"
++#endif
+ #include "render_context.h"
+ 
+ #include <errno.h>
+@@ -27,6 +30,16 @@
+       write_eventfd(ctx->fence_eventfd, 1);
+ }
+ 
++static void
++render_context_trace_fence_map(struct render_context *ctx,
++                               const struct render_context_op_submit_fence_request *req)
++{
++#ifdef ENABLE_VENUS
++   if(ctx->backend==RENDER_BACKEND_VENUS)
++      vkr_lft_fence_map(ctx->ctx_id,req->ring_index,req->seqno,req->original_fence_id);
++#endif
++}
++
+ static bool
+ render_context_dispatch_submit_fence(struct render_context *ctx,
+                                      const union render_context_op_request *request,
+@@ -39,6 +52,7 @@
+    assert(!(req->flags & ~VIRGL_RENDERER_FENCE_FLAG_MERGEABLE));
+    assert(req->ring_index < (uint32_t)ctx->timeline_count);
+ 
++   render_context_trace_fence_map(ctx,req);
+    if (!render_state_submit_fence(ctx->ctx_id, VIRGL_RENDERER_FENCE_FLAG_MERGEABLE,
+                                   req->ring_index, req->seqno))
+       render_log("submit_fence(ring %u) failed", req->ring_index);
+@@ -90,6 +104,7 @@
+          break;
+       }
+ 
++      render_context_trace_fence_map(ctx,&req);
+       if (!render_state_submit_fence(ctx->ctx_id,
+                                      VIRGL_RENDERER_FENCE_FLAG_MERGEABLE,
+                                      req.ring_index, req.seqno))
+--- a/src/venus/vkr_cs.h
++++ b/src/venus/vkr_cs.h
+@@ -62,6 +62,7 @@
+ 
+ struct vkr_cs_decoder {
+    uint64_t limen_ring_id;
++   uint32_t limen_ring_pos;
+    uint32_t command_type;
+    uint32_t command_flags;
+    const struct hash_table *object_table;
+--- a/src/venus/vkr_queue.h
++++ b/src/venus/vkr_queue.h
+@@ -95,4 +95,6 @@
+                       uint32_t ring_idx,
+                       uint64_t fence_id);
+ 
++void vkr_lft_fence_map(uint32_t context,uint32_t ring,uint32_t seqno,uint64_t fence);
++
+ #endif /* VKR_QUEUE_H */
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -229,6 +229,7 @@
+    vkr_cs_decoder_set_buffer_stream(dec, buffer, size);
+ 
+    while (vkr_cs_decoder_has_command(dec)) {
++      dec->limen_ring_pos=ring_head+(dec->cur-buffer);
+       vn_dispatch_command(&ring->dispatch);
+       if (vkr_cs_decoder_get_fatal(dec)) {
+          vkr_log("ring_submit_cmd: vn_dispatch_command failed");
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -707,6 +707,16 @@
+          }
+       lane[i] = '\0';
+    }
++   /* Only a guest launch carrying a validated session opts this worker in. */
++   const char *root=getenv("LIMEN_FRAME_TIMELINE_SESSIONS");
++   if(root && debug_len>=36 && debug_len<128) {
++      char name[128]={0}; memcpy(name,debug_name,debug_len);
++      char *tag=strstr(name,":ft=");
++      if(tag && strlen(tag+4)==32 && strspn(tag+4,"0123456789abcdef")==32) {
++         setenv("LIMEN_FRAME_TIMELINE_SESSION",tag+4,1);
++         setenv("LIMEN_FRAME_TIMELINE_DIR",root,1);
++      }
++   }
+    bool ret = vkr_library_load_lane(&ctx->vulkan_library, lane[0] ? lane : NULL);
+    if (!ret) {
+       free(ctx);
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -3,6 +3,8 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#define LFT_STREAM "host-queue"
++#include "limen_frame_timeline.h"
+ #include "vkr_queue.h"
+ 
+ #include "venus-protocol/vn_protocol_renderer_queue.h"
+@@ -82,7 +84,9 @@
+ vkr_queue_sync_retire(struct vkr_queue *queue, struct vkr_queue_sync *sync)
+ {
+    TRACE_FUNC();
++   lft_emit(LFT_RETIRE_BEGIN,0,0,queue->base.id,sync->ring_idx,sync->fence_id,queue->context->ctx_id,0);
+    queue->context->retire_fence(queue->context->ctx_id, sync->ring_idx, sync->fence_id);
++   lft_emit(LFT_RETIRE_END,0,0,queue->base.id,sync->ring_idx,sync->fence_id,queue->context->ctx_id,0);
+    vkr_device_free_queue_sync(queue->device, sync);
+ }
+ 
+@@ -102,6 +106,7 @@
+       return false;
+ 
+    mtx_lock(&queue->vk_mutex);
++   lft_emit(21,0,0,queue->base.id,ring_idx,fence_id,queue->context->ctx_id,0);
+    VkResult result = vkr_diagnostic_device_lost(queue->context, dev, "submit")
+                         ? VK_ERROR_DEVICE_LOST
+                         : vk->QueueSubmit(queue->base.handle.queue, 0, NULL, sync->fence);
+@@ -420,6 +425,9 @@
+    struct vkr_queue *queue = vkr_queue_from_handle(args->queue);
+    struct vn_device_proc_table *vk = &queue->device->proc_table;
+ 
++   const struct vkr_cs_decoder *dec=(const void *)dispatch->decoder;
++   lft_emit(LFT_RECEIVE,0,0,dec->limen_ring_id,dec->limen_ring_pos,
++      queue->base.id,(uintptr_t)args->fence,queue->context->ctx_id);
+    vn_replace_vkQueueSubmit_args_handle(args);
+ 
+    if (vkr_pipeline_failure_result(dispatch, queue->device, &args->ret))
+@@ -430,6 +438,8 @@
+       vkr_diagnostic_device_lost(queue->context, queue->device, "submit")
+          ? VK_ERROR_DEVICE_LOST
+          : vk->QueueSubmit(args->queue, args->submitCount, args->pSubmits, args->fence);
++   lft_emit(LFT_DISPATCH_END,0,0,dec->limen_ring_id,dec->limen_ring_pos,
++      queue->base.id,args->ret,queue->context->ctx_id);
+    mtx_unlock(&queue->vk_mutex);
+ }
+ 
+@@ -471,6 +481,9 @@
+    struct vkr_queue *queue = vkr_queue_from_handle(args->queue);
+    struct vn_device_proc_table *vk = &queue->device->proc_table;
+ 
++   const struct vkr_cs_decoder *dec=(const void *)dispatch->decoder;
++   lft_emit(LFT_RECEIVE,0,0,dec->limen_ring_id,dec->limen_ring_pos,
++      queue->base.id,(uintptr_t)args->fence,queue->context->ctx_id);
+    vn_replace_vkQueueSubmit2_args_handle(args);
+ 
+    if (vkr_pipeline_failure_result(dispatch, queue->device, &args->ret))
+@@ -481,6 +494,8 @@
+       vkr_diagnostic_device_lost(queue->context, queue->device, "submit")
+          ? VK_ERROR_DEVICE_LOST
+          : vk->QueueSubmit2(args->queue, args->submitCount, args->pSubmits, args->fence);
++   lft_emit(LFT_DISPATCH_END,0,0,dec->limen_ring_id,dec->limen_ring_pos,
++      queue->base.id,args->ret,queue->context->ctx_id);
+    mtx_unlock(&queue->vk_mutex);
+ }
+ 
+@@ -615,6 +630,7 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   lft_emit(LFT_CLOCK_HOST,0,args->pSignalInfo->value,vkr_semaphore_from_handle(args->pSignalInfo->semaphore)->base.id,0,0,0,0);
+    vn_replace_vkSignalSemaphore_args_handle(args);
+    args->ret = vk->SignalSemaphore(args->device, args->pSignalInfo);
+ }
+@@ -780,3 +796,7 @@
+    dispatch->dispatch_vkSetEvent = vkr_dispatch_vkSetEvent;
+    dispatch->dispatch_vkResetEvent = vkr_dispatch_vkResetEvent;
+ }
++
++void vkr_lft_fence_map(uint32_t context,uint32_t ring,uint32_t seqno,uint64_t fence) {
++   lft_emit(25,0,0,context,ring,seqno,fence,0);
++}

@@ -1,0 +1,436 @@
+Reference-commit: 9b8e8c73516369b2ad929a153c8e71d26ef49838
+
+Subject: [PATCH] kk: precompile fixed internal Metal libraries at build time
+
+A warm Metal 4 PSO archive still needs a real library/function descriptor.
+Compile every generated libkk program into embedded Metal 4.0 IR during a
+Darwin build, then use public newLibraryWithData before the existing complete
+compute descriptor lookup. Cold archive misses still create the PSO normally.
+There is no runtime source fallback for missing or invalid embedded libraries.
+
+Validate the complete generated enum/table/blob mapping before compilation.
+Include source, binary, entry point, workgroup state and explicit build options
+in each library identity; Metal remains responsible for complete PSO validation.
+Non-Darwin compiler/stub builds retain their existing source-only path.
+Apply after common patch 0077, before optional MSC patches; no MSC SDK is
+needed for this internal library path.
+
+
+
+Generated-by: LLM
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/bridge/mtl_compiler.h
++++ b/src/kosmickrisp/bridge/mtl_compiler.h
+@@ -11,6 +11,7 @@
+ 
+ #include <inttypes.h>
+ #include <stdbool.h>
++#include <stddef.h>
+ 
+ /* Bridge enums */
+ enum mtl_pixel_format;
+@@ -33,6 +34,9 @@
+                 enum mtl_language_version msl_version,
+                 enum mtl_math_mode math_mode,
+                 enum mtl_math_floating_point_functions math_fp_fns);
++mtl_library *
++mtl_new_library_from_binary(mtl_compiler *compiler, const void *data, size_t size,
++                            const char *identity);
+ mtl_function_descriptor *
+ mtl_new_library_function_descriptor(mtl_library *library,
+                                     const char *entry_point);
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -38,6 +38,38 @@
+ }
+ 
+ /* Library */
++mtl_library *
++mtl_new_library_from_binary(mtl_compiler *compiler, const void *bytes, size_t size,
++                            const char *identity)
++{
++   if (!bytes || !size || !identity)
++      return NULL;
++
++   @autoreleasepool {
++      id<MTL4Compiler> comp = (id<MTL4Compiler>)compiler;
++      dispatch_data_t data = dispatch_data_create(
++         bytes, size, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
++      if (!data)
++         return NULL;
++      NSError *error = nil;
++      id<MTLLibrary> library = [comp.device newLibraryWithData:data error:&error];
++      dispatch_release(data);
++      if (library) {
++         NSString *key = [NSString stringWithUTF8String:identity];
++         objc_setAssociatedObject(library, &limen_metal4_library_source_key,
++                                  key, OBJC_ASSOCIATION_COPY_NONATOMIC);
++      } else {
++         NSLog(@"Failed to load precompiled libkk library: %@", error);
++      }
++
++      LimenMetal4Cache *cache = limen_metal4_cache(comp);
++      if (cache && cache->requestLogging)
++         fprintf(stderr, "LIMEN_LIBKK_BINARY:identity=%s:bytes=%zu:success=%d\n",
++                 identity, size, library != nil);
++      return (mtl_library *)library;
++   }
++}
++
+ static char gpl_wrapper_cache_key;
+ 
+ mtl_library *
+--- a/src/kosmickrisp/bridge/stubs/mtl_compiler.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_compiler.c
+@@ -16,6 +16,13 @@
+ }
+ 
+ /* Library */
++mtl_library *
++mtl_new_library_from_binary(mtl_compiler *compiler, const void *data, size_t size,
++                            const char *identity)
++{
++   return NULL;
++}
++
+ mtl_library *mtl_new_gpl_wrapper(mtl_compiler *compiler, const char *source,
+    enum mtl_language_version version) { return NULL; }
+ void *mtl_new_gpl_binary(mtl_compiler *compiler, mtl_library *library) { return NULL; }
+--- a/src/kosmickrisp/libkk/meson.build
++++ b/src/kosmickrisp/libkk/meson.build
+@@ -44,16 +44,35 @@
+   command : [prog_kk_clc, libkk_spv, '@OUTPUT0@', '@OUTPUT1@']
+ )
+ 
++libkk_shader_sources = [libkk_shaders]
++libkk_shader_headers = [libkk_shaders[0]]
++if host_machine.system() == 'darwin'
++  # A Metal archive lookup still needs a real library/function descriptor.
++  # Embed the fixed programs as IR rather than compiling their MSL on every
++  # device creation, including processes with otherwise fully warm PSO caches.
++  prog_libkk_xcrun = find_program('xcrun', native : true, required : true)
++  libkk_metallibs = custom_target(
++    input : libkk_shaders,
++    output : ['libkk_metallib.h', 'libkk_metallib.c', 'libkk_metallib.json'],
++    command : [prog_python, files('precompile_libkk.py'),
++      '--input-header', '@INPUT0@', '--input-source', '@INPUT1@',
++      '--output-header', '@OUTPUT0@', '--output-source', '@OUTPUT1@',
++      '--output-manifest', '@OUTPUT2@', '--xcrun', prog_libkk_xcrun.full_path()],
++  )
++  libkk_shader_sources = [libkk_shaders[0], libkk_metallibs[0], libkk_metallibs[1]]
++  libkk_shader_headers += [libkk_metallibs[0]]
++endif
++
+ # TODO_KOSMICKRISP We can get rid of this library once we remove the generated entrypoints for the trampoline
+ libkk_shaders_lib = static_library(
+   'libkk_shaders',
+-  sources : [libkk_shaders],
++  sources : libkk_shader_sources,
+   link_with : [libpoly_nir],
+   dependencies : [idep_nir, idep_mesautil, idep_libpoly],
+ )
+ 
+ idep_libkk_shaders_h = declare_dependency(
+-  sources : [libkk_shaders[0]],
++  sources : libkk_shader_headers,
+   include_directories : include_directories('.'),
+   link_with : libkk_shaders_lib,
+ )
+--- /dev/null
++++ b/src/kosmickrisp/libkk/precompile_libkk.py
+@@ -0,0 +1,255 @@
++#!/usr/bin/env python3
++# Copyright 2026 Limen contributors
++# SPDX-License-Identifier: MIT
++#
++# Compile the fixed libkk programs at build time. This consumes only the
++# deterministic C/header format emitted by kk_clc; any format drift fails the
++# build instead of silently leaving an internal shader to compile at runtime.
++
++from __future__ import annotations
++
++import argparse
++import hashlib
++import json
++import re
++import struct
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++FORMAT_VERSION = "libkk-metallib-v1"
++ENTRY_POINT = "main_entrypoint"
++# libkk uses Metal 4.0 features, which are supported on every runtime targeted
++# by KosmicKrisp. Do not use the build host's default MSL/deployment version.
++METAL_OPTIONS = (
++    "-std=metal4.0",
++    "-mtargetos=macos26.0",
++    "-O2",
++    "-fmetal-math-mode=fast",
++    "-fmetal-math-fp32-functions=fast",
++)
++MSL_VERSION = 0x40000
++
++
++def exactly_one(pattern, text, what):
++    matches = list(re.finditer(pattern, text, re.S))
++    if len(matches) != 1:
++        raise ValueError(f"expected one {what}, found {len(matches)}")
++    return matches[0]
++
++
++def programs_from_generated(header, source):
++    """Validate the entire program map before invoking the Metal toolchain."""
++    enum = exactly_one(r"enum libkk_program\s*\{(.*?)\};",
++                       header, "libkk program enum").group(1)
++    entries = [entry.strip() for entry in enum.split(",") if entry.strip()]
++    if not entries or entries[-1] != "LIBKK_NUM_PROGRAMS":
++        raise ValueError("libkk enum must end in LIBKK_NUM_PROGRAMS")
++    names = []
++    for index, entry in enumerate(entries[:-1]):
++        match = re.fullmatch(r"(LIBKK_\w+)\s*=\s*(\d+)", entry)
++        if not match or int(match.group(2)) != index:
++            raise ValueError(f"invalid or noncontiguous libkk enum: {entry!r}")
++        names.append(match.group(1))
++    if not names or len(set(names)) != len(names):
++        raise ValueError("empty or duplicate libkk program enum")
++
++    table = exactly_one(
++        r"const uint32_t \*libkk_AppleSilicon\[LIBKK_NUM_PROGRAMS\]\s*=\s*\{(.*?)\};",
++        source, "AppleSilicon table").group(1)
++    mappings = {}
++    for entry in table.split(","):
++        entry = entry.strip()
++        if not entry:
++            continue
++        match = re.fullmatch(r"\[(LIBKK_\w+)\]\s*=\s*(\w+)", entry)
++        if not match or match.group(1) in mappings:
++            raise ValueError(f"invalid or duplicate libkk table entry: {entry!r}")
++        mappings[match.group(1)] = match.group(2)
++    if list(mappings) != names or len(set(mappings.values())) != len(names):
++        raise ValueError("libkk program enum and binary table must match exactly")
++
++    blobs = {}
++    for match in re.finditer(
++            r"static const uint32_t (\w+)\[(\d+)\]\s*=\s*\{(.*?)\};",
++            source, re.S):
++        symbol, length, initializer = match.groups()
++        words = [word.strip() for word in initializer.split(",") if word.strip()]
++        if (symbol in blobs or len(words) != int(length) or
++                any(not re.fullmatch(r"0x[0-9a-fA-F]{1,8}", word) for word in words)):
++            raise ValueError(f"invalid libkk blob {symbol}")
++        blobs[symbol] = b"".join(struct.pack("<I", int(word, 16)) for word in words)
++    if set(blobs) != set(mappings.values()):
++        raise ValueError("libkk blobs and table must match exactly")
++
++    programs = []
++    for index, name in enumerate(names):
++        blob = blobs[mappings[name]]
++        # kk_precompiled_info is three uint16_t workgroup dimensions, followed
++        # immediately by a NUL-terminated MSL string and at most three pad bytes.
++        if len(blob) < 8:
++            raise ValueError(f"truncated libkk blob {name}")
++        workgroup = struct.unpack_from("<3H", blob)
++        if not all(workgroup):
++            raise ValueError(f"zero workgroup dimension in {name}")
++        end = blob.find(b"\0", 6)
++        if end < 0 or len(blob) - end > 4 or any(blob[end:]):
++            raise ValueError(f"invalid MSL terminator/padding in {name}")
++        msl = blob[6:end]
++        text = msl.decode("ascii")
++        kernels = re.findall(r"\bkernel\s+void\s+(\w+)\s*\(", text)
++        if kernels != [ENTRY_POINT]:
++            raise ValueError(f"{name}: expected exactly kernel {ENTRY_POINT}")
++        programs.append({
++            "index": index,
++            "name": name,
++            "symbol": mappings[name],
++            "source": msl,
++            "source_sha256": hashlib.sha256(msl).hexdigest(),
++            "workgroup_size": workgroup,
++            "entry_point": ENTRY_POINT,
++        })
++    return programs
++
++
++def run(command):
++    result = subprocess.run(command, capture_output=True, text=True, timeout=120)
++    if result.returncode:
++        raise RuntimeError(
++            f"libkk offline compile failed ({result.returncode}): {command!r}\n"
++            f"{result.stdout}{result.stderr}")
++    if result.stderr:
++        print(result.stderr, file=sys.stderr, end="")
++    return result.stdout.strip()
++
++
++def program_identity(build, record):
++    identity = json.dumps({"build": build, "program": record},
++                          sort_keys=True, separators=(",", ":")).encode()
++    return FORMAT_VERSION + ":" + hashlib.sha256(identity).hexdigest()
++
++
++def compile_programs(programs, xcrun, output_directory):
++    compiler_version = run([xcrun, "-sdk", "macosx", "metal", "--version"])
++    sdk_version = run([xcrun, "-sdk", "macosx", "--show-sdk-build-version"])
++    build = {
++        "format": FORMAT_VERSION,
++        "metal_options": list(METAL_OPTIONS),
++        "msl_version": MSL_VERSION,
++        "math_mode": "fast",
++        "math_floating_point_functions": "fast",
++        "entry_point": ENTRY_POINT,
++        "compiler_version": compiler_version,
++        "sdk_build_version": sdk_version,
++    }
++    with tempfile.TemporaryDirectory(prefix="libkk-metal-", dir=output_directory) as tmp:
++        temporary = Path(tmp)
++        for program in programs:
++            base = temporary / program["symbol"]
++            metal_file = base.with_suffix(".metal")
++            air_file = base.with_suffix(".air")
++            library_file = base.with_suffix(".metallib")
++            metal_file.write_bytes(program["source"])
++            run([xcrun, "-sdk", "macosx", "metal", *METAL_OPTIONS,
++                 "-fmodules-cache-path=" + str(temporary / "modules"),
++                 "-c", str(metal_file), "-o", str(air_file)])
++            run([xcrun, "-sdk", "macosx", "metallib",
++                 str(air_file), "-o", str(library_file)])
++            binary = library_file.read_bytes()
++            if not binary:
++                raise ValueError(f"empty offline Metal library for {program['name']}")
++            record = {key: program[key] for key in (
++                "index", "name", "symbol", "source_sha256", "workgroup_size", "entry_point")}
++            record["binary_sha256"] = hashlib.sha256(binary).hexdigest()
++            record["binary_size"] = len(binary)
++            # This identity includes all source bytes (through their SHA-256),
++            # compiled library bytes, entry, workgroup state, and build options.
++            # The full Metal descriptor still validates archive hits at runtime.
++            program["identity"] = program_identity(build, record)
++            program["binary"] = binary
++            record["identity"] = program["identity"]
++            program["manifest"] = record
++            print(f"libkk offline: {program['name']} ({len(binary)} bytes)", flush=True)
++    return build
++
++
++def emit(programs, build, output_header, output_source, output_manifest):
++    header = """/* Autogenerated by precompile_libkk.py; do not edit.
++ * SPDX-License-Identifier: MIT
++ */
++#ifndef LIBKK_METALLIB_H
++#define LIBKK_METALLIB_H
++#include <stddef.h>
++#include <stdint.h>
++#include "kosmickrisp/clc/kk_precompiled_shader.h"
++#include "libkk_shaders.h"
++struct libkk_metallib {
++   struct kk_precompiled_info info;
++   const uint8_t *data;
++   size_t size;
++   const char *identity;
++};
++extern const struct libkk_metallib libkk_metallibs[LIBKK_NUM_PROGRAMS];
++#endif
++"""
++    lines = [
++        "/* Autogenerated by precompile_libkk.py; do not edit.",
++        " * SPDX-License-Identifier: MIT",
++        " */",
++        '#include "' + output_header.name + '"',
++        "",
++        '_Static_assert(sizeof(struct kk_precompiled_info) == 6, "libkk metadata format");',
++        '_Static_assert(LIBKK_NUM_PROGRAMS == ' + str(len(programs)) + ', "libkk program count");',
++        "",
++    ]
++    for program in programs:
++        data = program["binary"]
++        lines.append(f"static const uint8_t libkk_metallib_{program['index']}[] = {{")
++        for index in range(0, len(data), 16):
++            lines.append("   " + ", ".join(f"0x{byte:02x}" for byte in data[index:index+16]) + ",")
++        lines.extend(["};", ""])
++    lines.append("const struct libkk_metallib libkk_metallibs[LIBKK_NUM_PROGRAMS] = {")
++    for program in programs:
++        dims = ", ".join(str(dimension) for dimension in program["workgroup_size"])
++        symbol = f"libkk_metallib_{program['index']}"
++        lines.extend([
++            f"   [{program['name']}] = {{",
++            "      .info = { .workgroup_size = { " + dims + " } },",
++            f"      .data = {symbol},",
++            f"      .size = sizeof({symbol}),",
++            '      .identity = "' + program["identity"] + '",',
++            "   },",
++        ])
++    lines.append("};")
++    manifest = {"build": build, "programs": [p["manifest"] for p in programs]}
++    outputs = [(output_header, header), (output_source, "\n".join(lines) + "\n"),
++               (output_manifest, json.dumps(manifest, indent=2) + "\n")]
++    # Publish nothing until every source/program has compiled successfully.
++    for path, contents in outputs:
++        temporary = path.with_suffix(path.suffix + ".tmp")
++        temporary.write_text(contents)
++        temporary.replace(path)
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--input-header", type=Path, required=True)
++    parser.add_argument("--input-source", type=Path, required=True)
++    parser.add_argument("--output-header", type=Path, required=True)
++    parser.add_argument("--output-source", type=Path, required=True)
++    parser.add_argument("--output-manifest", type=Path, required=True)
++    parser.add_argument("--xcrun", required=True)
++    arguments = parser.parse_args()
++    try:
++        programs = programs_from_generated(arguments.input_header.read_text(),
++                                           arguments.input_source.read_text())
++        build = compile_programs(programs, arguments.xcrun, arguments.output_source.parent)
++        emit(programs, build, arguments.output_header, arguments.output_source,
++             arguments.output_manifest)
++    except (ValueError, OSError, RuntimeError, subprocess.TimeoutExpired) as error:
++        parser.exit(1, f"libkk offline compilation: {error}\n")
++
++
++if __name__ == "__main__":
++    main()
+--- a/src/kosmickrisp/vulkan/kk_device_lib.c
++++ b/src/kosmickrisp/vulkan/kk_device_lib.c
+@@ -11,6 +11,9 @@
+ #include "kosmickrisp/clc/kk_precompiled_shader.h"
+ 
+ #include "libkk_shaders.h"
++#ifdef __APPLE__
++#include "libkk_metallib.h"
++#endif
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ 
+@@ -20,10 +23,18 @@
+ static VkResult
+ build_precompiled_shaders(struct kk_device *dev)
+ {
++#ifndef __APPLE__
+    struct kk_physical_device *pdev = kk_device_physical(dev);
++#endif
+ 
+    uint32_t i = 0u;
+    for (; i < LIBKK_NUM_PROGRAMS; ++i) {
++#ifdef __APPLE__
++      const struct libkk_metallib *binary = &libkk_metallibs[i];
++      const struct kk_precompiled_info *info = &binary->info;
++      mtl_library *library = mtl_new_library_from_binary(
++         dev->mtl_compiler_handle, binary->data, binary->size, binary->identity);
++#else
+       const uint32_t *bin = libkk_AppleSilicon[i];
+       const struct kk_precompiled_info *info = (void *)bin;
+       const char *msl = (const char *)bin + sizeof(*info);
+@@ -31,6 +42,7 @@
+       mtl_library *library = mtl_new_library(
+          dev->mtl_compiler_handle, msl, pdev->info.msl_version,
+          MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++#endif
+       if (library == NULL)
+          goto fail;
+ 

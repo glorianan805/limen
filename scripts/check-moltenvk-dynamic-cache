@@ -1,0 +1,31 @@
+#!/bin/sh
+# GPU correctness for PR 2861: one shader/cache, static then dynamic layouts.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+runtime=${LIMEN_MOLTENVK_RUNTIME_DIR:-"$root/build/runtime/moltenvk"}
+source=${LIMEN_MOLTENVK_SOURCE_DIR:-"$root/build/upstream/moltenvk-utm"}
+out=${1:?usage: check-moltenvk-dynamic-cache NEW_RESULT_DIRECTORY}
+mkdir -p "$out"
+test ! -e "$out/probe" || { echo 'use a new result directory' >&2; exit 2; }
+python3 - "$out/icd.json" "$runtime/libMoltenVK.dylib" <<'PY'
+import json, pathlib, sys
+pathlib.Path(sys.argv[1]).write_text(json.dumps({"file_format_version":"1.0.0",
+    "ICD":{"library_path":str(pathlib.Path(sys.argv[2]).resolve()),"api_version":"1.4.0"}}))
+PY
+glslangValidator -V "$root/tools/tests/moltenvk_dynamic_cache.comp" -o "$out/shader.spv"
+xcrun clang -std=c11 -Wall -Wextra -Werror -arch arm64 \
+    -I"$source/External/Vulkan-Headers/include" \
+    "$root/tools/tests/moltenvk_dynamic_cache.c" -L"$runtime" -lMoltenVK \
+    -Wl,-rpath,"$runtime" -o "$out/probe"
+test "$(lipo -archs "$out/probe")" = arm64
+/usr/bin/env VK_DRIVER_FILES="$out/icd.json" DYLD_LIBRARY_PATH="$runtime" \
+    DYLD_PRINT_LIBRARIES=1 "$out/probe" "$out/shader.spv" \
+    > "$out/result.log" 2> "$out/dyld.log"
+python3 - "$out/dyld.log" "$runtime/libMoltenVK.dylib" <<'PY'
+import pathlib, sys
+expected = str(pathlib.Path(sys.argv[2]).resolve())
+lines = [s for s in pathlib.Path(sys.argv[1]).read_text().splitlines()
+         if s.startswith('dyld[') and 'libMoltenVK.dylib' in s]
+assert lines and all(expected in s for s in lines), lines
+PY
+cat "$out/result.log"

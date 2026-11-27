@@ -1,0 +1,45 @@
+Server: ignore non-exit waitid events before retiring process workers.
+
+On the tested macOS host, waitid(WEXITED | WNOHANG) reports CLD_STOPPED.
+Treating that status as reaped suppresses the existing destroy-time SIGKILL,
+then removes the record while the stopped child remains alive. Only exit,
+signal death and core-dump statuses end a worker lifetime. Consume other
+statuses and continue draining so a coalesced SIGCHLD cannot strand a real
+exit behind a stop/continue event. No new kill or timeout policy is added.
+
+Upstream checked 2026-10-22: virglrenderer main e0a1caf3b147 checks no
+si_code before recording reaped; the UTM macos-next pin a2c0dbada964 has
+the same path. Read-only review of !1049, !1294 and !1688 found separate
+crash, object teardown and fence-pipe work. Apply after 0033.
+Assisted-by: LLM
+
+diff --git a/server/render_worker.c b/server/render_worker.c
+--- a/server/render_worker.c
++++ b/server/render_worker.c
+@@ -268,11 +268,21 @@
+    return NULL;
+ #else
+    const int options = WEXITED | (block ? 0 : WNOHANG);
+-   siginfo_t siginfo = { 0 };
+-   const int ret = waitid(P_ALL, 0, &siginfo, options);
+-   const pid_t pid = ret ? 0 : siginfo.si_pid;
+-   if (!pid)
+-      return NULL;
++   siginfo_t siginfo;
++   while (true) {
++      memset(&siginfo, 0, sizeof(siginfo));
++      const int ret = waitid(P_ALL, 0, &siginfo, options);
++      if (ret || !siginfo.si_pid)
++         return NULL;
++
++      /* macOS can report a stopped child even with WEXITED.  It is still
++       * alive, so marking it reaped would suppress destroy's SIGKILL.
++       * Keep draining: another child exit can share this SIGCHLD wakeup. */
++      if (siginfo.si_code == CLD_EXITED || siginfo.si_code == CLD_KILLED ||
++          siginfo.si_code == CLD_DUMPED)
++         break;
++   }
++   const pid_t pid = siginfo.si_pid;
+ 
+    struct render_worker *reaped = NULL;
+    list_for_each_entry (struct render_worker, worker, &jail->workers, head) {

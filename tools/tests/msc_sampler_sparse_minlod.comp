@@ -1,0 +1,40 @@
+#version 450
+#if STATUS_MODE
+#extension GL_ARB_sparse_texture2 : require
+#endif
+
+layout(local_size_x=1) in;
+layout(set=0,binding=0) uniform sampler2D views[2];
+layout(std430,set=0,binding=1) buffer Results { uint words[]; } results;
+layout(push_constant) uniform Parameters { vec2 gradient; } parameters;
+
+void record_sample(uint index, vec4 value, uint resident)
+{
+    for (uint c=0u; c<4u; c++)
+        results.words[index*8u+c] = floatBitsToUint(value[c]);
+    results.words[index*8u+4u] = resident;
+}
+
+void main()
+{
+    vec2 uv = vec2(0.125);
+    vec2 dx = vec2(parameters.gradient.x, 0.0);
+    vec2 dy = vec2(0.0, parameters.gradient.y);
+    vec4 value;
+#if STATUS_MODE
+    int status = sparseTextureLodARB(views[0], uv, 0.0, value);
+    record_sample(0u, value, sparseTexelsResidentARB(status) ? 1u : 0u);
+    status = sparseTextureGradARB(views[0], uv, dx, dy, value);
+    record_sample(1u, value, sparseTexelsResidentARB(status) ? 1u : 0u);
+    status = sparseTextureLodARB(views[1], uv, 0.0, value);
+    record_sample(2u, value, sparseTexelsResidentARB(status) ? 1u : 0u);
+    status = sparseTextureGradARB(views[1], uv, dx, dy, value);
+    record_sample(3u, value, sparseTexelsResidentARB(status) ? 1u : 0u);
+#else
+    record_sample(0u, textureLod(views[0], uv, 0.0), 1u);
+    record_sample(1u, textureGrad(views[0], uv, dx, dy), 1u);
+    record_sample(2u, textureLod(views[1], uv, 0.0), 1u);
+    record_sample(3u, textureGrad(views[1], uv, dx, dy), 1u);
+#endif
+    results.words[63] = 0x51a7c0deu;
+}

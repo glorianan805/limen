@@ -1,0 +1,70 @@
+#!/bin/sh
+# Fetch one reviewed, complete ARM64 Steam client snapshot. This intentionally
+# does not ask Valve's moving update endpoint which version to install.
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+lock_file="$project_dir/config/steam-client-linuxarm64.lock.toml"
+stage_tool="$project_dir/tools/steam_arm64_stage.py"
+cache_dir="$project_dir/build/runtime/steam-linuxarm64"
+manifest_file="$project_dir/config/steam-client-linuxarm64.manifest.vdf"
+
+for command in curl python3; do
+    command -v "$command" >/dev/null 2>&1 || {
+        printf '%s\n' "missing required command: $command" >&2
+        exit 1
+    }
+done
+
+python3 "$stage_tool" --lock "$lock_file" verify-lock
+python3 "$stage_tool" --lock "$lock_file" verify-manifest --manifest "$manifest_file"
+version=$(python3 - "$lock_file" <<'PY'
+from pathlib import Path
+import sys
+import tomllib
+with Path(sys.argv[1]).open("rb") as stream:
+    print(tomllib.load(stream)["manifest"]["version"])
+PY
+)
+mkdir -p "$cache_dir"
+package_cache="$cache_dir/$version-packages"
+mkdir -p "$package_cache"
+stage="$cache_dir/$version"
+
+package_list=$(mktemp "$cache_dir/packages.XXXXXX")
+trap 'rm -f "$package_list"' EXIT HUP INT TERM
+python3 - "$lock_file" >"$package_list" <<'PY'
+from pathlib import Path
+import sys
+import tomllib
+with Path(sys.argv[1]).open("rb") as stream:
+    document = tomllib.load(stream)
+for package in document["package"]:
+    print(package["file"], package["size"], package["sha256"], sep="|")
+PY
+while IFS='|' read -r package_file package_size package_sha; do
+    archive="$package_cache/$package_file"
+    actual_size=$(stat -f %z "$archive" 2>/dev/null || printf 0)
+    actual_sha=
+    if test "$actual_size" = "$package_size"; then
+        actual_sha=$(shasum -a 256 "$archive" | awk '{print $1}')
+    fi
+    if test "$actual_sha" != "$package_sha"; then
+        temporary=$(mktemp "$package_cache/$package_file.XXXXXX")
+        curl --fail --location --retry 3 --output "$temporary" \
+            "https://client-update.steamstatic.com/$package_file"
+        test "$(stat -f %z "$temporary")" = "$package_size" || {
+            printf '%s\n' "Steam package size mismatch: $package_file" >&2; exit 1;
+        }
+        test "$(shasum -a 256 "$temporary" | awk '{print $1}')" = "$package_sha" || {
+            printf '%s\n' "Steam package checksum mismatch: $package_file" >&2; exit 1;
+        }
+        mv -f "$temporary" "$archive"
+    fi
+done <"$package_list"
+rm -f "$package_list"
+trap - EXIT HUP INT TERM
+python3 "$stage_tool" --lock "$lock_file" verify-cache --cache-dir "$package_cache"
+python3 "$stage_tool" --lock "$lock_file" stage --cache-dir "$package_cache" \
+    --manifest "$manifest_file" --output "$stage"
+printf '%s\n' "staged complete native ARM64 Steam client at $stage"

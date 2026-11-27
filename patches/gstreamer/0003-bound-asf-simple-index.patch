@@ -1,0 +1,23 @@
+Subject: [Limen] Bound ASF SimpleIndex allocation by the bytes present
+
+The parser already truncates short index objects while reading them, but
+allocates from the untrusted count before that check. Clamp before allocating
+so an original clip plus a tiny malformed index cannot request gigabytes.
+Upstream checked 2026-11-04: CVE-2026-112214 remains open in Debian's tracker;
+the separate upstream stream-array bound is carried in 0002.
+
+Assisted-by: LLM
+
+diff --git a/subprojects/gst-plugins-ugly/gst/asfdemux/gstasfdemux.c b/subprojects/gst-plugins-ugly/gst/asfdemux/gstasfdemux.c
+--- a/subprojects/gst-plugins-ugly/gst/asfdemux/gstasfdemux.c
++++ b/subprojects/gst-plugins-ugly/gst/asfdemux/gstasfdemux.c
+@@ -4061,6 +4061,9 @@ gst_asf_demux_process_simple_index (GstASFDemux * demux, guint8 * data,
+   interval = gst_asf_demux_get_uint64 (&data, &size) * (GstClockTime) 100;
+   gst_asf_demux_skip_bytes (4, &data, &size);
+   count = gst_asf_demux_get_uint32 (&data, &size);
++  /* Each entry needs six bytes. Preserve short-file truncation without
++   * allocating from a count that the object cannot possibly contain. */
++  count = MIN ((guint64) count, size / 6);
+   if (count > 0) {
+     demux->sidx_interval = interval;
+     demux->sidx_num_entries = count;

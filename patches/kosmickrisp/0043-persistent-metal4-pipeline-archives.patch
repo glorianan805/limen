@@ -1,0 +1,121 @@
+KK: retain Metal 4 binary pipeline archives across compiler/worker lifetimes.
+Checked 2026-10-16 Mesa main/KK MR and wish-list direction; no binary-archive
+persistence implementation found. Use Apple's MTL4PipelineDataSetSerializer
+and exact-descriptor archive lookup with bounded process-safe disk segments.
+Keep shared compiler ownership and parallel creates. Checkpoint after 128 new
+PSOs by draining active compiler calls, briefly blocking new entries only for
+serialization, and flush the remainder at final release. Source-library calls
+participate in that gate too and are logged separately, not eliminated.
+Local only. Assisted-by: LLM
+
+--- a/src/kosmickrisp/bridge/mtl_compiler.h
++++ b/src/kosmickrisp/bridge/mtl_compiler.h
+@@ -17,6 +17,7 @@
+ 
+ /* Compiler */
+ mtl_compiler *mtl_new_compiler(mtl_device *device);
++void mtl_flush_compiler_cache(mtl_compiler *compiler);
+ 
+ /* Library */
+ mtl_library *
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -6,6 +6,7 @@
+ 
+ #include "mtl_compiler.h"
+ #include "mtl_format.h"
++#include "limen_metal4_cache.h"
+ 
+ #include <Metal/MTL4ComputePipeline.h>
+ #include <Metal/MTL4LibraryDescriptor.h>
+@@ -21,9 +22,12 @@
+       id<MTLDevice> dev = (id<MTLDevice>)device;
+ 
+       MTL4CompilerDescriptor *desc = [[MTL4CompilerDescriptor new] autorelease];
++      LimenMetal4Cache *cache = [[[LimenMetal4Cache alloc] initWithDevice:dev descriptor:desc] autorelease];
+ 
+       NSError *error;
+       id<MTL4Compiler> compiler = [dev newCompilerWithDescriptor:desc error:&error];
++      if (compiler)
++         objc_setAssociatedObject(compiler, &limen_metal4_cache_key, cache, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ 
+       if (compiler == nil) {
+          fprintf(stderr, "Failed to create MTL4Compiler: %s\n", [error.localizedDescription UTF8String]);
+@@ -34,6 +38,14 @@
+ }
+ 
+ /* Library */
++void
++mtl_flush_compiler_cache(mtl_compiler *compiler)
++{
++   @autoreleasepool {
++      [limen_metal4_cache((id<MTL4Compiler>)compiler) flush];
++   }
++}
++
+ mtl_library *
+ mtl_new_library(mtl_compiler *compiler, const char *src,
+                 enum mtl_language_version msl_version,
+@@ -54,7 +66,10 @@
+       desc.options = opts;
+ 
+       NSError *error;
++      [limen_metal4_cache(comp) begin];
+       id<MTLLibrary> lib = [comp newLibraryWithDescriptor:desc error:&error];
++      [limen_metal4_cache(comp) end:NO];
++      fprintf(stderr, "LIMEN_METAL_CACHE:source-library-request=1:success=%d\n", lib != nil);
+ 
+       if (lib == nil) {
+          fprintf(stderr, "Failed to create MTLLibrary: %s\n", [error.localizedDescription UTF8String]);
+@@ -92,8 +107,7 @@
+       desc.maxTotalThreadsPerThreadgroup = max_total_threads_per_threadgroup;
+ 
+       NSError *error;
+-      id<MTLComputePipelineState> pipeline = [comp newComputePipelineStateWithDescriptor:desc compilerTaskOptions:nil
+-                                                                                   error:&error];
++      id<MTLComputePipelineState> pipeline = limen_metal4_compute(comp, desc, &error);
+ 
+       if (pipeline == nil) {
+          fprintf(stderr, "Failed to create MTLComputePipelineState: %s\n", [error.localizedDescription UTF8String]);
+@@ -192,8 +206,7 @@
+       MTL4RenderPipelineDescriptor *desc = (MTL4RenderPipelineDescriptor *)descriptor;
+ 
+       NSError *error = nil;
+-      id<MTLRenderPipelineState> pipeline = [comp newRenderPipelineStateWithDescriptor:desc compilerTaskOptions:nil
+-                                                                                 error:&error];
++      id<MTLRenderPipelineState> pipeline = limen_metal4_render(comp, desc, &error);
+ 
+       if (pipeline == nil) {
+          fprintf(stderr, "Failed to create MTLRenderPipelineState: %s\n", [error.localizedDescription UTF8String]);
+--- a/src/kosmickrisp/bridge/stubs/mtl_compiler.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_compiler.c
+@@ -16,6 +16,11 @@
+ }
+ 
+ /* Library */
++void
++mtl_flush_compiler_cache(mtl_compiler *compiler)
++{
++}
++
+ mtl_library *
+ mtl_new_library(mtl_compiler *compiler, const char *src,
+                 enum mtl_language_version msl_version,
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -94,6 +94,7 @@
+    /* KK_WORKAROUND_11 */
+    struct kk_physical_device *pdev = kk_device_physical(dev);
+    if (pdev->settings.disabled_workarounds & BITFIELD64_BIT(11)) {
++      mtl_flush_compiler_cache(dev->mtl_compiler_handle);
+       mtl_release(dev->mtl_compiler_handle);
+       return;
+    }
+@@ -108,6 +109,7 @@
+ 
+       if (compiler->refcount == 0) {
+          _mesa_hash_table_remove(&compilers_ht, ent);
++         mtl_flush_compiler_cache(compiler->handle);
+          mtl_release(compiler->handle);
+          ralloc_free(compiler);
+       }

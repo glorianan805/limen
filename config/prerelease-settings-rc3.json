@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "sharing_disabled_reason": "Shared folders aren’t available in this pre-release yet.",
+  "api_stacks": {"d3d11": "dxvk-kosmickrisp", "open-gl": "wined3d-zink-kosmickrisp"},
+  "pickers": {
+    "desktop": {"indices": [3], "reason": "This graphics option isn’t ready for games yet."},
+    "resolution": {"indices": [2], "reason": "This pre-release starts at 2560×1440. Other sizes aren’t available yet."},
+    "retina": {"indices": [1], "reason": "This display option isn’t available in this pre-release yet."},
+    "fullscreen": {"indices": [0], "reason": "Full screen isn’t available in this pre-release yet."},
+    "resize": {"indices": [0], "reason": "This window option isn’t available in this pre-release yet."},
+    "refresh": {"indices": [1], "reason": "This pre-release runs at 60 Hz."},
+    "cpu_cores": {"indices": [3], "reason": "This pre-release uses 4 CPU cores."},
+    "memory_mib": {"indices": [7], "reason": "This pre-release uses 8 GB of memory."},
+    "network": {"indices": [1], "reason": "Turning off the network isn’t available in this pre-release yet."},
+    "audio": {"indices": [1], "reason": "Turning off sound isn’t available in this pre-release yet."},
+    "input": {"indices": [1], "reason": "Limen’s desktop needs this to use your keyboard and mouse."},
+    "clipboard": {"indices": [0,1,2,3], "reason": "This clipboard option isn’t available in this pre-release yet."},
+    "fex": {"indices": [0], "reason": "This option isn’t available in this pre-release yet."},
+    "game_logs": {"indices": [0], "reason": "Game logs stay on during the pre-release to help fix problems."},
+    "d3d11": {"indices": [1], "reason": "This pre-release uses the recommended Direct3D 11 option."},
+    "open-gl": {"indices": [1], "reason": "This pre-release uses the recommended OpenGL option."},
+    "drawable-count": {"indices": [1], "reason": "This pre-release uses the default setting."},
+    "graphics-debug": {"indices": [0], "reason": "This troubleshooting option isn’t available in this pre-release."}
+  }
+}

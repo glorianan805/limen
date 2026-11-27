@@ -1,0 +1,158 @@
+Subject: [PATCH] kk: read linear input attachments through a typed 2D handle
+
+Upstream checked 2026-10-09: Mesa !44990 supplies linear backing and
+features, but native subpass reads still return black through its array view.
+Keep this fix opt-in alongside !44990. Preserve optimal array/multiview reads.
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set.c b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+index ef8e8f1..68a8dcf 100644
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set.c
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+@@ -69,9 +69,10 @@ get_sampled_image_view_desc(VkDescriptorType descriptor_type,
+       plane_count = view->plane_count;
+       for (uint8_t plane = 0; plane < plane_count; plane++) {
+          if (is_input_attachment) {
+-            assert(view->planes[plane].sampled_gpu_resource_id);
++            assert(view->planes[plane].input_gpu_resource_id);
+             desc[plane].image_gpu_resource_id =
+                view->planes[plane].input_gpu_resource_id;
++            desc[plane].linear_input = view->planes[plane].linear_input;
+          } else {
+             assert(view->planes[plane].sampled_gpu_resource_id);
+             desc[plane].image_gpu_resource_id =
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_types.h b/src/kosmickrisp/vulkan/kk_descriptor_types.h
+index 2b6fad8..a18fa4c 100644
+--- a/src/kosmickrisp/vulkan/kk_descriptor_types.h
++++ b/src/kosmickrisp/vulkan/kk_descriptor_types.h
+@@ -26,7 +26,7 @@ struct kk_sampled_image_descriptor {
+    uint16_t image_min_lod_fp16;
+    uint16_t image_min_lod_uint16;
+ 
+-   uint16_t pad_to_64_bits;
++   uint16_t linear_input;
+    uint32_t border[4];
+    uint64_t pad_to_power_2[3];
+ };
+diff --git a/src/kosmickrisp/vulkan/kk_image_view.c b/src/kosmickrisp/vulkan/kk_image_view.c
+index 1a93557..1df1bdd 100644
+--- a/src/kosmickrisp/vulkan/kk_image_view.c
++++ b/src/kosmickrisp/vulkan/kk_image_view.c
+@@ -211,12 +211,19 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
+       }
+ 
+       if (view->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+-                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
++                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
++                            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) {
+          bool requires_type_change =
++            !plane->layout.linear &&
+             view_layout.view_type != VK_IMAGE_VIEW_TYPE_3D &&
+             view_layout.view_type != VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+          bool requires_format_change = view->vk.format != image->vk.format;
+-         VkImageViewType original_type = view_layout.view_type;
++         VkImageViewType original_type = plane->layout.linear
++                                           ? VK_IMAGE_VIEW_TYPE_2D
++                                           : view_layout.view_type;
++         view->planes[view_plane].linear_input = plane->layout.linear;
++         if (plane->layout.linear)
++            view_layout.view_type = VK_IMAGE_VIEW_TYPE_2D;
+ 
+          /* Required so sampling from input attachments actually return (d, 0,
+           * 0, 1) for d/s attachments and render targets cannot have swizzle
+@@ -225,7 +232,7 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
+          if (requires_type_change || requires_format_change) {
+             view_layout.view_type = requires_type_change
+                                        ? VK_IMAGE_VIEW_TYPE_2D_ARRAY
+-                                       : original_type;
++                                       : (plane->layout.linear ? VK_IMAGE_VIEW_TYPE_2D : original_type);
+             view->planes[view_plane].mtl_handle_input =
+                mtl_new_texture_view_with(mtl_handle, &view_layout);
+          } else
+diff --git a/src/kosmickrisp/vulkan/kk_image_view.h b/src/kosmickrisp/vulkan/kk_image_view.h
+index 16ef404..c23fb8b 100644
+--- a/src/kosmickrisp/vulkan/kk_image_view.h
++++ b/src/kosmickrisp/vulkan/kk_image_view.h
+@@ -36,6 +36,7 @@ struct kk_image_view {
+        * render */
+       mtl_texture *mtl_handle_render;
+       bool render_is_view;
++      bool linear_input;
+ 
+       /* Input attachment handle. Required since input attachments needs to be
+        * arrays, and sampled may not be */
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+index d88bbf1..a0f3b8a 100644
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+@@ -626,7 +626,7 @@ try_lower_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
+ }
+ 
+ static bool
+-lower_tex(nir_builder *b, nir_tex_instr *tex,
++lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
+           const struct lower_descriptors_ctx *ctx, bool allow_sparse)
+ {
+    b->cursor = nir_before_instr(&tex->instr);
+@@ -651,7 +651,7 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
+       nir_push_else(b, NULL);
+       nir_tex_instr *normal = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+       nir_builder_instr_insert(b, &normal->instr);
+-      lower_tex(b, normal, ctx, false);
++      lower_tex_impl(b, normal, ctx, false);
+       b->cursor = nir_after_instr(&normal->instr);
+       nir_pop_if(b, NULL);
+       nir_def_replace(&tex->def, nir_if_phi(b, raw, &normal->def));
+@@ -813,6 +813,52 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
+    return true;
+ }
+ 
++static bool
++lower_tex(nir_builder *b, nir_tex_instr *tex,
++          const struct lower_descriptors_ctx *ctx, bool allow_sparse)
++{
++   int deref_src = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
++   if (deref_src < 0 || !tex->is_array ||
++       tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->op != nir_texop_txf)
++      return lower_tex_impl(b, tex, ctx, allow_sparse);
++
++   nir_deref_instr *deref = nir_src_as_deref(tex->src[deref_src].src);
++   nir_variable *var = nir_deref_instr_get_variable(deref);
++   if (get_binding_layout(var->data.descriptor_set, var->data.binding, ctx)->type !=
++       VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT)
++      return lower_tex_impl(b, tex, ctx, allow_sparse);
++
++   /* Metal's array view of a buffer-backed linear 2D texture reads zero.
++    * Vulkan linear input attachments have one layer. Keep their descriptor
++    * as a 2D handle and choose its typed read without changing optimal array
++    * attachments or multiview. The flag occupies existing descriptor padding.
++    */
++   b->cursor = nir_before_instr(&tex->instr);
++   nir_def *linear = load_resource_deref_desc(
++      b, 1, 16, nir_src_as_deref(tex->src[deref_src].src),
++      offsetof(struct kk_sampled_image_descriptor, linear_input), ctx);
++   nir_push_if(b, nir_ine_imm(b, linear, 0));
++   nir_tex_instr *plain = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
++   plain->is_array = false;
++   plain->coord_components--;
++   int coord = nir_tex_instr_src_index(plain, nir_tex_src_coord);
++   plain->src[coord].src = nir_src_for_ssa(
++      nir_trim_vector(b, plain->src[coord].src.ssa, plain->coord_components));
++   nir_builder_instr_insert(b, &plain->instr);
++   lower_tex_impl(b, plain, ctx, false);
++   b->cursor = nir_after_instr(&plain->instr);
++   nir_push_else(b, NULL);
++   nir_tex_instr *array = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
++   nir_builder_instr_insert(b, &array->instr);
++   lower_tex_impl(b, array, ctx, false);
++   b->cursor = nir_after_instr(&array->instr);
++   nir_pop_if(b, NULL);
++   nir_def *result = nir_if_phi(b, &plain->def, &array->def);
++   nir_def_rewrite_uses(&tex->def, result);
++   nir_instr_remove(&tex->instr);
++   return true;
++}
++
+ static bool
+ try_lower_descriptors_instr(nir_builder *b, nir_instr *instr, void *_data)
+ {

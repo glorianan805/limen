@@ -1,0 +1,86 @@
+Subject: [PATCH] kk: distinguish null and dense sparse-texel metadata
+
+Apply after frozen 0104, before 0120. The corrected descriptor control
+observed correct data, query sizes and mapped/unmapped status, but four
+null Boolean results differed from MSL. The earlier helper used resident=1
+for both a valid dense view and a null view. MSL's later null-image pass
+zeros the sparse result, so its sparse_texels_resident result is false.
+
+Retain zero metadata for null/unsupported Metal views and use a reserved
+slot-zero shift1 marker for valid dense views. Actual sparse shifts remain
+12..16 and a real sparse mirror slot is nonzero. The existing eight-byte
+table, copies, push snapshots, clears and sparse mapping lifecycle are
+unchanged. The fallback uses the existing loaded low word; no additional
+memory/texture read, allocation or control-flow branch is introduced.
+
+
+
+Bump the MSC cache ABI suffix so old synthesized dense/null code is not
+reused. Generic image consumed-status admission remains unchanged.
+
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -191,7 +191,7 @@
+    id<MTLDevice> metal = (id<MTLDevice>)dev->mtl_handle;
+    struct blob b;
+    blob_init(&b);
+-   const char abi[] = "limen-msc-cache-v6-sm66-val18-root32-runtime256-metal3-bounds-minlod-bias-naninf-pullv2-bdav1-coherentv1-sparsestatusv1-minlodv3-samplerorder-texelmirrorv1";
++   const char abi[] = "limen-msc-cache-v6-sm66-val18-root32-runtime256-metal3-bounds-minlod-bias-naninf-pullv2-bdav1-coherentv1-sparsestatusv1-minlodv3-samplerorder-texelmirrorv2";
+    blob_write_bytes(&b, abi, sizeof(abi));
+    blob_write_bytes(&b, pdev->vk.properties.pipelineCacheUUID, VK_UUID_SIZE);
+    blob_write_bytes(&b, pdev->vk.properties.deviceUUID, VK_UUID_SIZE);
+@@ -880,7 +880,8 @@
+    uint64_t *metadata = set->msc_shadow ? set->msc_shadow->msc_min_lod :
+       (void *)((char *)set->msc_device->msc->heap->cpu + MSC_MIN_LOD_OFFSET);
+    metadata[set->msc_shadow ? logical : index] =
+-      view ? view->msc_residency_metadata : 0;
++      kk_msc_sparse_texel_metadata(view && view->mtl_texel_buffer_handle,
++          view ? view->msc_residency_metadata : 0);
+    uint32_t *aux = set->msc_shadow ? &set->msc_shadow->msc_aux[logical] :
+       &((uint32_t *)set->msc_table->cpu)[logical * 2 + 1];
+    *aux = view ? view->texel_offset : 0;
+diff --git a/src/kosmickrisp/vulkan/kk_msc_sparse.h b/src/kosmickrisp/vulkan/kk_msc_sparse.h
+--- a/src/kosmickrisp/vulkan/kk_msc_sparse.h
++++ b/src/kosmickrisp/vulkan/kk_msc_sparse.h
+@@ -9,7 +9,8 @@
+ /* The existing image-minLOD table is unused by texel descriptors. A sparse
+  * texel descriptor stores the mirror slot in bits 0..23, texels-per-page shift
+  * in bits 24..31, and the first buffer page in bits 32..63. The mirror slot's
+- * own table entry stores the last buffer page. Slot 0 denotes dense/null.
++ * own table entry stores the last buffer page. Slot 0 with reserved shift
++ * 1 denotes a valid dense view; all-zero metadata denotes a null view.
+  *
+  * The R8Uint mirror has 64x64 tiles per array layer and at most 2048 layers.
+  * Each tile is 256x256 texels (one 64 KiB page); all resident tiles alias an
+@@ -18,6 +19,19 @@
+ #define KK_MSC_SPARSE_SLOT_BITS 24u
+ #define KK_MSC_SPARSE_SLOT_MASK ((1u << KK_MSC_SPARSE_SLOT_BITS) - 1u)
+ #define KK_MSC_SPARSE_MAX_PAGES (2048u * 4096u)
++#define KK_MSC_SPARSE_DENSE_META (1u << KK_MSC_SPARSE_SLOT_BITS)
++
++/* Preserve the MSL null-result policy without conflating a null view
++ * with a valid dense view. This is not a claim that Vulkan specifies
++ * the Boolean interpretation of a null descriptor's residency code.
++ * Invalid/unsupported Metal views have the same zero entry as null.
++ */
++static inline uint64_t
++kk_msc_sparse_texel_metadata(bool valid_view, uint64_t sparse_metadata)
++{
++   return !valid_view ? 0 :
++          sparse_metadata ? sparse_metadata : KK_MSC_SPARSE_DENSE_META;
++}
+ 
+ static inline bool
+ kk_msc_sparse_texel_pack(uint32_t slot, uint64_t first_page,
+@@ -78,7 +92,7 @@
+       .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+    nir_def *slot = nir_iand_imm(b, nir_channel(b, meta, 0),
+                               KK_MSC_SPARSE_SLOT_MASK);
+-   nir_def *dense = nir_imm_int(b, 1);
++   nir_def *dense = nir_b2i32(b, nir_ine_imm(b, nir_channel(b, meta, 0), 0));
+    nir_push_if(b, nir_ine_imm(b, slot, 0));
+    nir_def *last = nir_load_ssbo(b, 1, 32, table,
+       nir_imul_imm(b, slot, sizeof(uint64_t)), .align_mul = 8,

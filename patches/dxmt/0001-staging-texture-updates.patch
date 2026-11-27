@@ -1,0 +1,186 @@
+Subject: [PATCH] d3d11: implement ordered staging texture updates
+
+Pinned base: utmapp/dxmt bcdcf6da89af6c9fedeb2fc92b4367b23d5d6ed6.
+Upstream checked 2026-10-05: main 68af85e96196e1cf9f50de9fe24c70f03a1db4a7
+still has UNIMPLEMENTED("update texture: staging"). No upstream submission.
+https://github.com/3Shain/dxmt/blob/68af85e96196e1cf9f50de9fe24c70f03a1db4a7/src/d3d11/d3d11_context_impl.cpp
+https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ne-d3d11-d3d11_usage
+
+UpdateSubresource may target staging resources. Snapshot source data before
+returning, blit into the staging buffer with block-aware offsets/pitches, and
+reuse UseCopyDestination/enc.access completion tracking. Avoid direct writes
+that race GPU use or require CPU_WRITE on a CPU_READ-only staging resource.
+Native regression covers padded source rows, partial updates, source lifetime,
+nonzero array/mip selection, deferred execution, BC1 block offsets and 3D depth pitches.
+
+Assisted-by: LLM
+---
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 5b00f63..0091b77 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -4541,8 +4541,39 @@ public:
+         cmd_cptex.origin = cmd.DstOrigin;
+       });
+     } else if (auto staging_dst = GetStagingResource(cmd.pDst, cmd.DstSubresource)) {
+-      // staging: ...
+-      UNIMPLEMENTED("update texture: staging");
++      // Snapshot before returning, then use the same ordered GPU copy and
++      // staging lifetime tracking as CopyTexture. A direct CPU write could
++      // race an earlier GPU read/write or violate a read-only Map contract.
++      const auto bytes_per_image = cmd.EffectiveRows * cmd.EffectiveBytesPerRow;
++      auto [upload, offset] = AllocateStagingBuffer(bytes_per_image * cmd.DstSize.depth, 16);
++      for (unsigned z = 0; z < cmd.DstSize.depth; z++) {
++        for (unsigned row = 0; row < cmd.EffectiveRows; row++) {
++          const char *src = static_cast<const char *>(pSrcData) + z * SrcDepthPitch + row * SrcRowPitch;
++          upload.updateContents(offset + z * bytes_per_image + row * cmd.EffectiveBytesPerRow,
++                                src, cmd.EffectiveBytesPerRow);
++        }
++      }
++      SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
++      UseCopyDestination(staging_dst);
++      EmitOP([upload, offset, dst_ = std::move(staging_dst),
++              cmd = std::move(cmd), bytes_per_image](ArgumentEncodingContext &enc) {
++        auto [dst, dst_sub_offset] = enc.access(dst_->buffer(), 0, dst_->length, ResourceAccess::Write);
++        const bool bc = cmd.DstFormat.Flag & MTL_DXGI_FORMAT_BC;
++        const auto x = bc ? cmd.DstOrigin.x >> 2 : cmd.DstOrigin.x;
++        const auto y = bc ? cmd.DstOrigin.y >> 2 : cmd.DstOrigin.y;
++        for (unsigned z = 0; z < cmd.DstSize.depth; z++) {
++          for (unsigned row = 0; row < cmd.EffectiveRows; row++) {
++            auto &copy = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
++            copy.type = WMTBlitCommandCopyFromBufferToBuffer;
++            copy.src = upload;
++            copy.src_offset = offset + z * bytes_per_image + row * cmd.EffectiveBytesPerRow;
++            copy.dst = dst->buffer();
++            copy.dst_offset = dst_sub_offset + (cmd.DstOrigin.z + z) * dst_->bytesPerImage +
++                              (y + row) * dst_->bytesPerRow + x * cmd.DstFormat.BytesPerTexel;
++            copy.copy_length = cmd.EffectiveBytesPerRow;
++          }
++        }
++      });
+     } else {
+       UNREACHABLE
+     }
+@@ -5855,4 +5886,4 @@ private:
+ 
+ };
+ 
+-} // namespace dxmt
+\ No newline at end of file
++} // namespace dxmt
+diff --git a/tests/native/d3d11_test.cpp b/tests/native/d3d11_test.cpp
+index 57bccce..43c605b 100644
+--- a/tests/native/d3d11_test.cpp
++++ b/tests/native/d3d11_test.cpp
+@@ -1261,6 +1261,103 @@ test_bc1_texture(Ctx &c) {
+ }
+ 
+ 
++static void
++test_staging_texture_update(Ctx &c) {
++  const char *T = "staging_texture_update";
++  D3D11_TEXTURE2D_DESC desc = {};
++  desc.Width = 8;
++  desc.Height = 8;
++  desc.MipLevels = 2;
++  desc.ArraySize = 2;
++  desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++  desc.SampleDesc = {1, 0};
++  desc.Usage = D3D11_USAGE_STAGING;
++  desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++  Com<ID3D11Texture2D> texture;
++  CHECK_HR(T, c.device->CreateTexture2D(&desc, nullptr, &texture));
++
++  std::vector<uint8_t> whole(40 * 8, 0x11);
++  c.ctx->UpdateSubresource(texture, 0, nullptr, whole.data(), 40, 0);
++  // Source must be snapped before UpdateSubresource returns.
++  memset(whole.data(), 0xff, whole.size());
++  std::vector<uint8_t> patch(20 * 4, 0x77);
++  D3D11_BOX box = {2, 1, 0, 6, 5, 1};
++  c.ctx->UpdateSubresource(texture, 0, &box, patch.data(), 20, 0);
++  memset(patch.data(), 0xff, patch.size());
++  D3D11_MAPPED_SUBRESOURCE mapped = {};
++  CHECK_HR(T, c.ctx->Map(texture, 0, D3D11_MAP_READ, 0, &mapped));
++  bool correct = true;
++  for (UINT y = 0; y < 8; y++) {
++    for (UINT x = 0; x < 8 * 4; x++) {
++      const uint8_t expected = y >= 1 && y < 5 && x >= 2 * 4 && x < 6 * 4 ? 0x77 : 0x11;
++      correct &= static_cast<uint8_t *>(mapped.pData)[y * mapped.RowPitch + x] == expected;
++    }
++  }
++  c.ctx->Unmap(texture, 0);
++  CHECK(T, correct);
++
++  // A nonzero array/mip subresource, recorded before source destruction.
++  Com<ID3D11DeviceContext> deferred;
++  CHECK_HR(T, c.device->CreateDeferredContext(0, &deferred));
++  std::vector<uint8_t> mip(24 * 4, 0x55);
++  deferred->UpdateSubresource(texture, 3, nullptr, mip.data(), 24, 0);
++  memset(mip.data(), 0xff, mip.size());
++  Com<ID3D11CommandList> list;
++  CHECK_HR(T, deferred->FinishCommandList(FALSE, &list));
++  c.ctx->ExecuteCommandList(list, FALSE);
++  CHECK_HR(T, c.ctx->Map(texture, 3, D3D11_MAP_READ, 0, &mapped));
++  correct = true;
++  for (UINT y = 0; y < 4; y++)
++    for (UINT x = 0; x < 4 * 4; x++)
++      correct &= static_cast<uint8_t *>(mapped.pData)[y * mapped.RowPitch + x] == 0x55;
++  c.ctx->Unmap(texture, 3);
++  CHECK(T, correct);
++
++  desc.MipLevels = 1;
++  desc.ArraySize = 1;
++  desc.Format = DXGI_FORMAT_BC1_UNORM;
++  Com<ID3D11Texture2D> bc;
++  CHECK_HR(T, c.device->CreateTexture2D(&desc, nullptr, &bc));
++  std::vector<uint8_t> blocks(24 * 2, 0x22);
++  c.ctx->UpdateSubresource(bc, 0, nullptr, blocks.data(), 24, 0);
++  uint8_t block[8];
++  memset(block, 0x66, sizeof(block));
++  box = {4, 4, 0, 8, 8, 1};
++  c.ctx->UpdateSubresource(bc, 0, &box, block, 8, 0);
++  CHECK_HR(T, c.ctx->Map(bc, 0, D3D11_MAP_READ, 0, &mapped));
++  correct = true;
++  for (UINT y = 0; y < 2; y++)
++    for (UINT x = 0; x < 16; x++)
++      correct &= static_cast<uint8_t *>(mapped.pData)[y * mapped.RowPitch + x] ==
++                 (y == 1 && x >= 8 ? 0x66 : 0x22);
++  c.ctx->Unmap(bc, 0);
++  CHECK(T, correct);
++
++  D3D11_TEXTURE3D_DESC volume_desc = {};
++  volume_desc.Width = 4;
++  volume_desc.Height = 4;
++  volume_desc.Depth = 3;
++  volume_desc.MipLevels = 1;
++  volume_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++  volume_desc.Usage = D3D11_USAGE_STAGING;
++  volume_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++  Com<ID3D11Texture3D> volume;
++  CHECK_HR(T, c.device->CreateTexture3D(&volume_desc, nullptr, &volume));
++  std::vector<uint8_t> slices(120 * 3, 0);
++  for (UINT z = 0; z < 3; z++)
++    memset(slices.data() + z * 120, 0x10 + z, 120);
++  c.ctx->UpdateSubresource(volume, 0, nullptr, slices.data(), 24, 120);
++  memset(slices.data(), 0xff, slices.size());
++  CHECK_HR(T, c.ctx->Map(volume, 0, D3D11_MAP_READ, 0, &mapped));
++  correct = true;
++  for (UINT z = 0; z < 3; z++)
++    for (UINT y = 0; y < 4; y++)
++      for (UINT x = 0; x < 16; x++)
++        correct &= static_cast<uint8_t *>(mapped.pData)[z * mapped.DepthPitch + y * mapped.RowPitch + x] == 0x10 + z;
++  c.ctx->Unmap(volume, 0);
++  CHECK(T, correct);
++}
++
+ int
+ main(int argc, char **argv) {
+   g_out = stdout;
+@@ -1300,6 +1397,7 @@ main(int argc, char **argv) {
+   emit("[PASS] device_create");
+ 
+   test_device_info(c);
++  test_staging_texture_update(c);
+   test_format_support(c);
+   test_buffer_roundtrip(c);
+   test_texture_roundtrip(c);

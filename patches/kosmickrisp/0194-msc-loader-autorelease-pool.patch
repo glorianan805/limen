@@ -1,0 +1,47 @@
+From: Limen local experiment
+Subject: [PATCH] kk: map converter verification inputs and scope their lifetime
+
+Local review only. Upstream checked 2026-11-14; see memory-fit report.
+Generated code and cache identity unchanged.
+
+Assisted-by: LLM
+Generated-by: LLM
+---
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -191,6 +191,7 @@
+ static void
+ msc_load(void)
+ {
++   @autoreleasepool {
+    if (!kk_msc_requested())
+       return;
+    const char *path = getenv("LIMEN_KK_MSC_DYLIB");
+@@ -218,7 +219,8 @@
+       msc_load_reason = "LIMEN_KK_MSC_DYLIB must be an absolute path";
+       return;
+    }
+-   NSData *data = [NSData dataWithContentsOfFile:@(path)];
++   NSData *data = [NSData dataWithContentsOfFile:@(path)
++      options:NSDataReadingMappedIfSafe error:NULL];
+    if (!data || data.length > UINT32_MAX) {
+       msc_load_reason = "cannot read converter for SHA-256";
+       return;
+@@ -239,7 +241,8 @@
+       msc_load_reason = "dyld resolved a different converter";
+       return;
+    }
+-   NSData *after = [NSData dataWithContentsOfFile:@(actual)];
++   NSData *after = [NSData dataWithContentsOfFile:@(actual)
++      options:NSDataReadingMappedIfSafe error:NULL];
+    unsigned char hash[sizeof(msc_hash)];
+    if (!after || after.length > UINT32_MAX)
+       return;
+@@ -252,6 +255,7 @@
+    fprintf(stderr, "LIMEN_KK_MSC converter=%s sha256=", actual);
+    for (unsigned i = 0; i < sizeof(msc_hash); i++) fprintf(stderr, "%02x", msc_hash[i]);
+    fprintf(stderr, " abi=1 sm=6.6 validator=1.8 sdk=4.0b3\n");
++   }
+ }
+ 
+ const unsigned char *

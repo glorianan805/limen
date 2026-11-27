@@ -1,0 +1,92 @@
+From: Limen contributors
+Subject: [PATCH] kk: mark bindless buffers globally coherent only when a shader needs it
+
+Every MSC shader declared all bindless raw buffers globallycoherent, so
+every buffer load became a coherent device load that bypasses the GPU
+cache. That is only required when the shader relies on cross-workgroup
+visibility within one dispatch: Coherent or Volatile accesses, or a memory
+barrier wider than the workgroup on buffer, global or image memory.
+Shaders with neither keep ordinary loads; visibility between dispatches
+comes from Vulkan barriers and is unchanged. Atomics are unaffected.
+
+LIMEN_KK_MSC_COHERENT=auto (default) | all (previous behaviour) | none
+(diagnostic upper bound, not safe). The mode is part of the MSC cache
+identity. Changes generated code.
+
+Assisted-by: LLM
+---
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -56,7 +56,55 @@
+ DEBUG_GET_ONCE_BOOL_OPTION(msc_vertex_log, "LIMEN_KK_MSC_VERTEX_LOG", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(msc_address_log, "LIMEN_KK_MSC_ADDRESS_LOG", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(msc_address_share, "LIMEN_KK_MSC_ADDRESS_SHARE", true)
++DEBUG_GET_ONCE_OPTION(msc_coherent, "LIMEN_KK_MSC_COHERENT", "auto")
+ 
++enum msc_coherent_mode { MSC_COHERENT_AUTO = 1, MSC_COHERENT_ALL = 2, MSC_COHERENT_NONE = 3 };
++
++static enum msc_coherent_mode
++msc_coherent_mode(void)
++{
++   const char *mode = debug_get_option_msc_coherent();
++   if (!strcmp(mode, "all"))
++      return MSC_COHERENT_ALL;
++   if (!strcmp(mode, "none"))
++      return MSC_COHERENT_NONE;
++   return MSC_COHERENT_AUTO;
++}
++
++static bool
++msc_needs_coherent_buffers(nir_shader *nir)
++{
++   switch (msc_coherent_mode()) {
++   case MSC_COHERENT_ALL:
++      return true;
++   case MSC_COHERENT_NONE:
++      return false;
++   case MSC_COHERENT_AUTO:
++      break;
++   }
++   const nir_variable_mode memory =
++      nir_var_mem_ssbo | nir_var_mem_global | nir_var_image;
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (intr->intrinsic == nir_intrinsic_barrier) {
++               if (nir_intrinsic_memory_scope(intr) > SCOPE_WORKGROUP &&
++                   (nir_intrinsic_memory_modes(intr) & memory))
++                  return true;
++               continue;
++            }
++            if (nir_intrinsic_has_access(intr) &&
++                (nir_intrinsic_access(intr) & (ACCESS_COHERENT | ACCESS_VOLATILE)))
++               return true;
++         }
++      }
++   }
++   return false;
++}
++
+ /* Per-draw tables (dynamic buffers, push descriptors, vertex metadata) take
+  * slots from blocks owned by the command buffer. Allocating each table from
+  * the device heap, then freeing all of them at reset, fragmented the heap and
+@@ -457,6 +505,7 @@
+    const char abi[] = "limen-msc-cache-v6-sm66-val18-root32-runtime256-metal3-bounds-minlod-bias-naninf-pullv2-bdav1-coherentv1-sparsestatusv1-minlodv3-samplerorder-texelmirrorv2-customborderv2";
+    blob_write_bytes(&b, abi, sizeof(abi));
+    blob_write_uint32(&b, debug_get_option_msc_address_share() ? 2u : 1u);
++   blob_write_uint32(&b, msc_coherent_mode());
+    /* The identical NIR has different lowering when mutable sampler features
+     * are enabled. Use the same bounded profile as the isolated worker. */
+    blob_write_uint32(&b, msc_compile_features(&dev->vk.enabled_features));
+@@ -2251,7 +2300,7 @@
+    const struct nir_to_dxil_options options = {
+       .environment = DXIL_ENVIRONMENT_VULKAN, .shader_model_max = SHADER_MODEL_6_6,
+       .validator_version_max = DXIL_VALIDATOR_1_8,
+-      .bindless_buffers_are_coherent = true,
++      .bindless_buffers_are_coherent = msc_needs_coherent_buffers(nir),
+       /* Metal's backend unrolls during pipeline compilation. */
+       .skip_loop_unroll = true,
+    };

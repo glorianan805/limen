@@ -1,0 +1,23 @@
+From: Limen contributors
+Subject: [PATCH] kk: capture test build keeps no Metal 4 pipeline archives
+
+PRIVATE CAPTURE TEST ONLY (LIMEN_KK_TEST_GPU_TRIGGER). Metal refuses a GPU
+capture of a device with a Metal 4 archive ("Capturing Metal 4 Archive is not
+supported"). Leave Limen's archive cache disabled, as with
+LIMEN_KK_METAL_CACHE_DIR=0, so no archive or pipeline data set serializer is
+created; pipelines compile without the archive cache in this build. The
+capture trigger reads LIMEN_KK_METAL_CACHE_DIR itself and still works.
+
+Assisted-by: LLM
+---
+diff --git a/src/kosmickrisp/bridge/limen_metal4_cache.h b/src/kosmickrisp/bridge/limen_metal4_cache.h
+--- a/src/kosmickrisp/bridge/limen_metal4_cache.h
++++ b/src/kosmickrisp/bridge/limen_metal4_cache.h
+@@ -356,4 +356,7 @@
+       diskBudget = mib * 1024ull * 1024;
+    }
++#ifdef LIMEN_KK_TEST_GPU_TRIGGER
++   return self;
++#endif
+    const char *override = getenv("LIMEN_KK_METAL_CACHE_DIR");
+    if (override && !strcmp(override, "0"))

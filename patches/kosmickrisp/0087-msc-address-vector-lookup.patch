@@ -1,0 +1,30 @@
+Generated-by: LLM
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_msc_address_nir.h
++++ b/src/kosmickrisp/vulkan/kk_msc_address_nir.h
+@@ -170,6 +170,14 @@
+ }
+ 
+ static bool
++msc_scalarize_global_store(const nir_intrinsic_instr *intr, const void *unused)
++{
++   return intr->intrinsic == nir_intrinsic_store_global &&
++          nir_intrinsic_write_mask(intr) !=
++             BITFIELD_MASK(intr->src[0].ssa->num_components);
++}
++
++static bool
+ msc_lower_buffer_addresses(nir_shader *nir)
+ {
+    bool progress = false;
+@@ -177,7 +185,8 @@
+    NIR_PASS(_, nir, dxil_nir_split_unaligned_loads_stores, nir_var_mem_global);
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
+       nir_address_format_64bit_global);
+-   NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_mem_global, NULL, NULL);
++   NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_mem_global,
++      msc_scalarize_global_store, NULL);
+    unsigned lookup_count = 0;
+    progress |= nir_shader_intrinsics_pass(nir, msc_lower_global_address,
+       nir_metadata_none, &lookup_count);

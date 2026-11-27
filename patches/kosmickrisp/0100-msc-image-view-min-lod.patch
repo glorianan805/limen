@@ -1,0 +1,188 @@
+Assisted-by: LLM
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set.c b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set.c
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+@@ -410,6 +410,7 @@
+    memset(push_set->msc_resources, 0, sizeof(push_set->msc_resources));
+    memset(push_set->msc_samplers, 0, sizeof(push_set->msc_samplers));
+    memset(push_set->msc_aux, 0, sizeof(push_set->msc_aux));
++   memset(push_set->msc_min_lod, 0, sizeof(push_set->msc_min_lod));
+    memset(push_set->msc_sampler_indices, 0, sizeof(push_set->msc_sampler_indices));
+    if (!dev->msc) return;
+    const struct kk_descriptor_set_layout *layout = push_set->layout;
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set.h b/src/kosmickrisp/vulkan/kk_descriptor_set.h
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set.h
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set.h
+@@ -78,6 +78,7 @@
+    struct kk_msc_entry msc_resources[KK_MAX_PUSH_DESCRIPTORS];
+    struct kk_msc_entry msc_samplers[KK_MAX_PUSH_DESCRIPTORS];
+    uint32_t msc_aux[KK_MAX_PUSH_DESCRIPTORS];
++   uint64_t msc_min_lod[KK_MAX_PUSH_DESCRIPTORS];
+    uint8_t msc_sampler_indices[KK_MAX_PUSH_DESCRIPTORS];
+    uint64_t msc_table;
+ };
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -38,6 +38,8 @@
+ 
+ #define MSC_SLOTS (1024 * 1024)
+ #define MSC_SAMPLER_OFFSET (MSC_SLOTS * sizeof(struct kk_msc_entry))
++#define MSC_MIN_LOD_OFFSET (2 * MSC_SAMPLER_OFFSET)
++#define MSC_MIN_LOD_SLOT 1
+ struct msc_allocation { uint32_t base, count; };
+ #include "kk_msc_vertex.h"
+ #include "kk_msc_address_runtime.h"
+@@ -181,7 +183,7 @@
+    id<MTLDevice> metal = (id<MTLDevice>)dev->mtl_handle;
+    struct blob b;
+    blob_init(&b);
+-   const char abi[] = "limen-msc-cache-v6-sm66-val18-root32-runtime256-metal3-bounds-minlod-bias-naninf-pullv2-bdav1-coherentv1-sparsestatusv1";
++   const char abi[] = "limen-msc-cache-v6-sm66-val18-root32-runtime256-metal3-bounds-minlod-bias-naninf-pullv2-bdav1-coherentv1-sparsestatusv1-minlodv2";
+    blob_write_bytes(&b, abi, sizeof(abi));
+    blob_write_bytes(&b, pdev->vk.properties.pipelineCacheUUID, VK_UUID_SIZE);
+    blob_write_bytes(&b, pdev->vk.properties.deviceUUID, VK_UUID_SIZE);
+@@ -457,14 +459,19 @@
+       return VK_SUCCESS;
+    struct kk_msc_device *msc = calloc(1, sizeof(*msc));
+    if (!msc) return VK_ERROR_OUT_OF_HOST_MEMORY;
+-   VkResult result = kk_alloc_bo(dev, NULL, 2 * MSC_SAMPLER_OFFSET, 64, &msc->heap);
++   VkResult result = kk_alloc_bo(dev, NULL, MSC_MIN_LOD_OFFSET + MSC_SLOTS * sizeof(uint64_t), 64, &msc->heap);
+    if (result != VK_SUCCESS) { free(msc); return result; }
+    result = kk_alloc_bo(dev, NULL, 8, 8, &msc->null_table);
+    if (result != VK_SUCCESS) { kk_destroy_bo(dev, msc->heap); free(msc); return result; }
+    memset(msc->null_table->cpu, 0, 8);
+    memset(msc->heap->cpu, 0, msc->heap->size_B);
+    simple_mtx_init(&msc->lock, mtx_plain);
+-   util_vma_heap_init(&msc->slots, 1, MSC_SLOTS - 1);
++   ((struct kk_msc_entry *)msc->heap->cpu)[MSC_MIN_LOD_SLOT] = (struct kk_msc_entry){
++      .address = msc->heap->gpu + MSC_MIN_LOD_OFFSET,
++      .metadata = MSC_SLOTS * sizeof(uint64_t),
++   };
++   util_vma_heap_init(&msc->slots, MSC_MIN_LOD_SLOT + 1,
++                      MSC_SLOTS - MSC_MIN_LOD_SLOT - 1);
+    list_inithead(&msc->address_buffers);
+    dev->msc = msc;
+    @autoreleasepool { msc->cache = [[KKMSCCache alloc] initWithDevice:dev]; }
+@@ -571,6 +578,8 @@
+       struct kk_msc_entry *samplers = (void *)((char *)heap + MSC_SAMPLER_OFFSET);
+       memcpy(heap + base, push->msc_resources, count * sizeof(*heap));
+       memcpy(samplers + base, push->msc_samplers, count * sizeof(*samplers));
++      uint64_t *min_lod = (void *)((char *)heap + MSC_MIN_LOD_OFFSET);
++      memcpy(min_lod + base, push->msc_min_lod, count * sizeof(*min_lod));
+       memset(table.cpu, 0, (count + 1) * 8);
+       for (unsigned i = 0; i < count; i++) {
+          ((uint32_t *)table.cpu)[i * 2] = base + i;
+@@ -631,6 +640,7 @@
+    }
+    memset((char *)dev->msc->heap->cpu + base * 24, 0, count * 24);
+    memset((char *)dev->msc->heap->cpu + MSC_SAMPLER_OFFSET + base * 24, 0, count * 24);
++   memset((char *)dev->msc->heap->cpu + MSC_MIN_LOD_OFFSET + base * 8, 0, count * 8);
+    for (unsigned b = 0; b < layout->binding_count; b++)
+       if (layout->binding[b].type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
+          kk_msc_write(set, b, 0, VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK);
+@@ -673,6 +683,7 @@
+    const struct kk_descriptor_set_binding_layout *b = &set->layout->binding[binding];
+    void *native = (char *)set->mapped_ptr + b->offset + elem * b->stride;
+    struct kk_msc_entry entry = {0}, sampler = {0};
++   uint64_t min_lod = 0;
+    switch (type) {
+    case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+       entry.address = set->addr + b->offset;
+@@ -693,6 +704,7 @@
+       entry.texture = desc->image_gpu_resource_id;
+       float lod = _mesa_half_to_float(desc->image_min_lod_fp16);
+       memcpy(&entry.metadata, &lod, sizeof(lod));
++      min_lod = desc->image_min_lod_uint16 | (entry.metadata << 32);
+       if (type == VK_DESCRIPTOR_TYPE_SAMPLER || type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+          sampler.address = ((uint64_t *)dev->samplers.table.bo->cpu)[desc->sampler_index];
+          float bias = _mesa_half_to_float(desc->sampler_lod_bias_fp16);
+@@ -710,6 +722,9 @@
+    heap[index] = entry;
+    samplers[index] = sampler;
+    uint32_t logical = index - set->msc_base;
++   uint64_t *min_lods = set->msc_shadow ? set->msc_shadow->msc_min_lod :
++      (void *)((char *)dev->msc->heap->cpu + MSC_MIN_LOD_OFFSET);
++   min_lods[set->msc_shadow ? logical : index] = min_lod;
+    set->msc_sampler_indices[logical] = type == VK_DESCRIPTOR_TYPE_SAMPLER || type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    uint32_t *aux = set->msc_shadow ? &set->msc_shadow->msc_aux[logical] :
+       &((uint32_t *)set->msc_table->cpu)[logical * 2 + 1];
+@@ -751,6 +766,8 @@
+    struct kk_msc_entry *heap = dst->msc_device->msc->heap->cpu;
+    struct kk_msc_entry *samplers = (void *)((char *)heap + MSC_SAMPLER_OFFSET);
+    heap[di] = heap[si]; samplers[di] = samplers[si];
++   uint64_t *min_lod = (void *)((char *)heap + MSC_MIN_LOD_OFFSET);
++   min_lod[di] = min_lod[si];
+    uint32_t *d = dst->msc_table->cpu, *s = src->msc_table->cpu;
+    dst->msc_sampler_indices[di - dst->msc_base] = src->msc_sampler_indices[si - src->msc_base];
+    d[(di - dst->msc_base) * 2 + 1] =
+@@ -993,12 +1010,6 @@
+             }
+             if (instr->type == nir_instr_type_tex) {
+                nir_tex_instr *tex = nir_instr_as_tex(instr);
+-               bool buffer = tex->sampler_dim == GLSL_SAMPLER_DIM_BUF;
+-               if (!buffer && features->minLod &&
+-                   (!nir_tex_instr_is_query(tex) || tex->op == nir_texop_lod)) {
+-                  *reason = "runtime image view minLOD requires MSL";
+-                  return false;
+-               }
+                if (nir_tex_instr_need_sampler(tex) && !msc_sampler_is_native(info, tex)) {
+                   if (features->customBorderColors) {
+                      *reason = "runtime custom border sampler may require MSL";
+@@ -1060,6 +1071,45 @@
+    if (has_dest)
+       nir_def_rewrite_uses(&intr->def, nir_if_phi(b, &access->def, zero));
+    nir_instr_remove(&intr->instr);
++   return true;
++}
++
++static bool
++msc_lower_image_view_min_lod(nir_builder *b, nir_tex_instr *tex, void *data)
++{
++   if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF ||
++       nir_tex_instr_is_query(tex))
++      return false;
++
++   int handle = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
++   if (handle < 0)
++      return false;
++
++   b->cursor = nir_before_instr(&tex->instr);
++   nir_def *table = msc_address_heap_descriptor(b,
++      nir_imm_int(b, MSC_MIN_LOD_SLOT), nir_descriptor_type_storage_buffer);
++   nir_def *clamps = nir_load_ssbo(b, 2, 32, table,
++      nir_imul_imm(b, tex->src[handle].src.ssa, sizeof(uint64_t)),
++      .align_mul = 8, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
++   if (tex->op != nir_texop_txf && tex->op != nir_texop_txf_ms &&
++       tex->op != nir_texop_tg4) {
++      nir_tex_src_type source = tex->op == nir_texop_txl ?
++         nir_tex_src_lod : nir_tex_src_min_lod;
++      nir_def *min_lod = nir_channel(b, clamps, 1);
++      nir_def *original = nir_steal_tex_src(tex, source);
++      if (original)
++         min_lod = nir_fmax(b, nir_f2f32(b, original), min_lod);
++      nir_tex_instr_add_src(tex, source, min_lod);
++      return true;
++   }
++   nir_def *min_lod = nir_channel(b, clamps, 0);
++   int lod_src = nir_tex_instr_src_index(tex, nir_tex_src_lod);
++   nir_def *lod = lod_src >= 0 ? nir_u2u32(b, tex->src[lod_src].src.ssa) :
++                                 nir_imm_int(b, 0);
++   nir_def *oob = nir_ult(b, lod, min_lod);
++   b->cursor = nir_after_instr(&tex->instr);
++   nir_def *zero = nir_imm_zero(b, tex->def.num_components, tex->def.bit_size);
++   nir_def_rewrite_uses_after(&tex->def, nir_bcsel(b, oob, zero, &tex->def));
+    return true;
+ }
+ 
+@@ -1221,6 +1271,8 @@
+       .remap_binding = msc_remap, .callback_context = &layout,
+    };
+    dxil_spirv_nir_lower_bindless(nir, &bindless);
++   NIR_PASS(_, nir, nir_shader_tex_pass, msc_lower_image_view_min_lod,
++            nir_metadata_none, NULL);
+    *reason = "descriptor not in pipeline layout";
+    if (layout.missing) goto done;
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));

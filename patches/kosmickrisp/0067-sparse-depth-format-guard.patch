@@ -1,0 +1,27 @@
+Limen qualification guard for steamac sparse residency on Apple M5 Max.
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 plus 0050-0066.
+Origin: From fxgl/steamac 6ef3992d869e41291bb2841bef2e71ae318d2a02
+host/kosmickrisp/patches/0028-kk-sparse-binding-and-residency-with-Metal-4-placeme.patch, Apache-2.0/MIT.
+Modified Mesa files retain MIT. Checked upstream 2026-10-18; sparse is still
+unimplemented in Mesa main d1e369d8a63eb82ba277e4e25d35982ce2760204.
+
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_sparse.c b/src/kosmickrisp/vulkan/kk_sparse.c
+--- a/src/kosmickrisp/vulkan/kk_sparse.c
++++ b/src/kosmickrisp/vulkan/kk_sparse.c
+@@ -92,10 +92,11 @@ kk_sparse_image_supported(const struct kk_physical_device *pdev,
+    if (format == PIPE_FORMAT_NONE)
+       return false;
+ 
+-   /* Metal crashes creating a placement sparse Depth32Float_Stencil8 texture
+-    * and has no sparse stencil. */
++   /* Sparse depth rendering is not qualified: mapped D32 tiles read zero
++    * during depth tests on M5. Stencil placement sparse is unsupported too.
++    * Do not expose formats whose mapped contents we cannot preserve. */
+    const struct util_format_description *desc = util_format_description(format);
+-   if (util_format_has_stencil(desc))
++   if (util_format_has_depth(desc) || util_format_has_stencil(desc))
+       return false;
+ 
+    const struct kk_va_format *va = kk_get_va_format(format);

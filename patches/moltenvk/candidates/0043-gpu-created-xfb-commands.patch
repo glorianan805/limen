@@ -1,0 +1,535 @@
+From: Limen local research
+Subject: [PATCH] Build ordered XFB mesh commands on GPU
+
+Opt-in XFB4 only. Rechecked upstream MoltenVK ICB discussions #1796/#2247
+and #2775 on 2026-10-10; no upstream replacement. Generated shader/archive
+schema 4c4d0013. GPU-written execute ranges; no CPU draw-argument readback.
+
+Assisted-by: LLM
+---
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+@@ -21,6 +21,7 @@
+ #include "MVKCommandPool.h"
+ #include "MVKBuffer.h"
+ #include "MVKPipeline.h"
++#include "MVKCommandResourceFactory.h"
+ #include "MVKFoundation.h"
+ #include "mvk_datatypes.hpp"
+ 
+@@ -276,15 +277,42 @@
+     enc->getDevice()->markLost();
+ }
+ 
+-// Pool size does not depend on CPU-visible arguments. The GPU masks inactive
+-// pages, supplies global IDs and checks the pool budget before any draw executes.
++// Snapshot every buffer emitted by the ordinary binding path on a fresh encoder.
++// Textures, samplers and fixed render state remain on the parent render encoder.
++struct XfbBindingSnapshot {
++    MVKCommandEncoder* owner;
++    MVKStageResourceBindings::Buffer bindings[3][31] = {};
++    bool invalid = false;
++};
++static thread_local XfbBindingSnapshot* xfbSnapshot = nullptr;
++static void captureXfbBinding(id<MTLCommandEncoder> encoder, SEL selector, id<MTLBuffer> buffer,
++                              NSUInteger offset, NSUInteger index, const void* bytes,
++                              NSUInteger length, unsigned operation) {
++    auto* snapshot = xfbSnapshot;
++    if (!snapshot || encoder != snapshot->owner->_mtlRenderEncoder) return;
++    int stage = selector == @selector(setObjectBuffer:offset:atIndex:) ? 0 :
++                selector == @selector(setMeshBuffer:offset:atIndex:) ? 1 :
++                selector == @selector(setFragmentBuffer:offset:atIndex:) ? 2 : -1;
++    if (stage < 0) return;
++    if (index >= 31) { snapshot->invalid = true; return; }
++    if (operation == 1) {
++        auto* allocation = snapshot->owner->copyToTempMTLBufferAllocation(bytes, length);
++        if (!allocation) { snapshot->invalid = true; return; }
++        buffer = allocation->_mtlBuffer; offset = allocation->_offset;
++    } else if (operation == 2) {
++        buffer = snapshot->bindings[stage][index].buffer;
++        if (!buffer) { snapshot->invalid = true; return; }
++    }
++    snapshot->bindings[stage][index] = {buffer, offset};
++}
+ static void encodePagedGeometryIndirect(MVKCommandEncoder* enc, id<MTLBuffer> arguments,
+                                        VkDeviceSize offset, uint32_t stride, uint32_t draws,
+                                        const MVKIndexMTLBufferBinding* index) {
+-    constexpr uint32_t pageSize = 1024, maxPages = 64;
++    constexpr uint32_t pageSize = 1024;
+     auto* pipeline = enc->getGraphicsPipeline();
+     uint32_t layout[71] = {};
+-    if (!pipeline->getOrderedXfbLayout(layout + 3, layout + 7, layout[1], layout[2])) {
++    if (!pipeline->getOrderedXfbLayout(layout + 3, layout + 7, layout[1], layout[2]) ||
++        !pipeline->getXfbScatterPipelineState()) {
+         pagedXfbError(enc, "Paged XFB has no supported capture layout; no fallback."); return;
+     }
+     uint64_t records = uint64_t(pageSize) * layout[1];
+@@ -292,8 +320,7 @@
+     for (uint32_t b = 0; b < 4; ++b) bytes += records * layout[3+b];
+     uint64_t budget = 64ull * 1024 * 1024;
+     if (const char* configured = getenv("LIMEN_MOLTENVK_XFB_SCRATCH_BYTES")) {
+-        char* end = nullptr;
+-        budget = strtoull(configured, &end, 10);
++        char* end = nullptr; budget = strtoull(configured, &end, 10);
+         if (!*configured || *end || !budget) {
+             pagedXfbError(enc, "Invalid paged XFB scratch budget."); return;
+         }
+@@ -301,34 +328,89 @@
+     if (bytes > budget || bytes > enc->getMTLDevice().maxBufferLength) {
+         pagedXfbError(enc, "Paged XFB scratch budget exhausted; no fallback or partial capture."); return;
+     }
++    // Command storage is physical allocation, not a fixed number of CPU draws.
++    // Reserve up to 64 MiB of metadata, bounded by the Metal buffer limit.
++    uint64_t commandBudget = std::min(uint64_t(64ull * 1024 * 1024), uint64_t(enc->getMTLDevice().maxBufferLength));
++    uint32_t maxPages = uint32_t(commandBudget / 2048);
+     auto page = prepareOrderedXfb(enc, 0, 0, pageSize);
+-    if (!page.table || !page.scratch) {
++    if (!page.table || !page.scratch || !maxPages) {
+         pagedXfbError(enc, "Paged XFB scratch allocation failed; no fallback."); return;
+     }
+-    auto* dispatch = enc->getTempMTLBuffer(maxPages * sizeof(MTLDispatchThreadgroupsIndirectArguments), true);
+-    auto* infos = enc->getTempMTLBuffer(maxPages * sizeof(DrawInfo), true);
+-    if (!dispatch || !infos) { pagedXfbError(enc, "Paged XFB metadata allocation failed."); return; }
++    auto params = enc->copyToTempMTLBufferAllocation(page.params, sizeof(page.params));
+     DrawInfo prototype = {};
+     prototype.indexed = index != nullptr;
+     prototype.indexSize = index ? mvkMTLIndexTypeSizeInBytes((MTLIndexType)index->mtlIndexType) : 0;
+     prototype.indexBuffer = index ? index->mtlBuffer.gpuAddress + index->offset : 0;
+     prototype.topoStrip = enc->getVkGraphics().getPrimitiveTopology();
+     geometryVertexStrides(enc, prototype.vertexStrides);
+-    uint32_t config[2] = {pageSize, maxPages};
++    uint32_t config[4] = {pageSize, maxPages, pipeline->getDrawInfoBufferIndex(), 0};
++    auto function = enc->getDevice()->getCommandResourceFactory()->newPagedXfbFunction("mvkPagedXfbDraw");
++    auto argumentEncoder = [function newArgumentEncoderWithBufferIndex:6];
++    [function release];
++    if (!params || !argumentEncoder) { pagedXfbError(enc, "Paged XFB binding allocation failed."); return; }
+     for (uint32_t draw = 0; draw < draws; ++draw) {
+-        id<MTLBuffer> status = [enc->getMTLDevice() newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
+-        if (!status) { pagedXfbError(enc, "Paged XFB status allocation failed."); return; }
+-        *(uint32_t*)status.contents = 0;
++        auto desc = [MTLIndirectCommandBufferDescriptor new];
++        desc.commandTypes = MTLIndirectCommandTypeDrawMeshThreadgroups;
++        desc.inheritBuffers = NO; desc.inheritPipelineState = NO;
++        desc.maxObjectBufferBindCount = 31; desc.maxMeshBufferBindCount = 31;
++        desc.maxFragmentBufferBindCount = 31;
++        auto icb = [enc->getMTLDevice() newIndirectCommandBufferWithDescriptor:desc maxCommandCount:maxPages*2 options:0];
++        [desc release];
++        auto* infos = enc->getTempMTLBuffer(maxPages * sizeof(DrawInfo), true);
++        auto* engine = enc->getTempMTLBuffer(argumentEncoder.encodedLength);
++        id<MTLBuffer> status = [enc->getMTLDevice() newBufferWithLength:16 options:MTLResourceStorageModeShared];
++        if (!icb || !infos || !engine || !status) {
++            [icb release]; [status release]; [argumentEncoder release];
++            pagedXfbError(enc, "Paged XFB command storage allocation failed."); return;
++        }
++        memset(status.contents, 0, 16);
++        // A fresh encoder forces immediate/push/argument buffers to be exported.
++        enc->encodeStoreActions(true);
++        enc->beginMetalRenderPass(kMVKCommandUseRestartSubpass);
++        XfbBindingSnapshot snapshot = {enc};
++        xfbSnapshot = &snapshot; mvkXfbBufferCapture = captureXfbBinding;
++        enc->encodeStoreActions(true);
++        enc->finalizeDrawState(kMVKGraphicsStageRasterization);
++        for (size_t binding : pipeline->getVkVertexBuffers()) {
++            const auto& vb = enc->getVkGraphics()._vertexBuffers[binding];
++            MVKResourceBinder::Object().setBuffer(enc->_mtlRenderEncoder, vb.mtlBuffer, vb.offset,
++                pipeline->getMetalBufferIndexForVertexAttributeBinding((uint32_t)binding));
++        }
++        mvkXfbBufferCapture = nullptr; xfbSnapshot = nullptr;
++        if (snapshot.invalid || enc->_transformFeedbackBufferIndex >= 31 || config[2] >= 31 || !pipeline->hasValidMTLPipelineStates()) {
++            [icb release]; [status release]; [argumentEncoder release];
++            pagedXfbError(enc, "Paged XFB cannot export shader buffer bindings."); return;
++        }
++        snapshot.bindings[1][enc->_transformFeedbackBufferIndex] = {page.table->_mtlBuffer, page.table->_offset};
++        for (const auto* binding : {&enc->_transformFeedbackCounterBinding,
++                                   &enc->_transformFeedbackCapacityBinding,
++                                   &enc->_transformFeedbackBaseBinding})
++            if (binding->mtlBuffer && binding->index < 31)
++                snapshot.bindings[1][binding->index] = {binding->mtlBuffer, binding->offset};
++        [argumentEncoder setArgumentBuffer:engine->_mtlBuffer offset:engine->_offset];
++        [argumentEncoder setIndirectCommandBuffer:icb atIndex:0];
++        [argumentEncoder setRenderPipelineState:pipeline->getMainPipelineState() atIndex:1];
++        [argumentEncoder setRenderPipelineState:pipeline->getXfbScatterPipelineState() atIndex:2];
++        for (uint32_t stage = 0; stage < 3; ++stage) for (uint32_t b = 0; b < 31; ++b) {
++            const auto& binding = snapshot.bindings[stage][b];
++            [argumentEncoder setBuffer:binding.buffer offset:binding.offset atIndex:3+stage*31+b];
++        }
++        [argumentEncoder setBuffer:infos->_mtlBuffer offset:infos->_offset atIndex:96];
++        [argumentEncoder setBuffer:page.table->_mtlBuffer offset:page.table->_offset atIndex:97];
++        [argumentEncoder setBuffer:enc->_transformFeedbackCounterBinding.mtlBuffer offset:enc->_transformFeedbackCounterBinding.offset atIndex:98];
++        [argumentEncoder setBuffer:enc->_transformFeedbackCapacityBinding.mtlBuffer offset:enc->_transformFeedbackCapacityBinding.offset atIndex:99];
++        [argumentEncoder setBuffer:params->_mtlBuffer offset:params->_offset atIndex:100];
+         enc->encodeStoreActions(true);
+         auto compute = enc->getMTLComputeEncoder(kMVKCommandUseDrawIndirectConvertBuffers);
+         auto& state = enc->getMtlCompute();
+         state.bindPipeline(compute, enc->getCommandEncodingPool()->getPagedXfbMTLComputePipelineState());
+-        state.bindBuffer(compute, arguments, offset + uint64_t(draw) * stride, 0);
+-        state.bindBuffer(compute, dispatch->_mtlBuffer, dispatch->_offset, 1);
+-        state.bindBuffer(compute, infos->_mtlBuffer, infos->_offset, 2);
++        state.bindBuffer(compute, arguments, offset + uint64_t(draw)*stride, 0);
++        state.bindBuffer(compute, status, 0, 1);
+         state.bindBytes(compute, &prototype, sizeof(prototype), 3);
+-        state.bindBuffer(compute, status, 0, 4);
+         state.bindBytes(compute, config, sizeof(config), 5);
++        state.bindBuffer(compute, engine->_mtlBuffer, engine->_offset, 6);
++        [compute useResource:icb usage:MTLResourceUsageWrite];
++        [compute useResource:infos->_mtlBuffer usage:MTLResourceUsageWrite];
+         [compute dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+         auto* device = enc->getDevice();
+         [enc->_mtlCmdBuffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+@@ -337,29 +419,23 @@
+                 device->markLost();
+             }
+         }];
+-        [status release]; // Completion block owns the status; no draw-argument readback.
+         enc->beginMetalRenderPass(kMVKCommandUseRestartSubpass);
+-        for (uint32_t p = 0; p < maxPages; ++p) {
+-            enc->finalizeDrawState(kMVKGraphicsStageRasterization);
+-            if (!pipeline->hasValidMTLPipelineStates()) return;
+-            bindGeometryVertexBuffers(enc, pipeline);
+-            if (index) [enc->_mtlRenderEncoder useResource:index->mtlBuffer usage:MTLResourceUsageRead stages:MTLRenderStageObject];
+-            bindOrderedXfb(enc, page);
+-            for (const auto* binding : {&enc->_transformFeedbackCounterBinding,
+-                                       &enc->_transformFeedbackCapacityBinding,
+-                                       &enc->_transformFeedbackBaseBinding}) {
+-                if (binding->mtlBuffer) {
+-                    MVKResourceBinder::Mesh().setBuffer(enc->_mtlRenderEncoder, binding->mtlBuffer, binding->offset, binding->index);
+-                    [enc->_mtlRenderEncoder useResource:binding->mtlBuffer usage:MTLResourceUsageRead | MTLResourceUsageWrite stages:MTLRenderStageMesh];
+-                }
+-            }
+-            [enc->_mtlRenderEncoder setObjectBuffer:infos->_mtlBuffer offset:infos->_offset + p * sizeof(DrawInfo) atIndex:pipeline->getDrawInfoBufferIndex()];
+-            [enc->_mtlRenderEncoder drawMeshThreadgroupsWithIndirectBuffer:dispatch->_mtlBuffer
+-                indirectBufferOffset:dispatch->_offset + p * sizeof(MTLDispatchThreadgroupsIndirectArguments)
+-                threadsPerObjectThreadgroup:MTLSizeMake(1,1,1) threadsPerMeshThreadgroup:MTLSizeMake(1,1,1)];
+-            finishOrderedXfb(enc, page);
+-        }
+-    }
++        enc->encodeStoreActions(true);
++        enc->finalizeDrawState(kMVKGraphicsStageRasterization);
++        for (uint32_t stage = 0; stage < 3; ++stage) for (uint32_t b = 0; b < 31; ++b)
++            if (snapshot.bindings[stage][b].buffer)
++                [enc->_mtlRenderEncoder useResource:snapshot.bindings[stage][b].buffer usage:MTLResourceUsageRead | MTLResourceUsageWrite stages:MTLRenderStageObject | MTLRenderStageMesh | MTLRenderStageFragment];
++        for (const auto* allocation : {page.scratch, page.table, params, infos})
++            [enc->_mtlRenderEncoder useResource:allocation->_mtlBuffer usage:MTLResourceUsageRead | MTLResourceUsageWrite stages:MTLRenderStageObject | MTLRenderStageMesh];
++        for (const auto& output : enc->_transformFeedbackOutputs)
++            if (output.mtlBuffer) [enc->_mtlRenderEncoder useResource:output.mtlBuffer usage:MTLResourceUsageWrite stages:MTLRenderStageMesh];
++        if (index) [enc->_mtlRenderEncoder useResource:index->mtlBuffer usage:MTLResourceUsageRead stages:MTLRenderStageObject];
++        [enc->_mtlRenderEncoder useResource:icb usage:MTLResourceUsageRead];
++        [enc->_mtlRenderEncoder executeCommandsInBuffer:icb indirectBuffer:status indirectBufferOffset:4];
++        [enc->_mtlCmdBuffer addCompletedHandler:^(id<MTLCommandBuffer>) { (void)icb; }];
++        [icb release]; [status release];
++    }
++    [argumentEncoder release];
+ }
+ 
+ static void encodeGeometryIndirect(MVKCommandEncoder* cmdEncoder,
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdRendering.mm b/MoltenVK/MoltenVK/Commands/MVKCmdRendering.mm
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdRendering.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdRendering.mm
+@@ -621,6 +621,7 @@
+ 		uint32_t b = _firstCounterBuffer + i;
+ 		if (b >= 4 || !_counterBuffers[i]) continue;
+ 		MVKBuffer* source = _counterBuffers[i];
++		cmdEncoder->encodeStoreActions(true);
+ 		id<MTLBlitCommandEncoder> mtlBlitEnc = cmdEncoder->getMTLBlitEncoder(kMVKCommandUseCopyBuffer);
+ 		[mtlBlitEnc copyFromBuffer: source->getMTLBuffer()
+ 					  sourceOffset: source->getMTLBufferOffset() + _counterBufferOffsets[i]
+@@ -678,6 +679,7 @@
+ 		if (b >= 4 || !_counterBuffers[i] || !cmdEncoder->_transformFeedbackCounterBinding.mtlBuffer) continue;
+ 		const auto& counter = cmdEncoder->_transformFeedbackCounterBinding;
+ 		MVKBuffer* destination = _counterBuffers[i];
++		cmdEncoder->encodeStoreActions(true);
+ 		id<MTLBlitCommandEncoder> mtlBlitEnc = cmdEncoder->getMTLBlitEncoder(kMVKCommandUseCopyBuffer);
+ 		[mtlBlitEnc copyFromBuffer: counter.mtlBuffer
+ 					  sourceOffset: counter.offset + b * sizeof(uint32_t)
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.h b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.h
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.h
+@@ -47,6 +47,10 @@
+ #pragma mark - Dynamic Resource Binders
+ 
+ /** Provides dynamic dispatch for binding resources to an encoder. */
++// Scoped per-thread export for the explicitly opted-in XFB ICB path.
++using MVKBufferCapture = void(*)(id<MTLCommandEncoder>, SEL, id<MTLBuffer>, NSUInteger,
++                               NSUInteger, const void*, NSUInteger, unsigned);
++extern thread_local MVKBufferCapture mvkXfbBufferCapture;
+ struct MVKResourceBinder {
+ 	typedef void (*UseResource)(id<MTLCommandEncoder> encoder, id<MTLResource> resource, MTLResourceUsage usage, MVKResourceUsageStages stages);
+ 	SEL _setBytes;
+@@ -65,6 +69,7 @@
+ 		return { T::selSetBytes(), T::selSetBuffer(), T::selSetOffset(), T::selSetTexture(), T::selSetSampler(), T::selSetBytesDynamic(), T::selSetBufferDynamic(), T::selSetOffsetDynamic(), T::useResource() };
+ 	}
+ 	void setBytes(id<MTLCommandEncoder> encoder, const void* bytes, NSUInteger length, NSUInteger index) const {
++        if (mvkXfbBufferCapture) mvkXfbBufferCapture(encoder, _setBuffer, nil, 0, index, bytes, length, 1);
+ 		if (_setBytesDynamic) {
+ 			reinterpret_cast<void(*)(id, SEL, const void*, NSUInteger, NSUInteger, NSUInteger)>(objc_msgSend)(encoder, _setBytesDynamic, bytes, length, NSUIntegerMax /* MTLAttributeStrideStatic */, index);
+ 		} else {
+@@ -72,6 +77,7 @@
+ 		}
+ 	}
+ 	void setBuffer(id<MTLCommandEncoder> encoder, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger index) const {
++        if (mvkXfbBufferCapture) mvkXfbBufferCapture(encoder, _setBuffer, buffer, offset, index, nullptr, 0, 0);
+ 		if (_setBufferDynamic) {
+ 			reinterpret_cast<void(*)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger, NSUInteger)>(objc_msgSend)(encoder, _setBufferDynamic, buffer, offset, NSUIntegerMax /* MTLAttributeStrideStatic */, index);
+ 		} else {
+@@ -79,6 +85,7 @@
+ 		}
+ 	}
+ 	void setBufferOffset(id<MTLCommandEncoder> encoder, NSUInteger offset, NSUInteger index) const {
++        if (mvkXfbBufferCapture) mvkXfbBufferCapture(encoder, _setBuffer, nil, offset, index, nullptr, 0, 2);
+ 		if (_setOffsetDynamic) {
+ 			reinterpret_cast<void(*)(id, SEL, NSUInteger, NSUInteger, NSUInteger)>(objc_msgSend)(encoder, _setOffsetDynamic, offset, NSUIntegerMax /* MTLAttributeStrideStatic */, index);
+ 		} else {
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+@@ -26,6 +26,7 @@
+ #include "mvk_datatypes.hpp"
+ 
+ using namespace std;
++thread_local MVKBufferCapture mvkXfbBufferCapture = nullptr;
+ 
+ #if MVK_USE_METAL_PRIVATE_API
+ // An extension of the MTLRenderCommandEncoder protocol to declare the setLineWidth: method.
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h b/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
+@@ -25,6 +25,7 @@
+ 
+ static NSString* _MVKStaticCmdShaderSource = @R"(
+ #include <metal_stdlib>
++#include <metal_command_buffer>
+ using namespace metal;
+ 
+ // Vulkan permits no fragment stage; Metal mesh pipelines require one.
+@@ -81,6 +82,60 @@
+     for (uint i = 0; i < invocationCount * maxVertices; ++i) writableEnds[i] = 0;
+ }
+ 
++struct XfbScatterVertex { float4 position [[position]]; };
++using XfbScatterMesh = metal::mesh<XfbScatterVertex, void, 1, 1, metal::topology::point>;
++[[mesh]] void mvkOrderedXfbMesh(const device ulong* table [[buffer(0)]],
++                              device uint* counters [[buffer(1)]],
++                              const device uint* capacities [[buffer(2)]],
++                              constant uint* params [[buffer(3)]], XfbScatterMesh raster) {
++    raster.set_primitive_count(0);
++    uint invocationCount = params[0], maxVertices = params[1], vpp = params[2];
++    const device uint* counts = reinterpret_cast<const device uint*>(table[4]);
++    const device uint* ends = reinterpret_cast<const device uint*>(table[5]);
++    uint cursor[4];
++    for (uint b = 0; b < 4; ++b) cursor[b] = counters[b];
++    bool full = false;
++    for (uint invocation = 0; invocation < invocationCount && !full; ++invocation) {
++        uint length = min(counts[invocation], maxVertices), stripStart = 0;
++        for (uint v = 0; v < length && !full; ++v) {
++            if (v - stripStart + 1 >= vpp) {
++                bool fits = true;
++                for (uint b = 0; b < 4; ++b) {
++                    uint stride = params[3 + b];
++                    if (stride) fits &= table[6 + b] != 0 && cursor[b] <= capacities[b] &&
++                        vpp <= (capacities[b] - cursor[b]) / stride;
++                }
++                if (!fits) { full = true; break; }
++                for (uint k = 0; k < vpp; ++k) {
++                    uint sourceVertex = v - vpp + 1 + k;
++                    // Vulkan triangle strips alternate winding; capture lists
++                    // use the same primitive ordering as rasterization.
++                    if (vpp == 3 && ((v - stripStart - 2) & 1) && k < 2)
++                        sourceVertex = v - 1 - k;
++                    uint raw = invocation * maxVertices + sourceVertex;
++                    for (uint b = 0; b < 4; ++b) {
++                        uint stride = params[3 + b];
++                        if (!stride) continue;
++                        const device uchar* src = reinterpret_cast<const device uchar*>(table[b]) + raw * stride;
++                        device uchar* dst = reinterpret_cast<device uchar*>(table[6 + b]) + cursor[b];
++                        for (uint byte = 0; byte < stride; ++byte)
++                            if (params[7 + b * 16 + byte / 32] & (1u << (byte % 32))) dst[byte] = src[byte];
++                        cursor[b] += stride;
++                    }
++                }
++            }
++            if (ends[invocation * maxVertices + v]) stripStart = v + 1;
++        }
++    }
++    for (uint b = 0; b < 4; ++b) if (params[3 + b]) counters[b] = cursor[b];
++    // Reused pages must not retain output counts/strip ends from earlier work.
++    device uint* writableCounts = reinterpret_cast<device uint*>(table[4]);
++    device uint* writableEnds = reinterpret_cast<device uint*>(table[5]);
++    for (uint i = 0; i < invocationCount; ++i) writableCounts[i] = 0;
++    for (uint i = 0; i < invocationCount * maxVertices; ++i) writableEnds[i] = 0;
++}
++
++
+ 
+ typedef struct {
+ 	float2 a_position [[attribute(0)]];
+@@ -456,30 +511,62 @@
+ 	}
+ }
+ 
+-// Fixed command pool, GPU-owned active ranges. Never read draw arguments on host.
++struct XfbIcbEngine {
++    command_buffer commands [[id(0)]];
++    render_pipeline_state emit [[id(1)]];
++    render_pipeline_state scatter [[id(2)]];
++    array<device char*,31> objects [[id(3)]];
++    array<device char*,31> meshes [[id(34)]];
++    array<device char*,31> fragments [[id(65)]];
++    device MVKMeshDrawInfo* infos [[id(96)]];
++    const device ulong* table [[id(97)]];
++    device uint* counters [[id(98)]];
++    const device uint* capacities [[id(99)]];
++    const device uint* params [[id(100)]];
++};
++// CPU reserves bounded command storage; GPU publishes only active commands.
++// No invocation counts or draw arguments return to the CPU.
+ kernel void mvkPagedXfbDraw(const device uint* args [[buffer(0)]],
+-                          device MTLDispatchThreadgroupsIndirectArguments* dispatch [[buffer(1)]],
+-                          device MVKMeshDrawInfo* info [[buffer(2)]],
++                          device uint* status [[buffer(1)]],
+                           constant MVKMeshDrawInfo& prototype [[buffer(3)]],
+-                          device uint* status [[buffer(4)]],
+-                          constant uint2& config [[buffer(5)]]) {
++                          constant uint3& config [[buffer(5)]],
++                          device XfbIcbEngine& engine [[buffer(6)]]) {
+     uint primitives = meshThreadgroupCount(args[0], prototype.topoStrip);
+     ulong invocations = ulong(primitives) * ulong(args[1]);
+-    // A 32x32 product fits in 64 bits; the pool product is likewise wide.
+-    bool exhausted = invocations > ulong(config.x) * config.y;
+-    status[0] = exhausted ? 1u : 0u;
+-    for (uint page = 0; page < config.y; ++page) {
++    ulong pages = invocations / config.x + (invocations % config.x != 0);
++    status[0] = pages > config.y ? 1u : 0u;
++    status[1] = 0; status[2] = 0;
++    if (status[0]) return; // Never publish a partial execute range.
++    for (uint page = 0; page < uint(pages); ++page) {
+         ulong first = ulong(page) * config.x;
+-        uint length = exhausted || first >= invocations ? 0u : uint(min(ulong(config.x), invocations-first));
+-        dispatch[page] = {length, 1, 1};
+-        info[page] = prototype;
+-        info[page].vertexCount = args[0];
+-        info[page].vertexOffset = prototype.indexed ? args[3] : args[2];
+-        info[page].firstInstance = prototype.indexed ? args[4] : args[3];
+-        if (prototype.indexed) info[page].indexBuffer += ulong(args[2]) * prototype.indexSize;
+-        info[page].invocationBase = first;
+-        info[page].paged = 1;
++        uint length = uint(min(ulong(config.x), invocations-first));
++        engine.infos[page] = prototype;
++        engine.infos[page].vertexCount = args[0];
++        engine.infos[page].vertexOffset = prototype.indexed ? args[3] : args[2];
++        engine.infos[page].firstInstance = prototype.indexed ? args[4] : args[3];
++        if (prototype.indexed) engine.infos[page].indexBuffer += ulong(args[2]) * prototype.indexSize;
++        engine.infos[page].invocationBase = first;
++        engine.infos[page].paged = 1;
++        render_command emit(engine.commands, page*2);
++        emit.set_render_pipeline_state(engine.emit);
++        for (uint b = 0; b < 31; ++b) {
++            if (engine.objects[b]) emit.set_object_buffer(engine.objects[b], b);
++            if (engine.meshes[b]) emit.set_mesh_buffer(engine.meshes[b], b);
++            if (engine.fragments[b]) emit.set_fragment_buffer(engine.fragments[b], b);
++        }
++        emit.set_object_buffer(engine.infos+page, config.z);
++        emit.draw_mesh_threadgroups(uint3(length,1,1),uint3(1),uint3(1));
++        emit.set_barrier();
++        render_command scatter(engine.commands, page*2+1);
++        scatter.set_render_pipeline_state(engine.scatter);
++        scatter.set_mesh_buffer(engine.table,0);
++        scatter.set_mesh_buffer(engine.counters,1);
++        scatter.set_mesh_buffer(engine.capacities,2);
++        scatter.set_mesh_buffer(engine.params,3);
++        scatter.draw_mesh_threadgroups(uint3(1),uint3(1),uint3(1));
++        scatter.set_barrier();
+     }
++    status[2] = uint(pages)*2;
+ }
+ 
+ kernel void cmdDrawIndirectMeshConvertBuffers(const device char* srcBuff [[buffer(0)]],
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.h b/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.h
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.h
+@@ -284,6 +284,7 @@
+ class MVKCommandResourceFactory : public MVKBaseDeviceObject {
+ 
+ public:
++    id<MTLFunction> newPagedXfbFunction(const char* name) { return newFunctionNamed(name); }
+ 
+ 	/** Returns the Vulkan API opaque object controlling this object. */
+ 	MVKVulkanAPIObject* getVulkanAPIObject() override { return _device->getVulkanAPIObject(); };
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -2705,7 +2705,9 @@
+ 													supportsMTLGPUFamily(Metal3) &&
+ 													_metalFeatures.argumentBuffersTier >= MTLArgumentBuffersTier2);
+ 
+-	_isUsingMetalArgumentBuffers = _metalFeatures.descriptorSetArgumentBuffers && getMVKConfig().useMetalArgumentBuffers;
++    // This opt-in build emits mesh ICB commands. Metal requires textures and
++    // samplers used by ICB shaders to be carried in argument buffers.
++    _isUsingMetalArgumentBuffers = _metalFeatures.descriptorSetArgumentBuffers;
+ 
+ #define checkSupportsMTLCounterSamplingPoint(mtlSP, mvkSP)  \
+ 	if ([_mtlDevice supportsCounterSampling: MTLCounterSamplingPointAt ##mtlSP ##Boundary]) {  \
+@@ -3299,7 +3301,7 @@
+ 	uuidComponentOffset += sizeof(mtlFeatures);
+ 
+ 	// Limen archive schema: reject caches missing fork/depth-clip options.
+-	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d0012);
++	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d0013);
+ }
+ 
+ // Combine OS major (8 bits), OS minor (8 bits), Mac GPU family (8 bits), and
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
+@@ -257,6 +257,7 @@
+ 
+ 	/** Returns the MTLRenderPipelineState for the final stage of the pipeline */
+ 	id<MTLRenderPipelineState> getMainPipelineState() const { return _mtlPipelineState; }
++    id<MTLRenderPipelineState> getXfbScatterPipelineState() const { return _mtlXfbScatterState; }
+ 
+ 	/** Returns the MTLRenderPipelineState for the final stage of the pipeline */
+ 	id<MTLRenderPipelineState> getMultiviewPipelineState(uint32_t mv) const {
+@@ -417,6 +418,7 @@
+ 	id<MTLComputePipelineState> _mtlTessVertexStageIndex32State = nil;
+ 	id<MTLComputePipelineState> _mtlTessControlStageState = nil;
+ 	id<MTLRenderPipelineState> _mtlPipelineState = nil;
++    id<MTLRenderPipelineState> _mtlXfbScatterState = nil;
+ 
+ 	MVKShaderImplicitRezBinding _reservedVertexAttributeBufferCount;
+ 	VkPrimitiveTopology _vkPrimitiveTopology;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -1356,7 +1356,23 @@
+ #if MVK_XCODE_14
+ 	} else if (isGeometryPipeline()) {
+ 		MTLMeshRenderPipelineDescriptor* plDesc = newMTLMeshRenderPipelineDescriptor(pCreateInfo, reflectData, pVertexSS, pVertexFB, pGeometrySS, pGeometryFB, pFragmentSS, pFragmentFB);    // temp retain
+-		if (plDesc) getOrCompilePipeline(plDesc, _mtlPipelineState);
++        if (plDesc) {
++            plDesc.supportIndirectCommandBuffers = YES;
++            getOrCompilePipeline(plDesc, _mtlPipelineState);
++            uint32_t strides[4] = {}, masks[64] = {}, maxVertices = 0, vpp = 0;
++            if (getOrderedXfbLayout(strides, masks, maxVertices, vpp)) {
++                MTLMeshRenderPipelineDescriptor* scatter = [plDesc copy];
++                scatter.objectFunction = nil;
++                auto function = _device->getCommandResourceFactory()->newPagedXfbFunction("mvkOrderedXfbMesh");
++                scatter.meshFunction = function;
++                auto fragment = _device->getCommandResourceFactory()->newMeshDepthOnlyFragmentFunction();
++                scatter.fragmentFunction = fragment;
++                scatter.maxTotalThreadsPerMeshThreadgroup = 1;
++                for (uint32_t i = 0; i < 8; ++i) scatter.colorAttachments[i].writeMask = MTLColorWriteMaskNone;
++                getOrCompilePipeline(scatter, _mtlXfbScatterState);
++                [function release]; [fragment release]; [scatter release];
++            }
++        }
+ 		else _hasValidMTLPipelineStates = false;
+ 		[plDesc release];                                                                                // temp release
+ #endif
+@@ -2932,6 +2948,7 @@
+ 		[_mtlTessVertexStageIndex32State release];
+ 		[_mtlTessControlStageState release];
+ 		[_mtlPipelineState release];
++        [_mtlXfbScatterState release];
+ 		if (_ownsVertexModule) delete _vertexModule;
+ 		if (_ownsTessCtlModule) delete _tessCtlModule;
+ 		if (_ownsTessEvalModule) delete _tessEvalModule;

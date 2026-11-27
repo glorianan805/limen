@@ -1,0 +1,58 @@
+Opt-in MSL wrapping 32/64-bit integer arithmetic for software fp64. Captured Zink NIR
+and SPIR-V return the correct tie on lavapipe; signed MSL INT_MIN + INT_MIN
+is optimized to a false equality on Metal. Unsigned arithmetic preserves
+SPIR-V modulo semantics. Upstream checked 2026-10-10: Mesa !44334 unchanged
+(open); SPIRV-Cross issue 1947 discusses signed shift UB, not this add bug.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/44334
+https://github.com/KhronosGroup/SPIRV-Cross/issues/1947
+Archive schema 4c4d000b -> 4c4d000e; XFB builds rebase to 4c4d0010.
+Assisted-by: LLM
+
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -10308,6 +10308,37 @@
+ 
+ 	switch (opcode)
+ 	{
++	// SPIR-V integer arithmetic wraps. MSL signed overflow is undefined;
++	// in particular, (INT_MIN + INT_MIN) == 0 must remain true for soft-fp64.
++	case OpIAdd:
++	case OpISub:
++	case OpIMul:
++		if (integer_width < 32)
++		{
++			CompilerGLSL::emit_instruction(instruction);
++			break;
++		}
++		emit_binary_op_cast(ops[0], ops[1], ops[2], ops[3],
++		                    opcode == OpIAdd ? "+" : opcode == OpISub ? "-" : "*",
++		                    uint_type, false, false);
++		break;
++	case OpSNegate:
++	{
++		if (integer_width < 32)
++		{
++			CompilerGLSL::emit_instruction(instruction);
++			break;
++		}
++		auto expected_type = get<SPIRType>(ops[0]);
++		expected_type.basetype = uint_type;
++		auto expression = join("-", enclose_expression(bitcast_glsl(expected_type, ops[2])));
++		auto &out_type = get<SPIRType>(ops[0]);
++		if (out_type.basetype != uint_type)
++			expression = join(bitcast_glsl_op(out_type, expected_type), "(", expression, ")");
++		emit_op(ops[0], ops[1], expression, should_forward(ops[2]));
++		inherit_expression_dependencies(ops[1], ops[2]);
++		break;
++	}
+ 	case OpLoad:
+ 	{
+ 		uint32_t result_type = ops[0];
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -3300,4 +3300,4 @@
+ 	// Limen archive schema: reject caches missing fork/depth-clip options.
+-	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d000b);
++	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d000e);
+ }
+ 

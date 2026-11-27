@@ -1,0 +1,82 @@
+From: Limen local patches
+Subject: [LOCAL] labwc: report focused root-surface buffers and output mode
+
+Pinned labwc 0.9.8 / wlroots 0.19.0. Checked upstream 2026-10-15.
+Foreign-toplevel protocols identify focus but expose no frame count. Count
+new root-surface buffers at commit, not desktop damage or frame callbacks.
+This covers XDG and managed Xwayland windows; sub-surface-only updates and
+X11 Presents coalesced before the Wayland surface are not counted as frames.
+The timer header ships beside this patch with its hash in source.sha256.
+No upstream submission is made. Assisted-by: LLM
+
+--- a/include/view.h
++++ b/include/view.h
+@@ -136,6 +136,7 @@
+ 
+ struct view {
+ 	struct server *server;
++	uint64_t limen_buffer_commits;
+ 	enum view_type type;
+ 	const struct view_impl *impl;
+ 	struct wl_list link;
+--- a/src/xdg.c
++++ b/src/xdg.c
+@@ -194,6 +194,10 @@
+ 	struct wlr_xdg_surface *xdg_surface = xdg_surface_from_view(view);
+ 	struct wlr_xdg_toplevel *toplevel = xdg_toplevel_from_view(view);
+ 	assert(view->surface);
++	if ((view->surface->current.committed & WLR_SURFACE_STATE_BUFFER) &&
++	    view->surface->buffer) {
++		++view->limen_buffer_commits;
++	}
+ 
+ 	if (xdg_surface->initial_commit) {
+ 		uint32_t serial =
+--- a/src/xwayland.c
++++ b/src/xwayland.c
+@@ -262,6 +262,10 @@
+ 	struct view *view = wl_container_of(listener, view, commit);
+ 	assert(data && data == view->surface);
+ 
++	if ((view->surface->current.committed & WLR_SURFACE_STATE_BUFFER) &&
++	    view->surface->buffer) {
++		++view->limen_buffer_commits;
++	}
+ 	/* Must receive commit signal before accessing surface->current* */
+ 	struct wlr_surface_state *state = &view->surface->current;
+ 	struct wlr_box *current = &view->current;
+--- a/include/labwc.h
++++ b/include/labwc.h
+@@ -220,6 +220,7 @@
+ 	 * Note that active_view is synced with foreign-toplevel clients.
+ 	 */
+ 	struct view *active_view;
++	uint64_t limen_focus_generation;
+ 
+ 	struct ssd_button *hovered_button;
+ 
+--- a/src/seat.c
++++ b/src/seat.c
+@@ -615,6 +615,7 @@
+ 	}
+ 
+ 	if (view != server->active_view) {
++		++server->limen_focus_generation;
+ 		if (server->active_view) {
+ 			view_set_activated(server->active_view, false);
+ 		}
+--- a/src/server.c
++++ b/src/server.c
+@@ -731,9 +731,12 @@
+ #endif
+ }
+ 
++#include "limen-labwc-telemetry.h"
++
+ void
+ server_start(struct server *server)
+ {
++	limen_telemetry_start(server);
+ 	/* Add a Unix socket to the Wayland display. */
+ 	const char *socket = wl_display_add_socket_auto(server->wl_display);
+ 	if (!socket) {

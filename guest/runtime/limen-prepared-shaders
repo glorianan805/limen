@@ -1,0 +1,379 @@
+#!/usr/bin/python3 -I
+"""Host-verified package jobs; native replay only inside the guest.
+
+No package joins proton-run's launch barrier. Pause our one replay producer
+while a game is active, and stop it when Downloads is switched off.
+Idle replay uses half the guest CPUs, at most four low-priority threads.
+
+Polling stays cheap while a game runs: most inputs live on virtio-fs, where
+each stat/open/read is a host round trip. Parsed files are reused while their
+lstat signature is unchanged, unchanged handoffs are not rewritten, and the
+loop backs off to TICK_IDLE unless a replay could need pausing.
+"""
+from pathlib import Path
+import json
+import hashlib
+import os
+import re
+import runpy
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import datetime
+import fnmatch
+
+ROOT=Path('/mnt/mac/Shared/LimenDependencies/prepared-shaders')
+INPUT=Path('/mnt/mac/Shared/LimenPreparedShaders')
+SETTINGS=Path('/mnt/mac/Shared/LimenSettings/graphics-title-routes.json')
+TOOL=Path('/opt/limen/steam-compat')
+HEX=re.compile(r'[0-9a-f]{64}\Z')
+BOOT_EPOCH=time.time()-time.monotonic()
+SESSIONS=Path('/mnt/mac/Shared/LimenControl/sessions')
+DISCOVERY_HELPER='/usr/local/bin/limen-app-discovery'
+# A running, unpaused replay must stop within TICK_ACTIVE of a game starting.
+# Nothing else here needs that latency: job starts re-check sessions fresh.
+TICK_ACTIVE=2
+TICK_IDLE=15
+# Directory/handoff caches still re-verify on this period, in case a writer
+# ever updates in place or a host-side cleanup removes a handoff.
+RECHECK_SECONDS=60
+_CACHE=dict(discovery=None,libraries=None,manifests={},records={},sessions=None,signed=None,published={})
+
+def signature(info):
+    """Atomic replacement changes the inode; in-place writes change mtime/size."""
+    return (info.st_dev,info.st_ino,info.st_mtime_ns,info.st_ctime_ns,info.st_size)
+
+def oom_count():
+    values=dict(line.split() for line in Path('/proc/vmstat').read_text().splitlines())
+    return int(values['oom_kill'])
+
+def read(path,maximum=65536):
+    info=path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size>maximum:raise ValueError('invalid prepared shader record')
+    def pairs(items):
+        result={}
+        for key,value in items:
+            if key in result:raise ValueError('duplicate shader field')
+            result[key]=value
+        return result
+    return json.loads(path.read_bytes(),object_pairs_hook=pairs)
+
+def cached_read(path,maximum=65536):
+    """read() whose parsed value is reused while the lstat signature holds.
+
+    Returns (value, lstat). The value is shared between calls; callers must
+    treat it as read-only.
+    """
+    info=path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size>maximum:raise ValueError('invalid prepared shader record')
+    records=_CACHE['records'];key=(str(path),maximum)
+    hit=records.get(key)
+    if hit is not None and hit[0]==signature(info):return hit[1],info
+    value=read(path,maximum)
+    if len(records)>=4096:records.clear()
+    # Keyed by the pre-read signature: a racing writer forces a re-read later.
+    records[key]=(signature(info),value)
+    return value,info
+
+def write(path,value):
+    path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent,mode='w',delete=False) as out:
+        json.dump(value,out,separators=(',',':'));temporary=Path(out.name)
+    temporary.replace(path)
+
+def replay_complete(log,recording):
+    """Exit zero also means skipped unsupported blobs upstream; count work.
+
+    Only framing is inspected here. Vulkan parsing/execution remains in the
+    native guest replayer, with the captured device unchanged.
+    """
+    try:
+        if log.stat().st_size>16*1024*1024:return False
+        text=log.read_text(errors='replace')
+        if 'Fossilize ERROR:' in text:return False
+        helper=runpy.run_path('/usr/local/bin/limen-shader-cache')
+        helper['validate_recording'](recording,bound=True)
+        expected={6:set(),7:set()}
+        with recording.open('rb') as source:
+            source.read(16)
+            while header:=source.read(56):
+                tag=int(header[:24],16)
+                if tag in expected:expected[tag].add(header[:40].lower())
+                source.seek(struct.unpack_from('<I',header,40)[0],1)
+        for tag,label in ((6,'graphics'),(7,'compute')):
+            values=re.findall(r'Fossilize INFO:\s+'+label+r' pipelines:\s+([0-9]+)',text)
+            if not values or int(values[-1])!=len(expected[tag]):return False
+        return True
+    except (OSError,ValueError,struct.error):return False
+
+def steam_libraries(home):
+    """Library folders from the existing bounded discovery helper, loaded once.
+
+    Re-run discovery only when a Steam root or its libraryfolders.vdf changes,
+    or after RECHECK_SECONDS (an external library may be mounted later).
+    """
+    key=[]
+    for candidate in (home/'.local/share/Steam',home/'.steam/steam',home/'.steam/root'):
+        try:info=candidate.stat();key.append((info.st_dev,info.st_ino))
+        except OSError:key.append(None)
+        try:key.append(signature((candidate/'steamapps/libraryfolders.vdf').stat()))
+        except OSError:key.append(None)
+    key=(str(home),tuple(key));now=time.monotonic()
+    cached=_CACHE['libraries']
+    if cached is not None and cached[0]==key and now-cached[1]<RECHECK_SECONDS:return cached[2]
+    if _CACHE['discovery'] is None:_CACHE['discovery']=runpy.run_path(DISCOVERY_HELPER)
+    _,libraries=_CACHE['discovery']['steam_directories'](home)
+    _CACHE['libraries']=(key,now,libraries)
+    return libraries
+
+def manifest_build(manifest,info):
+    """(appid, buildid) of a fully installed title, re-parsed only on change."""
+    manifests=_CACHE['manifests'];key=str(manifest)
+    hit=manifests.get(key)
+    if hit is not None and hit[0]==signature(info):return hit[1]
+    text=manifest.read_text(errors='replace')
+    app=re.search(r'"appid"\s+"([1-9][0-9]{0,9})"',text,re.I)
+    build=re.search(r'"buildid"\s+"([0-9]{1,24})"',text,re.I)
+    flags=re.search(r'"StateFlags"\s+"([0-9]+)"',text,re.I)
+    value=(app[1],build[1]) if app and build and flags and int(flags[1])&4 and int(app[1])!=480 else None
+    manifests[key]=(signature(info),value)
+    return value
+
+def builds():
+    result={};seen=set()
+    for apps in steam_libraries(Path.home()):
+        # Same set and order as apps.glob('appmanifest_*.acf')[:2000].
+        try:
+            with os.scandir(apps) as entries:
+                names=[entry.name for entry in entries if fnmatch.fnmatchcase(entry.name,'appmanifest_*.acf')]
+        except OSError:names=[]
+        for name in names[:2000]:
+            manifest=apps/name
+            try:info=manifest.lstat()
+            except OSError:continue
+            if not stat.S_ISREG(info.st_mode) or info.st_size>1024*1024:continue
+            seen.add(str(manifest))
+            value=manifest_build(manifest,info)
+            if value:result[value[0]]=value[1]
+    manifests=_CACHE['manifests']
+    for key in [key for key in manifests if key not in seen]:del manifests[key]
+    return dict(schema_version=1,games=result)
+
+def session_active(record):
+    return record.get('started_unix_seconds',0)>=BOOT_EPOCH and not record.get('game_exited',False) and record.get('status') is None
+
+def active_game():
+    """Any current-boot session record without an exit.
+
+    Session records and present snapshots are written by atomic rename, so
+    an unchanged directory signature means no record changed; then nothing
+    is listed. Otherwise list once and read only records whose lstat changed.
+    Present snapshots (*.present.json) never carry session fields.
+    """
+    try:directory=signature(SESSIONS.stat())
+    except OSError:
+        _CACHE['sessions']=None
+        return False
+    now=time.monotonic();cached=_CACHE['sessions']
+    if cached is not None and cached['path']==SESSIONS:
+        if cached['directory']==directory and now-cached['checked']<RECHECK_SECONDS:return cached['active']
+        previous=cached['records']
+    else:previous={}
+    records={};active=False
+    try:
+        with os.scandir(SESSIONS) as entries:
+            # Same set and bound as SESSIONS.glob('*.json')[:4096].
+            names=[entry.name for entry in entries if entry.name.endswith('.json') and not entry.name.startswith('.')][:4096]
+    except OSError:names=[]
+    for name in names:
+        if name.endswith('.present.json'):continue
+        path=SESSIONS/name
+        try:info=path.lstat()
+        except OSError:continue
+        key=signature(info);hit=previous.get(name)
+        if hit is not None and hit[0]==key:verdict=hit[1]
+        else:
+            try:
+                if not stat.S_ISREG(info.st_mode) or info.st_size>65536:raise ValueError('invalid prepared shader record')
+                verdict=session_active(read(path))
+            except (OSError,ValueError,TypeError,AttributeError):verdict=False
+        records[name]=(key,verdict);active=active or verdict
+    _CACHE['sessions']=dict(path=SESSIONS,directory=directory,checked=now,active=active,records=records)
+    return active
+
+def route_matches(app,route):
+    doc,_=cached_read(SETTINGS,4*1024*1024)
+    titles=doc.get('titles',{})
+    title=titles.get(str(app),titles.get('steam-'+str(app)))
+    profiles=title.get('profiles',{}) if title is not None else doc.get('profiles',{})
+    apis={'dxvk-kosmickrisp':['D3D8','D3D9','D3D10','D3D11'],'vkd3d-proton-kosmickrisp':['D3D12'],'venus-kosmickrisp':['VULKAN']}.get(route,[])
+    return bool(apis) and all(profiles.get('LIMEN_API_'+api+'_PROFILE')==route for api in apis)
+
+def job(path,current):
+    value,_=cached_read(path)
+    if set(value)!={'schema_version','package','steam_app_id','build_id','route','profile'} or value['schema_version']!=1:raise ValueError('invalid shader job')
+    if not isinstance(value['package'],str) or not isinstance(value['profile'],str) or not HEX.fullmatch(value['package']) or path.name!=value['package']+'.json' or not HEX.fullmatch(value['profile']):raise ValueError('invalid shader job identity')
+    app=value['steam_app_id']
+    if type(app) is not int:raise ValueError('invalid shader job app')
+    if current['games'].get(str(app))!=value['build_id'] or not route_matches(app,value['route']):raise LookupError('shader job does not match this game build/route')
+    folder=INPUT/'packages'/value['package']/'recordings'/value['profile']
+    cache=runpy.run_path(str(TOOL/'limen-shader-cache'))
+    cache['validate_recording'](folder/'recording.foz',bound=True)
+    profile=cache['strict_recording_json'](folder/'profile.json',1024*1024)
+    receipt=cache['strict_recording_json'](folder/'complete.json')
+    if receipt.get('closed') is not True or profile.get('synthetic') is not False:raise ValueError('shader recording is not a captured enabled device')
+    return value,folder,cache
+
+def enabled():
+    try:return cached_read(INPUT/'preferences.json')[0]['download'] is True
+    except (OSError,ValueError,KeyError):return False
+
+def steam_signed_in(path,since):
+    """Only current-boot login responses, never cached account records.
+
+    Read a bounded tail locally. Only a boolean leaves the guest; log text,
+    addresses and account identifiers never enter the handoff.
+    """
+    with path.open('rb') as source:
+        source.seek(max(0,path.stat().st_size-65536));lines=source.read(65536).decode(errors='replace').splitlines()
+    result=None
+    for line in lines:
+        match=re.match(r'\[([0-9-]{10} [0-9:]{8})\]',line)
+        if not match:continue
+        try:stamp=datetime.datetime.strptime(match[1],'%Y-%m-%d %H:%M:%S').timestamp()
+        except ValueError:continue
+        if stamp<since:continue
+        if 'RecvMsgClientLogOnResponse()' in line and "'OK'" in line:result=True
+        elif 'RecvMsgClientLogOnResponse()' in line and "'" in line:result=False
+    return result
+
+def steam_signed_in_cached(path,since):
+    """steam_signed_in(), re-reading the log tail only when the log changed."""
+    key=(str(path),since,signature(path.stat()))
+    cached=_CACHE['signed']
+    if cached is not None and cached[0]==key:return cached[1]
+    result=steam_signed_in(path,since)
+    _CACHE['signed']=(key,result)
+    return result
+
+def publish(name,value):
+    """Rewrite a handoff only when it changes (or every RECHECK_SECONDS)."""
+    now=time.monotonic();published=_CACHE['published']
+    previous=published.get(name)
+    if previous is not None and previous[0]==value and now-previous[1]<RECHECK_SECONDS:return
+    write(ROOT/name,value)
+    published[name]=(value,now)
+
+def export_shares(current,observed):
+    """Only sessions of games that share (Library choice, else Limen Settings), same build.
+
+    No cache indexes, paths, logs, prefixes or Metal archives are exported.
+    The host scans every byte before upload; the curator scans them again.
+    """
+    preferences,_=cached_read(INPUT/'preferences.json')
+    sharing=preferences.get('sharing',{})
+    default=preferences.get('share_default') is True
+    def shares(app):return sharing.get(str(app),default) is True
+    pending=Path.home()/'build'/'limen/shader-captures/v1'
+    for launch in list(pending.glob('capture-*'))[:128]:
+        try:
+            context,info=cached_read(launch/'launch.json')
+            app=context['app_id']
+            if (shares(app) and app in current['games']
+                    and info.st_mtime>=BOOT_EPOCH):
+                observed.setdefault(context['session'],(app,current['games'][app]))
+        except (OSError,ValueError,KeyError):continue
+    if active_game():return
+    exports=ROOT/'uploads';exports.mkdir(parents=True,exist_ok=True)
+    if len(list(exports.glob('*.upload')))>=32:return
+    for session,(app,build) in list(observed.items()):
+        if not shares(app) or current['games'].get(app)!=build:continue
+        recordings=Path.home()/'build'/f'limen/shaders/v1/steam-{app}/kosmickrisp/recordings'
+        for folder in list(recordings.glob(session+'-device-*'))[:8]:
+            marker=ROOT/'exported'/(folder.name+'.json')
+            if marker.exists():continue
+            profile=read(folder/'profile.json',1024*1024);receipt=read(folder/'complete.json')
+            if profile.get('session')!=session or receipt.get('closed') is not True:continue
+            engine=profile.get('application',{}).get('engine')
+            route='dxvk-kosmickrisp' if engine=='DXVK' else 'vkd3d-proton-kosmickrisp' if engine=='vkd3d' else 'venus-kosmickrisp' if engine in ('Source2','Quantic Dream Engine') else None
+            if not route or not route_matches(int(app),route):continue
+            files=[];bodies=[]
+            for name in ('profile.json','complete.json','recording.foz'):
+                source=folder/name;info=source.lstat()
+                if not stat.S_ISREG(info.st_mode) or not 0<info.st_size<=60*1024*1024:raise ValueError('share exceeds size bound')
+                body=source.read_bytes();files.append(dict(path=name,size=len(body),sha256=hashlib.sha256(body).hexdigest()));bodies.append(body)
+            if sum(len(b) for b in bodies)>60*1024*1024:continue
+            header=json.dumps(dict(schema_version=1,steam_app_id=int(app),build_id=build,route=route,profile_sha256=files[0]['sha256'],files=files),sort_keys=True,separators=(',',':')).encode()
+            body=b'LMNSUPL1'+struct.pack('<I',len(header))+header+b''.join(bodies)
+            digest=hashlib.sha256(body).hexdigest();target=exports/(digest+'.upload')
+            temporary=exports/(digest+'.partial');temporary.write_bytes(body);temporary.replace(target)
+            write(marker,dict(schema_version=1,sha256=digest))
+
+def next_interval(previous,changed,replaying):
+    """TICK_ACTIVE while an unpaused replay may need pausing, or just after a
+    change; otherwise double up to TICK_IDLE."""
+    if replaying or changed:return TICK_ACTIVE
+    return min(TICK_IDLE,previous*2)
+
+def serve():
+    running=None;held=False;began=0;selected=None;log=None
+    observed={}
+    initial_oom=oom_count()
+    interval=TICK_ACTIVE;state=None;last=time.monotonic()
+    while True:
+        current=None
+        try:
+            current=builds();publish('builds.json',current)
+            publish('health.json',dict(schema_version=1,out_of_memory_events=max(0,oom_count()-initial_oom)))
+            try:
+                signed=steam_signed_in_cached(Path.home()/'.local/share/Steam/logs/connection_log.txt',BOOT_EPOCH)
+                if signed is not None:publish('steam-status.json',dict(schema_version=1,signed_in=signed))
+            except OSError:pass
+            try:export_shares(current,observed)
+            except (OSError,ValueError,KeyError):pass
+            if running:
+                timed_out=time.monotonic()-began>1800
+                cancel=not enabled() or current['games'].get(str(selected['steam_app_id']))!=selected['build_id'] or not route_matches(selected['steam_app_id'],selected['route']) or timed_out
+                busy=active_game()
+                # Paused time does not count toward the replay timeout.
+                if held:began+=time.monotonic()-last
+                if cancel:
+                    if held:os.killpg(running.pid,signal.SIGCONT);held=False
+                    os.killpg(running.pid,signal.SIGTERM)
+                    try:running.wait(timeout=10)
+                    except subprocess.TimeoutExpired:os.killpg(running.pid,signal.SIGKILL);running.wait()
+                elif busy!=held and running.poll() is None:
+                    os.killpg(running.pid,signal.SIGSTOP if busy else signal.SIGCONT);held=busy
+                status=running.poll()
+                if status is not None:
+                    log.close()
+                    verified=status==0 and not cancel and replay_complete(Path(log.name),folder/'recording.foz')
+                    if not cancel or timed_out:write(ROOT/'results'/(selected['package']+'.json'),dict(schema_version=1,status='ready' if verified else 'failed'))
+                    running=None;selected=None
+            if not running and enabled() and not active_game():
+                for path in sorted((INPUT/'jobs').glob('*.json'))[:2000]:
+                    if not HEX.fullmatch(path.stem) or (ROOT/'results'/path.name).exists():continue
+                    try:value,folder,cache=job(path,current)
+                    except LookupError:continue
+                    except (OSError,ValueError,KeyError,TypeError):
+                        write(ROOT/'results'/path.name,dict(schema_version=1,status='failed'))
+                        continue
+                    threads=max(1,min(4,(os.cpu_count() or 1)//2))
+                    environment=dict(os.environ,LIMEN_STEAM_TOOL_ROOT=str(TOOL),LIMEN_SHADER_PRECOMPILE='off',LIMEN_FOSSILIZE_DEVICE_PROFILE=str(folder/'profile.json'),VN_LIMEN_PIPELINE_CREATE='sync',LIMEN_FOSSILIZE_PREWARM='1',LIMEN_PREPARED_SHADER_THREADS=str(threads))
+                    cache['clear_device_capture'](environment)
+                    target=ROOT/'logs'/(value['package']+'.log');target.parent.mkdir(parents=True,exist_ok=True)
+                    log=target.open('wb')
+                    running=subprocess.Popen([sys.executable,'-I',str(TOOL/'limen-steam-policy'),'replay',str(value['steam_app_id']),str(cache['exact_replayer'](environment)),str(folder/'recording.foz')],env=environment,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+                    selected=value;began=time.monotonic();held=False;break
+        except (OSError,ValueError,KeyError,subprocess.SubprocessError) as error:
+            print('LIMEN_PREPARED_SHADERS:operation-failed:'+type(error).__name__,file=sys.stderr,flush=True)
+        last=time.monotonic()
+        previous,state=state,(current,active_game(),enabled(),running is not None,held,len(observed))
+        interval=next_interval(interval,state!=previous,running is not None and not held)
+        time.sleep(interval)
+
+if __name__=='__main__':serve()

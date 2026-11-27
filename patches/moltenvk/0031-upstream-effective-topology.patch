@@ -1,0 +1,96 @@
+Subject: [PATCH] Backport PR 2851 effective Vulkan primitive topology
+
+Upstream: https://github.com/KhronosGroup/MoltenVK/pull/2851
+Commits: dc6741570ce76391addbb9956d2ed1a0d1d69d0f
+         368e50db3326e8d98294ae5a1fdd94acacde99e5
+Checked 2026-10-09: open, no review/discussion comments or reviews.
+Rebased onto UTM ef1c546: unchanged render-state design and four ordinary
+fan decisions; omit the release-note hunk and retain the fork's pipeline
+accessor for source compatibility. No generated MSL/DrawInfo ABI changes.
+Geometry call sites consume this same encoder getter in 0019/candidates.
+Assisted-by: LLM
+
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+@@ -239,7 +239,7 @@
+ 	auto& dvcLimits = cmdEncoder->getDeviceProperties().limits;
+ 
+ 	// Metal doesn't support triangle fans, so encode it as triangles via an indexed indirect triangles command instead.
+-	if (pipeline->getVkPrimitiveTopology() == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) {
++	if (cmdEncoder->getVkGraphics().getPrimitiveTopology() == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) {
+ 		encodeIndexedIndirect(cmdEncoder);
+ 		return;
+ 	}
+@@ -481,7 +481,7 @@
+ 	auto& dvcLimits = cmdEncoder->getDeviceProperties().limits;
+ 
+ 	// Metal doesn't support triangle fans, so encode it as triangles via an indexed indirect triangles command instead.
+-	if (pipeline->getVkPrimitiveTopology() == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) {
++	if (cmdEncoder->getVkGraphics().getPrimitiveTopology() == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) {
+ 		encodeIndexedIndirect(cmdEncoder);
+ 		return;
+ 	}
+@@ -807,7 +807,7 @@
+ #endif
+ 
+ 	// Metal doesn't support triangle fans, so encode it as indexed indirect triangles instead.
+-	if (pipeline->getVkPrimitiveTopology() == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) {
++	if (cmdEncoder->getVkGraphics().getPrimitiveTopology() == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) {
+ 		encodeIndexedIndirect(cmdEncoder);
+ 		return;
+ 	}
+@@ -1110,7 +1110,7 @@
+ 	vtxAdjmts.mtlIndexType = ibb.mtlIndexType;
+ 	vtxAdjmts.isMultiView = (cmdEncoder->getSubpass()->isMultiview() &&
+ 							 cmdEncoder->getPhysicalDevice()->canUseInstancingForMultiview());
+-	vtxAdjmts.isTriangleFan = pipeline->getVkPrimitiveTopology() == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
++	vtxAdjmts.isTriangleFan = cmdEncoder->getVkGraphics().getPrimitiveTopology() == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
+ #if MVK_USE_METAL_PRIVATE_API
+ 	// With private APIs for primitive restart, we need to handle disabled restart and raw Uint8 indices.
+ 	vtxAdjmts.isPrimRestart = cmdEncoder->getState().vkGraphics().isPrimitiveRestartEnabled();
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdRendering.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdRendering.mm
+@@ -549,7 +549,9 @@
+ #pragma mark MVKCmdSetPrimitiveTopology
+ 
+ void MVKCmdSetPrimitiveTopology::encode(MVKCommandEncoder* cmdEncoder) {
+-	cmdEncoder->getState().updateDynamicState(MVKRenderStateFlag::PrimitiveTopology)._renderState.primitiveType = mvkMTLPrimitiveTypeFromVkPrimitiveTopology(_value);
++	auto& renderState = cmdEncoder->getState().updateDynamicState(MVKRenderStateFlag::PrimitiveTopology)._renderState;
++	renderState.primitiveType = mvkMTLPrimitiveTypeFromVkPrimitiveTopology(_value);
++	renderState.vkPrimitiveTopology = static_cast<uint8_t>(_value);
+ }
+ 
+ 
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.h
+@@ -241,6 +241,9 @@
+ 	}
+ 	bool getProvokingVertexMode() const {
+ 		return pickRenderState(MVKRenderStateFlag::ProvokingVertexMode).provokingVertexMode;
++	}
++	VkPrimitiveTopology getPrimitiveTopology() const {
++		return static_cast<VkPrimitiveTopology>(pickRenderState(MVKRenderStateFlag::PrimitiveTopology).vkPrimitiveTopology);
+ 	}
+ 
+ 	/** Bind the given descriptor sets, placing their bindings into `_descriptorSetBindings`. */
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -931,6 +931,7 @@
+ 	}
+ 
+ 	_staticStateData.primitiveType = mvkMTLPrimitiveTypeFromVkPrimitiveTopology(_vkPrimitiveTopology);
++	_staticStateData.vkPrimitiveTopology = static_cast<uint8_t>(_vkPrimitiveTopology);
+ 	_staticStateData.enable.set(MVKRenderStateEnableFlag::PrimitiveRestart, primitiveRestart);
+ 
+ #if MVK_USE_METAL_PRIVATE_API
+--- a/MoltenVK/MoltenVK/Utility/MVKStateTracking.h
++++ b/MoltenVK/MoltenVK/Utility/MVKStateTracking.h
+@@ -324,6 +324,7 @@
+ 	uint8_t cullMode = MTLCullModeNone;
+ 	uint8_t frontFace = MTLWindingClockwise;
+ 	uint8_t primitiveType = MTLPrimitiveTypePoint;
++	uint8_t vkPrimitiveTopology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;  // primitiveType cannot tell a triangle fan from a list
+ 	MVKPolygonMode polygonMode = MVKPolygonMode::Fill;
+ 	MVKLineRasterizationMode lineRasterizationMode = MVKLineRasterizationMode::Default;
+ 	MVKRenderStateEnableFlags enable;
+

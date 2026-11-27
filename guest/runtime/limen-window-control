@@ -1,0 +1,955 @@
+#!/usr/bin/python3
+"""Desktop-owned wlr-foreign-toplevel-management-v1 bridge.
+
+Keep one Wayland connection: IDs name handles for this bridge's lifetime, not
+titles or app IDs. The root control agent only relays JSON to this unprivileged
+socket. Process metadata comes from the compositor when available. Old
+compositors retain the unique X11/XRes mapping; uncertain identities refuse.
+Wire layout follows wlr-protocols' MIT-licensed unstable/v1 specification.
+"""
+import ctypes as C
+import json
+import os
+import re
+from pathlib import Path
+import runpy
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import threading
+import uuid
+
+
+def uint(value):
+    return struct.pack('=I', value)
+
+
+def string(value):
+    data = value.encode() + b'\0'
+    return uint(len(data)) + data + b'\0' * (-len(data) % 4)
+
+
+def read_string(data, offset=0):
+    size, = struct.unpack_from('=I', data, offset)
+    if size < 1 or offset + 4 + size > len(data):
+        raise ValueError('Invalid Wayland string')
+    return data[offset + 4:offset + 3 + size].decode(errors='replace'), offset + 4 + (size + 3) // 4 * 4
+
+
+def x11_pid(title, app_id):
+    """Only an exact, unique title/class match can offer termination."""
+    matches = [xid for xid, name, classes in x11_windows()
+               if name == title and app_id and app_id in classes]
+    if len(matches) != 1:
+        return None
+    xid = f'0x{matches[0]:08x}'
+    # Ask XRes for the connection's peer PID. _NET_WM_PID can be a different
+    # process in pressure-vessel's PID namespace; never use that property.
+    return process_identity(xres_pid(int(xid, 16)), xid=xid)
+
+
+def x11_windows():
+    """Read EWMH titles and ICCCM class pairs directly, without wmctrl.
+
+    Xlib expands format-32 properties to native unsigned longs on LP64.
+    Never use _NET_WM_PID as identity; only XRes supplies the guest PID.
+    This runs inside the existing timeout-isolated resolver subprocess.
+    """
+    x11 = C.CDLL('libX11.so.6')
+    display_type, xid_type = C.c_void_p, C.c_ulong
+    x11.XOpenDisplay.argtypes = [C.c_char_p]
+    x11.XOpenDisplay.restype = display_type
+    x11.XCloseDisplay.argtypes = [display_type]
+    x11.XDefaultRootWindow.argtypes = [display_type]
+    x11.XDefaultRootWindow.restype = xid_type
+    x11.XInternAtom.argtypes = [display_type, C.c_char_p, C.c_int]
+    x11.XInternAtom.restype = xid_type
+    x11.XFree.argtypes = [C.c_void_p]
+    x11.XGetWindowProperty.argtypes = [display_type, xid_type, xid_type,
+        C.c_long, C.c_long, C.c_int, xid_type, C.POINTER(xid_type),
+        C.POINTER(C.c_int), C.POINTER(C.c_ulong), C.POINTER(C.c_ulong),
+        C.POINTER(C.c_void_p)]
+    display = x11.XOpenDisplay(None)
+    if not display:
+        return []
+
+    def prop(window, name, kind, bits):
+        atom = x11.XInternAtom(display, name, 0)
+        expected = x11.XInternAtom(display, kind, 0)
+        actual, fmt = xid_type(), C.c_int()
+        count, remaining, data = C.c_ulong(), C.c_ulong(), C.c_void_p()
+        try:
+            status = x11.XGetWindowProperty(display, window, atom, 0, 16384,
+                0, expected, C.byref(actual), C.byref(fmt), C.byref(count),
+                C.byref(remaining), C.byref(data))
+            if status or actual.value != expected or fmt.value != bits or remaining.value:
+                return None
+            if not count.value:
+                return [] if bits == 32 else b''
+            if not data.value:
+                return None
+            if bits == 32:
+                return list(C.cast(data, C.POINTER(xid_type))[:count.value])
+            return C.string_at(data, count.value)
+        finally:
+            if data.value:
+                x11.XFree(data)
+
+    try:
+        windows = prop(x11.XDefaultRootWindow(display), b'_NET_CLIENT_LIST', b'WINDOW', 32)
+        result = []
+        for xid in windows or []:
+            name = prop(xid, b'_NET_WM_NAME', b'UTF8_STRING', 8)
+            if name is None:
+                name = prop(xid, b'WM_NAME', b'STRING', 8)
+            classes = prop(xid, b'WM_CLASS', b'STRING', 8)
+            if name is None or classes is None:
+                continue
+            pair = classes.rstrip(b'\0').split(b'\0')
+            if len(pair) != 2:
+                continue
+            result.append((xid, name.rstrip(b'\0').decode(errors='replace'),
+                           tuple(value.decode(errors='replace') for value in pair)))
+        return result
+    finally:
+        x11.XCloseDisplay(display)
+
+
+def process_identity(pid, **source):
+    """Guest PID namespace only; never signal root, ourselves or another user."""
+    if pid <= 1 or pid == os.getpid():
+        return None
+    proc = Path(f'/proc/{pid}')
+    if proc.stat().st_uid != os.getuid():
+        return None
+    start = proc.joinpath('stat').read_text().rsplit(')', 1)[1].split()[19]
+    return {'pid': pid, 'start': start, **source}
+
+
+def xres_pid(xid):
+    class Spec(C.Structure):
+        _fields_ = [('client', C.c_ulong), ('mask', C.c_uint)]
+
+    class Value(C.Structure):
+        _fields_ = [('spec', Spec), ('length', C.c_long), ('value', C.c_void_p)]
+
+    x11 = C.CDLL('libX11.so.6')
+    xres = C.CDLL('libXRes.so.1')
+    x11.XOpenDisplay.argtypes = [C.c_char_p]
+    x11.XOpenDisplay.restype = C.c_void_p
+    x11.XCloseDisplay.argtypes = [C.c_void_p]
+    xres.XResQueryClientIds.argtypes = [C.c_void_p, C.c_long, C.POINTER(Spec), C.POINTER(C.c_long), C.POINTER(C.POINTER(Value))]
+    xres.XResGetClientPid.argtypes = [C.POINTER(Value)]
+    xres.XResGetClientPid.restype = C.c_int
+    xres.XResClientIdsDestroy.argtypes = [C.c_long, C.POINTER(Value)]
+    display = x11.XOpenDisplay(None)
+    if not display:
+        return -1
+    count = C.c_long()
+    values = C.POINTER(Value)()
+    try:
+        if xres.XResQueryClientIds(display, 1, C.byref(Spec(xid, 2)), C.byref(count), C.byref(values)) != 0:
+            return -1
+        try:
+            pids = {xres.XResGetClientPid(C.byref(values[i])) for i in range(count.value)}
+            return pids.pop() if len(pids) == 1 else -1
+        finally:
+            xres.XResClientIdsDestroy(count, values)
+    finally:
+        x11.XCloseDisplay(display)
+
+
+def resolve_pid(title, app_id):
+    # Xlib is synchronous. Isolate it so a hung XWayland never holds the
+    # compositor bridge or the agent's shutdown channel hostage.
+    try:
+        result = subprocess.run([sys.executable, __file__, '--resolve-pid', title, app_id],
+                                capture_output=True, text=True, timeout=1, check=True)
+        return json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def x11_needs_fullscreen(xid, title, app_id):
+    """Whether one game window cannot be shown whole inside the work area.
+
+    Reads ICCCM/Motif hints, WM_TRANSIENT_FOR, the window size, the screen
+    size and _NET_WORKAREA, then decides with needs_fullscreen(). Runs in a
+    timeout-isolated subprocess like the other Xlib readers.
+    """
+    if not xid:
+        matches = [x for x, name, classes in x11_windows()
+                   if name == title and app_id and app_id in classes]
+        if len(matches) != 1:
+            return False
+        xid = matches[0]
+    x11 = C.CDLL('libX11.so.6')
+    x11.XOpenDisplay.argtypes = [C.c_char_p]
+    x11.XOpenDisplay.restype = C.c_void_p
+    x11.XCloseDisplay.argtypes = [C.c_void_p]
+    x11.XDefaultScreen.argtypes = [C.c_void_p]
+    x11.XDefaultRootWindow.argtypes = [C.c_void_p]
+    x11.XDefaultRootWindow.restype = C.c_ulong
+    x11.XDisplayWidth.argtypes = [C.c_void_p, C.c_int]
+    x11.XDisplayHeight.argtypes = [C.c_void_p, C.c_int]
+    x11.XInternAtom.argtypes = [C.c_void_p, C.c_char_p, C.c_int]
+    x11.XInternAtom.restype = C.c_ulong
+    x11.XFree.argtypes = [C.c_void_p]
+    x11.XGetWindowProperty.argtypes = [C.c_void_p, C.c_ulong, C.c_ulong,
+        C.c_long, C.c_long, C.c_int, C.c_ulong, C.POINTER(C.c_ulong),
+        C.POINTER(C.c_int), C.POINTER(C.c_ulong), C.POINTER(C.c_ulong),
+        C.POINTER(C.c_void_p)]
+    display = x11.XOpenDisplay(None)
+    if not display:
+        return False
+
+    def longs(name, window=None):
+        atom = x11.XInternAtom(display, name, 1)
+        if not atom:
+            return None
+        actual, fmt = C.c_ulong(), C.c_int()
+        count, remaining, data = C.c_ulong(), C.c_ulong(), C.c_void_p()
+        try:
+            if x11.XGetWindowProperty(display, xid if window is None else window, atom, 0, 32, 0, 0,
+                    C.byref(actual), C.byref(fmt), C.byref(count), C.byref(remaining), C.byref(data)):
+                return None
+            if fmt.value != 32 or not data.value:
+                return None
+            return list(C.cast(data, C.POINTER(C.c_ulong))[:count.value])
+        finally:
+            if data.value:
+                x11.XFree(data)
+
+    x11.XGetGeometry.argtypes = [C.c_void_p, C.c_ulong, C.POINTER(C.c_ulong),
+        C.POINTER(C.c_int), C.POINTER(C.c_int), C.POINTER(C.c_uint), C.POINTER(C.c_uint),
+        C.POINTER(C.c_uint), C.POINTER(C.c_uint)]
+    try:
+        screen = x11.XDefaultScreen(display)
+        size = (x11.XDisplayWidth(display, screen), x11.XDisplayHeight(display, screen))
+        root, gx, gy = C.c_ulong(), C.c_int(), C.c_int()
+        width, height, border, depth = C.c_uint(), C.c_uint(), C.c_uint(), C.c_uint()
+        if not x11.XGetGeometry(display, xid, C.byref(root), C.byref(gx), C.byref(gy),
+                                C.byref(width), C.byref(height), C.byref(border), C.byref(depth)):
+            return False
+        return needs_fullscreen(longs(b'WM_NORMAL_HINTS'), longs(b'_MOTIF_WM_HINTS'),
+                                (width.value, height.value), size,
+                                longs(b'_NET_WORKAREA', x11.XDefaultRootWindow(display)),
+                                any(longs(b'WM_TRANSIENT_FOR') or ()))
+    finally:
+        x11.XCloseDisplay(display)
+
+
+def undecorated(motif):
+    """Motif decorations explicitly off; anything else gets labwc's titlebar."""
+    return bool(motif) and len(motif) >= 3 and bool(motif[0] & 2) and motif[2] == 0
+
+
+def covers_screen(hints, motif, window_size, screen_size):
+    """Borderless fullscreen intent from ICCCM/Motif hints and the window size.
+
+    Undecorated, and either exactly the screen size (fixed or resizable) or a
+    fixed size at least as large as the screen, as when a game's resolution
+    is above the output's.
+    """
+    if not undecorated(motif):
+        return False
+    if window_size == screen_size:
+        return True
+    if not hints or len(hints) < 9 or hints[0] & 48 != 48:
+        return False
+    fixed = (hints[5], hints[6]) == (hints[7], hints[8])
+    return fixed and hints[5] >= screen_size[0] and hints[6] >= screen_size[1]
+
+
+# labwc's server-side frame adds this many rows above an X11 client: the Limen
+# theme's 26 px titlebar (window.button.height) plus its 1 px border. labwc
+# always keeps the titlebar inside the work area, so a client taller than the
+# work area minus this is pushed below the desktop bar and loses its bottom
+# rows (TrackMania, RE7, Octopath II on a 1280x720 output, 2026-11-17).
+DECORATION_TOP = 27
+
+
+def needs_fullscreen(hints, motif, window_size, screen_size, workarea=None, transient=False):
+    """Whether a game window should be made fullscreen.
+
+    True for borderless fullscreen intent (covers_screen) and for any window
+    whose client, plus labwc's titlebar when it is decorated, cannot fit the
+    work area: labwc would cut it off under the desktop bar and the dock, and
+    Wine never asks for fullscreen because the window does not cover the
+    monitor. A window that fits keeps its titlebar and placement. Dialogs
+    (WM_TRANSIENT_FOR) are never touched.
+    """
+    if transient:
+        return False
+    if covers_screen(hints, motif, window_size, screen_size):
+        return True
+    area = screen_size
+    if workarea and len(workarea) >= 4 and workarea[2] > 0 and workarea[3] > 0:
+        area = (min(workarea[2], screen_size[0]), min(workarea[3], screen_size[1]))
+    title = 0 if undecorated(motif) else DECORATION_TOP
+    return window_size[0] > area[0] or window_size[1] + title > area[1]
+
+
+def game_needs_fullscreen(xid, title, app_id):
+    """Isolated like resolve_xid: a hung XWayland must not stall the bridge."""
+    try:
+        result = subprocess.run([sys.executable, __file__, '--needs-fullscreen', str(xid or 0), title, app_id],
+                                capture_output=True, text=True, timeout=1, check=True)
+        return json.loads(result.stdout) is True
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def is_game_window(app_id):
+    """Proton games and other Wine programs; never Steam, the dock or a browser.
+
+    Proton names a window's class steam_app_<id>, or steam_proton when the
+    launch carries no app id (a program started straight through proton-run).
+    """
+    return (app_id.startswith('steam_app_') or app_id == 'steam_proton'
+            or app_id.lower().endswith('.exe'))
+
+
+def resolve_xid(xid):
+    """Exact compositor XID, isolated from a stalled Xlib connection."""
+    try:
+        result = subprocess.run([sys.executable, __file__, '--resolve-xid', str(xid)],
+                                capture_output=True, text=True, timeout=1, check=True)
+        return json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+class Bridge:
+    def __init__(self):
+        self.epoch = uuid.uuid4().hex
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(0.8)
+        try:
+            self.connect()
+        except Exception:
+            self.sock.close()
+            raise
+
+    def connect(self):
+        runtime = Path(os.environ['XDG_RUNTIME_DIR'])
+        self.sock.connect(str(runtime / os.environ['WAYLAND_DISPLAY']))
+        self.objects = {1: 'display', 2: 'registry'}
+        self.next_id = 3
+        self.window_serial = 0
+        self.windows = {}
+        self.closing = {}
+        self.process_manager = None
+        self.process_metadata = {}
+        self.manager = self.seat = None
+        self.manager_version = 0
+        self.fullscreen_attempts = {}
+        self.maximized = set()
+        self.send(1, 1, uint(2))  # wl_display.get_registry
+        self.roundtrip()
+        self.roundtrip()
+        if self.manager is None or self.seat is None:
+            raise OSError('Compositor does not provide toplevel management and seat')
+
+    def alloc(self, kind):
+        value = self.next_id
+        self.next_id += 1
+        self.objects[value] = kind
+        return value
+
+    def send(self, obj, opcode, body=b''):
+        self.sock.sendall(uint(obj) + uint(((len(body) + 8) << 16) | opcode) + body)
+
+    def exact(self, count):
+        data = b''
+        while len(data) < count:
+            chunk = self.sock.recv(count - len(data))
+            if not chunk:
+                raise OSError('Compositor disconnected')
+            data += chunk
+        return data
+
+    def event(self):
+        obj, word = struct.unpack('=II', self.exact(8))
+        size, opcode = word >> 16, word & 65535
+        if size < 8 or size > 65536:
+            raise ValueError('Invalid Wayland event')
+        data = self.exact(size - 8)
+        return self.dispatch(obj, opcode, data)
+
+    def dispatch(self, obj, opcode, data):
+        """Decode one event; opt-in shell clients can extend this connection."""
+        kind = self.objects.get(obj)
+        if kind == 'display' and opcode == 0:
+            raise OSError('Compositor reported a protocol error')
+        if kind == 'display' and opcode == 1:
+            self.objects.pop(struct.unpack('=I', data)[0], None)
+        elif kind == 'registry' and opcode == 0:
+            name, = struct.unpack_from('=I', data)
+            interface, offset = read_string(data, 4)
+            version, = struct.unpack_from('=I', data, offset)
+            if interface in ('zwlr_foreign_toplevel_manager_v1', 'wl_seat',
+                             'limen_toplevel_process_manager_v1'):
+                handle = self.alloc(interface)
+                self.send(2, 0, uint(name) + string(interface) + uint(min(version, 3) if interface.startswith('zwlr') else 1) + uint(handle))
+                if interface == 'wl_seat':
+                    self.seat = handle
+                elif interface == 'zwlr_foreign_toplevel_manager_v1':
+                    self.manager = handle
+                    self.manager_version = min(version, 3)
+                else:
+                    self.process_manager = handle
+        elif kind == 'limen_toplevel_process_manager_v1' and opcode == 0:
+            handle, pid, xid = struct.unpack('=III', data)
+            if handle in self.windows:
+                self.process_metadata[handle] = (pid, xid)
+        elif kind == 'zwlr_foreign_toplevel_manager_v1' and opcode == 0:
+            handle, = struct.unpack('=I', data)
+            self.objects[handle] = 'toplevel'
+            self.window_serial += 1
+            self.windows[handle] = {'id': f'{self.epoch}:{self.window_serial}', 'title': '', 'app_id': '', 'active': False, 'fullscreen': False, 'minimized': False, 'can_terminate': False}
+        elif kind == 'toplevel' and obj in self.windows:
+            window = self.windows[obj]
+            if opcode in (0, 1):
+                window['title' if opcode == 0 else 'app_id'] = read_string(data)[0][:256]
+            elif opcode == 4:
+                length, = struct.unpack_from('=I', data)
+                states = struct.unpack(f'={length // 4}I', data[4:4 + length])
+                window['active'] = 2 in states
+                window['fullscreen'] = 3 in states
+                window['minimized'] = 1 in states
+                if 0 in states:
+                    self.maximized.add(obj)
+                else:
+                    self.maximized.discard(obj)
+            elif opcode == 6:
+                self.windows.pop(obj)
+                self.closing.pop(obj, None)
+                self.process_metadata.pop(obj, None)
+                self.fullscreen_attempts.pop(obj, None)
+                self.maximized.discard(obj)
+                self.send(obj, 7)  # destroy closed handle
+        return obj, kind
+
+    def roundtrip(self):
+        callback = self.alloc('callback')
+        self.send(1, 0, uint(callback))
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            obj, kind = self.event()
+            if obj == callback and kind == 'callback':
+                return
+        raise TimeoutError('Compositor did not answer within one second')
+
+    def process_target(self, handle):
+        if self.process_manager is not None:
+            # Query on the same connection with the exact foreign object.
+            # A missing/zero answer must never fall back to a title match.
+            self.process_metadata.pop(handle, None)
+            self.send(self.process_manager, 0, uint(handle))
+            self.roundtrip()
+            pid, xid = self.process_metadata.get(handle, (0, 0))
+            if handle not in self.windows:
+                return None
+            try:
+                if pid > 1 and xid == 0:
+                    return process_identity(pid, source='wayland-peer')
+                if xid and pid == 0:
+                    return resolve_xid(xid)
+            except (OSError, ValueError):
+                pass
+            return None
+        window = self.windows[handle]
+        # Titles/classes are only a bridge to XRes; ambiguous foreign handles
+        # must never turn one selected window into a different process's kill.
+        matches = [w for w in self.windows.values()
+                   if (w['title'], w['app_id']) == (window['title'], window['app_id'])]
+        if len(matches) != 1:
+            return None
+        return resolve_pid(window['title'], window['app_id'])
+
+    # Check a new game window on each of its first polls (hints and the final
+    # size arrive just after map), then once every FULLSCREEN_RECHECK polls,
+    # so a window resized later (a game applying its saved resolution, or a
+    # resolution change in its settings) is still caught.
+    FULLSCREEN_ATTEMPTS = 5
+    FULLSCREEN_RECHECK = 5
+
+    def fullscreen_oversized_games(self):
+        """Fullscreen game windows that cannot be shown whole, once each.
+
+        needs_fullscreen() decides: borderless fullscreen intent, or a client
+        (plus titlebar) larger than the work area. After the request, or once
+        a window has been fullscreen, it is never touched again, so a game the
+        player switches to windowed keeps that choice. Maximized windows are
+        already fitted by labwc and are left alone.
+        """
+        if self.manager_version < 2 or not os.environ.get('DISPLAY'):
+            return
+        for handle, window in list(self.windows.items()):
+            if window['fullscreen']:
+                self.fullscreen_attempts[handle] = None
+                continue
+            polls = self.fullscreen_attempts.get(handle, 0)
+            if (polls is None or window['minimized'] or handle in self.maximized
+                    or not is_game_window(window['app_id'])):
+                continue
+            polls += 1
+            self.fullscreen_attempts[handle] = polls
+            if polls > self.FULLSCREEN_ATTEMPTS and (polls - self.FULLSCREEN_ATTEMPTS) % self.FULLSCREEN_RECHECK:
+                continue
+            xid = 0
+            if self.process_manager is not None:
+                self.process_metadata.pop(handle, None)
+                self.send(self.process_manager, 0, uint(handle))
+                self.roundtrip()
+                xid = self.process_metadata.get(handle, (0, 0))[1]
+            if handle in self.windows and game_needs_fullscreen(xid, window['title'], window['app_id']):
+                self.send(handle, 8, uint(0))  # set_fullscreen on the current output
+                self.fullscreen_attempts[handle] = None
+
+    def request(self, request):
+        self.roundtrip()
+        self.fullscreen_oversized_games()
+        action = request['action']
+        if action == 'list':
+            result = []
+            for handle, window in list(self.windows.items())[:128]:
+                item = dict(window)
+                item['can_terminate'] = handle in self.closing and self.closing[handle][1] is not None
+                result.append(item)
+            return {'windows': result, 'message': ''}
+        if action == 'show-desktop':
+            for handle in self.windows:
+                self.send(handle, 2)  # set_minimized
+        elif action == 'overview':
+            # Fixed, explicitly installed lab path. No shell or caller path.
+            root = Path('/opt/limen/labwc-capture-unqualified')
+            client = root / 'bin/limen-overview'
+            if not client.is_file():
+                raise ValueError('Window previews aren’t available yet.')
+            log = Path(os.environ['XDG_RUNTIME_DIR']) / 'limen-overview.log'
+            with log.open('a') as stream:
+                subprocess.Popen([str(client)], stdin=subprocess.DEVNULL,
+                                 stdout=stream, stderr=stream, start_new_session=True)
+        else:
+            handle = next((h for h, w in self.windows.items() if w['id'] == request.get('id')), None)
+            if handle is None:
+                raise ValueError('That window has closed. Refresh the window list.')
+            if action == 'activate':
+                self.send(handle, 3)  # unset_minimized
+                self.send(handle, 4, uint(self.seat))
+            elif action == 'minimize':
+                # One named window, unlike 'show-desktop'. The dock hides a
+                # whole application by asking for each of its windows.
+                self.send(handle, 2)  # set_minimized
+            elif action == 'close':
+                window = self.windows[handle]
+                target = self.process_target(handle)
+                if handle not in self.windows:
+                    return {'windows': list(self.windows.values())[:128], 'message': 'Window closed.'}
+                self.closing.setdefault(handle, (time.monotonic(), target))
+                self.send(handle, 5)  # compositor close; WM_DELETE_WINDOW for X11
+            elif action == 'terminate':
+                started, target = self.closing.get(handle, (0, None))
+                if target is None or time.monotonic() - started < 5:
+                    raise ValueError('Choose Close Window first and wait five seconds. Limen may not be able to force this window to quit.')
+                window = self.windows[handle]
+                if self.process_target(handle) != target:
+                    raise ValueError('That window’s app changed, so Limen didn’t force it to quit.')
+                # pidfd pins the process across the identity check and signal.
+                try:
+                    fd = os.pidfd_open(target['pid'])
+                    try:
+                        if Path(f"/proc/{target['pid']}/stat").read_text().rsplit(')', 1)[1].split()[19] != target['start']:
+                            raise ValueError('That app has already quit.')
+                        signal.pidfd_send_signal(fd, signal.SIGKILL)
+                    finally:
+                        os.close(fd)
+                except OSError as error:
+                    raise ValueError('Limen couldn’t force the app to quit.') from error
+            else:
+                raise ValueError('Unknown window action')
+        self.roundtrip()
+        return {'windows': list(self.windows.values())[:128], 'message': 'Request sent.'}
+
+
+class SteamLauncher:
+    """Bounded, nonblocking URI handoffs in the desktop's own environment."""
+    def __init__(self):
+        self.children = []
+        self.result = None
+
+    def poll(self):
+        active = []
+        for child, request_id, app_id in self.children:
+            status = child.poll()
+            if status is None:
+                active.append((child, request_id, app_id))
+            elif status and self.result and self.result['request_id'] == request_id:
+                self.result = {
+                    'request_id': request_id, 'app_id': app_id, 'error': True,
+                    'message': f'Steam couldn’t start the app (error {status}). Open Steam in Limen to check.',
+                }
+        self.children = active
+
+    def launch(self, request, bridge=None):
+        app_id, request_id = request.get('app_id'), request.get('request_id')
+        if type(app_id) is not int or not 0 < app_id <= 0xffffffff:
+            raise ValueError('Steam AppID must be a nonzero 32-bit integer')
+        if type(request_id) is not int or not 0 < request_id <= 0xffffffffffffffff:
+            raise ValueError('Invalid Steam launch request identity')
+        if os.getuid() == 0:
+            raise ValueError('Steam must run as the desktop user')
+        self.poll()
+        if self.result and self.result['request_id'] == request_id:
+            if self.result['app_id'] != app_id:
+                raise ValueError('Steam launch request identity was reused')
+            return
+        # A second URI launch creates Steam's error dialog behind a fullscreen
+        # game. Use the compositor's exact Steam class, including minimized
+        # windows, to restore the running game instead. No title guessing.
+        windows = getattr(bridge, 'windows', {})
+        matching = [w for w in windows.values()
+                    if w.get('app_id') == f'steam_app_{app_id}']
+        if matching:
+            target = next((w for w in matching if w.get('active')), matching[0])
+            bridge.request({'action': 'activate', 'id': target['id']})
+            self.result = {
+                'request_id': request_id, 'app_id': app_id, 'error': False,
+                'message': 'Switched to the running app.',
+            }
+            return
+        if len(self.children) >= 8:
+            raise ValueError('Steam is still opening an app. Check Steam in Limen.')
+        self.result = {
+            'request_id': request_id, 'app_id': app_id, 'error': False,
+            'message': 'Opening the app in Steam. If Steam asks you to sign in, do that in Limen first.',
+        }
+        try:
+            log = Path(os.environ['XDG_RUNTIME_DIR']) / 'limen-steam-launch.log'
+            with log.open('a') as stream:
+                child = subprocess.Popen(
+                    ['/usr/local/bin/limen-steam', f'steam://rungameid/{app_id}'],
+                    stdin=subprocess.DEVNULL, stdout=stream, stderr=stream,
+                    start_new_session=True)
+            self.children.append((child, request_id, app_id))
+            self.poll()
+        except OSError as error:
+            self.result['error'] = True
+            self.result['message'] = f'Couldn’t reach Steam ({error.strerror or error}). Open Steam in Limen and try again.'
+
+
+class AppChooser:
+    """One desktop-owned chooser; its reply contains an identity, never a path."""
+    def __init__(self, catalogue):
+        self.catalogue = catalogue
+        self.helper = Path(__file__).with_name('limen-add-app')
+        self.child = None
+        self.output = None
+        self.result = None
+        self.discovery_id = None
+
+    def supported(self):
+        return os.getuid() != 0 and self.helper.is_file()
+
+    def choose(self, request):
+        request_id = request.get('request_id')
+        if type(request_id) is not int or not 0 < request_id <= 0xffffffffffffffff:
+            raise ValueError('Invalid Add App request identity')
+        if not self.supported():
+            raise ValueError('Add App isn’t available. Update Limen and try again.')
+        discovery_id = request.get('discovery_id') if request.get('action') == 'link-app' else None
+        if request.get('action') == 'link-app' and (
+                not isinstance(discovery_id, str) or not re.fullmatch(r'discovery-[0-9a-f]{64}', discovery_id)):
+            raise ValueError('Invalid installed app identity')
+        self.poll()
+        if self.result and self.result['request_id'] == request_id:
+            if self.discovery_id != discovery_id:
+                raise ValueError('App request identity was reused')
+            return
+        if discovery_id is not None and not self.catalogue.can_link(discovery_id):
+            raise ValueError('This install changed. Restart Limen to update the Library, then try again.')
+        if self.child is not None:
+            raise ValueError('Finish choosing an app in Limen first.')
+        self.result = dict(request_id=request_id, title_id=None, error=False,
+                           message='Choose an app in Limen.')
+        self.discovery_id = discovery_id
+        try:
+            # An anonymous regular file cannot fill a pipe or block the socket
+            # loop. Only the bounded identity reply is read after child exit.
+            self.output = tempfile.TemporaryFile()
+            command = [sys.executable, '-I', str(self.helper)]
+            if discovery_id:
+                command += ['--link-app', discovery_id]
+            self.child = subprocess.Popen(
+                command, stdin=subprocess.DEVNULL,
+                stdout=self.output, stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError:
+            if self.output is not None:
+                self.output.close()
+                self.output = None
+            self.result.update(error=True, message='Couldn’t open Add App. Try again.')
+
+    def poll(self):
+        if self.child is None or self.child.poll() is None:
+            return
+        try:
+            if self.child.returncode:
+                raise ValueError('chooser failed')
+            self.output.seek(0)
+            raw = self.output.read(4097)
+            if len(raw) > 4096:
+                raise ValueError('chooser reply too large')
+            reply = json.loads(raw)
+            title_id = reply.get('title_id')
+            if reply.get('cancelled') is True and title_id is None:
+                self.result.update(message='No app linked.' if self.discovery_id else 'No app added.')
+            elif (reply.get('cancelled') is False and isinstance(title_id, str)
+                  and len(title_id) == 68 and title_id.startswith('exe-')
+                  and all(c in '0123456789abcdef' for c in title_id[4:])):
+                self.result.update(title_id=title_id, message=(
+                    'App linked. Refreshing the Library…' if self.discovery_id else
+                    'App added. Refreshing the Library…'))
+                self.catalogue.refresh()
+            else:
+                raise ValueError('invalid chooser identity')
+        except (OSError, ValueError, AttributeError, TypeError):
+            self.result.update(error=True, message=(
+                'Couldn’t link this app. Try again.' if self.discovery_id else 'Couldn’t add this app. Try again.'))
+        finally:
+            self.output.close()
+            self.output = None
+            self.child = None
+
+
+class GuestControls:
+    """Coalesced, bounded work in the full desktop session environment.
+
+    The socket/Wayland loop only queues requests and copies observations. No
+    helpers run while the host panel is closed unless a requested change is
+    still completing.
+    """
+    COMMANDS = {
+        'volume': ('/usr/local/bin/limen-volume', 'get', 'set', 0),
+        'brightness': ('/usr/local/bin/limen-display-dimmer', '--get', '--set', 20),
+    }
+
+    def __init__(self, start_worker=True):
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.pending = {}
+        self.busy = {}
+        self.results = {}
+        self.values = {'volume': None, 'brightness': None}
+        self.sample_at = None
+        self.worker = None
+        self.start_worker = start_worker
+
+    def _notify(self):
+        if self.start_worker and self.worker is None:
+            self.worker = threading.Thread(target=self._run, daemon=True,
+                                           name='guest-controls')
+            self.worker.start()
+        self.wake.set()
+
+    def read(self):
+        self._notify()
+
+    def set(self, request):
+        control, value = request.get('control'), request.get('value')
+        request_id = request.get('request_id')
+        if not isinstance(control, str) or control not in self.COMMANDS:
+            raise ValueError('Unknown guest control')
+        if type(value) is not int or not self.COMMANDS[control][3] <= value <= 100:
+            raise ValueError('Invalid guest control value')
+        if type(request_id) is not int or not 0 < request_id <= 0xffffffffffffffff:
+            raise ValueError('Invalid guest control request identity')
+        if os.getuid() == 0:
+            raise ValueError('Guest controls must run as the desktop user')
+        with self.lock:
+            previous = (self.pending.get(control) or self.busy.get(control)
+                        or self.results.get(control))
+            if previous and previous['request_id'] == request_id:
+                if previous['value'] != value:
+                    raise ValueError('Guest control request identity was reused')
+                return
+            if control in self.pending or control in self.busy:
+                raise ValueError('Another change is still in progress.')
+            self.pending[control] = {
+                'request_id': request_id, 'control': control, 'value': value,
+            }
+        self._notify()
+
+    def _run(self):
+        while True:
+            self.wake.wait()
+            self.wake.clear()
+            self.update()
+
+    @staticmethod
+    def _command(arguments):
+        try:
+            result = subprocess.run(
+                arguments, stdin=subprocess.DEVNULL, capture_output=True,
+                text=True, errors='replace', timeout=3, check=False)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return None, str(error)[:160]
+        if result.returncode:
+            return None, result.stderr.strip()[:160] or f'Exit {result.returncode}'
+        return result.stdout, None
+
+    def update(self):
+        with self.lock:
+            pending, self.pending = self.pending, {}
+            self.busy.update(pending)
+        completed = {}
+        for control, request in pending.items():
+            helper, _, setter, _ = self.COMMANDS[control]
+            _, error = self._command([helper, setter, str(request['value'])])
+            completed[control] = dict(
+                request, error=error is not None,
+                message='Couldn’t make that change. Try again.' if error else 'Change applied.')
+        values = {}
+        sample_at = time.monotonic()
+        for control, (helper, getter, _, minimum) in self.COMMANDS.items():
+            output, _ = self._command([helper, getter])
+            try:
+                value = int(output.strip()) if output is not None else None
+                values[control] = value if value is not None and minimum <= value <= 100 else None
+            except ValueError:
+                values[control] = None
+            if control in completed and not completed[control]['error'] and values[control] is None:
+                completed[control].update(
+                    error=True, message='The change was sent, but Limen couldn’t confirm it.')
+        with self.lock:
+            self.values = values
+            self.sample_at = sample_at
+            self.results.update(completed)
+            for control in pending:
+                self.busy.pop(control, None)
+
+    def snapshot(self):
+        with self.lock:
+            age = None if self.sample_at is None else max(
+                0, min(0xffffffffffffffff, int((time.monotonic() - self.sample_at) * 1000)))
+            return dict(self.values, sample_age_ms=age,
+                        results=[dict(result) for result in self.results.values()])
+
+
+class WindowService:
+    """Keep the host endpoint alive across compositor stalls/disconnects.
+
+    A timed-out read may have consumed part of a Wayland message. Discard the
+    entire connection, its window IDs and termination approvals; never replay
+    a possibly delivered action. The next request starts a fresh epoch.
+    """
+    def __init__(self, home=None):
+        self.bridge = None
+        self.steam = SteamLauncher()
+        self.controls = GuestControls()
+        discovery = runpy.run_path(str(Path(__file__).with_name('limen-app-discovery')))
+        self.catalogue = discovery['Catalogue'](home or Path.home())
+        self.catalogue.refresh()
+        self.chooser = AppChooser(self.catalogue)
+
+    def request(self, request):
+        action = request.get('action')
+        if action == 'launch-app':
+            raise ValueError('Start this app from the Limen desktop for now.')
+        if action in ('add-app', 'link-app'):
+            self.chooser.choose(request)
+        elif action == 'refresh-library':
+            self.catalogue.refresh()
+        self.chooser.poll()
+        self.catalogue.poll()
+        control_action = request.get('action') in ('read-guest-controls', 'set-guest-control')
+        if request.get('action') == 'read-guest-controls':
+            self.controls.read()
+        elif request.get('action') == 'set-guest-control':
+            self.controls.set(request)
+        try:
+            if self.bridge is None:
+                self.bridge = Bridge()
+            launching = request.get('action') == 'launch-steam'
+            report = self.bridge.request({'action': 'list'} if launching or control_action
+                                         or action in ('add-app', 'link-app', 'refresh-library') else request)
+            # Inspect every compositor handle, not the bounded UI list, and
+            # retain ownership when a fullscreen app temporarily loses focus.
+            windows = getattr(self.bridge, 'windows', None)
+            # A missing observation must defer a host modeset, just like a
+            # disconnected compositor; it must not break unrelated requests.
+            report['display_mode_owned'] = not isinstance(windows, dict) or any(
+                w.get('fullscreen', False) and not w.get('minimized', False)
+                for w in windows.values())
+            if launching:
+                self.steam.launch(request, self.bridge)
+            self.steam.poll()
+            report['steam_launch_supported'] = True
+            report['steam_launch_result'] = self.steam.result
+        except OSError as error:
+            if self.bridge is not None:
+                self.bridge.sock.close()
+                self.bridge = None
+            print(f'Guest window control lost its compositor connection: {error}',
+                  file=sys.stderr, flush=True)
+            message = ('Lost touch with the Limen desktop. Refresh to reconnect; '
+                       'your last action may already have happened.')
+            report = {'windows': [], 'message': message, 'error': True}
+        report['guest_controls'] = self.controls.snapshot()
+        inventory = self.catalogue.snapshot()
+        if inventory['ready'] and 'apps' in inventory:
+            report['apps'] = inventory['apps']
+            report['unresolved_apps'] = inventory.get('unresolved_apps', [])
+        report['app_launch_supported'] = False  # Owning-prefix live check pending.
+        report['app_add_supported'] = self.chooser.supported()
+        report['app_link_supported'] = self.chooser.supported()
+        report['app_result'] = self.chooser.result
+        return report
+
+
+def main():
+    os.umask(0o077)
+    endpoint = Path(os.environ['XDG_RUNTIME_DIR']) / 'limen-windows.sock'
+    endpoint.unlink(missing_ok=True)
+    service = WindowService()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+        server.bind(str(endpoint))
+        server.listen(4)
+        while True:
+            with server.accept()[0] as client:
+                client.settimeout(1)
+                try:
+                    data = client.makefile('rb').readline(4097)
+                    if len(data) > 4096:
+                        raise ValueError('Window request is too large')
+                    request = json.loads(data)
+                    if not isinstance(request, dict):
+                        raise ValueError('Window request must be an object')
+                    response = service.request(request)
+                except (ValueError, KeyError, ProcessLookupError, PermissionError, subprocess.SubprocessError) as error:
+                    response = {'windows': [], 'message': str(error), 'error': True}
+                except OSError as error:
+                    print(f'Window control client read failed: {error}', file=sys.stderr, flush=True)
+                    continue
+                try:
+                    client.sendall(json.dumps(response, ensure_ascii=False).encode() + b'\n')
+                except OSError as error:
+                    service.catalogue.undelivered()
+                    print(f'Window control client reply failed: {error}', file=sys.stderr, flush=True)
+
+
+if __name__ == '__main__':
+    if len(sys.argv) == 4 and sys.argv[1] == '--resolve-pid':
+        print(json.dumps(x11_pid(sys.argv[2], sys.argv[3])))
+    elif len(sys.argv) == 5 and sys.argv[1] == '--needs-fullscreen':
+        print(json.dumps(x11_needs_fullscreen(int(sys.argv[2]), sys.argv[3], sys.argv[4])))
+    elif len(sys.argv) == 3 and sys.argv[1] == '--resolve-xid':
+        xid = int(sys.argv[2])
+        print(json.dumps(process_identity(xres_pid(xid), xid=xid)))
+    else:
+        main()

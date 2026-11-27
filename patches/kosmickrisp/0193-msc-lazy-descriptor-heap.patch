@@ -1,0 +1,85 @@
+From: Limen local experiment
+Subject: [PATCH] kk: back MSC descriptors with zero-on-demand storage
+
+Local review only. Upstream checked 2026-11-14; see memory-fit report.
+Generated code and cache identity unchanged.
+
+Assisted-by: LLM
+Generated-by: LLM
+---
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -31,6 +31,7 @@
+ #include <dlfcn.h>
+ #include <pthread.h>
+ #include <sys/stat.h>
++#include <sys/mman.h>
+ #include <spawn.h>
+ #include <sys/wait.h>
+ #include <unistd.h>
+@@ -805,6 +806,41 @@
+ static bool msc_future_pool_init(struct kk_device *dev);
+ static void msc_future_pool_finish(struct kk_device *dev);
+ 
++static VkResult
++msc_alloc_descriptor_heap(struct kk_device *dev, struct kk_bo **out)
++{
++   struct kk_bo *bo = calloc(1, sizeof(*bo));
++   if (!bo)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   bo->size_B = align64(MSC_SAMPLER_LOD_OFFSET +
++      MSL_MAX_SAMPLERS * sizeof(struct msc_sampler_lod), getpagesize());
++   bo->cpu = mmap(NULL, bo->size_B, PROT_READ | PROT_WRITE,
++                  MAP_PRIVATE | MAP_ANON, -1, 0);
++   if (bo->cpu == MAP_FAILED) {
++      free(bo);
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++   bo->map = mtl_new_buffer_with_bytes_no_copy(dev->mtl_handle, bo->cpu, bo->size_B);
++   if (!bo->map) {
++      munmap(bo->cpu, bo->size_B);
++      free(bo);
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
++   bo->gpu = mtl_buffer_get_gpu_address(bo->map);
++   kk_device_add_allocation_to_residency_set(dev, (mtl_allocation *)bo->map);
++   *out = bo;
++   return VK_SUCCESS;
++}
++
++static void
++msc_destroy_descriptor_heap(struct kk_device *dev, struct kk_bo *bo)
++{
++   void *cpu = bo->cpu;
++   uint64_t size = bo->size_B;
++   kk_destroy_bo(dev, bo);
++   munmap(cpu, size);
++}
++
+ VkResult
+ kk_msc_device_init(struct kk_device *dev)
+ {
+@@ -813,12 +849,11 @@
+       return VK_SUCCESS;
+    struct kk_msc_device *msc = calloc(1, sizeof(*msc));
+    if (!msc) return VK_ERROR_OUT_OF_HOST_MEMORY;
+-   VkResult result = kk_alloc_bo(dev, NULL, MSC_SAMPLER_LOD_OFFSET + MSL_MAX_SAMPLERS * sizeof(struct msc_sampler_lod), 64, &msc->heap);
++   VkResult result = msc_alloc_descriptor_heap(dev, &msc->heap);
+    if (result != VK_SUCCESS) { free(msc); return result; }
+    result = kk_alloc_bo(dev, NULL, 8, 8, &msc->null_table);
+-   if (result != VK_SUCCESS) { kk_destroy_bo(dev, msc->heap); free(msc); return result; }
++   if (result != VK_SUCCESS) { msc_destroy_descriptor_heap(dev, msc->heap); free(msc); return result; }
+    memset(msc->null_table->cpu, 0, 8);
+-   memset(msc->heap->cpu, 0, msc->heap->size_B);
+    simple_mtx_init(&msc->lock, mtx_plain);
+    simple_mtx_init(&msc->observed_lock, mtx_plain);
+    list_inithead(&msc->recipes);
+@@ -871,7 +906,7 @@
+            getpid(), dev->msc->observed_kinds, dev->msc->emulation);
+    [(KKMSCCache *)dev->msc->cache release];
+    msc_address_unref_locked(dev, dev->msc->address_snapshot);
+-   kk_destroy_bo(dev, dev->msc->heap);
++   msc_destroy_descriptor_heap(dev, dev->msc->heap);
+    kk_destroy_bo(dev, dev->msc->null_table);
+    if (dev->msc->sparse_ones)
+       kk_destroy_bo(dev, dev->msc->sparse_ones);

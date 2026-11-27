@@ -1,0 +1,222 @@
+Opt-in element-wise robust aggregate load/store lowering. Native array and
+row-major matrix short-range fixtures fail before this patch. Scalar/atomic and
+chained-pointer checks remain intact. Upstream checked 2026-10-10:
+MoltenVK 67b2682699d7903606b97a0392061d85d27d49e6; SPIRV-Cross
+aa217aeb6c9f0ace7a0ab233b28807edf45eb165. UTM SPIRV-Cross PR 1
+(4455a139604512c291713c4fd61527a44e7212a7) fixes only struct zero
+construction, not per-element descriptor ranges. MoltenVK issue 2447 is open.
+https://github.com/KhronosGroup/MoltenVK/issues/2447
+https://github.com/utmapp/SPIRV-Cross/pull/1
+Archive schema 4c4d0009 -> 4c4d000b invalidates earlier shader lowering.
+Assisted-by: LLM
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+index ca63a37..4f6f9ba 100644
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -10620,6 +10620,18 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 		uint32_t result_type = ops[0];
+ 		uint32_t id = ops[1];
+ 		uint32_t ptr = ops[2];
++		auto robust = robust_access_chains.find(ptr);
++		const auto &load_type = get<SPIRType>(result_type);
++		if (robust != robust_access_chains.end() &&
++		    (!load_type.array.empty() || load_type.basetype == SPIRType::Struct || load_type.columns > 1))
++		{
++			flush_variable_declaration(ptr);
++			emit_uninitialized_temporary_expression(result_type, id);
++			emit_robust_composite_copy(id, ptr, result_type, {}, robust->second, false);
++			register_read(id, ptr, false);
++			inherit_expression_dependencies(id, ptr);
++			break;
++		}
+ 		if (is_tessellation_shader())
+ 		{
+ 			if (!emit_tessellation_io_load(ops[0], id, ptr))
+@@ -10638,8 +10650,6 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 		if (it != robust_access_chains.end())
+ 		{
+ 			auto &info = it->second;
+-			if (!get<SPIRType>(result_type).array.empty())
+-				SPIRV_CROSS_THROW("Robust aggregate array load is not supported.");
+ 			// Get the expression that was just emitted
+ 			auto *expr = maybe_get<SPIRExpression>(id);
+ 			if (expr)
+@@ -10657,6 +10667,31 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 		break;
+ 	}
+ 
++	case OpCopyObject:
++	{
++		CompilerGLSL::emit_instruction(instruction);
++		auto prior = robust_access_chains.find(ops[2]);
++		if (prior != robust_access_chains.end())
++		{
++			robust_access_chains[ops[1]] = prior->second;
++			// A copied access-chain pointer is still an lvalue access chain,
++			// not a dereferenceable MSL pointer variable.
++			auto *source = maybe_get<SPIRExpression>(ops[2]);
++			auto *target = maybe_get<SPIRExpression>(ops[1]);
++			if (source && target)
++			{
++				target->access_chain = source->access_chain;
++				target->need_transpose = source->need_transpose;
++			}
++			if (has_extended_decoration(ops[2], SPIRVCrossDecorationPhysicalTypePacked))
++				set_extended_decoration(ops[1], SPIRVCrossDecorationPhysicalTypePacked);
++			if (has_extended_decoration(ops[2], SPIRVCrossDecorationPhysicalTypeID))
++				set_extended_decoration(ops[1], SPIRVCrossDecorationPhysicalTypeID,
++				                        get_extended_decoration(ops[2], SPIRVCrossDecorationPhysicalTypeID));
++		}
++		break;
++	}
++
+ 	case OpNot:
+ 		if (msl_options.bitwise_not_causes_ice && integer_width == 32)
+ 		{
+@@ -11571,6 +11606,21 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 
+ 		if (is_out_of_bounds_tessellation_level(ops[0]))
+ 			break;
++		auto aggregate = robust_access_chains.find(ops[0]);
++		if (aggregate != robust_access_chains.end() &&
++		    (!type.array.empty() || type.basetype == SPIRType::Struct || type.columns > 1))
++		{
++			if (needs_frag_discard_checks())
++			{
++				statement("if (!", builtin_to_glsl(BuiltInHelperInvocation, StorageClassInput), ")");
++				begin_scope();
++			}
++			emit_robust_composite_copy(ops[0], ops[1], get_pointee_type_id(expression_type_id(ops[0])),
++			                           {}, aggregate->second, true);
++			if (needs_frag_discard_checks())
++				end_scope();
++			break;
++		}
+ 
+ 		// Check if this store needs robust bounds checking (OOB writes should be discarded)
+ 		bool robust_store = false;
+@@ -15181,6 +15231,94 @@ string CompilerMSL::get_robust_image_zero_value(const SPIRType &result_type, uin
+ 	}
+ }
+ 
++void CompilerMSL::emit_robust_composite_copy(uint32_t lhs, uint32_t rhs, uint32_t type_id,
++                                          SmallVector<uint32_t> chain, RobustAccessInfo info, bool store)
++{
++	assert(current_emitting_block);
++	auto cont_type = continue_block_type(*current_emitting_block);
++	if (cont_type != SPIRBlock::ContinueNone && cont_type != SPIRBlock::ComplexLoop)
++	{
++		current_emitting_block->complex_continue = true;
++		force_recompile();
++	}
++	const auto &type = get<SPIRType>(type_id);
++	uint32_t count = 0, stride = 0;
++	if (!type.array.empty())
++	{
++		count = to_array_size_literal(type);
++		stride = get_decoration(type_id, DecorationArrayStride);
++		if (!count || !stride)
++			SPIRV_CROSS_THROW("Robust aggregate needs a fixed array and ArrayStride.");
++	}
++	else if (type.basetype == SPIRType::Struct)
++		count = uint32_t(type.member_types.size());
++	else if (type.columns > 1)
++	{
++		count = type.columns;
++		stride = info.row_major ? type.width / 8 : info.matrix_stride;
++		if (!stride)
++			SPIRV_CROSS_THROW("Robust aggregate matrix needs MatrixStride.");
++	}
++	else if (type.vecsize > 1)
++	{
++		count = type.vecsize;
++		stride = info.row_major && info.matrix_stride ? info.matrix_stride : type.width / 8;
++	}
++	if (count)
++	{
++		chain.push_back(0);
++		for (uint32_t i = 0; i < count; ++i)
++		{
++			chain.back() = i;
++			auto child = info;
++			uint32_t child_type = type.parent_type;
++			if (type.array.empty() && type.basetype == SPIRType::Struct)
++			{
++				child_type = type.member_types[i];
++				child.byte_offset += join(" + ", type_struct_member_offset(type, i), "ul");
++				child.matrix_stride = has_member_decoration(type.self, i, DecorationMatrixStride)
++				                          ? type_struct_member_matrix_stride(type, i) : 0;
++				child.row_major = has_member_decoration(type.self, i, DecorationRowMajor);
++			}
++			else
++				child.byte_offset += join(" + ", uint64_t(i) * stride, "ul");
++			emit_robust_composite_copy(lhs, rhs, child_type, chain, child, store);
++		}
++		return;
++	}
++
++	// Emit only scalar leaves. Use the ordinary access-chain/packing helpers:
++	// row-major matrices and padded arrays cannot be copied as raw MSL arrays.
++	AccessChainMeta lhs_meta, rhs_meta;
++	auto left = access_chain_internal(lhs, chain.data(), uint32_t(chain.size()),
++	                                  ACCESS_CHAIN_INDEX_IS_LITERAL_BIT, &lhs_meta);
++	auto right = access_chain_internal(rhs, chain.data(), uint32_t(chain.size()),
++	                                   ACCESS_CHAIN_INDEX_IS_LITERAL_BIT, &rhs_meta);
++	uint32_t ids = ir.increase_bound_by(3);
++	auto bind = [&](uint32_t id, string expression, const AccessChainMeta &meta) {
++		auto &e = set<SPIRExpression>(id, std::move(expression), type_id, true);
++		e.need_transpose = meta.need_transpose;
++		if (meta.storage_is_packed)
++			set_extended_decoration(id, SPIRVCrossDecorationPhysicalTypePacked);
++		if (meta.storage_physical_type)
++			set_extended_decoration(id, SPIRVCrossDecorationPhysicalTypeID, meta.storage_physical_type);
++		forwarded_temporaries.insert(id);
++		suppressed_usage_tracking.insert(id);
++	};
++	bind(ids, std::move(left), lhs_meta);
++	bind(ids + 1, std::move(right), rhs_meta);
++	if (!store)
++	{
++		emit_op(type_id, ids + 2, join(type_to_glsl(type), "(0)"), true);
++		emit_store_statement(ids, ids + 2);
++	}
++	statement("if ((", info.index_condition, ") && ((", info.byte_offset, " + ", type.width / 8,
++	          "ul) <= ulong(", info.buffer_size, ")))");
++	begin_scope();
++	emit_store_statement(ids, ids + 1);
++	end_scope();
++}
++
+ void CompilerMSL::track_robust_access_chain(const uint32_t *ops, uint32_t length)
+ {
+ 	auto *var = maybe_get_backing_variable(ops[2]);
+@@ -15268,7 +15406,7 @@ void CompilerMSL::track_robust_access_chain(const uint32_t *ops, uint32_t length
+ 	// Actual aggregate loads still require a separate element-wise lowering.
+ 	if (!result.array.empty())
+ 		extent = 0;
+-	else if (!extent)
++	else if (!extent && result.basetype != SPIRType::Struct)
+ 		SPIRV_CROSS_THROW("Unsupported robust aggregate access.");
+ 	info.bounds_check_condition = join("(", info.index_condition, ") && ((", info.byte_offset, " + ", extent,
+ 	                                   "ul) <= ulong(", info.buffer_size, "))");
+diff --git a/External/SPIRV-Cross/spirv_msl.hpp b/External/SPIRV-Cross/spirv_msl.hpp
+index 7f97a87..3da8bf4 100644
+--- a/External/SPIRV-Cross/spirv_msl.hpp
++++ b/External/SPIRV-Cross/spirv_msl.hpp
+@@ -1459,6 +1459,8 @@ protected:
+ 		bool valid = false;
+ 	};
+ 	void track_robust_access_chain(const uint32_t *ops, uint32_t length);
++	void emit_robust_composite_copy(uint32_t lhs, uint32_t rhs, uint32_t type_id,
++	                                SmallVector<uint32_t> chain, RobustAccessInfo info, bool store);
+ 	std::unordered_map<uint32_t, RobustAccessInfo> robust_access_chains;
+ 
+ 	// Temporary storage for robust access info during access chain building
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -2518,3 +2518,3 @@
+ 	// Limen archive schema: reject caches missing fork/depth-clip options.
+-	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d0009);
++	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d000b);
+ }

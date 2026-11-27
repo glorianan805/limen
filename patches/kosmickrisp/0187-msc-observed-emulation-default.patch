@@ -1,0 +1,30 @@
+From: Limen contributors
+Subject: [PATCH] kk: compile observed MSC emulation by default
+
+Local patch. Applies after 0186.
+
+Shaders using update-after-bind or mutable descriptor layouts (VKD3D-Proton's
+D3D12 descriptor heaps) were compiled with every MSC emulation: custom
+border colour, min/max reduction, minimum LOD and sparse residency. Warframe
+DX12 creates none of those objects, yet its fragment shaders carried about
+4x the AIR instructions and texture samples (20261027-warframe-cold-first-
+use.md). The observed policy from 0155/0171 compiles only the emulation the
+device has actually needed, upgrades retained variants when a first object of
+a kind appears, and re-encodes before submission. It was opt-in; this makes it
+the default. LIMEN_KK_MSC_OBSERVED=0 restores the complete policy.
+
+Assisted-by: LLM
+---
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+index d2b5899..20fc662 100644
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -120,7 +120,7 @@ static const char *msc_load_reason = "converter unavailable";
+ 
+ DEBUG_GET_ONCE_OPTION(msc_compiler, "LIMEN_KK_SHADER_COMPILER", "")
+ DEBUG_GET_ONCE_OPTION(msc_compare, "LIMEN_KK_MSC_COMPARE", "")
+-DEBUG_GET_ONCE_BOOL_OPTION(msc_observed, "LIMEN_KK_MSC_OBSERVED", false)
++DEBUG_GET_ONCE_BOOL_OPTION(msc_observed, "LIMEN_KK_MSC_OBSERVED", true)
+ DEBUG_GET_ONCE_BOOL_OPTION(msc_query_audit, "LIMEN_KK_QUERY_AUDIT", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(msc_prune, "LIMEN_KK_MSC_PRUNE", false)
+ 

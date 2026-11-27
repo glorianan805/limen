@@ -1,0 +1,238 @@
+From: Limen local changes
+Subject: [PATCH] kk: batch direct-draw statistics and subgroup invocation counts
+
+Local-only patch on Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 plus
+Limen patches 0001..0031. Keep all pipeline statistics advertised and counted.
+Queue CPU-known draw contributions only while a render encoder is live, and
+land GPU atomic additions before a single ordered availability-write kernel. Indirect,
+and predicated draws retain GPU counting, using one lane per draw when no
+restart scan is needed. Indexed-restart draws retain the original scan.
+
+Upstream checked 2026-10-02: Mesa kk/statistics/poly MRs and discussions.
+MR 41480 has known query failures; this patch does not adopt its batching.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/41480
+MoltenVK does not implement this feature (issue 1907).
+
+Assisted-by: LLM
+---
+diff --git a/src/kosmickrisp/libkk/kk_draws.cl b/src/kosmickrisp/libkk/kk_draws.cl
+index bb6a6d4..dd9e5e8 100644
+--- a/src/kosmickrisp/libkk/kk_draws.cl
++++ b/src/kosmickrisp/libkk/kk_draws.cl
+@@ -8,6 +8,33 @@
+ 
+ #include "poly/cl/restart.h"
+ 
++/* No index scan is needed without primitive restart. One lane per draw,
++ * rather than a 1024-lane restart workgroup mostly waiting on lane zero. */
++KERNEL(32)
++libkk_count_pipeline_stats_fast(
++   constant uint32_t *in_draw, uint32_t in_draw_stride_el,
++   uint32_t mode, uint32_t patch_size,
++   global uint32_t *ia_vertices, global uint32_t *ia_primitives,
++   global uint32_t *hs_invocations, global uint32_t *c_invocations,
++   global uint32_t *c_primitives)
++{
++   in_draw += cl_global_id.x * in_draw_stride_el;
++   uint vertices = in_draw[0] * in_draw[1];
++   uint primitives = (patch_size ? in_draw[0] / patch_size
++                                 : u_decomposed_prims_for_vertices(mode, in_draw[0])) *
++                     in_draw[1];
++   if (ia_vertices)
++      atomic_fetch_add((volatile atomic_uint *)ia_vertices, vertices);
++   if (ia_primitives)
++      atomic_fetch_add((volatile atomic_uint *)ia_primitives, primitives);
++   if (hs_invocations)
++      atomic_fetch_add((volatile atomic_uint *)hs_invocations, primitives);
++   if (c_invocations)
++      atomic_fetch_add((volatile atomic_uint *)c_invocations, primitives);
++   if (c_primitives)
++      atomic_fetch_add((volatile atomic_uint *)c_primitives, primitives);
++}
++
+ KERNEL(1024)
+ libkk_count_pipeline_stats(
+    constant uint32_t *in_draw, uint32_t in_draw_stride_el,
+diff --git a/src/kosmickrisp/libkk/kk_query.cl b/src/kosmickrisp/libkk/kk_query.cl
+index 46f279f..9af1fe2 100644
+--- a/src/kosmickrisp/libkk/kk_query.cl
++++ b/src/kosmickrisp/libkk/kk_query.cl
+@@ -62,6 +62,22 @@ libkk_write_u32(global uint32_t *address, uint32_t value)
+    *address = value;
+ }
+ 
++KERNEL(32)
++libkk_add_u32_array(global struct libkk_imm_write *adds, uint32_t count)
++{
++   uint id = cl_global_id.x;
++   if (id < count)
++      atomic_fetch_add((volatile atomic_uint *)adds[id].address, adds[id].value);
++}
++
++/* One lane preserves order even when events or query writes share an address. */
++KERNEL(1)
++libkk_write_u32_sequence(global struct libkk_imm_write *writes, uint32_t count)
++{
++   for (uint32_t i = 0; i < count; ++i)
++      *writes[i].address = writes[i].value;
++}
++
+ KERNEL(1)
+ libkk_copy_u32(global uint32_t *dst, global uint32_t *src)
+ {
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 106320e..0fdefb1 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -61,6 +61,7 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
+    }
+    util_dynarray_clear(&cmd->transient_allocations);
+    util_dynarray_clear(&cmd->post_render_writes);
++   util_dynarray_clear(&cmd->post_render_adds);
+    util_dynarray_clear(&cmd->ts_resolves);
+    util_dynarray_clear(&cmd->ts_stage_map);
+ }
+@@ -103,6 +104,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+    util_dynarray_fini(&cmd->large_bos);
+    util_dynarray_fini(&cmd->transient_allocations);
+    util_dynarray_fini(&cmd->post_render_writes);
++   util_dynarray_fini(&cmd->post_render_adds);
+    util_dynarray_fini(&cmd->ts_resolves);
+    util_dynarray_fini(&cmd->ts_stage_map);
+ 
+@@ -137,6 +139,7 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
+    cmd->ts_resolves = UTIL_DYNARRAY_INIT;
+    cmd->ts_stage_map = UTIL_DYNARRAY_INIT;
+    cmd->post_render_writes = UTIL_DYNARRAY_INIT;
++   cmd->post_render_adds = UTIL_DYNARRAY_INIT;
+ 
+    {
+       mtl_argument_table_descriptor *desc = mtl_new_argument_table_descriptor();
+@@ -361,13 +364,25 @@ flush_post_render_writes(struct kk_cmd_buffer *cmd)
+ {
+    assert(cmd->metal.render == NULL);
+ 
+-   if (!util_dynarray_num_elements(&cmd->post_render_writes,
+-                                   struct libkk_imm_write))
++   unsigned count = util_dynarray_num_elements(&cmd->post_render_adds,
++                                               struct libkk_imm_write);
++   if (count) {
++      struct kk_ptr adds = kk_pool_upload(cmd, cmd->post_render_adds.data,
++                                          cmd->post_render_adds.size, 8);
++      if (adds.gpu)
++         libkk_add_u32_array(cmd, kk_grid_1d(count), true, adds.gpu, count);
++      util_dynarray_clear(&cmd->post_render_adds);
++   }
++
++   count = util_dynarray_num_elements(&cmd->post_render_writes,
++                                      struct libkk_imm_write);
++   if (!count)
+       return;
+ 
+-   util_dynarray_foreach(&cmd->post_render_writes, struct libkk_imm_write, w) {
+-      libkk_write_u32(cmd, kk_grid_1d(1), true, (uint64_t)w->address, w->value);
+-   }
++   struct kk_ptr writes = kk_pool_upload(cmd, cmd->post_render_writes.data,
++                                         cmd->post_render_writes.size, 8);
++   if (writes.gpu)
++      libkk_write_u32_sequence(cmd, kk_grid_1d(1), true, writes.gpu, count);
+ 
+    util_dynarray_clear(&cmd->post_render_writes);
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index 1635897..2198223 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -283,6 +283,8 @@ struct kk_cmd_buffer {
+    struct util_dynarray ts_stage_map;
+    /* Deferred writes due to being mid render encoder */
+    struct util_dynarray post_render_writes;
++   /* Direct-draw statistics, landed before query availability writes. */
++   struct util_dynarray post_render_adds;
+ 
+    void *drawable;
+    mtl_argument_table *argument_table;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 82e6ab0..f99d95b 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -2220,6 +2220,37 @@ kk_count_pipeline_stats(struct kk_cmd_buffer *cmd,
+          c_primitives))
+       return true;
+ 
++   /* Direct draws without indexed restart need no GPU index scan. Defer
++    * their additions until this render encoder ends, before availability.
++    * Predicated draws have already been converted to indirect above. */
++   if (cmd->metal.render && !data->indirect &&
++       !(data->indexed && data->restart)) {
++      uint32_t vertices = 0, primitives = 0;
++      for (uint32_t i = 0; i < data->draw_count; ++i) {
++         uint32_t count = data->indexed ? data->indexed_draws[i].indexCount
++                                        : data->draws[i].vertexCount;
++         uint32_t instances = data->indexed ? data->indexed_draws[i].instanceCount
++                                            : data->draws[i].instanceCount;
++         uint32_t patch_size =
++            cmd->vk.dynamic_graphics_state.ts.patch_control_points;
++         vertices += count * instances;
++         primitives += (tess ? count / patch_size
++                             : u_decomposed_prims_for_vertices(data->prim, count)) *
++                       instances;
++      }
++      uint64_t addresses[] = {ia_vertices, ia_primitives, hs_invocations,
++                              c_invocations, c_primitives};
++      for (unsigned i = 0; i < ARRAY_SIZE(addresses); ++i) {
++         if (addresses[i]) {
++            struct libkk_imm_write add = {
++               .address = addresses[i], .value = i ? primitives : vertices,
++            };
++            util_dynarray_append(&cmd->post_render_adds, add);
++         }
++      }
++      return true;
++   }
++
+    uint32_t draw_stride = data->indexed ? sizeof(VkDrawIndexedIndirectCommand)
+                                         : sizeof(VkDrawIndirectCommand);
+    uint64_t draw_addr;
+@@ -2256,8 +2287,16 @@ kk_count_pipeline_stats(struct kk_cmd_buffer *cmd,
+       .c_invocations = c_invocations,
+       .c_primitives = c_primitives,
+    };
+-   libkk_count_pipeline_stats_struct(cmd, kk_grid_1d(1024u * data->draw_count),
+-                                     true, args);
++   if (args.index_size_B && args.restart) {
++      libkk_count_pipeline_stats_struct(cmd, kk_grid_1d(1024u * data->draw_count),
++                                        true, args);
++   } else {
++      libkk_count_pipeline_stats_fast(cmd, kk_grid_1d(data->draw_count), true,
++                                      args.in_draw, args.in_draw_stride_el,
++                                      args.mode, args.patch_size, ia_vertices,
++                                      ia_primitives, hs_invocations,
++                                      c_invocations, c_primitives);
++   }
+    return true;
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 960ce2a..c84cd90 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -71,8 +71,16 @@ kk_nir_instrument_pipeline_statistics(nir_shader *nir, mesa_shader_stage stage)
+    nir_def *addr = nir_load_stat_query_address_poly(&b, .base = stat);
+ 
+    nir_push_if(&b, nir_ine_imm(&b, addr, 0));
+-   nir_global_atomic(&b, 32, addr, nir_imm_int(&b, 1),
+-                     .atomic_op = nir_atomic_op_iadd);
++   /* Elect only among real lanes: helpers cannot write the counter. */
++   if (stage == MESA_SHADER_FRAGMENT)
++      nir_push_if(&b, nir_inot(&b, nir_is_helper_invocation(&b, 1)));
++   nir_def *count = nir_reduce(&b, nir_imm_int(&b, 1),
++                               .reduction_op = nir_op_iadd);
++   nir_push_if(&b, nir_elect(&b, 1));
++   nir_global_atomic(&b, 32, addr, count, .atomic_op = nir_atomic_op_iadd);
++   nir_pop_if(&b, NULL);
++   if (stage == MESA_SHADER_FRAGMENT)
++      nir_pop_if(&b, NULL);
+    nir_pop_if(&b, NULL);
+    nir_progress(true, impl, nir_metadata_none);
+ }

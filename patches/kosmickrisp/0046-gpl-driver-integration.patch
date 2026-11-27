@@ -1,0 +1,835 @@
+Subject: gpl driver integration
+Reference-commit: 22055a2fcd8e2dd1d57dcfa0c56c632f6fea868a
+
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index a5d83db8..03c9cf20 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -143,7 +143,7 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
+    {
+       mtl_argument_table_descriptor *desc = mtl_new_argument_table_descriptor();
+       /* Root at 0, samplers at 1 and per draw data at 2 */
+-      mtl_set_max_buffer_binding_count(desc, 3u);
++      mtl_set_max_buffer_binding_count(desc, 13u);
+       cmd->argument_table = mtl_new_argument_table(dev->mtl_handle, desc);
+       mtl_set_address(cmd->argument_table, dev->samplers.table.bo->gpu, 1u);
+       mtl_release(desc);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index f99d95b3..a95d5663 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1211,6 +1211,10 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
+    if (IS_SHADER_DIRTY(VERTEX)) {
+       struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+       mtl_render_set_pipeline_state(enc, vs->pipeline.gfx.render);
++      if (vs->gpl)
++         for (unsigned i = 0; i < ARRAY_SIZE(vs->gpl->tables); i++)
++            if (vs->gpl->tables[i])
++               mtl_set_gpl_table(cmd->argument_table, vs->gpl->tables[i], i + 3);
+       if (gfx->depth_stencil_state)
+          mtl_set_depth_stencil_state(enc, gfx->depth_stencil_state);
+    }
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index b3f54b79..762df2bb 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -819,12 +819,12 @@ kk_fs_needs_forced_depth_write(const nir_shader *nir,
+ }
+ 
+ static void
+-kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
++kk_lower_nir_internal(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
+              const struct vk_pipeline_robustness_state *rs,
+              uint32_t set_layout_count,
+              struct vk_descriptor_set_layout *const *set_layouts,
+              const struct vk_graphics_pipeline_state *state,
+-             enum kk_feature_key features)
++             enum kk_feature_key features, bool gpl_body)
+ {
+    struct kk_physical_device *pdev = kk_device_physical(dev);
+ 
+@@ -854,7 +854,7 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
+ 
+       /* Run before nir_lower_input_attachments() below, which rewrites the
+        * subpass loads it looks for. */
+-      if (kk_fs_needs_forced_depth_write(nir, state))
++      if (!gpl_body && kk_fs_needs_forced_depth_write(nir, state))
+          NIR_PASS(_, nir, msl_ensure_depth_write);
+ 
+       msl_nir_lower_input_attachments(nir, state->ial, state->cal);
+@@ -922,7 +922,7 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
+    NIR_PASS(_, nir, nir_opt_constant_folding);
+ 
+    /* These passes operate on lowered IO. */
+-   if ((nir->info.stage == MESA_SHADER_VERTEX ||
++   if (!gpl_body && (nir->info.stage == MESA_SHADER_VERTEX ||
+         nir->info.stage == MESA_SHADER_TESS_EVAL) &&
+        !emulated_stage) {
+       bool is_point =
+@@ -930,7 +930,7 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
+             ? nir->info.tess.point_mode
+             : state->ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+       kk_lower_hw_vs(nir, state, is_point);
+-   } else if (nir->info.stage == MESA_SHADER_FRAGMENT) {
++   } else if (!gpl_body && nir->info.stage == MESA_SHADER_FRAGMENT) {
+       kk_lower_fs(dev, nir, state);
+    }
+ 
+@@ -968,6 +968,16 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
+ 
+ static const struct vk_shader_ops kk_shader_ops;
+ 
++static void
++kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
++   const struct vk_pipeline_robustness_state *rs, uint32_t count,
++   struct vk_descriptor_set_layout *const *layouts,
++   const struct vk_graphics_pipeline_state *state, enum kk_feature_key features)
++{
++   kk_lower_nir_internal(dev, nir, emulated_stage, rs, count, layouts, state,
++                         features, false);
++}
++
+ static void
+ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
+                   const VkAllocationCallbacks *pAllocator)
+@@ -976,6 +986,18 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
+ 
+    struct kk_pipeline_handles *pipe = &shader->pipeline;
+ 
++   if (shader->gpl && p_atomic_dec_zero(&shader->gpl->refs)) {
++      for (unsigned i = 0; i < ARRAY_SIZE(shader->gpl->tables); i++) {
++         if (shader->gpl->tables[i]) {
++            kk_device_remove_allocation_from_residency_set(dev, shader->gpl->tables[i]);
++            mtl_release(shader->gpl->tables[i]);
++         }
++      }
++      mtl_release(shader->gpl->binaries[0]);
++      mtl_release(shader->gpl->binaries[1]);
++      free(shader->gpl);
++   }
++
+    if (shader->info.stage == MESA_SHADER_COMPUTE) {
+       mtl_release(pipe->cs);
+       pipe->cs = NULL;
+@@ -2744,8 +2766,12 @@ static const struct vk_shader_ops kk_shader_ops = {
+       kk_shader_get_executable_internal_representations,
+ };
+ 
++#include "kk_shader_gpl.h"
++
+ const struct vk_device_shader_ops kk_device_shader_ops = {
+    .graphics_requires_complete_state = true,
++   .graphics_library = kk_gpl_create,
++   .graphics_library_destroy = kk_gpl_destroy,
+    .get_nir_options = kk_get_nir_options,
+    .get_spirv_options = kk_get_spirv_options,
+    .preprocess_nir = kk_preprocess_nir,
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+index 4d9d97cb..956d5e36 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -159,12 +159,19 @@ enum kk_polygon_point_variant {
+    KK_POLYGON_POINT_VARIANT_COUNT_TOTAL,
+ };
+ 
++struct kk_gpl_tables {
++   int refs;
++   void *tables[10];
++   void *binaries[2];
++};
++
+ struct kk_shader {
+    struct vk_shader vk;
+ 
+    struct kk_pipeline_handles pipeline;
+    struct kk_shader_info info;
+    struct msl_compile_data msl_data[MESA_SHADER_STAGES];
++   struct kk_gpl_tables *gpl;
+    struct msl_compile_data
+       polygon_point_msl[KK_POLYGON_POINT_VARIANT_COUNT_TOTAL];
+    /* Compute pass of a GS. Its rasterization VS is in
+diff --git a/src/kosmickrisp/vulkan/kk_shader_gpl.h b/src/kosmickrisp/vulkan/kk_shader_gpl.h
+new file mode 100644
+index 00000000..bbeb1b19
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_shader_gpl.h
+@@ -0,0 +1,539 @@
++#include "util/u_atomic.h"
++
++struct kk_gpl_body {
++   int refs;
++   nir_shader *io;
++   nir_shader *nir;
++   mtl_library *library;
++   void *binary;
++   struct vk_pipeline_robustness_state robustness;
++   uint32_t callbacks;
++};
++
++struct kk_gpl_library {
++   struct kk_gpl_body *bodies[2];
++   struct kk_shader *prepared[2];
++   blake3_hash key;
++   bool unsupported;
++};
++
++static void
++kk_gpl_body_unref(struct kk_gpl_body *body)
++{
++   if (!body || !p_atomic_dec_zero(&body->refs))
++      return;
++   mtl_release(body->binary);
++   mtl_release(body->library);
++   ralloc_free(body->io);
++   ralloc_free(body->nir);
++   free(body);
++}
++
++static void
++kk_gpl_destroy(struct vk_device *device, void *data)
++{
++   struct kk_gpl_library *lib = data;
++   for (unsigned i = 0; i < 2; i++) {
++      kk_gpl_body_unref(lib->bodies[i]);
++      if (lib->prepared[i])
++         kk_shader_destroy(device, lib->prepared[i], &device->alloc);
++   }
++   free(lib);
++}
++
++static const char *
++kk_gpl_supported(nir_shader *nir)
++{
++   if (nir->info.stage != MESA_SHADER_VERTEX && nir->info.stage != MESA_SHADER_FRAGMENT)
++      return "emulated-stage";
++   if (nir->xfb_info || nir->info.clip_distance_array_size || nir->info.cull_distance_array_size)
++      return "clip-cull-xfb";
++   nir_foreach_variable_with_modes(var, nir, nir_var_uniform | nir_var_image) {
++      const struct glsl_type *type = glsl_without_array(var->type);
++      if (glsl_type_is_image(type) || glsl_type_is_sampler(type)) {
++         enum glsl_sampler_dim dim = glsl_get_sampler_dim(type);
++         if (dim == GLSL_SAMPLER_DIM_SUBPASS || dim == GLSL_SAMPLER_DIM_SUBPASS_MS)
++            return "input-attachment";
++      }
++   }
++   return NULL;
++}
++
++static struct kk_gpl_body *
++kk_gpl_compile_body(struct kk_device *dev, struct vk_shader_compile_info *info,
++                    const struct vk_graphics_pipeline_state *state)
++{
++   struct kk_physical_device *pdev = kk_device_physical(dev);
++   const char *unsupported = kk_gpl_supported(info->nir);
++   if (unsupported) {
++      fprintf(stderr, "LIMEN_GPL:fallback=1:stage=%u:reason=%s\n", info->stage, unsupported);
++      return NULL;
++   }
++   struct kk_gpl_body *body = calloc(1, sizeof(*body));
++   if (!body)
++      return NULL;
++   body->refs = 1;
++   body->robustness = *info->robustness;
++   nir_shader *nir = nir_shader_clone(NULL, info->nir);
++   if (!nir)
++      goto fail;
++   msl_preprocess_nir_workarounds(nir, pdev->settings.disabled_workarounds);
++   kk_lower_nir_internal(dev, nir, false, info->robustness,
++      info->set_layout_count, info->set_layouts, state,
++      kk_make_feature_key(&dev->vk.enabled_features), true);
++   if (nir->info.stage == MESA_SHADER_VERTEX)
++      NIR_PASS(_, nir, msl_nir_lower_instance_id);
++   else {
++      nir->info.fs.uses_sample_shading |= state->ms && state->ms->sample_shading_enable;
++      if (nir->info.fs.uses_sample_shading)
++         NIR_PASS(_, nir, msl_nir_lower_sample_shading);
++      NIR_PASS(_, nir, msl_nir_fs_io_types);
++      if (!(pdev->settings.disabled_workarounds & BITFIELD64_BIT(5)))
++         NIR_PASS(_, nir, msl_nir_fake_guard_for_discards);
++      if (!(pdev->settings.disabled_workarounds & BITFIELD64_BIT(4))) {
++         NIR_PASS(_, nir, nir_lower_helper_writes, true);
++         NIR_PASS(_, nir, nir_lower_is_helper_invocation);
++      }
++   }
++   kk_nir_instrument_pipeline_statistics(nir, info->stage);
++   NIR_PASS(_, nir, kk_nir_lower_poly);
++   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type == nir_instr_type_tex) {
++               nir_tex_instr *tex = nir_instr_as_tex(instr);
++               if (tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS || tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS_MS) {
++                  fprintf(stderr, "LIMEN_GPL:fallback=1:stage=%u:reason=input-attachment\n", info->stage);
++                  ralloc_free(nir);
++                  goto fail;
++               }
++            }
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (nir_intrinsic_has_image_dim(intr) &&
++                (nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_SUBPASS ||
++                 nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_SUBPASS_MS)) {
++               fprintf(stderr, "LIMEN_GPL:fallback=1:stage=%u:reason=input-attachment\n", info->stage);
++               ralloc_free(nir);
++               goto fail;
++            }
++            if (intr->intrinsic == nir_intrinsic_load_input ||
++                intr->intrinsic == nir_intrinsic_load_interpolated_input ||
++                intr->intrinsic == nir_intrinsic_store_output) {
++               unsigned offset = intr->intrinsic == nir_intrinsic_load_input ? 0 : 1;
++               if (!nir_src_is_const(intr->src[offset]) ||
++                   (intr->intrinsic == nir_intrinsic_store_output ?
++                    intr->src[0].ssa->bit_size : intr->def.bit_size) != 32) {
++                  fprintf(stderr, "LIMEN_GPL:fallback=1:stage=%u:reason=non-32-bit-or-indirect-io\n", info->stage);
++                  ralloc_free(nir);
++                  goto fail;
++               }
++            }
++         }
++      }
++   }
++   body->io = nir_shader_clone(NULL, nir);
++   body->nir = nir;
++   if (!body->io)
++      goto fail;
++   nir_opts(nir, NULL);
++   NIR_PASS(_, nir, nir_opt_shrink_vectors, false);
++   msl_optimize_nir(nir);
++   modify_nir_info(nir);
++   struct nir_to_msl_options options = {
++      .disabled_workarounds = pdev->settings.disabled_workarounds,
++      .gpl_mode = MSL_GPL_BODY,
++   };
++   memset(options.rts_component_count, 4, sizeof(options.rts_component_count));
++   char *source = nir_to_msl(nir, &options);
++   if (KK_DEBUG(MSL))
++      mesa_logi("GPL body: %s", source);
++   for (unsigned i = 0; i < 8; i++) {
++      char parameter[32];
++      snprintf(parameter, sizeof(parameter), "GPLC%u gpl_cb%u", i, i);
++      if (strstr(source, parameter))
++         body->callbacks |= BITFIELD_BIT(i);
++   }
++   fprintf(stderr, "LIMEN_GPL:body-source-request=1:stage=%u\n", info->stage);
++   body->library = mtl_new_library(dev->mtl_compiler_handle, source,
++      pdev->info.msl_version, MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++   ralloc_free(source);
++   if (!body->library)
++      goto fail;
++   body->binary = mtl_new_gpl_binary(dev->mtl_compiler_handle, body->library);
++   if (!body->binary)
++      goto fail;
++   return body;
++fail:
++   fprintf(stderr, "LIMEN_GPL:fallback=1:stage=%u:reason=body-compilation\n", info->stage);
++   kk_gpl_body_unref(body);
++   return NULL;
++}
++
++static nir_shader *
++kk_gpl_fetch(struct kk_gpl_body *body, const struct vk_graphics_pipeline_state *state)
++{
++   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
++      body->io->options, "kk_gpl_fetch");
++   b.shader->info.io_lowered = true;
++   nir_foreach_function_impl(impl, body->io) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (intr->intrinsic != nir_intrinsic_load_input)
++               continue;
++            nir_io_semantics io = nir_intrinsic_io_semantics(intr);
++            io.location += nir_src_as_uint(intr->src[0]);
++            nir_def *value = nir_load_input(&b, intr->num_components, 32,
++               nir_imm_int(&b, 0), .base = nir_intrinsic_base(intr),
++               .component = nir_intrinsic_component(intr), .io_semantics = io,
++               .dest_type = nir_intrinsic_dest_type(intr));
++            io.location -= VERT_ATTRIB_GENERIC0;
++            nir_store_output(&b, value, nir_imm_int(&b, 0),
++               .component = nir_intrinsic_component(intr), .io_semantics = io,
++               .write_mask = BITFIELD_MASK(intr->num_components),
++               .src_type = nir_intrinsic_dest_type(intr));
++         }
++      }
++   }
++   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
++   kk_lower_vs_vbo(b.shader, state, &body->robustness);
++   NIR_PASS(_, b.shader, msl_nir_lower_instance_id);
++   nir_opts(b.shader, NULL);
++   msl_optimize_nir(b.shader);
++   modify_nir_info(b.shader);
++   return b.shader;
++}
++
++static struct kk_shader *
++kk_gpl_wrapper(struct kk_device *dev, struct kk_gpl_body *body,
++   struct kk_gpl_body *fragment, struct vk_shader_compile_info *info,
++   const struct vk_graphics_pipeline_state *state)
++{
++   struct kk_physical_device *pdev = kk_device_physical(dev);
++   mesa_shader_stage stage = body->io->info.stage;
++   nir_builder b = nir_builder_init_simple_shader(stage, body->io->options, "kk_gpl_wrapper");
++   b.shader->info = body->io->info;
++   b.shader->info.inputs_read = 0;
++   b.shader->info.outputs_read = 0;
++   b.shader->info.outputs_written = 0;
++   uint8_t masks[NUM_TOTAL_VARYING_SLOTS] = {0};
++   nir_alu_type types[NUM_TOTAL_VARYING_SLOTS] = {0};
++   nir_io_semantics semantics[NUM_TOTAL_VARYING_SLOTS] = {0};
++   uint8_t fs_components[NUM_TOTAL_VARYING_SLOTS] = {0};
++   nir_alu_type fs_types[NUM_TOTAL_VARYING_SLOTS] = {0};
++   if (stage == MESA_SHADER_VERTEX) {
++      nir_foreach_function_impl(impl, fragment->nir) {
++         nir_foreach_block(block, impl) {
++            nir_foreach_instr(instr, block) {
++               if (instr->type != nir_instr_type_intrinsic)
++                  continue;
++               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++               bool interpolated = intr->intrinsic == nir_intrinsic_load_interpolated_input;
++               if (!interpolated && intr->intrinsic != nir_intrinsic_load_input)
++                  continue;
++               unsigned slot = nir_intrinsic_io_semantics(intr).location +
++                               nir_src_as_uint(intr->src[interpolated ? 1 : 0]);
++               fs_components[slot] = MAX2(fs_components[slot],
++                  nir_intrinsic_component(intr) + intr->num_components);
++               fs_types[slot] = nir_intrinsic_dest_type(intr);
++            }
++         }
++      }
++   }
++   nir_foreach_function_impl(impl, body->io) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (intr->intrinsic != nir_intrinsic_store_output)
++               continue;
++            nir_io_semantics io = nir_intrinsic_io_semantics(intr);
++            io.location += nir_src_as_uint(intr->src[1]);
++            unsigned slot = io.location + (io.dual_source_blend_index ? 64 : 0);
++            masks[slot] |= nir_intrinsic_write_mask(intr) << nir_intrinsic_component(intr);
++            types[slot] = nir_intrinsic_src_type(intr);
++            semantics[slot] = io;
++         }
++      }
++   }
++   for (unsigned slot = 0; slot < NUM_TOTAL_VARYING_SLOTS; slot++) {
++      if (stage == MESA_SHADER_VERTEX && slot >= VARYING_SLOT_VAR0 && slot <= VARYING_SLOT_VAR31) {
++         masks[slot] = (uint8_t)BITFIELD_MASK(fs_components[slot]);
++         types[slot] = fs_types[slot];
++         semantics[slot].location = slot;
++         semantics[slot].num_slots = 1;
++      }
++      if (!masks[slot])
++         continue;
++      nir_def *value = nir_load_gpl_output_kk(&b, util_last_bit(masks[slot]),
++         .base = slot, .dest_type = types[slot]);
++      nir_store_output(&b, value, nir_imm_int(&b, 0),
++         .io_semantics = semantics[slot], .write_mask = masks[slot],
++         .src_type = types[slot]);
++   }
++   nir_shader *fetch = NULL;
++   char *fetch_code = NULL;
++   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
++   if (stage == MESA_SHADER_FRAGMENT) {
++      b.shader->info.fs.needs_full_quad_helper_invocations |=
++         body->io->info.fs.needs_full_quad_helper_invocations;
++      b.shader->info.fs.needs_coarse_quad_helper_invocations |=
++         body->io->info.fs.needs_coarse_quad_helper_invocations;
++   }
++   if (stage == MESA_SHADER_VERTEX) {
++      fetch = kk_gpl_fetch(body, state);
++      struct nir_to_msl_options opts = {
++         .disabled_workarounds = pdev->settings.disabled_workarounds,
++         .gpl_mode = MSL_GPL_FETCH,
++      };
++      fetch_code = nir_to_msl(fetch, &opts);
++      kk_lower_hw_vs(b.shader, state,
++         state->ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST);
++   } else {
++      kk_lower_fs(dev, b.shader, state);
++   }
++   if (KK_DEBUG(NIR))
++      nir_print_shader(b.shader, stderr);
++   NIR_PASS(_, b.shader, kk_nir_lower_descriptors, &body->robustness,
++      info->set_layout_count, info->set_layouts);
++   struct kk_shader *shader = vk_shader_zalloc(&dev->vk, &kk_shader_ops, stage,
++      &dev->vk.alloc, sizeof(*shader));
++   if (!shader)
++      goto done;
++   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
++   gather_shader_info(shader, b.shader, state);
++   shader->info.uses_per_draw_data |= msl_gather_uses_per_draw_data(body->nir);
++   if (fetch)
++      shader->info.uses_per_draw_data |= msl_gather_uses_per_draw_data(fetch);
++   if (stage == MESA_SHADER_VERTEX)
++      shader->info.vs.attribs_read = body->io->info.inputs_read >> VERT_ATTRIB_GENERIC0;
++   if (stage == MESA_SHADER_FRAGMENT)
++      shader->info.fs.uses_flat_varyings = fs_uses_flat_varying(body->io);
++   nir_opts(b.shader, NULL);
++   msl_optimize_nir(b.shader);
++   if (KK_DEBUG(NIR))
++      nir_print_shader(b.shader, stderr);
++   modify_nir_info(b.shader);
++   for (unsigned i = 0; i < BITSET_WORDS(SYSTEM_VALUE_MAX); i++) {
++      b.shader->info.system_values_read[i] |= body->nir->info.system_values_read[i];
++      if (fetch)
++         b.shader->info.system_values_read[i] |= fetch->info.system_values_read[i];
++   }
++   struct nir_to_msl_options opts = {
++      .disabled_workarounds = pdev->settings.disabled_workarounds,
++      .gpl_mode = MSL_GPL_WRAPPER, .gpl_body_nir = nir_shader_clone(NULL, body->nir),
++      .gpl_fetch_nir = fetch, .gpl_fetch = fetch_code,
++      .gpl_sample_mask = state->ms ? state->ms->sample_mask : UINT16_MAX,
++   };
++   if (!opts.gpl_body_nir) {
++      kk_shader_destroy(&dev->vk, shader, &dev->vk.alloc);
++      shader = NULL;
++      goto done;
++   }
++   memset(opts.rts_component_count, 4, sizeof(opts.rts_component_count));
++   if (stage == MESA_SHADER_FRAGMENT) {
++      for (unsigned i = 0; i < state->rp->color_attachment_count; i++) {
++         VkFormat format = state->rp->color_attachment_formats[i];
++         uint8_t logical = kk_get_logical_color_att_index(state, i);
++         if (format != VK_FORMAT_UNDEFINED && logical != MESA_VK_ATTACHMENT_UNUSED)
++            opts.rts_component_count[logical] = util_format_get_nr_components(vk_format_to_pipe_format(format));
++      }
++   }
++   shader->msl_data[stage].code = nir_to_msl(b.shader, &opts);
++   ralloc_free(opts.gpl_body_nir);
++   shader->msl_data[stage].entrypoint_name = ralloc_strdup(NULL, "main_entrypoint");
++   if (KK_DEBUG(MSL))
++      mesa_logi("GPL wrapper: %s", shader->msl_data[stage].code);
++done:
++   ralloc_free(fetch_code);
++   ralloc_free(fetch);
++   ralloc_free(b.shader);
++   return shader;
++}
++
++static void
++kk_gpl_key(struct kk_device *dev, const struct vk_graphics_pipeline_state *state,
++            blake3_hash key)
++{
++   struct mesa_blake3 hash;
++   _mesa_blake3_init(&hash);
++   blake3_hash base;
++   kk_hash_graphics_state(&kk_device_physical(dev)->vk, state,
++      &dev->vk.enabled_features, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, base);
++   _mesa_blake3_update(&hash, base, sizeof(base));
++   _mesa_blake3_update(&hash, state->dynamic, sizeof(state->dynamic));
++   _mesa_blake3_update(&hash, state->rs, sizeof(*state->rs));
++   _mesa_blake3_update(&hash, state->rp, sizeof(*state->rp));
++   if (state->cal)
++      _mesa_blake3_update(&hash, state->cal, sizeof(*state->cal));
++   _mesa_blake3_final(&hash, key);
++}
++
++static bool
++kk_gpl_prepare(struct kk_device *dev, struct kk_gpl_library *lib,
++   uint32_t count, struct vk_shader_compile_info *infos,
++   const struct vk_graphics_pipeline_state *state)
++{
++   if (lib->unsupported || !lib->bodies[0] || !lib->bodies[1] ||
++       !state->vi || !state->ia || !state->rs || !state->rp || !state->mv || count != 2)
++      return false;
++   if (state->rs->polygon_mode != VK_POLYGON_MODE_FILL) {
++      fprintf(stderr, "LIMEN_GPL:fallback=1:reason=polygon-emulation\n");
++      return false;
++   }
++   for (unsigned i = 0; i < 2; i++) {
++      lib->prepared[i] = kk_gpl_wrapper(dev, lib->bodies[i], lib->bodies[1], &infos[i], state);
++      if (!lib->prepared[i])
++         return false;
++   }
++   struct kk_shader *vs = lib->prepared[0];
++   gather_graphics_pipeline_create_info(state, lib->prepared, 2);
++   mtl_library *libraries[2] = {0};
++   mtl_function_descriptor *functions[2] = {0};
++   mtl_render_pipeline_descriptor *desc = mtl_new_render_pipeline_descriptor();
++   for (unsigned i = 0; i < 2; i++) {
++      unsigned stage = i ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX;
++      libraries[i] = mtl_new_gpl_wrapper(dev->mtl_compiler_handle,
++         vs->msl_data[stage].code, kk_device_physical(dev)->info.msl_version);
++      if (!libraries[i])
++         goto done;
++      functions[i] = mtl_new_library_function_descriptor(libraries[i], "main_entrypoint");
++   }
++   mtl_render_pipeline_descriptor_set_vertex_shader(desc, functions[0]);
++   mtl_render_pipeline_descriptor_set_fragment_shader(desc, functions[1]);
++   mtl_render_pipeline_descriptor_set_input_primitive_topology(desc, vs->info.vs.topology);
++   for (unsigned i = 0; i < MAX_DRAW_BUFFERS; i++)
++      if (vs->info.vs.rt_formats[i] != MTL_PIXEL_FORMAT_INVALID)
++         mtl_render_pipeline_descriptor_set_color_attachment_format(desc, i, vs->info.vs.rt_formats[i]);
++   if (vs->info.vs.has_ds)
++      vs->pipeline.gfx.ds_handle = kk_compile_ds_state(dev, &vs->info);
++   if (vs->info.vs.view_mask)
++      mtl_render_pipeline_descriptor_set_max_vertex_amplification_count(desc, util_bitcount(vs->info.vs.view_mask));
++   if (vs->info.vs.has_ms)
++      mtl_render_pipeline_descriptor_set_raster_sample_count(desc, vs->info.vs.sample_count);
++   vs->gpl = calloc(1, sizeof(*vs->gpl));
++   if (!vs->gpl)
++      goto done;
++   vs->gpl->refs = 1;
++   vs->gpl->binaries[0] = mtl_retain(lib->bodies[0]->binary);
++   vs->gpl->binaries[1] = mtl_retain(lib->bodies[1]->binary);
++   vs->pipeline.gfx.render = mtl_new_gpl_pipeline(dev->mtl_compiler_handle, desc,
++      lib->bodies[0]->binary, lib->bodies[1]->binary, lib->bodies[1]->callbacks, vs->gpl->tables);
++   for (unsigned i = 0; i < ARRAY_SIZE(vs->gpl->tables); i++)
++      if (vs->gpl->tables[i])
++         kk_device_add_allocation_to_residency_set(dev, vs->gpl->tables[i]);
++done:
++   for (unsigned i = 0; i < 2; i++) {
++      mtl_release(functions[i]);
++      mtl_release(libraries[i]);
++   }
++   mtl_release(desc);
++   if (!vs->pipeline.gfx.render)
++      return false;
++   kk_gpl_key(dev, state, lib->key);
++   fprintf(stderr, "LIMEN_GPL:linked-bodies=2:body-source-requests=0\n");
++   return true;
++}
++
++static struct kk_shader *
++kk_gpl_clone_shader(struct kk_device *dev, struct kk_shader *src)
++{
++   struct kk_shader *dst = vk_shader_zalloc(&dev->vk, &kk_shader_ops,
++      src->vk.stage, &dev->vk.alloc, sizeof(*dst));
++   if (!dst)
++      return NULL;
++   dst->info = src->info;
++   dst->pipeline = src->pipeline;
++   if (src->vk.stage == MESA_SHADER_VERTEX) {
++      mtl_retain(dst->pipeline.gfx.render);
++      mtl_retain(dst->pipeline.gfx.ds_handle);
++   }
++   for (unsigned i = 0; i < MESA_SHADER_STAGES; i++)
++      if (src->msl_data[i].code)
++         kk_msl_copy(&dst->msl_data[i], &src->msl_data[i]);
++   dst->gpl = src->gpl;
++   if (dst->gpl)
++      p_atomic_inc(&dst->gpl->refs);
++   return dst;
++}
++
++static VkResult
++kk_gpl_create(struct vk_device *device, VkPipelineCreateFlags2KHR flags,
++   uint32_t count, struct vk_shader_compile_info *infos,
++   const struct vk_graphics_pipeline_state *state, uint32_t library_count,
++   void *const *libraries, void **data, struct vk_shader **shaders)
++{
++   struct kk_device *dev = container_of(device, struct kk_device, vk);
++   struct kk_gpl_library *lib = calloc(1, sizeof(*lib));
++   if (!lib)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   struct kk_gpl_library *reuse = NULL;
++   for (unsigned i = 0; i < library_count; i++) {
++      struct kk_gpl_library *src = libraries[i];
++      if (!src) {
++         lib->unsupported = true;
++         continue;
++      }
++      lib->unsupported |= src->unsupported;
++      if (src->prepared[0] && src->prepared[0]->pipeline.gfx.render)
++         reuse = src;
++      for (unsigned s = 0; s < 2; s++) {
++         if (!src->bodies[s])
++            continue;
++         assert(!lib->bodies[s]);
++         lib->bodies[s] = src->bodies[s];
++         p_atomic_inc(&lib->bodies[s]->refs);
++      }
++   }
++   for (unsigned i = 0; i < count; i++) {
++      if (infos[i].stage != MESA_SHADER_VERTEX && infos[i].stage != MESA_SHADER_FRAGMENT) {
++         lib->unsupported = true;
++         continue;
++      }
++      unsigned s = infos[i].stage == MESA_SHADER_FRAGMENT;
++      if (!lib->bodies[s]) {
++         if (infos[i].nir)
++            lib->bodies[s] = kk_gpl_compile_body(dev, &infos[i], state);
++         lib->unsupported |= !lib->bodies[s];
++      }
++   }
++   if (flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) {
++      if (count == 2 && !lib->unsupported)
++         kk_gpl_prepare(dev, lib, count, infos, state);
++      *data = lib;
++      return VK_SUCCESS;
++   }
++   if (reuse && !lib->unsupported && state->vi && state->ia && state->rs && state->rp && state->mv) {
++      blake3_hash key;
++      kk_gpl_key(dev, state, key);
++      if (memcmp(key, reuse->key, sizeof(key)) != 0)
++         reuse = NULL;
++   } else {
++      reuse = NULL;
++   }
++   bool ready = reuse || kk_gpl_prepare(dev, lib, count, infos, state);
++   if (ready) {
++      struct kk_gpl_library *src = reuse ? reuse : lib;
++      for (unsigned i = 0; i < count; i++) {
++         struct kk_shader *shader = kk_gpl_clone_shader(dev, src->prepared[i]);
++         if (!shader) {
++            for (unsigned j = 0; j < i; j++)
++               kk_shader_destroy(device, container_of(shaders[j], struct kk_shader, vk), &device->alloc);
++            kk_gpl_destroy(device, lib);
++            return VK_ERROR_OUT_OF_HOST_MEMORY;
++         }
++         shaders[i] = &shader->vk;
++      }
++      fprintf(stderr, "LIMEN_GPL:executable=1:prepared-reuse=%u:body-source-requests=0\n", reuse != NULL);
++   } else {
++      fprintf(stderr, "LIMEN_GPL:fallback=1:reason=unsupported-link:stages=%u\n", count);
++   }
++   kk_gpl_destroy(device, lib);
++   return ready ? VK_SUCCESS : VK_INCOMPLETE;
++}
+diff --git a/src/vulkan/runtime/vk_pipeline.c b/src/vulkan/runtime/vk_pipeline.c
+index 25c24414..74492da2 100644
+--- a/src/vulkan/runtime/vk_pipeline.c
++++ b/src/vulkan/runtime/vk_pipeline.c
+@@ -1112,6 +1112,8 @@ get_push_range_for_stage(struct vk_pipeline_layout *pipeline_layout,
+ struct vk_graphics_pipeline {
+    struct vk_pipeline base;
+ 
++   void *driver_library;
++
+    union {
+       struct {
+          struct vk_graphics_pipeline_all_state all_state;
+@@ -1141,6 +1143,10 @@ vk_graphics_pipeline_destroy(struct vk_device *device,
+    struct vk_graphics_pipeline *gfx_pipeline =
+       container_of(pipeline, struct vk_graphics_pipeline, base);
+ 
++   if (gfx_pipeline->driver_library)
++      device->shader_ops->graphics_library_destroy(device,
++                                                   gfx_pipeline->driver_library);
++
+    for (uint32_t i = 0; i < gfx_pipeline->stage_count; i++)
+       vk_pipeline_stage_finish(device, &gfx_pipeline->stages[i]);
+ 
+@@ -2025,6 +2031,71 @@ static const struct vk_pipeline_ops vk_graphics_pipeline_ops = {
+    .get_shader = vk_graphics_pipeline_get_shader,
+ };
+ 
++static VkResult
++vk_graphics_pipeline_driver_library(struct vk_device *device,
++   const VkGraphicsPipelineCreateInfo *create,
++   struct vk_graphics_pipeline_compile_info *compile, void **data)
++{
++   const struct vk_device_shader_ops *ops = device->shader_ops;
++   if (!ops->graphics_library)
++      return VK_INCOMPLETE;
++   VkPipelineCreateFlags2KHR flags = vk_graphics_pipeline_create_flags(create);
++   const VkPipelineLibraryCreateInfoKHR *libs =
++      vk_find_struct_const(create->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR);
++   if (!(flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) && !libs)
++      return VK_INCOMPLETE;
++   if (flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR)
++      return VK_INCOMPLETE;
++
++   void **libraries = calloc(libs ? MAX2(libs->libraryCount, 1) : 1, sizeof(void *));
++   if (!libraries)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   for (uint32_t i = 0; libs && i < libs->libraryCount; i++) {
++      VK_FROM_HANDLE(vk_pipeline, base, libs->pLibraries[i]);
++      struct vk_graphics_pipeline *lib =
++         container_of(base, struct vk_graphics_pipeline, base);
++      libraries[i] = lib->driver_library;
++   }
++   struct vk_shader_compile_info infos[MESA_VK_MAX_GRAPHICS_PIPELINE_STAGES] = {0};
++   for (uint32_t i = 0; i < compile->stage_count; i++) {
++      struct vk_pipeline_stage *stage = &compile->stages[i];
++      infos[i].stage = stage->stage;
++      if (!stage->precomp)
++         goto incomplete;
++      infos[i].robustness = &stage->precomp->rs;
++      infos[i].set_layout_count = compile->set_layout_count;
++      infos[i].set_layouts = compile->set_layouts;
++      if (stage->imported)
++         continue;
++      const nir_shader_compiler_options *options =
++         ops->get_nir_options(device->physical, stage->stage, infos[i].robustness);
++      infos[i].nir = vk_pipeline_precomp_shader_get_nir(stage->precomp, options);
++      if (!infos[i].nir)
++         goto incomplete;
++   }
++   struct vk_shader *shaders[MESA_VK_MAX_GRAPHICS_PIPELINE_STAGES] = {0};
++   VkResult result = ops->graphics_library(device, flags, compile->stage_count,
++      infos, compile->state, libs ? libs->libraryCount : 0, libraries, data, shaders);
++   free(libraries);
++   for (uint32_t i = 0; i < compile->stage_count; i++)
++      ralloc_free(infos[i].nir);
++   if (result == VK_SUCCESS && !(flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR)) {
++      for (uint32_t i = 0; i < compile->stage_count; i++) {
++         if (compile->stages[i].shader)
++            vk_shader_unref(device, compile->stages[i].shader);
++         compile->stages[i].shader = shaders[i];
++         vk_shader_init_cache_obj(device, shaders[i],
++            compile->stages[i].precomp_key, BLAKE3_OUT_LEN);
++      }
++   }
++   return result;
++incomplete:
++   free(libraries);
++   for (uint32_t i = 0; i < compile->stage_count; i++)
++      ralloc_free(infos[i].nir);
++   return VK_INCOMPLETE;
++}
++
+ static VkResult
+ vk_create_graphics_pipeline(struct vk_device *device,
+                             struct vk_pipeline_cache *cache,
+@@ -2173,7 +2244,21 @@ vk_create_graphics_pipeline(struct vk_device *device,
+          stage_feedbacks[stage].duration += stage_end - stage_start;
+       }
+ 
+-      result = vk_graphics_pipeline_compile_shaders(device, cache,
++      const int64_t library_start = os_time_get_nano();
++      result = vk_graphics_pipeline_driver_library(device, pCreateInfo,
++         &compile_info, &pipeline->driver_library);
++      const int64_t library_duration = os_time_get_nano() - library_start;
++      if (result == VK_SUCCESS) {
++         for (uint32_t i = 0; i < compile_info.stage_count; i++) {
++            VkPipelineCreationFeedback *feedback =
++               &stage_feedbacks[compile_info.stages[i].stage];
++            feedback->duration += library_duration;
++            feedback->flags &=
++               ~VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT;
++         }
++      }
++      if (result == VK_INCOMPLETE)
++         result = vk_graphics_pipeline_compile_shaders(device, cache,
+                                                     pipeline_flags,
+                                                     pipeline_layout,
+                                                     &compile_info,
+diff --git a/src/vulkan/runtime/vk_shader.h b/src/vulkan/runtime/vk_shader.h
+index 0dbb1ea4..6987d491 100644
+--- a/src/vulkan/runtime/vk_shader.h
++++ b/src/vulkan/runtime/vk_shader.h
+@@ -227,6 +227,14 @@ struct vk_device_shader_ops {
+     */
+    bool graphics_requires_complete_state;
+ 
++   VkResult (*graphics_library)(struct vk_device *device,
++      VkPipelineCreateFlags2KHR flags, uint32_t stage_count,
++      struct vk_shader_compile_info *infos,
++      const struct vk_graphics_pipeline_state *state,
++      uint32_t library_count, void *const *libraries,
++      void **data, struct vk_shader **shaders);
++   void (*graphics_library_destroy)(struct vk_device *device, void *data);
++
+    /** Retrieves a NIR compiler options struct
+     *
+     * NIR compiler options are only allowed to vary based on physical device,

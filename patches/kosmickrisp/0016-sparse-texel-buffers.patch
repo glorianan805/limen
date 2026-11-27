@@ -1,0 +1,418 @@
+Limen local patch: coherent GPU-address sparse texel-buffer views.
+Limen local candidate; Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 plus accepted patches through 0015.
+Upstream checked 2026-09-30: kk: MRs and wish list #14251; no matching implementation.
+https://gitlab.freedesktop.org/mesa/mesa/-/issues/14251
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_buffer_view.h b/src/kosmickrisp/vulkan/kk_buffer_view.h
+--- a/src/kosmickrisp/vulkan/kk_buffer_view.h
++++ b/src/kosmickrisp/vulkan/kk_buffer_view.h
+@@ -24,6 +24,7 @@
+    mtl_texture *mtl_texel_buffer_handle;
+    uint64_t texel_buffer_gpu_id;
+    uint32_t texel_offset;
++   uint64_t sparse_address;
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(kk_buffer_view, vk.base, VkBufferView,
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_types.h b/src/kosmickrisp/vulkan/kk_descriptor_types.h
+--- a/src/kosmickrisp/vulkan/kk_descriptor_types.h
++++ b/src/kosmickrisp/vulkan/kk_descriptor_types.h
+@@ -38,9 +38,12 @@
+    uint64_t image_gpu_resource_id;
+    uint32_t texel_offset;
+    uint32_t texel_count;
++   uint64_t texel_buffer_address;
++   uint32_t texel_buffer_format;
++   uint32_t reserved;
+ };
+ 
+-static_assert(sizeof(struct kk_storage_image_descriptor) == 16,
++static_assert(sizeof(struct kk_storage_image_descriptor) == 32,
+               "kk_storage_image_descriptor has no holes");
+ 
+ /* This has to match nir_address_format_64bit_bounded_global */
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -197,7 +197,8 @@
+ kk_nir_lower_descriptors(nir_shader *nir,
+                          const struct vk_pipeline_robustness_state *rs,
+                          uint32_t set_layout_count,
+-                         struct vk_descriptor_set_layout *const *set_layouts);
++                         struct vk_descriptor_set_layout *const *set_layouts,
++                         bool sparse_texel_buffers);
+ 
+ /* KK_WORKAROUND_18 */
+ bool kk_nir_add_device_barrier_workaround(nir_shader *nir);
+diff --git a/src/kosmickrisp/vulkan/kk_buffer_view.c b/src/kosmickrisp/vulkan/kk_buffer_view.c
+--- a/src/kosmickrisp/vulkan/kk_buffer_view.c
++++ b/src/kosmickrisp/vulkan/kk_buffer_view.c
+@@ -78,6 +78,11 @@
+ 
+    struct kk_buffer *buffer =
+       container_of(view->vk.buffer, struct kk_buffer, vk);
++   if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
++      view->sparse_address = vk_buffer_address(&buffer->vk, view->vk.offset);
++      *pBufferView = kk_buffer_view_to_handle(view);
++      return VK_SUCCESS;
++   }
+    uint64_t offset = kk_buffer_mtl_offset(buffer, view->vk.offset);
+    uint32_t texel_size = util_format_get_blocksize(p_format);
+    uint32_t tail = offset & 15;
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set.c b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set.c
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+@@ -19,6 +19,7 @@
+ 
+ #include "util/format/u_format.h"
+ #include "util/half_float.h"
++#include "vk_format.h"
+ 
+ static inline uint32_t
+ align_u32(uint32_t v, uint32_t a)
+@@ -233,12 +234,14 @@
+    if (bufferView != VK_NULL_HANDLE) {
+       VK_FROM_HANDLE(kk_buffer_view, view, bufferView);
+ 
+-      assert(view->mtl_texel_buffer_handle);
+-      assert(view->texel_buffer_gpu_id);
++      assert(view->sparse_address || view->mtl_texel_buffer_handle);
+ 
+       desc.image_gpu_resource_id = view->texel_buffer_gpu_id;
+       desc.texel_offset = view->texel_offset;
+       desc.texel_count = view->vk.elements;
++      desc.texel_buffer_address = view->sparse_address;
++      if (view->sparse_address)
++         desc.texel_buffer_format = vk_format_to_pipe_format(view->vk.format);
+    }
+    write_desc(set, binding, elem, &desc, sizeof(desc));
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+@@ -10,11 +10,13 @@
+ #include "kk_descriptor_set.h"
+ #include "kk_descriptor_set_layout.h"
+ #include "kk_shader.h"
++#include "kk_format.h"
+ 
+ #include "kosmickrisp/compiler/nir_to_msl.h"
+ 
+ #include "nir.h"
+ #include "nir_builder.h"
++#include "nir_format_convert.h"
+ #include "nir_builder_opcodes.h"
+ #include "nir_intrinsics.h"
+ #include "nir_intrinsics_indices.h"
+@@ -29,6 +31,7 @@
+    bool clamp_desc_array_bounds;
+    nir_address_format ubo_addr_format;
+    nir_address_format ssbo_addr_format;
++   bool sparse_texel_buffers;
+ };
+ 
+ static const struct kk_descriptor_set_binding_layout *
+@@ -360,12 +363,140 @@
+                           offset_B, ctx);
+ }
+ 
++/* Sparse texel views cannot be Metal textures. Keep the Vulkan format in the
++ * descriptor and access the same placement-sparse buffer address as SSBOs. */
++static nir_def *
++sparse_texel_access(nir_builder *b, nir_deref_instr *deref, nir_def *index,
++                    nir_alu_type type, nir_def *value,
++                    nir_intrinsic_instr *atomic,
++                    enum gl_access_qualifier access,
++                    const struct lower_descriptors_ctx *ctx)
++{
++   nir_def *base = load_resource_deref_desc(
++      b, 1, 64, deref,
++      offsetof(struct kk_storage_image_descriptor, texel_buffer_address), ctx);
++   nir_def *format = load_resource_deref_desc(
++      b, 1, 32, deref,
++      offsetof(struct kk_storage_image_descriptor, texel_buffer_format), ctx);
++   nir_def *count = load_resource_deref_desc(
++      b, 1, 32, deref,
++      offsetof(struct kk_storage_image_descriptor, texel_count), ctx);
++   nir_def *result = atomic ? nir_imm_int(b, 0) : nir_imm_ivec4(b, 0, 0, 0, 0);
++
++   nir_push_if(b, nir_iand(b, nir_ult(b, index, count), nir_ine_imm(b, base, 0)));
++   if (atomic) {
++      nir_def *address = nir_iadd(b, base, nir_imul_imm(b, nir_u2u64(b, index), 4));
++      nir_def *in_bounds;
++      if (atomic->intrinsic == nir_intrinsic_image_deref_atomic) {
++         in_bounds = nir_global_atomic(
++            b, 32, address, atomic->src[3].ssa,
++            .atomic_op = nir_intrinsic_atomic_op(atomic),
++            .access = nir_intrinsic_access(atomic));
++      } else {
++         in_bounds = nir_global_atomic_swap(
++            b, 32, address, atomic->src[3].ssa, atomic->src[4].ssa,
++            .atomic_op = nir_intrinsic_atomic_op(atomic),
++            .access = nir_intrinsic_access(atomic));
++      }
++      nir_push_else(b, NULL);
++      nir_def *out_of_bounds = result;
++      nir_pop_if(b, NULL);
++      return nir_if_phi(b, in_bounds, out_of_bounds);
++   }
++
++   /* A shader's numeric type selects only compatible view formats. Reuse
++    * Mesa's format conversion, including normalization and default channels.
++    * Narrow loads/stores never touch a neighboring texel. */
++   for (enum pipe_format f = PIPE_FORMAT_NONE + 1; f < PIPE_FORMAT_COUNT; f++) {
++      const struct kk_va_format *va = kk_get_va_format(f);
++      if (!va || !va->texel_buffer.read || (value && !va->texel_buffer.write))
++         continue;
++      const struct util_format_description *desc = util_format_description(f);
++      if (desc->layout != UTIL_FORMAT_LAYOUT_PLAIN || desc->block.bits > 128)
++         continue;
++      nir_alu_type ft = util_format_is_pure_sint(f) ? nir_type_int :
++                        util_format_is_pure_uint(f) ? nir_type_uint : nir_type_float;
++      if (nir_alu_type_get_base_type(type) != ft)
++         continue;
++      unsigned bytes = util_format_get_blocksize(f);
++      unsigned bits = MIN2(bytes, 4) * 8;
++      unsigned components = DIV_ROUND_UP(bytes, 4);
++      nir_def *address = nir_iadd(b, base,
++         nir_imul_imm(b, nir_u2u64(b, index), bytes));
++      nir_push_if(b, nir_ieq_imm(b, format, f));
++      if (value) {
++         nir_def *packed = nir_format_pack_rgba(b, f, value);
++         if (bits < 32)
++            packed = nir_u2uN(b, packed, bits);
++         nir_store_global(b, packed, address,
++                          .align_mul = MIN2(bytes, 4),
++                          .access = access,
++                          .write_mask = BITFIELD_MASK(components));
++         nir_pop_if(b, NULL);
++      } else {
++         nir_def *packed = nir_build_load_global(
++            b, components, bits, address, .align_mul = MIN2(bytes, 4),
++            .access = access);
++         if (bits < 32)
++            packed = nir_u2u32(b, packed);
++         nir_def *converted = nir_format_unpack_rgba(b, packed, f);
++         nir_push_else(b, NULL);
++         nir_def *previous = result;
++         nir_pop_if(b, NULL);
++         result = nir_if_phi(b, converted, previous);
++      }
++   }
++   nir_push_else(b, NULL);
++   nir_def *out_of_bounds = nir_imm_ivec4(b, 0, 0, 0, 0);
++   nir_pop_if(b, NULL);
++   return value ? NULL : nir_if_phi(b, result, out_of_bounds);
++}
++
+ static bool
+ lower_image_intrin(nir_builder *b, nir_intrinsic_instr *intr,
+-                   const struct lower_descriptors_ctx *ctx)
++                   const struct lower_descriptors_ctx *ctx, bool allow_sparse)
+ {
+    b->cursor = nir_before_instr(&intr->instr);
+    nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
++
++   if (allow_sparse && ctx->sparse_texel_buffers &&
++       nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF &&
++       (intr->intrinsic == nir_intrinsic_image_deref_load ||
++        intr->intrinsic == nir_intrinsic_image_deref_store ||
++        intr->intrinsic == nir_intrinsic_image_deref_atomic ||
++        intr->intrinsic == nir_intrinsic_image_deref_atomic_swap)) {
++      bool store = intr->intrinsic == nir_intrinsic_image_deref_store;
++      bool atomic = nir_intrinsic_has_atomic_op(intr);
++      nir_alu_type type = store ? nir_intrinsic_src_type(intr) :
++                        atomic ? nir_atomic_op_type(nir_intrinsic_atomic_op(intr)) :
++                                 nir_intrinsic_dest_type(intr);
++      nir_def *format = load_resource_deref_desc(
++         b, 1, 32, deref,
++         offsetof(struct kk_storage_image_descriptor, texel_buffer_format), ctx);
++      nir_push_if(b, nir_ine_imm(b, format, PIPE_FORMAT_NONE));
++      nir_def *raw = sparse_texel_access(
++         b, deref, nir_channel(b, intr->src[1].ssa, 0), type,
++         store ? intr->src[3].ssa : NULL, atomic ? intr : NULL,
++         nir_intrinsic_access(intr) | nir_deref_instr_get_variable(deref)->data.access,
++         ctx);
++      if (!store) {
++         raw = nir_trim_vector(b, raw, intr->def.num_components);
++         raw = nir_convert_to_bit_size(b, raw,
++            nir_alu_type_get_base_type(type), intr->def.bit_size);
++      }
++      nir_push_else(b, NULL);
++      nir_intrinsic_instr *normal = nir_instr_as_intrinsic(
++         nir_instr_clone(b->shader, &intr->instr));
++      nir_builder_instr_insert(b, &normal->instr);
++      lower_image_intrin(b, normal, ctx, false);
++      b->cursor = nir_after_instr(&normal->instr);
++      nir_pop_if(b, NULL);
++      if (store)
++         nir_instr_remove(&intr->instr);
++      else
++         nir_def_replace(&intr->def, nir_if_phi(b, raw, &normal->def));
++      return true;
++   }
+ 
+    if (nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF) {
+       nir_def *count = load_resource_deref_desc(
+@@ -421,6 +552,14 @@
+                  const struct lower_descriptors_ctx *ctx)
+ {
+    switch (intrin->intrinsic) {
++   case nir_intrinsic_barrier:
++      if (ctx->sparse_texel_buffers &&
++          (nir_intrinsic_memory_modes(intrin) & nir_var_image)) {
++         nir_intrinsic_set_memory_modes(intrin,
++            nir_intrinsic_memory_modes(intrin) | nir_var_mem_global);
++         return true;
++      }
++      return false;
+    case nir_intrinsic_load_vulkan_descriptor:
+       return try_lower_load_vulkan_descriptor(b, intrin, ctx);
+ 
+@@ -479,7 +618,7 @@
+    case nir_intrinsic_image_deref_samples:
+    case nir_intrinsic_image_deref_store_block_agx:
+    case nir_intrinsic_image_deref_levels:
+-      return lower_image_intrin(b, intrin, ctx);
++      return lower_image_intrin(b, intrin, ctx, true);
+ 
+    default:
+       return false;
+@@ -488,9 +627,36 @@
+ 
+ static bool
+ lower_tex(nir_builder *b, nir_tex_instr *tex,
+-          const struct lower_descriptors_ctx *ctx)
++          const struct lower_descriptors_ctx *ctx, bool allow_sparse)
+ {
+    b->cursor = nir_before_instr(&tex->instr);
++
++   if (allow_sparse && ctx->sparse_texel_buffers &&
++       tex->sampler_dim == GLSL_SAMPLER_DIM_BUF && tex->op == nir_texop_txf) {
++      int ti = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
++      int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
++      assert(ti >= 0 && ci >= 0);
++      nir_deref_instr *deref = nir_src_as_deref(tex->src[ti].src);
++      nir_def *format = load_resource_deref_desc(
++         b, 1, 32, deref,
++         offsetof(struct kk_storage_image_descriptor, texel_buffer_format), ctx);
++      nir_push_if(b, nir_ine_imm(b, format, PIPE_FORMAT_NONE));
++      nir_def *raw = sparse_texel_access(
++         b, deref, nir_channel(b, tex->src[ci].src.ssa, 0),
++         tex->dest_type, NULL, NULL,
++         nir_deref_instr_get_variable(deref)->data.access, ctx);
++      raw = nir_trim_vector(b, raw, tex->def.num_components);
++      raw = nir_convert_to_bit_size(b, raw,
++         nir_alu_type_get_base_type(tex->dest_type), tex->def.bit_size);
++      nir_push_else(b, NULL);
++      nir_tex_instr *normal = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
++      nir_builder_instr_insert(b, &normal->instr);
++      lower_tex(b, normal, ctx, false);
++      b->cursor = nir_after_instr(&normal->instr);
++      nir_pop_if(b, NULL);
++      nir_def_replace(&tex->def, nir_if_phi(b, raw, &normal->def));
++      return true;
++   }
+ 
+    nir_def *texture = nir_steal_tex_src(tex, nir_tex_src_texture_deref);
+    nir_def *sampler = nir_steal_tex_src(tex, nir_tex_src_sampler_deref);
+@@ -654,7 +820,7 @@
+ 
+    switch (instr->type) {
+    case nir_instr_type_tex:
+-      return lower_tex(b, nir_instr_as_tex(instr), ctx);
++      return lower_tex(b, nir_instr_as_tex(instr), ctx, true);
+    case nir_instr_type_intrinsic:
+       return try_lower_intrin(b, nir_instr_as_intrinsic(instr), ctx);
+    default:
+@@ -819,7 +985,8 @@
+ kk_nir_lower_descriptors(nir_shader *nir,
+                          const struct vk_pipeline_robustness_state *rs,
+                          uint32_t set_layout_count,
+-                         struct vk_descriptor_set_layout *const *set_layouts)
++                         struct vk_descriptor_set_layout *const *set_layouts,
++                         bool sparse_texel_buffers)
+ {
+    struct lower_descriptors_ctx ctx = {
+       .clamp_desc_array_bounds =
+@@ -830,6 +997,7 @@
+          rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED,
+       .ssbo_addr_format = kk_buffer_addr_format(rs->storage_buffers),
+       .ubo_addr_format = kk_buffer_addr_format(rs->uniform_buffers),
++      .sparse_texel_buffers = sparse_texel_buffers,
+    };
+ 
+    assert(set_layout_count <= KK_MAX_SETS);
+@@ -844,7 +1012,7 @@
+     * Apple. This is inherited from NVK.
+     */
+    bool pass_lower_descriptors = nir_shader_instructions_pass(
+-      nir, try_lower_descriptors_instr, nir_metadata_control_flow, &ctx);
++      nir, try_lower_descriptors_instr, nir_metadata_none, &ctx);
+ 
+    bool pass_lower_ssbo = nir_shader_intrinsics_pass(
+       nir, lower_ssbo_descriptor, nir_metadata_control_flow, &ctx);
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -247,6 +247,7 @@
+       .occlusionQueryPrecise = true,
+       .pipelineStatisticsQuery = true,
+       .sparseBinding = pdev->info.supports_placement_sparse,
++      .sparseResidencyBuffer = pdev->info.supports_placement_sparse,
+       .robustBufferAccess = true,
+       .samplerAnisotropy = true,
+       .sampleRateShading = true,
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -307,6 +307,7 @@
+    KK_FEAT_CUSTOM_BORDER = BITFIELD_BIT(0),
+    KK_FEAT_NULL_DESCRIPTOR = BITFIELD_BIT(1),
+    KK_FEAT_IMAGE_VIEW_MIN_LOD = BITFIELD_BIT(2),
++   KK_FEAT_SPARSE_TEXEL_BUFFERS = BITFIELD_BIT(3),
+ };
+ 
+ static enum kk_feature_key
+@@ -319,6 +320,8 @@
+       key |= KK_FEAT_NULL_DESCRIPTOR;
+    if (feats->minLod)
+       key |= KK_FEAT_IMAGE_VIEW_MIN_LOD;
++   if (feats->sparseBinding)
++      key |= KK_FEAT_SPARSE_TEXEL_BUFFERS;
+    return key;
+ }
+ 
+@@ -935,7 +938,7 @@
+     * the lower descriptor pass
+     */
+    NIR_PASS(_, nir, kk_nir_lower_descriptors, rs, set_layout_count,
+-            set_layouts);
++            set_layouts, features & KK_FEAT_SPARSE_TEXEL_BUFFERS);
+ 
+    /* KK_WORKAROUND_16 - must be called after kk_nir_lower_descriptors(), which
+     * lowers all image intrinsics to be bindless */
+@@ -1283,11 +1286,11 @@
+       if (count) {
+          count->info.stage = MESA_SHADER_COMPUTE;
+          memset(&count->info.cs, 0, sizeof(count->info.cs));
+-         NIR_PASS(_, count, kk_nir_lower_descriptors, robustness, 0, NULL);
++         NIR_PASS(_, count, kk_nir_lower_descriptors, robustness, 0, NULL, false);
+          kk_compile_msl(pdev, count, state, &shader->gs_count);
+       }
+ 
+-      NIR_PASS(_, pre_gs, kk_nir_lower_descriptors, robustness, 0, NULL);
++      NIR_PASS(_, pre_gs, kk_nir_lower_descriptors, robustness, 0, NULL, false);
+       kk_compile_msl(pdev, pre_gs, state, &shader->gs_pre);
+ 
+       /* poly selects the rasterized vertex through shader_temp variables,
+@@ -1298,7 +1301,7 @@
+       msl_nir_lower_clip_cull_distance(rast, 0);
+       /* Descriptors were lowered with the GS, this lowers the system values
+        * the hardware vertex lowering added */
+-      NIR_PASS(_, rast, kk_nir_lower_descriptors, robustness, 0, NULL);
++      NIR_PASS(_, rast, kk_nir_lower_descriptors, robustness, 0, NULL, false);
+       kk_compile_msl(pdev, rast, state,
+                      &shader->msl_data[MESA_SHADER_GEOMETRY]);
+ 

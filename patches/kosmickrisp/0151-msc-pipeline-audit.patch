@@ -1,0 +1,65 @@
+Subject: [PATCH] kk: bind diagnostic shader policy and AIR to compile futures
+
+Record actual process lean environment, selected emulation, UAB and shader
+flags together with the stage key and future. Optional AIR copies and NIR
+counts around each texture lowering support per-pipeline Metal cost diagnosis.
+Diagnostics do not alter compiler/cache identity or shader semantics.
+
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -472,6 +472,7 @@
+ }
+ 
+ #include "kk_msc_dump.h"
++#include "kk_msc_audit.h"
+ #include "kk_msc_push.h"
+ #include "kk_msc_worker_transport.h"
+ 
+@@ -561,6 +562,7 @@
+                error.localizedDescription.UTF8String ?: "no Metal error description");
+       return false;
+    }
++   msc_audit_air(data, identity);
+    if (identity)
+       mtl_library_set_binary_identity((void *)library, msc_key_string(identity).UTF8String);
+    struct kk_shader *shader = vk_shader_zalloc(&dev->vk, &kk_shader_ops,
+@@ -1936,23 +1938,28 @@
+    };
+    dxil_spirv_nir_lower_bindless(nir, &bindless);
+    const uint32_t emulation = msc_effective_emulation(dev);
++   msc_audit_lowering(nir, "before-texture-emulation");
+    if (dev->vk.enabled_features.customBorderColors) {
+       if (dev->vk.enabled_features.samplerFilterMinmax &&
+           (emulation & KK_MSC_EMULATE_CUSTOM_MINMAX))
+          NIR_PASS(_, nir, nir_shader_tex_pass, msc_lower_custom_minmax,
+                   nir_metadata_none, NULL);
++      msc_audit_lowering(nir, "after-custom-minmax");
+       if (emulation & KK_MSC_EMULATE_CUSTOM_BORDER) {
+          NIR_PASS(_, nir, kk_nir_lower_custom_border);
+          NIR_PASS(_, nir, nir_shader_tex_pass, msc_lower_custom_border_metadata,
+                   nir_metadata_none, NULL);
+       }
++      msc_audit_lowering(nir, "after-custom-border");
+    }
+    NIR_PASS(_, nir, nir_shader_instructions_pass, msc_lower_sparse_texel,
+             nir_metadata_none, NULL);
++   msc_audit_lowering(nir, "after-sparse-texel");
+    /* The min/max footprint leaves point samples for this pass to finish. */
+    if (emulation & (KK_MSC_EMULATE_VIEW_MIN_LOD | KK_MSC_EMULATE_CUSTOM_MINMAX))
+       NIR_PASS(_, nir, nir_shader_tex_pass, msc_lower_image_view_min_lod,
+                nir_metadata_none, NULL);
++   msc_audit_lowering(nir, "after-view-min-lod");
+    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+    *reason = "descriptor not in pipeline layout";
+    if (layout.missing) goto done;
+@@ -2200,6 +2207,7 @@
+       KKMSCCache *cache = dev->msc->cache;
+       uint8_t key[32];
+       bool keyed = msc_cache_key(cache, info, state, emulation, key);
++      msc_audit_stage(dev, info, emulation, keyed ? key : NULL);
+       if (keyed) [cache begin:key];
+       bool ok = false;
+       uint32_t rejection = 0;

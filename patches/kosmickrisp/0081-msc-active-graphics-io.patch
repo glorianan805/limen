@@ -1,0 +1,342 @@
+From: Limen local development
+Subject: [PATCH] kk: Preserve layer semantics and reject native-address MSC input
+
+Use Dozen's existing runtime view-index lowering for single-view pipelines.
+This backend rejects multiview pipelines and supplies view_index=0 in its
+runtime CBV. Preserve Layer as SV_RenderTargetArrayIndex through DXIL/MSC:
+Mesa's internal clear vertex shader writes it, and lowered input attachments
+read it. Dozen already removes unused IO, so declaration-only cleanup does
+not repair these active system values. Force sample-rate shading when Vulkan
+requests it; one invocation per sample meets every minSampleShading value.
+MSC does not implement renderTargetGetSamplePosition. Reconstruct sample-shaded
+FragCoord.xy with Mesa's canonical sample table and actual SampleIndex;
+preserve Z/W. Admit only static filled triangle topology and static standard
+1/2/4/8 sample locations. Reject dynamic polygon mode, custom/dynamic locations,
+memory side effects,
+pipeline statistics, and no live FragCoord.xy before AIR lookup. The FS cache
+key includes sample count; VS identity remains independent of FS-only state.
+Hash sample admission state in the outer Vulkan shader-object cache too, and
+include sparse/statistics device features and the physical GPU's derived
+software-reduction requirement so cached objects cannot skip guards.
+Emit Metal vertex layouts only for bindings used by reflected active attributes;
+unused Vulkan bindings with dynamic stride otherwise assert in Metal serialization.
+Derive stepRate from the selected step function: constant fetch requires zero,
+including static zero strides and instance divisor zero. For static zero strides,
+supply Metal a nonzero aligned stride covering every active attribute; constant
+fetch prevents address advancement. Dynamic attribute strides remain supplied by
+the Metal 4 argument table. Apple API documentation and the
+installed SDK were checked 2026-10-21:
+https://developer.apple.com/documentation/metal/mtlvertexbufferlayoutdescriptor/stepfunction
+https://developer.apple.com/documentation/metal/mtlbufferlayoutstridedynamic
+Current MoltenVK uses the same constant-fetch/active-attribute-extent mapping:
+https://github.com/KhronosGroup/MoltenVK/blob/5189f8de86ec365860f63bf1da736815cfaea5cd/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+
+Reject original PhysicalStorageBuffer pointer types, including forward types,
+before Dozen lowers encoded addresses. Real Warframe fragment 539714eb8b4fb702
+uses OpBitcast from uvec2 instead of ConvertUToPtr and bypassed the original
+opcode guard. Generated descriptor pointers are introduced after this scan
+and are unaffected. Retain whole-pipeline fallback for unsupported inputs.
+
+Upstream checked 2026-10-21: Mesa main 3783de33313330bccb245eb27957aaeae73e0f4d,
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests?scope=all&search=kk%3A
+and the KK parity issue https://gitlab.freedesktop.org/mesa/mesa/-/issues/14209.
+No upstream MSC backend exists in the queried work; this is a local optional
+backend repair. Apply after 0078/0079/0080; 0080 also calls the sample admission helper before AIR lookup.
+
+Assisted-by: LLM
+
+diff --git a/src/compiler/spirv/spirv_to_nir.c b/src/compiler/spirv/spirv_to_nir.c
+--- a/src/compiler/spirv/spirv_to_nir.c
++++ b/src/compiler/spirv/spirv_to_nir.c
+@@ -7913,6 +7913,12 @@
+       if ((words[i] & 0xffff) == SpvOpConvertUToPtr ||
+           (words[i] & 0xffff) == SpvOpConvertPtrToU)
+          b->shader->info.limen_msc_unsupported = SpvCapabilityPhysicalStorageBufferAddresses;
++      /* Original native GPU pointers must not enter Dozen's encoded descriptor
++       * address lowering. OpBitcast can create them without ConvertUToPtr. */
++      if ((((words[i] & 0xffff) == SpvOpTypePointer && length == 4) ||
++           ((words[i] & 0xffff) == SpvOpTypeForwardPointer && length == 3)) &&
++          words[i + 2] == SpvStorageClassPhysicalStorageBuffer)
++         b->shader->info.limen_msc_unsupported = SpvCapabilityPhysicalStorageBufferAddresses;
+       i += length;
+    }
+    b->shader->info.float_controls_execution_mode = options->float_controls_execution_mode;
+diff --git a/src/kosmickrisp/vulkan/kk_msc.h b/src/kosmickrisp/vulkan/kk_msc.h
+--- a/src/kosmickrisp/vulkan/kk_msc.h
++++ b/src/kosmickrisp/vulkan/kk_msc.h
+@@ -56,6 +56,10 @@
+ bool kk_msc_preflight_resources(struct kk_device *dev,
+                                const struct vk_shader_compile_info *info,
+                                const char **reason);
++bool kk_msc_preflight_sample_shading(struct kk_device *dev,
++                                    const struct vk_shader_compile_info *info,
++                                    const struct vk_graphics_pipeline_state *state,
++                                    const char **reason);
+ bool kk_msc_compile_stage(struct kk_device *dev, struct vk_shader_compile_info *info,
+                          const struct vk_graphics_pipeline_state *state,
+                          const VkAllocationCallbacks *alloc, struct vk_shader **out,
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -12,6 +12,8 @@
+ #include "kk_sampler.h"
+ #include "kk_physical_device.h"
+ #include "vk_graphics_state.h"
++#include "vk_format.h"
++#include "vk_standard_sample_locations.h"
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ #include "microsoft/compiler/dxil_nir.h"
+ #include "microsoft/compiler/nir_to_dxil.h"
+@@ -758,6 +760,104 @@
+       r->descriptor_set = 29;
+    }
+    r->binding = base;
++}
++
++bool
++kk_msc_preflight_sample_shading(struct kk_device *dev,
++                                const struct vk_shader_compile_info *info,
++                                const struct vk_graphics_pipeline_state *state,
++                                const char **reason)
++{
++   if (info->stage != MESA_SHADER_FRAGMENT ||
++       !((state && state->ms && state->ms->sample_shading_enable) ||
++         info->nir->info.fs.uses_sample_shading ||
++         info->nir->info.fs.uses_sample_qualifier)) return true;
++   *reason = "sample-rate fragment shape requires MSL";
++   /* Metadata-only sample invocation is not qualified with MSC. Keep memory
++    * side effects out of this bounded, output-only FragCoord lowering. */
++   if (info->nir->info.writes_memory || dev->vk.enabled_features.pipelineStatisticsQuery)
++      return false;
++   /* KK uses Vulkan's standard positions except custom locations and
++    * Bresenham lines. Admit only static filled triangles and a known count. */
++   if (!state || !state->ms || !state->ia || !state->rs ||
++       state->rs->polygon_mode != VK_POLYGON_MODE_FILL ||
++       state->ms->sample_locations_enable ||
++       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_POLYGON_MODE) ||
++       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY) ||
++       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) ||
++       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS_ENABLE) ||
++       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS)) return false;
++   switch (state->ia->primitive_topology) {
++   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST:
++   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:
++   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN: break;
++   default: return false;
++   }
++   switch (state->ms->rasterization_samples) {
++   case VK_SAMPLE_COUNT_1_BIT:
++   case VK_SAMPLE_COUNT_2_BIT:
++   case VK_SAMPLE_COUNT_4_BIT:
++   case VK_SAMPLE_COUNT_8_BIT: break;
++   default: return false;
++   }
++   nir_foreach_function_impl(impl, info->nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic) continue;
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            bool position = intr->intrinsic == nir_intrinsic_load_frag_coord;
++            if (intr->intrinsic == nir_intrinsic_load_deref) {
++               nir_variable *var = nir_intrinsic_get_var(intr, 0);
++               position = var &&
++                  ((var->data.mode == nir_var_system_value && var->data.location == SYSTEM_VALUE_FRAG_COORD) ||
++                   (var->data.mode == nir_var_shader_in && var->data.location == VARYING_SLOT_POS));
++            }
++            if (position && (nir_def_components_read(&intr->def) & 3)) return true;
++         }
++      }
++   }
++   return false;
++}
++
++/* MSC lacks renderTargetGetSamplePosition. Use Mesa's canonical table only
++ * under the static standard-position admission above; keep SampleIndex live. */
++static nir_def *
++msc_standard_sample_pos(nir_builder *b, const struct vk_sample_locations_state *locations,
++                        nir_def *id)
++{
++   nir_def *pos = nir_imm_vec2(b, locations->locations[0].x, locations->locations[0].y);
++   for (uint32_t i = 1; i < locations->per_pixel; i++)
++      pos = nir_bcsel(b, nir_ieq_imm(b, id, i),
++         nir_imm_vec2(b, locations->locations[i].x, locations->locations[i].y), pos);
++   return pos;
++}
++
++static bool
++msc_lower_sample_fragcoord(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   const struct vk_sample_locations_state *locations = data;
++   if (intr->intrinsic == nir_intrinsic_load_sample_pos_from_id) {
++      b->cursor = nir_before_instr(&intr->instr);
++      nir_def *pos = msc_standard_sample_pos(b, locations, intr->src[0].ssa);
++      nir_def_rewrite_uses(&intr->def, pos);
++      nir_instr_remove(&intr->instr);
++      return true;
++   }
++   if (intr->intrinsic == nir_intrinsic_load_deref) {
++      nir_variable *var = nir_intrinsic_get_var(intr, 0);
++      if (!var || var->data.mode != nir_var_shader_in ||
++          var->data.location != VARYING_SLOT_POS) return false;
++   } else if (intr->intrinsic != nir_intrinsic_load_frag_coord) {
++      return false;
++   }
++   if (intr->def.num_components != 4 || !(nir_def_components_read(&intr->def) & 3)) return false;
++   b->cursor = nir_after_instr(&intr->instr);
++   nir_def *sample = msc_standard_sample_pos(b, locations, nir_load_sample_id(b));
++   nir_def *xy = nir_fadd(b, nir_ffloor(b, nir_channels(b, &intr->def, 3)), sample);
++   nir_def *value = nir_vec4(b, nir_channel(b, xy, 0), nir_channel(b, xy, 1),
++      nir_channel(b, &intr->def, 2), nir_channel(b, &intr->def, 3));
++   nir_def_rewrite_uses_after(&intr->def, value);
++   return true;
+ }
+ 
+ static void
+@@ -927,6 +1027,7 @@
+    *reason = msc_load_reason;
+    if (!dev->msc) return false;
+    if (!kk_msc_preflight_resources(dev, info, reason)) return false;
++   if (!kk_msc_preflight_sample_shading(dev, info, state, reason)) return false;
+    *reason = "reserved descriptor space collision";
+    if (info->set_layout_count > 30) return false;
+    uint32_t dynamic_count = 0;
+@@ -981,6 +1082,9 @@
+    conf.push_constant_cbv.register_space = 30;
+    conf.first_vertex_and_base_instance_mode = state ? DXIL_SPIRV_SYSVAL_TYPE_NATIVE : DXIL_SPIRV_SYSVAL_TYPE_ZERO;
+    conf.workgroup_id_mode = DXIL_SPIRV_SYSVAL_TYPE_RUNTIME_DATA;
++   conf.lower_view_index = true;
++   conf.force_sample_rate_shading = info->stage == MESA_SHADER_FRAGMENT &&
++      state && state->ms && state->ms->sample_shading_enable;
+    conf.shader_model_max = SHADER_MODEL_6_6;
+    struct dxil_spirv_metadata metadata = {0};
+    dxil_spirv_nir_prep(nir);
+@@ -997,6 +1101,14 @@
+       var->data.how_declared = nir_var_hidden;
+    }
+    dxil_spirv_nir_passes(nir, &conf, &metadata);
++   if (info->stage == MESA_SHADER_FRAGMENT &&
++       (nir->info.fs.uses_sample_shading || nir->info.fs.uses_sample_qualifier) &&
++       !nir_shader_intrinsics_pass(nir, msc_lower_sample_fragcoord,
++          nir_metadata_control_flow,
++          (void *)vk_standard_sample_locations_state(state->ms->rasterization_samples))) {
++      *reason = "sample-rate fragment shape requires MSL";
++      goto done;
++   }
+    NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_mem_ssbo, NULL, NULL);
+    nir_shader_intrinsics_pass(nir, msc_lower_ssbo_bounds, nir_metadata_none, NULL);
+    if (state) {
+@@ -1005,7 +1117,10 @@
+       nir_foreach_variable_with_modes(var, nir, modes) {
+          if (!(var->data.location >= VARYING_SLOT_VAR0 && var->data.location <= VARYING_SLOT_VAR31) &&
+              var->data.location != VARYING_SLOT_POS && var->data.location != VARYING_SLOT_FACE &&
+-             var->data.location != VARYING_SLOT_PRIMITIVE_ID) {
++             var->data.location != VARYING_SLOT_PRIMITIVE_ID &&
++             var->data.location != VARYING_SLOT_LAYER) {
++            fprintf(stderr, "LIMEN_KK_MSC unsupported_builtin stage=%u location=%d\n",
++                    info->stage, var->data.location);
+             *reason = "graphics builtin varying ABI unsupported";
+             goto done;
+          }
+@@ -1311,6 +1426,8 @@
+       MTL4RenderPipelineDescriptor *desc = [MTL4RenderPipelineDescriptor new];
+       MTLVertexDescriptor *vertex = [MTLVertexDescriptor vertexDescriptor];
+       bool valid = true;
++      uint32_t used_bindings = 0;
++      NSUInteger attribute_extent[25] = {0};
+       u_foreach_bit(location, state->vi->attributes_valid) {
+          unsigned attribute = vs->msc.attributes[location];
+          if (attribute == 0xff) continue;
+@@ -1321,16 +1438,26 @@
+          vertex.attributes[attribute].format = format;
+          vertex.attributes[attribute].offset = a->offset;
+          vertex.attributes[attribute].bufferIndex = 6 + a->binding;
+-      }
+-      u_foreach_bit(binding, state->vi->bindings_valid) {
++         used_bindings |= BITFIELD_BIT(a->binding);
++         NSUInteger end = (NSUInteger)a->offset + vk_format_get_blocksize(a->format);
++         attribute_extent[a->binding] = MAX2(attribute_extent[a->binding], end);
++      }
++      /* Vulkan may declare unused bindings. Metal forbids dynamic stride on
++       * layouts with no active attribute, so emit only reflected fetches. */
++      u_foreach_bit(binding, used_bindings) {
+          if (binding >= 25) { valid = false; break; }
+          const struct vk_vertex_binding_state *b = &state->vi->bindings[binding];
+          bool dynamic_stride = BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_VI_BINDING_STRIDES);
+-         vertex.layouts[6 + binding].stride = dynamic_stride ? MTLBufferLayoutStrideDynamic : b->stride;
+-         vertex.layouts[6 + binding].stepFunction = (!dynamic_stride && b->stride == 0) ||
+-            (b->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE && b->divisor == 0) ? MTLVertexStepFunctionConstant :
++         bool constant = (!dynamic_stride && b->stride == 0) ||
++            (b->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE && b->divisor == 0);
++         /* Constant fetch still needs a nonzero Metal layout covering every
++          * active attribute. The step function prevents address advancement. */
++         vertex.layouts[6 + binding].stride = dynamic_stride ? MTLBufferLayoutStrideDynamic :
++            b->stride ? b->stride : ALIGN_POT(attribute_extent[binding], 4);
++         vertex.layouts[6 + binding].stepFunction = constant ? MTLVertexStepFunctionConstant :
+             b->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE ? MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
+-         vertex.layouts[6 + binding].stepRate = b->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE ? b->divisor : 1;
++         vertex.layouts[6 + binding].stepRate = constant ? 0 :
++            b->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE ? b->divisor : 1;
+       }
+       *reason = "Metal vertex fetch layout unsupported";
+       if (!valid) { [desc release]; return false; }
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -319,6 +319,8 @@
+    KK_FEAT_NULL_DESCRIPTOR = BITFIELD_BIT(1),
+    KK_FEAT_IMAGE_VIEW_MIN_LOD = BITFIELD_BIT(2),
+    KK_FEAT_SAMPLER_MINMAX = BITFIELD_BIT(3),
++   KK_FEAT_SPARSE_BINDING = BITFIELD_BIT(4),
++   KK_FEAT_PIPELINE_STATISTICS = BITFIELD_BIT(5),
+ };
+ 
+ static enum kk_feature_key
+@@ -333,6 +335,10 @@
+       key |= KK_FEAT_IMAGE_VIEW_MIN_LOD;
+    if (feats->samplerFilterMinmax)
+       key |= KK_FEAT_SAMPLER_MINMAX;
++   if (feats->sparseBinding)
++      key |= KK_FEAT_SPARSE_BINDING;
++   if (feats->pipelineStatisticsQuery)
++      key |= KK_FEAT_PIPELINE_STATISTICS;
+    return key;
+ }
+ 
+@@ -356,12 +362,37 @@
+       kk_populate_fs_key(&key, state);
+       _mesa_blake3_update(&blake3_ctx, &key, sizeof(key));
+ 
++      /* The generic VkPipelineCache can return a live shader object before
++       * the MSC AIR wrapper. Hash every state-dependent sample admission
++       * input so supported filled triangles cannot bypass a later guard. */
++      if (kk_msc_requested()) {
++         const uint32_t admission[] = {
++            state->ia ? state->ia->primitive_topology : UINT32_MAX,
++            state->rs ? state->rs->polygon_mode : UINT32_MAX,
++            state->ms ? state->ms->sample_locations_enable : UINT32_MAX,
++            BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY),
++            BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_POLYGON_MODE),
++            BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES),
++            BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS_ENABLE),
++            BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS),
++         };
++         _mesa_blake3_update(&blake3_ctx, admission, sizeof(admission));
++      }
++
+       _mesa_blake3_update(&blake3_ctx, &state->mv->view_mask,
+                           sizeof(state->mv->view_mask));
+    }
+ 
+    enum kk_feature_key feature_key = kk_make_feature_key(enabled_features);
+    _mesa_blake3_update(&blake3_ctx, &feature_key, sizeof(feature_key));
++   if (kk_msc_requested()) {
++      /* Also used with state=NULL for compute. Serialized normal-mode MSL
++       * fallback must not shadow MSC on a different reduction-capable GPU. */
++      struct kk_physical_device *pdev = container_of(device, struct kk_physical_device, vk);
++      const uint32_t software_reduction = enabled_features->samplerFilterMinmax &&
++         pdev->info.gpu_apple_family < 10;
++      _mesa_blake3_update(&blake3_ctx, &software_reduction, sizeof(software_reduction));
++   }
+ 
+    _mesa_blake3_final(&blake3_ctx, blake3_out);
+ }

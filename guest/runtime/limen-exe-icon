@@ -1,0 +1,168 @@
+#!/usr/bin/python3 -I
+"""Install a standalone Proton program's PE icon under its actual WM_CLASS.
+
+Only read headers and bounded RT_GROUP_ICON/RT_ICON resources, never execute
+the image. Decode ICO with the desktop's existing GdkPixbuf. Failure leaves
+sfwbar's generic fallback alone and must never prevent a program from opening.
+"""
+import hashlib
+import os
+from pathlib import Path
+import re
+import struct
+import sys
+import tempfile
+
+MAX_RESOURCE = 4 * 1024 * 1024
+
+
+def pe_icon(stream):
+    """Return the first icon group's ICO, with at most 64 images / 4 MiB."""
+    stream.seek(0, 2)
+    length = stream.tell()
+
+    def read(offset, count):
+        if offset < 0 or count < 0 or count > MAX_RESOURCE or offset + count > length:
+            raise ValueError('invalid PE resource range')
+        stream.seek(offset)
+        data = stream.read(count)
+        if len(data) != count:
+            raise ValueError('truncated PE resource')
+        return data
+
+    dos = read(0, 64)
+    if dos[:2] != b'MZ':
+        raise ValueError('not PE')
+    pe = struct.unpack_from('<I', dos, 60)[0]
+    coff = read(pe, 24)
+    sections, optional_size = struct.unpack_from('<H', coff, 6)[0], struct.unpack_from('<H', coff, 20)[0]
+    if coff[:4] != b'PE\0\0' or not 0 < sections <= 96 or not 2 <= optional_size <= 4096:
+        raise ValueError('invalid PE headers')
+    optional = read(pe + 24, optional_size)
+    magic = struct.unpack_from('<H', optional)[0]
+    directories = {0x10b: 96, 0x20b: 112}.get(magic)
+    if not directories or optional_size < directories + 24:
+        raise ValueError('missing resource directory')
+    if struct.unpack_from('<I', optional, directories - 4)[0] <= 2:
+        raise ValueError('missing resource directory')
+    rva, resource_size = struct.unpack_from('<II', optional, directories + 16)
+    table = read(pe + 24 + optional_size, sections * 40)
+    spans = [struct.unpack_from('<IIII', table, i * 40 + 8) for i in range(sections)]
+
+    def resource_read(address, size):
+        for _, start, raw_size, raw in spans:
+            if start <= address and address + size <= start + raw_size:
+                return read(raw + address - start, size)
+        raise ValueError('unmapped resource')
+
+    if not rva or not 16 <= resource_size <= MAX_RESOURCE:
+        raise ValueError('missing or oversized resources')
+    resources = resource_read(rva, resource_size)
+
+    def part(offset, count):
+        if offset < 0 or offset + count > len(resources):
+            raise ValueError('resource outside directory')
+        return resources[offset:offset + count]
+
+    def entries(offset):
+        header = part(offset, 16)
+        count = sum(struct.unpack_from('<HH', header, 12))
+        if count > 1024:
+            raise ValueError('oversized resource table')
+        return list(struct.iter_unpack('<II', part(offset + 16, count * 8)))
+
+    def leaves(kind):
+        types = dict(entries(0))
+        directory = types.get(kind, 0)
+        if not directory & 0x80000000:
+            return {}
+        found = {}
+        for name, languages in entries(directory & 0x7fffffff):
+            if name & 0x80000000 or not languages & 0x80000000:
+                continue
+            for _, leaf in entries(languages & 0x7fffffff):
+                if leaf & 0x80000000:
+                    raise ValueError('unexpected resource depth')
+                address, size, _, _ = struct.unpack('<IIII', part(leaf, 16))
+                found.setdefault(name, (address, size))
+                break
+        return found
+
+    groups, icons = leaves(14), leaves(3)
+    if not groups:
+        raise ValueError('no icon group')
+    group = resource_read(*next(iter(groups.values())))
+    reserved, kind, count = struct.unpack_from('<HHH', group)
+    if reserved or kind != 1 or not 0 < count <= 64 or len(group) < 6 + count * 14:
+        raise ValueError('invalid icon group')
+    directory, images = bytearray(struct.pack('<HHH', 0, 1, count)), bytearray()
+    for index in range(count):
+        entry = group[6 + index * 14:20 + index * 14]
+        size, identifier = struct.unpack_from('<IH', entry, 8)
+        address, available = icons[identifier]
+        if size != available or len(images) + size > MAX_RESOURCE:
+            raise ValueError('invalid icon image size')
+        directory.extend(entry[:12] + struct.pack('<I', 6 + count * 16 + len(images)))
+        images.extend(resource_read(address, size))
+    return bytes(directory + images)
+
+
+def decode_icon(data, size):
+    import gi
+    gi.require_version('GdkPixbuf', '2.0')
+    from gi.repository import GdkPixbuf
+    loader = GdkPixbuf.PixbufLoader.new_with_type('ico')
+    loader.set_size(size, size)
+    loader.write(data)
+    loader.close()
+    image = loader.get_pixbuf()
+    if image is None:
+        raise ValueError('empty icon')
+    return image
+
+
+def install(program, app_id, data_home=None, decode=decode_icon):
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+-]{0,127}', app_id):
+        raise ValueError('invalid window class')
+    root = Path(data_home or os.environ.get('XDG_DATA_HOME', str(Path.home() / '.local/share')))
+    targets = [root / f'icons/hicolor/{size}x{size}/apps/{app_id}.png' for size in (32, 64)]
+    try:
+        with open(program, 'rb') as stream:
+            icon = pe_icon(stream)
+        images = [decode(icon, size) for size in (32, 64)]
+    except Exception:
+        # Shared synthetic classes must not inherit the previous EXE's icon.
+        # Remove only our own unchanged output; preserve user-supplied icons.
+        for target in targets:
+            stamp = target.with_suffix('.limen-exe-icon')
+            try:
+                if stamp.read_text() == hashlib.sha256(target.read_bytes()).hexdigest():
+                    target.unlink()
+                    stamp.unlink()
+            except OSError:
+                pass
+        raise
+    # Write only after decoding succeeded. Atomic replacement also refreshes a
+    # previously launched standalone program using Proton's synthetic ID 480.
+    for image, target in zip(images, targets):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary = tempfile.mkstemp(prefix='.limen-icon-', suffix='.png', dir=target.parent)
+        os.close(descriptor)
+        try:
+            image.savev(temporary, 'png', [], [])
+            os.replace(temporary, target)
+            target.with_suffix('.limen-exe-icon').write_text(hashlib.sha256(target.read_bytes()).hexdigest())
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+
+
+def main():
+    try:
+        install(sys.argv[1], sys.argv[2])
+    except Exception as error:
+        print(f'LIMEN_EXE_ICON_UNAVAILABLE:{type(error).__name__}', file=sys.stderr)
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

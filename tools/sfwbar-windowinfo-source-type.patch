@@ -1,0 +1,61 @@
+From: Limen <limen@local>
+Subject: [PATCH] compositor: resolve WindowInfo's window by item type
+
+WindowInfo() read flow_item_get_source() as a window_t without checking the
+item's type. Only a taskbar item and a switcher item hold a window there: a
+grouped taskbar's launcher is a taskbar popup whose source is the application
+id string, a pager item's source is a workspace and a tray item's source is a
+tray item.
+
+So on a grouped taskbar, every WindowInfo() key read the application id
+string as a window_t. `WindowInfo("appid")` returned the string's own bytes at
+offset 8 as a gchar * and value_new_string() duplicated it, so sfwbar died in
+strlen() on the first right-click that opened a window menu. `"focused"`,
+`"minimized"` and the rest read past that string into the heap and answered
+from whatever was there, which silently inverted a focus toggle.
+
+lib_compositor_window_get(), three functions above, already resolves the
+window correctly for the same widget set. Use the same resolution here: the
+item's own window when the item has one, otherwise the action's window
+context, which taskbar_popup_action_exec() already supplies through
+vm_run_action()'s win->uid.
+
+Upstream: LBCrion/sfwbar at a3594e55f47e (2026-10-08), still upstream head on
+2026-10-19. Issue #484 "GLib CRITICAL error when using 'group = true' for
+taskbar" (open since 2026-06-15) reports the same segfault from a grouped
+taskbar with `action[3] = Menu "winops"`, whose shipped winops.widget calls
+WindowInfo("minimized"). No merge request proposes a fix.
+
+Assisted-by: LLM
+---
+--- a/src/lib/compositor.c
++++ b/src/lib/compositor.c
+@@ -7,6 +7,7 @@
+ #include "vm/vm.h"
+ #include "gui/taskbaritem.h"
+ #include "gui/pageritem.h"
++#include "gui/switcheritem.h"
+ 
+ static gpointer lib_compositor_window_get ( vm_t *vm, value_t p[], gint np )
+ {
+@@ -110,7 +111,19 @@
+ 
+   widget = vm_widget_get(vm, np==2? value_get_string(p[0]) : NULL);
+ 
+-  if( (win = flow_item_get_source(widget)) )
++  /* Only a taskbar or switcher item's source is a window. A grouped taskbar's
++   * launcher is a taskbar popup, whose source is the application id, and a
++   * pager or tray item's source is a workspace or a tray item, so reading any
++   * of them as a window_t dereferenced the wrong object: with "appid" the
++   * application id string's bytes at offset 8 became the gchar * that
++   * value_new_string() duplicated, and sfwbar died in strlen(). Resolve the
++   * window the way lib_compositor_window_get() above already does. */
++  if(widget && (IS_TASKBAR_ITEM(widget) || IS_SWITCHER_ITEM(widget)))
++    win = flow_item_get_source(widget);
++  else
++    win = wintree_from_id(VM_WINDOW(vm));
++
++  if(win)
+   {
+     if(!g_ascii_strcasecmp(value_get_string(p[np-1]), "appid"))
+       return value_new_string(win->appid);

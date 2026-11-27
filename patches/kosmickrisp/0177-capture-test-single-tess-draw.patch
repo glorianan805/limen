@@ -1,0 +1,21 @@
+From: Limen contributors
+Subject: [PATCH] kk: private GPU-capture build defaults to one tessellated draw
+
+Triggered Metal capture corrupts the eight-draw fixture, even with explicit
+argument table rebinds. Batch one passes the capture control. Only applied
+in the private trigger build; product batch eight and shaders are unchanged.
+LIMEN_KK_TESS_BATCH still overrides this for host test comparisons.
+Assisted-by: LLM
+---
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1318,7 +1318,7 @@ kk_tess_batch(void)
+    static int value = -1;
+    if (value < 0) {
+       const char *env = getenv("LIMEN_KK_TESS_BATCH");
+-      int parsed = env ? atoi(env) : 8;
++      int parsed = env ? atoi(env) : 1;
+       value = CLAMP(parsed, 1, 64);
+    }
+    return value;

@@ -1,0 +1,113 @@
+Subject: [PATCH] kk: honor dynamic negative-one-to-one clipping in MSC vertices
+
+MSC bypasses kk_lower_hw_vs(), including nir_lower_clip_halfz_dynamic().
+Zink uses VK_EXT_depth_clip_control and its dynamic state for ordinary GL
+coordinates. Negative-Z vertices therefore reached Metal unconverted and
+were clipped, including Drag Racing's first fullscreen UI quad.
+
+Read the current clip coefficient from the command-owned MSC runtime block.
+Keep the default Vulkan zero-to-one convention unchanged, and snapshot the
+coefficient on every draw so dynamic changes do not specialize a pipeline.
+Word 27 is below vertex metadata at word 28 and descriptor counts at word 32.
+The builder includes this patch in converted-shader/cache identity.
+
+Move outputs through temporaries before converting clip depth. An
+individual store may write Z without W (including across control flow), so
+its unused W source is not the final position W. Converting that store can
+propagate undefined values even with the default coefficient zero. Only the
+complete output copied from the temporary is a valid input to the lerp.
+
+Local MSC backend repair; upstream MSL already performs this conversion.
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -1418,6 +1418,71 @@
+ }
+ 
+ 
++/* Dozen draw data ends at byte 36; vertex metadata starts at byte 112. */
++#define MSC_CLIP_COEFF_WORD 27
++static_assert(sizeof(struct dxil_spirv_vertex_runtime_data) <=
++              MSC_CLIP_COEFF_WORD * sizeof(uint32_t), "clip runtime overlap");
++static_assert(MSC_CLIP_COEFF_WORD < MSC_VERTEX_RUNTIME_WORD,
++              "clip coefficient overlaps vertex metadata");
++
++static bool
++msc_lower_depth_clip(nir_builder *b, nir_intrinsic_instr *intr, void *unused)
++{
++   if (intr->intrinsic != nir_intrinsic_store_deref)
++      return false;
++   nir_variable *var = nir_intrinsic_get_var(intr, 0);
++   if (var->data.mode != nir_var_shader_out ||
++       var->data.location != VARYING_SLOT_POS ||
++       !(nir_intrinsic_write_mask(intr) & BITFIELD_BIT(2)))
++      return false;
++
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *index = nir_vulkan_resource_index(b, 2, 32, nir_imm_int(b, 0),
++      .desc_set = 31, .binding = 0, .desc_type = nir_descriptor_type_uniform_buffer);
++   nir_def *desc = nir_load_vulkan_descriptor(b, 2, 32, index,
++      .desc_type = nir_descriptor_type_uniform_buffer);
++   nir_def *c = nir_load_ubo(b, 1, 32, nir_channel(b, desc, 0),
++      nir_imm_int(b, MSC_CLIP_COEFF_WORD * 4), .align_mul = 4,
++      .range_base = MSC_CLIP_COEFF_WORD * 4, .range = 4);
++   nir_def *pos = intr->src[1].ssa;
++   nir_def *z = nir_channel(b, pos, 2);
++   nir_def *w = nir_channel(b, pos, 3);
++   /* Same dynamic lerp as nir_lower_clip_halfz_dynamic: c=0 retains z;
++    * c=0.5 maps [-w,w] to [0,w]. */
++   nir_def *new_z = nir_ffma_weak(b, nir_fneg(b, z), c,
++                                nir_ffma_weak(b, w, c, z));
++   nir_src_rewrite(&intr->src[1], nir_vector_insert_imm(b, pos, new_z, 2));
++   return true;
++}
++
++static void
++msc_lower_depth_clip_control(nir_shader *nir)
++{
++   if (nir->info.stage != MESA_SHADER_VERTEX)
++      return;
++   /* Assemble partial/conditional position writes before reading Z and W.
++    * Keep runtime UBO insertion before DXIL's resource-layout passes. */
++   NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries,
++            nir_shader_get_entrypoint(nir), nir_var_shader_out);
++   NIR_PASS(_, nir, nir_lower_global_vars_to_local);
++   NIR_PASS(_, nir, nir_split_var_copies);
++   NIR_PASS(_, nir, nir_lower_var_copies);
++   if (!nir_shader_intrinsics_pass(nir, msc_lower_depth_clip,
++                                   nir_metadata_control_flow, NULL))
++      return;
++   nir_foreach_variable_with_modes(var, nir, nir_var_mem_ubo) {
++      if (var->data.descriptor_set == 31 && var->data.binding == 0)
++         return;
++   }
++   const struct glsl_struct_field field = {
++      glsl_array_type(glsl_uint_type(), 64, 4), "runtime"};
++   nir_variable *runtime = nir_variable_create(nir, nir_var_mem_ubo,
++      glsl_struct_type(&field, 1, "msc_runtime", false), "msc_runtime");
++   runtime->data.descriptor_set = 31;
++   runtime->data.binding = 0;
++   runtime->data.how_declared = nir_var_hidden;
++}
++
+ static bool
+ msc_lower_num_workgroups(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+ {
+@@ -1940,5 +2005,6 @@
+    if (!msc_lower_buffer_pointer_shapes(nir, reason)) goto done;
+    msc_lower_vertex_inputs(nir);
++   msc_lower_depth_clip_control(nir);
+    msc_lower_buffer_addresses(nir);
+    if (info->stage == MESA_SHADER_COMPUTE)
+       NIR_PASS(_, nir, nir_lower_system_values);
+@@ -2765,6 +2823,9 @@
+    };
+    uint32_t runtime[64] = {0};
+    memcpy(runtime, &vertex_runtime, sizeof(vertex_runtime));
++   const float clip_coeff =
++      cmd->vk.dynamic_graphics_state.vp.depth_clip_negative_one_to_one ? 0.5f : 0.0f;
++   memcpy(&runtime[MSC_CLIP_COEFF_WORD], &clip_coeff, sizeof(clip_coeff));
+    msc_set_counts(shader, desc, runtime);
+    if (!msc_vertex_metadata(cmd, shader, &runtime[MSC_VERTEX_RUNTIME_WORD])) return;
+    struct kk_ptr rt = kk_pool_upload(cmd, runtime, sizeof(runtime), 16);

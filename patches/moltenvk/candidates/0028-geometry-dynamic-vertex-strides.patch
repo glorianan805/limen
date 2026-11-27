@@ -1,0 +1,152 @@
+Experimental mesh vertex-fetch dynamic strides, required by Zink blits.
+Upstream checked 2026-10-06: MoltenVK PR 2812 remains a draft; PR 2029
+(in-shader vertex loading) is open. Pinned and PR wrappers bake static stride
+into MSL, while dynamic strides are held in command encoder state.
+https://github.com/KhronosGroup/MoltenVK/pull/2812
+https://github.com/KhronosGroup/MoltenVK/pull/2029
+Carry the effective binding strides in per-draw metadata, including GPU
+indirect conversion. Cache schema 4c4d0005 distinguishes this compiler/ABI
+from both earlier candidates. Apply after 0027. Opt-in, not qualified.
+Assisted-by: LLM
+
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -1317,6 +1317,7 @@
+             uint32_t vbIdx = getMetalBufferIndexForVertexAttributeBinding(pVKVB->binding);
+             _mtlVertexBuffers.set(vbIdx);
+             _vkVertexBuffers.set(pVKVB->binding);
++            _vertexStrides[pVKVB->binding] = pVKVB->stride;
+         }
+     }
+ 
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+@@ -168,8 +168,19 @@
+ 	uint32_t vertexCount;
+ 	uint32_t vertexOffset;
+ 	uint32_t firstInstance;
++	uint32_t vertexStrides[32];
+ };
+-static_assert(sizeof(DrawInfo) == 32);
++static_assert(sizeof(DrawInfo) == 160);
++
++static void geometryVertexStrides(MVKCommandEncoder* cmdEncoder, uint32_t* strides) {
++    auto* pipeline = cmdEncoder->getGraphicsPipeline();
++    bool dynamic = pipeline->getDynamicStateFlags().has(MVKRenderStateFlag::VertexStride);
++    for (size_t binding : pipeline->getVkVertexBuffers()) {
++        uint32_t metalIndex = pipeline->getMetalBufferIndexForVertexAttributeBinding(uint32_t(binding));
++        strides[metalIndex] = dynamic ? cmdEncoder->getVkGraphics()._vertexBuffers[binding].stride
++                                     : pipeline->getVertexStride(uint32_t(binding));
++    }
++}
+ 
+ static NSUInteger meshPrimitiveCount(VkPrimitiveTopology topology, NSUInteger count) {
+ 	switch (topology) {
+@@ -209,6 +220,8 @@
+ 	auto* dispatchBuffer = cmdEncoder->getTempMTLBuffer(sizeof(MTLDispatchThreadgroupsIndirectArguments) * drawCount, true);
+ 	auto* drawInfoBuffer = cmdEncoder->getTempMTLBuffer(sizeof(DrawInfo) * drawCount, true);
+ 	uint32_t primitiveType = cmdEncoder->getVkGraphics().getPrimitiveTopology();
++    uint32_t vertexStrides[32] = {};
++    geometryVertexStrides(cmdEncoder, vertexStrides);
+ 	uint32_t indexSize = indexBuffer ? (uint32_t)mvkMTLIndexTypeSizeInBytes((MTLIndexType)indexBuffer->mtlIndexType) : 0;
+ 	uint64_t indexAddress = indexBuffer ? indexBuffer->mtlBuffer.gpuAddress + indexBuffer->offset : 0;
+ 
+@@ -223,6 +236,7 @@
+ 	state.bindStructBytes(computeEncoder, &indirectBufferStride, 3);
+ 	state.bindStructBytes(computeEncoder, &drawCount, 4);
+ 	state.bindStructBytes(computeEncoder, &primitiveType, 5);
++    state.bindBytes(computeEncoder, vertexStrides, sizeof(vertexStrides), 8);
+ 	if (indexBuffer) {
+ 		state.bindStructBytes(computeEncoder, &indexAddress, 6);
+ 		state.bindStructBytes(computeEncoder, &indexSize, 7);
+@@ -487,6 +501,7 @@
+ #if MVK_XCODE_14
+                 } else if (pipeline->isGeometryPipeline()) {
+ 					DrawInfo drawInfo = {};
++                    geometryVertexStrides(cmdEncoder, drawInfo.vertexStrides);
+ 					if (cmdEncoder->_transformFeedbackBinding.mtlBuffer) {
+ 						const auto& xfb = cmdEncoder->_transformFeedbackBinding;
+ 						MVKResourceBinder::Mesh().setBuffer(cmdEncoder->_mtlRenderEncoder,
+@@ -781,6 +796,7 @@
+ #if MVK_XCODE_14
+                 } else if (pipeline->isGeometryPipeline()) {
+ 					DrawInfo drawInfo = {};
++                    geometryVertexStrides(cmdEncoder, drawInfo.vertexStrides);
+ 					if (cmdEncoder->_transformFeedbackBinding.mtlBuffer) {
+ 						const auto& xfb = cmdEncoder->_transformFeedbackBinding;
+ 						MVKResourceBinder::Mesh().setBuffer(cmdEncoder->_mtlRenderEncoder,
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
+@@ -356,6 +356,7 @@
+ 	uint32_t vertexCount;
+ 	uint32_t vertexOffset;
+ 	uint32_t firstInstance;
++	uint32_t vertexStrides[32];
+ };
+ 
+ static uint32_t meshThreadgroupCount(uint32_t vertexCount, uint32_t primitiveType) {
+@@ -379,13 +380,15 @@
+                                               constant uint32_t& srcStride [[buffer(3)]],
+                                               constant uint32_t& drawCount [[buffer(4)]],
+                                               constant uint32_t& primitiveType [[buffer(5)]],
++                                              constant uint32_t* vertexStrides [[buffer(8)]],
+                                               uint idx [[thread_position_in_grid]]) {
+ 	if (idx >= drawCount) { return; }
+ 	const device auto& src = *reinterpret_cast<const device MTLDrawPrimitivesIndirectArguments*>(srcBuff + idx * srcStride);
+ 	dispatchBuff[idx].threadgroupsPerGrid[0] = meshThreadgroupCount(src.vertexCount, primitiveType);
+ 	dispatchBuff[idx].threadgroupsPerGrid[1] = src.instanceCount;
+ 	dispatchBuff[idx].threadgroupsPerGrid[2] = 1;
+-	drawInfoBuff[idx] = { false, 0, 0, 0, src.vertexCount, src.vertexStart, src.baseInstance };
++	drawInfoBuff[idx] = { false, 0, 0, 0, src.vertexCount, src.vertexStart, src.baseInstance, {} };
++    for (uint i = 0; i < 32; ++i) drawInfoBuff[idx].vertexStrides[i] = vertexStrides[i];
+ }
+ 
+ kernel void cmdDrawIndexedIndirectMeshConvertBuffers(const device char* srcBuff [[buffer(0)]],
+@@ -396,13 +399,15 @@
+                                                      constant uint32_t& primitiveType [[buffer(5)]],
+                                                      constant uint64_t& indexBuffer [[buffer(6)]],
+                                                      constant uint32_t& indexSize [[buffer(7)]],
+-                                                     uint idx [[thread_position_in_grid]]) {
++                                                     constant uint32_t* vertexStrides [[buffer(8)]],
++                                              uint idx [[thread_position_in_grid]]) {
+ 	if (idx >= drawCount) { return; }
+ 	const device auto& src = *reinterpret_cast<const device MTLDrawIndexedPrimitivesIndirectArguments*>(srcBuff + idx * srcStride);
+ 	dispatchBuff[idx].threadgroupsPerGrid[0] = meshThreadgroupCount(src.indexCount, primitiveType);
+ 	dispatchBuff[idx].threadgroupsPerGrid[1] = src.instanceCount;
+ 	dispatchBuff[idx].threadgroupsPerGrid[2] = 1;
+-	drawInfoBuff[idx] = { true, int32_t(indexSize), indexBuffer + uint64_t(src.indexStart) * indexSize, 0, src.indexCount, uint32_t(src.baseVertex), src.baseInstance };
++	drawInfoBuff[idx] = { true, int32_t(indexSize), indexBuffer + uint64_t(src.indexStart) * indexSize, 0, src.indexCount, uint32_t(src.baseVertex), src.baseInstance, {} };
++    for (uint i = 0; i < 32; ++i) drawInfoBuff[idx].vertexStrides[i] = vertexStrides[i];
+ }
+ 
+ 
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -3298,7 +3298,7 @@
+ 	uuidComponentOffset += sizeof(mtlFeatures);
+ 
+ 	// Limen archive schema: reject caches missing fork/depth-clip options.
+-	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d0003);
++	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d0005);
+ }
+ 
+ // Combine OS major (8 bits), OS minor (8 bits), Mac GPU family (8 bits), and
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -2070,6 +2070,7 @@
+ 		statement("uint32_t vertexCount;");
+ 		statement("uint32_t vertexOffset;");
+ 		statement("uint32_t firstInstance;");
++		statement("uint32_t vertexStrides[32];");
+ 
+ 		end_scope(";");
+ 
+@@ -2256,7 +2257,7 @@
+ 			std::string type_name = get_variable_format_string(variable.format);
+ 			std::string component = type_name + get_vertex_loader_component_suffix(load_elements);
+ 			std::string packed = variable.vecsize > 1 ? "packed_" : "";
+-			std::string load_string = "*(device " + packed + component + " *)(vb" + std::to_string(variable.binding) + " + " + std::to_string(variable.offset) + " + vertexIndex * " + std::to_string(variable.stride) + ")";
++			std::string load_string = "*(device " + packed + component + " *)(vb" + std::to_string(variable.binding) + " + " + std::to_string(variable.offset) + " + vertexIndex * drawInfo->vertexStrides[" + std::to_string(variable.binding) + "])";
+ 			if (load_elements != parent_type.vecsize)
+ 			{
+ 				component = type_name + get_vertex_loader_component_suffix(parent_type.vecsize);

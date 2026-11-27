@@ -1,0 +1,20 @@
+#!/usr/bin/python3 -I
+"""Fossilize's supported wrapper hook; keep Valve's executable and IPC FDs."""
+import os
+from pathlib import Path
+import re
+import sys
+
+original = os.environ.pop('FOSSILIZE_REPLAY_WRAPPER_ORIGINAL_APP', '')
+os.environ.pop('FOSSILIZE_REPLAY_WRAPPER', None)
+os.environ.pop('STEAM_FOSSILIZE_REPLAY_WRAP', None)
+if not original or not Path(original).is_file():
+    raise SystemExit('LIMEN_SHADER_REPLAY_REJECTED:missing-original-executable')
+# The database path is supplied even for background replay, where SteamAppId
+# can name the client or a different foreground game. Never guess from that.
+ids = {match[1] for arg in sys.argv[1:]
+       if (match := re.search(r'/steamapps/shadercache/([1-9][0-9]*)/', arg))}
+if len(ids) != 1:
+    raise SystemExit('LIMEN_SHADER_REPLAY_REJECTED:ambiguous-or-missing-title')
+os.execv('/opt/limen/steam-compat/limen-steam-policy',
+         ['limen-steam-policy', 'replay', ids.pop(), original, *sys.argv[1:]])

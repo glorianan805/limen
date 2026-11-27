@@ -1,0 +1,225 @@
+From: Limen local integration
+Subject: [PATCH] kk: per-request converter QoS and live urgency promotion
+
+Keep compiler scheduling separate from AIR identity. The private worker wire
+version changes to 5; helper and driver are bundled together. Sequence-tagged
+notifications cannot promote a recycled worker request. No upstream code copied.
+
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_msc_worker_transport.h
++++ b/src/kosmickrisp/vulkan/kk_msc_worker_transport.h
+@@ -10,6 +10,7 @@
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <sys/wait.h>
+ #include <time.h>
+ #include <unistd.h>
+@@ -29,8 +30,16 @@
+ 
+ struct msc_worker {
+    pid_t pid;
+-   int input, output;
++   int input, output, priority;
++   uint64_t sequence;
+ };
++
++static inline bool
++msc_compile_qos_enabled(void)
++{
++   const char *value = getenv("LIMEN_KK_COMPILE_QOS");
++   return value && !strcmp(value, "1");
++}
+ 
+ static int64_t
+ msc_worker_now(void)
+@@ -123,6 +132,7 @@
+    if (!w) return;
+    close(w->input);
+    close(w->output);
++   if (w->priority >= 0) close(w->priority);
+    pid_t pid = w->pid;
+    free(w);
+    if (pid <= 0 || msc_worker_reap(pid)) return;
+--- a/src/kosmickrisp/vulkan/kk_msc_worker.h
++++ b/src/kosmickrisp/vulkan/kk_msc_worker.h
+@@ -68,20 +68,24 @@
+       stringByAppendingPathComponent:relative_helper];
+    bool inherit_std[3];
+    for (int fd = 0; fd < 3; fd++) inherit_std[fd] = fcntl(fd, F_GETFD) >= 0;
+-   int input[2] = {-1, -1}, output[2] = {-1, -1};
+-   int child_input = -1, child_output = -1;
++   int input[2] = {-1, -1}, output[2] = {-1, -1}, priority[2] = {-1, -1};
++   int child_input = -1, child_output = -1, child_priority = -1;
+    bool actions_ready = false, attributes_ready = false;
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attributes;
+-   if (pipe(input) || pipe(output)) goto failed;
++   if (pipe(input) || pipe(output) || pipe(priority)) goto failed;
+    for (unsigned i = 0; i < 2; i++) {
+       if (fcntl(input[i], F_SETFD, FD_CLOEXEC) < 0 ||
+-          fcntl(output[i], F_SETFD, FD_CLOEXEC) < 0)
++          fcntl(output[i], F_SETFD, FD_CLOEXEC) < 0 ||
++          fcntl(priority[i], F_SETFD, FD_CLOEXEC) < 0)
+          goto failed;
+    }
+    int flags = fcntl(input[1], F_GETFL);
+    if (flags < 0 || fcntl(input[1], F_SETFL, flags | O_NONBLOCK) < 0)
+       goto failed;
++   flags = fcntl(priority[1], F_GETFL);
++   if (flags < 0 || fcntl(priority[1], F_SETFL, flags | O_NONBLOCK) < 0 ||
++       fcntl(priority[1], F_SETNOSIGPIPE, 1) < 0) goto failed;
+    flags = fcntl(output[0], F_GETFL);
+    if (flags < 0 || fcntl(output[0], F_SETFL, flags | O_NONBLOCK) < 0 ||
+        fcntl(input[1], F_SETNOSIGPIPE, 1) < 0 ||
+@@ -93,18 +97,22 @@
+       if (inherit_std[fd] && posix_spawn_file_actions_addinherit_np(&actions, fd))
+          goto failed;
+    }
+-   child_input = fcntl(input[0], F_DUPFD_CLOEXEC, 5);
+-   child_output = fcntl(output[1], F_DUPFD_CLOEXEC, 5);
+-   if (child_input < 0 || child_output < 0 ||
++   child_input = fcntl(input[0], F_DUPFD_CLOEXEC, 6);
++   child_output = fcntl(output[1], F_DUPFD_CLOEXEC, 6);
++   child_priority = fcntl(priority[0], F_DUPFD_CLOEXEC, 6);
++   if (child_input < 0 || child_output < 0 || child_priority < 0 ||
+        posix_spawn_file_actions_adddup2(&actions, child_input, 3) ||
+-       posix_spawn_file_actions_adddup2(&actions, child_output, 4))
++       posix_spawn_file_actions_adddup2(&actions, child_output, 4) ||
++       posix_spawn_file_actions_adddup2(&actions, child_priority, 5))
+       goto failed;
+    if (posix_spawnattr_init(&attributes)) goto failed;
+    attributes_ready = true;
+    if (posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT)) goto failed;
+-   /* Apply process QoS before dyld or converter initialization. A failed policy
+-    * setup must not silently run an unbounded-priority compiler child. */
+-   int qos_error = posix_spawnattr_set_qos_class_np(&attributes, QOS_CLASS_UTILITY);
++   /* The spawn API accepts only UTILITY/BACKGROUND and remaps every later
++    * thread QoS request. Leave the normal process interpretation in place for
++    * request-specific policy; the helper lowers itself before dlopen. */
++   int qos_error = msc_compile_qos_enabled() ? 0 :
++      posix_spawnattr_set_qos_class_np(&attributes, QOS_CLASS_UTILITY);
+    if (qos_error) {
+       fprintf(stderr, "LIMEN_KK_MSC worker_qos_failed error=%d\n", qos_error);
+       errno = qos_error;
+@@ -119,9 +127,9 @@
+    }
+    posix_spawnattr_destroy(&attributes);
+    posix_spawn_file_actions_destroy(&actions);
+-   close(child_input); close(child_output);
+-   close(input[0]); close(output[1]);
+-   w->input = input[1]; w->output = output[0];
++   close(child_input); close(child_output); close(child_priority);
++   close(input[0]); close(output[1]); close(priority[0]);
++   w->input = input[1]; w->output = output[0]; w->priority = priority[1];
+    if (msc_worker_warm_enabled()) {
+       uint32_t bytes = 0;
+       uint32_t *ready = msc_worker_receive(w->output, &bytes, deadline);
+@@ -138,9 +146,11 @@
+    if (actions_ready) posix_spawn_file_actions_destroy(&actions);
+    if (child_input >= 0) close(child_input);
+    if (child_output >= 0) close(child_output);
++   if (child_priority >= 0) close(child_priority);
+    for (unsigned i = 0; i < 2; i++) {
+       if (input[i] >= 0) close(input[i]);
+       if (output[i] >= 0) close(output[i]);
++      if (priority[i] >= 0) close(priority[i]);
+    }
+    return NULL;
+ }
+@@ -272,6 +282,9 @@
+    return msc_worker_now() + (int64_t)timeout * 1000000;
+ }
+ 
++#include "kk_pipeline_future.h"
++#include "kk_compile_qos.h"
++
+ static bool
+ msc_compile_isolated(struct kk_device *dev, struct vk_shader_compile_info *info,
+                       const struct vk_graphics_pipeline_state *state,
+@@ -288,7 +301,12 @@
+    uint32_t response_size = 0;
+    struct blob request;
+    blob_init(&request);
+-   blob_write_uint32(&request, 4);
++   blob_write_uint32(&request, 5);
++   size_t priority_offset = request.size;
++   uint64_t request_sequence = 0;
++   uint32_t request_urgent = 0;
++   blob_write_bytes(&request, &request_sequence, sizeof(request_sequence));
++   blob_write_uint32(&request, request_urgent);
+    blob_write_uint32(&request, msc_worker_fault_requested());
+    blob_write_uint32(&request, msc_compile_request_features(dev, emulation));
+    blob_write_uint32(&request, info->stage);
+@@ -326,6 +344,12 @@
+    bool keep_worker = false;
+    void *response = NULL;
+    if (!worker) goto done;
++   request_sequence = ++worker->sequence;
++   request_urgent = kk_future_current ?
++      kk_future_attach_priority(worker->priority, request_sequence) :
++      !debug_get_bool_option("LIMEN_KK_COMPILE_BACKGROUND", false);
++   memcpy((uint8_t *)request.data + priority_offset, &request_sequence, sizeof(request_sequence));
++   memcpy((uint8_t *)request.data + priority_offset + sizeof(request_sequence), &request_urgent, sizeof(request_urgent));
+    fprintf(stderr, "LIMEN_KK_MSC worker_request pid=%d bytes=%zu\n", worker->pid, request.size);
+    *reason = "MSC compiler worker lost or timed out";
+    bool exchanged = msc_worker_send(worker->input, request.data, request.size, deadline) &&
+@@ -341,6 +365,8 @@
+       fprintf(stderr, "LIMEN_KK_MSC worker_failed %s reason=%s\n", msc_dump_diagnostic, *reason);
+       goto done;
+    }
++   kk_future_detach_priority();
++   kk_future_refresh_qos();
+    struct blob_reader reader;
+    blob_reader_init(&reader, response, response_size);
+    uint32_t worker_rejection = blob_read_uint32(&reader);
+@@ -367,6 +393,7 @@
+    ok = msc_finish_cached_stage(dev, info, state, alloc, &record, key, out, reason);
+    if (ok && key) msc_cache_write(dev->msc->cache, key, &record);
+ done:
++   kk_future_detach_priority();
+    if (profile) finalized = msc_worker_now();
+    if (worker)
+       msc_worker_put(worker, !ok && !keep_worker);
+@@ -396,6 +423,7 @@
+    int64_t started = profile ? msc_worker_now() : 0;
+    pthread_once(&msc_once, msc_load);
+    if (!msc_available) return 2;
++   if (!msc_request_qos_init()) return 2;
+    glsl_type_singleton_init_or_ref();
+    if (msc_worker_warm_enabled()) {
+       uint32_t ready = MSC_WORKER_READY;
+@@ -418,7 +446,14 @@
+       @autoreleasepool {
+          struct blob_reader r;
+          blob_reader_init(&r, request, size);
+-         if (blob_read_uint32(&r) != 4) { free(request); return 2; }
++         if (blob_read_uint32(&r) != 5) { free(request); return 2; }
++         uint64_t request_sequence;
++         const void *sequence_bytes = blob_read_bytes(&r, sizeof(request_sequence));
++         if (r.overrun) { free(request); return 2; }
++         memcpy(&request_sequence, sequence_bytes, sizeof(request_sequence));
++         uint32_t urgent = blob_read_uint32(&r);
++         if (r.overrun || !request_sequence || urgent > 1) { free(request); return 2; }
++         msc_request_qos_begin(request_sequence, urgent);
+          msc_worker_test_fault = blob_read_uint32(&r);
+          if (msc_worker_test_fault > MSC_WORKER_FAULT_BAD_REJECTION) {
+             free(request); return 2;
+@@ -502,6 +537,7 @@
+             msc_worker_result = NULL;
+             blob_finish(&compiled); blob_finish(&response);
+             ralloc_free(ctx); free(request);
++            msc_request_qos_end();
+             continue;
+          }
+          bool bad_rejection = msc_worker_test_fault == MSC_WORKER_FAULT_BAD_REJECTION;
+@@ -509,6 +545,7 @@
+          bool ok = !bad_rejection && msc_compile_stage_uncached(&dev, &info,
+             graphics ? &state : NULL, NULL, &unused, &reason, NULL, &rejection, true);
+          int64_t compiled_at = profile ? msc_worker_now() : 0;
++         msc_request_qos_end();
+          msc_worker_result = NULL;
+          if (ok && (compiled.out_of_memory || !compiled.size)) {
+             reason = "MSC worker AIR serialization failed";

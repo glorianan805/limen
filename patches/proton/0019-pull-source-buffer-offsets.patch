@@ -1,0 +1,57 @@
+Subject: [Limen] Preserve byte positions on Wine GStreamer pull buffers
+
+MPEG-TS duration scanning stores GST_BUFFER_OFFSET as its seek start. Wine's
+pull adapter returned NONE for both cached and direct reads, so playback
+continued at EOF after the scan. Set offsets using the actual returned size.
+Current Valve experimental_11.0 wg_parser.c checked 2026-11-04: unchanged;
+Proton issue search for tsdemux has no matching source repair to adopt.
+
+Assisted-by: LLM
+
+diff --git a/dlls/winegstreamer/wg_parser.c b/dlls/winegstreamer/wg_parser.c
+index 074f3f1..30d2b66 100644
+--- a/dlls/winegstreamer/wg_parser.c
++++ b/dlls/winegstreamer/wg_parser.c
+@@ -1512,6 +1512,7 @@ static GstFlowReturn src_getrange_cb(GstPad *pad, GstObject *parent,
+         guint64 offset, guint size, GstBuffer **buffer)
+ {
+     struct wg_parser *parser = gst_pad_get_element_private(pad);
++    GstFlowReturn ret;
+ 
+     GST_LOG("pad %p, offset %" G_GINT64_MODIFIER "u, size %u, buffer %p.", pad, offset, size, *buffer);
+ 
+@@ -1532,15 +1533,26 @@ static GstFlowReturn src_getrange_cb(GstPad *pad, GstObject *parent,
+     }
+ 
+     if (size >= input_cache_chunk_size || sizeof(void*) == 4)
+-        return issue_read_request(parser, offset, size, buffer);
+-
+-    if (offset >= parser->file_size)
+-        return GST_FLOW_EOS;
+-
+-    if ((offset + size) >= parser->file_size)
+-        size = parser->file_size - offset;
++        ret = issue_read_request(parser, offset, size, buffer);
++    else
++    {
++        if (offset >= parser->file_size)
++            return GST_FLOW_EOS;
++        if (size >= parser->file_size - offset)
++            size = parser->file_size - offset;
++        ret = read_input_cache(parser, offset, size, buffer);
++    }
+ 
+-    return read_input_cache(parser, offset, size, buffer);
++    if (ret == GST_FLOW_OK)
++    {
++        /* Demuxers use the buffer's byte position while scanning duration
++         * and seeking. In particular, tsdemux cannot restore its first PCR
++         * position when a pull source returns GST_BUFFER_OFFSET_NONE. */
++        GST_BUFFER_OFFSET(*buffer) = offset;
++        GST_BUFFER_OFFSET_END(*buffer) = offset + gst_buffer_get_size(*buffer);
++        parser->next_pull_offset = GST_BUFFER_OFFSET_END(*buffer);
++    }
++    return ret;
+ }
+ 
+ static gboolean src_query_cb(GstPad *pad, GstObject *parent, GstQuery *query)

@@ -1,0 +1,130 @@
+Tracks-upstream: https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1685
+Checked: 2026-10-01 UTC. Local compatibility pending both-driver guest gates.
+Generated-by: LLM
+
+Purpose: retain old Metal object export until both host drivers pass the new path.
+
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 9950b192..77da6376 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -10,11 +10,13 @@
+ #include "kk_buffer.h"
+ #include "kk_buffer_view.h"
+ #include "kk_cmd_buffer.h"
++#include "kk_device_memory.h"
+ #include "kk_entrypoints.h"
+ #include "kk_image.h"
+ #include "kk_image_view.h"
+ #include "kk_instance.h"
+ #include "kk_physical_device.h"
++#include "kk_queue.h"
+ #include "kk_shader.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+@@ -253,6 +255,93 @@ kk_get_timestamp(struct vk_device *device, uint64_t *timestamp)
+    return VK_SUCCESS;
+ }
+ 
++static uint8_t
++kk_metal_texture_plane(VkImageAspectFlagBits aspect)
++{
++   switch (aspect) {
++   case VK_IMAGE_ASPECT_PLANE_1_BIT:
++      return 1;
++   case VK_IMAGE_ASPECT_PLANE_2_BIT:
++      return 2;
++   default:
++      return 0;
++   }
++}
++
++VKAPI_ATTR void VKAPI_CALL
++kk_ExportMetalObjectsEXT(VkDevice device,
++                         VkExportMetalObjectsInfoEXT *pMetalObjectsInfo)
++{
++   VK_FROM_HANDLE(kk_device, dev, device);
++
++   vk_foreach_struct(sType, ext, (void *)pMetalObjectsInfo->pNext) {
++      switch (sType) {
++      case VK_STRUCTURE_TYPE_EXPORT_METAL_DEVICE_INFO_EXT: {
++         VkExportMetalDeviceInfoEXT *info =
++            (VkExportMetalDeviceInfoEXT *)ext;
++         info->mtlDevice = (MTLDevice_id)dev->mtl_handle;
++         break;
++      }
++      case VK_STRUCTURE_TYPE_EXPORT_METAL_COMMAND_QUEUE_INFO_EXT: {
++         VkExportMetalCommandQueueInfoEXT *info =
++            (VkExportMetalCommandQueueInfoEXT *)ext;
++         VK_FROM_HANDLE(vk_queue, vk_queue, info->queue);
++         struct kk_queue *queue =
++            vk_queue ? container_of(vk_queue, struct kk_queue, vk) : NULL;
++         info->mtlCommandQueue =
++            queue ? (MTLCommandQueue_id)queue->mtl_handle : NULL;
++         break;
++      }
++      case VK_STRUCTURE_TYPE_EXPORT_METAL_BUFFER_INFO_EXT: {
++         VkExportMetalBufferInfoEXT *info =
++            (VkExportMetalBufferInfoEXT *)ext;
++         VK_FROM_HANDLE(kk_device_memory, mem, info->memory);
++         info->mtlBuffer =
++            mem && mem->bo ? (MTLBuffer_id)mem->bo->map : NULL;
++         break;
++      }
++      case VK_STRUCTURE_TYPE_EXPORT_METAL_TEXTURE_INFO_EXT: {
++         VkExportMetalTextureInfoEXT *info =
++            (VkExportMetalTextureInfoEXT *)ext;
++         const uint8_t plane = kk_metal_texture_plane(info->plane);
++         info->mtlTexture = NULL;
++
++         if (info->image != VK_NULL_HANDLE) {
++            VK_FROM_HANDLE(kk_image, image, info->image);
++            if (image && plane < image->plane_count)
++               info->mtlTexture =
++                  (MTLTexture_id)image->planes[plane].mtl_handle;
++         } else if (info->imageView != VK_NULL_HANDLE) {
++            VK_FROM_HANDLE(kk_image_view, view, info->imageView);
++            if (view && plane < view->plane_count)
++               info->mtlTexture =
++                  (MTLTexture_id)view->planes[plane].mtl_handle_sampled;
++         } else if (info->bufferView != VK_NULL_HANDLE) {
++            VK_FROM_HANDLE(kk_buffer_view, view, info->bufferView);
++            if (view)
++               info->mtlTexture =
++                  (MTLTexture_id)view->mtl_texel_buffer_handle;
++         }
++         break;
++      }
++      case VK_STRUCTURE_TYPE_EXPORT_METAL_IO_SURFACE_INFO_EXT: {
++         VkExportMetalIOSurfaceInfoEXT *info =
++            (VkExportMetalIOSurfaceInfoEXT *)ext;
++         info->ioSurface = NULL;
++         break;
++      }
++      case VK_STRUCTURE_TYPE_EXPORT_METAL_SHARED_EVENT_INFO_EXT: {
++         VkExportMetalSharedEventInfoEXT *info =
++            (VkExportMetalSharedEventInfoEXT *)ext;
++         info->mtlSharedEvent = NULL;
++         break;
++      }
++      default:
++         break;
++      }
++   }
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+                 const VkDeviceCreateInfo *pCreateInfo,
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 2d5be6bd..b3f3077c 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -182,6 +182,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
+       .EXT_extended_dynamic_state3 = true,
+       .EXT_external_memory_metal = true,
+       .EXT_external_memory_host = true,
++      .EXT_metal_objects = true,
+       .EXT_hdr_metadata = true,
+       .EXT_image_2d_view_of_3d = true,
+       .EXT_image_view_min_lod = KK_EXPERIMENTAL(IMAGE_VIEW_MIN_LOD),

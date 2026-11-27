@@ -1,0 +1,129 @@
+Limen local fix: back MSC descriptor-set tables with one device arena.
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 plus builder patches through 0137.
+Upstream checked 2026-10-23: MSC descriptor tables are Limen-only.
+
+kk_msc_set_init allocated a Metal buffer per descriptor set for a table of a few
+dozen bytes. DXVK allocates tens of thousands of sets per second; each buffer
+cost a heap creation and a residency-set update under a device mutex. In
+Warframe the Venus ring thread spent 77% of its time there and the guest waited
+for ring space. Sets now take a range of one resident 64 MiB buffer through a
+VMA heap under the existing MSC lock, falling back to a buffer when it is full.
+The 360-case custom-border GPU matrix passes; Warframe start screen 100 -> 160 fps.
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_msc.h
++++ b/src/kosmickrisp/vulkan/kk_msc.h
+@@ -31,6 +31,10 @@
+    struct msc_address_snapshot *address_snapshot;
+    /* KK_MSC_EMULATE_* bits whose trigger objects this device has created. */
+    uint32_t emulation;
++   /* One resident buffer backs every descriptor set's slot table. */
++   struct kk_bo *table_arena;
++   struct util_vma_heap table_heap;
++   bool table_arena_failed;
+ };
+ struct kk_msc_entry { uint64_t address, texture, metadata; };
+ struct kk_msc_binding { uint32_t base; };
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -604,6 +604,10 @@
+    kk_destroy_bo(dev, dev->msc->null_table);
+    if (dev->msc->sparse_ones)
+       kk_destroy_bo(dev, dev->msc->sparse_ones);
++   if (dev->msc->table_arena) {
++      util_vma_heap_finish(&dev->msc->table_heap);
++      kk_destroy_bo(dev, dev->msc->table_arena);
++   }
+    util_vma_heap_finish(&dev->msc->slots);
+    simple_mtx_destroy(&dev->msc->lock);
+    free(dev->msc);
+@@ -896,6 +900,59 @@
+    return binding->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK ? 1 : binding->array_size;
+ }
+ 
++/* DXVK allocates tens of thousands of descriptor sets per second. A Metal
++ * buffer per set costs a heap creation and a residency-set update each, which
++ * saturated the Venus ring thread in Warframe. Sets take a range of one
++ * device-wide resident buffer instead; a full arena falls back to a buffer.
++ */
++#define MSC_TABLE_ARENA_SIZE (64ull << 20)
++#define MSC_TABLE_ARENA_START 64ull
++
++static VkResult
++msc_table_alloc(struct kk_device *dev, struct kk_descriptor_set *set, uint32_t count)
++{
++   const uint64_t size = align64((count + 1) * 8ull, 64);
++   uint64_t offset = 0;
++   simple_mtx_lock(&dev->msc->lock);
++   if (!dev->msc->table_arena && !dev->msc->table_arena_failed) {
++      if (kk_alloc_bo(dev, NULL, MSC_TABLE_ARENA_SIZE, 64, &dev->msc->table_arena) == VK_SUCCESS)
++         util_vma_heap_init(&dev->msc->table_heap, MSC_TABLE_ARENA_START,
++                            MSC_TABLE_ARENA_SIZE - MSC_TABLE_ARENA_START);
++      else
++         dev->msc->table_arena_failed = true;
++   }
++   if (dev->msc->table_arena)
++      offset = util_vma_heap_alloc(&dev->msc->table_heap, size, 64);
++   simple_mtx_unlock(&dev->msc->lock);
++   if (!offset)
++      return kk_alloc_bo(dev, NULL, (count + 1) * 8, 64, &set->msc_table);
++   struct kk_bo *arena = dev->msc->table_arena;
++   set->msc_table_view = (struct kk_bo){
++      .map = arena->map, .size_B = size,
++      .gpu = arena->gpu + offset, .cpu = (char *)arena->cpu + offset,
++   };
++   set->msc_table_offset = offset;
++   set->msc_table = &set->msc_table_view;
++   return VK_SUCCESS;
++}
++
++static void
++msc_table_free(struct kk_device *dev, struct kk_descriptor_set *set)
++{
++   if (!set->msc_table)
++      return;
++   if (set->msc_table_offset) {
++      simple_mtx_lock(&dev->msc->lock);
++      util_vma_heap_free(&dev->msc->table_heap, set->msc_table_offset,
++                         set->msc_table_view.size_B);
++      simple_mtx_unlock(&dev->msc->lock);
++      set->msc_table_offset = 0;
++   } else {
++      kk_destroy_bo(dev, set->msc_table);
++   }
++   set->msc_table = NULL;
++}
++
+ VkResult
+ kk_msc_set_init(struct kk_device *dev, struct kk_descriptor_set *set,
+                 uint32_t variable_count)
+@@ -920,7 +977,7 @@
+    set->msc_base = base;
+    set->msc_sampler_indices = calloc(count, 1);
+    if (!set->msc_sampler_indices) { kk_msc_set_finish(dev, set); return VK_ERROR_OUT_OF_HOST_MEMORY; }
+-   VkResult result = kk_alloc_bo(dev, NULL, (count + 1) * 8, 64, &set->msc_table);
++   VkResult result = msc_table_alloc(dev, set, count);
+    if (result != VK_SUCCESS) { kk_msc_set_finish(dev, set); return result; }
+    memset(set->msc_table->cpu, 0, set->msc_table->size_B);
+    for (unsigned i = 0; i < count; i++) {
+@@ -940,7 +997,7 @@
+ kk_msc_set_finish(struct kk_device *dev, struct kk_descriptor_set *set)
+ {
+    if (!set->msc_count) return;
+-   if (set->msc_table) kk_destroy_bo(dev, set->msc_table);
++   msc_table_free(dev, set);
+    free(set->msc_sampler_indices);
+    simple_mtx_lock(&dev->msc->lock);
+    util_vma_heap_free(&dev->msc->slots, set->msc_base, set->msc_count);
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set.h
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set.h
+@@ -48,6 +48,9 @@
+    void *mapped_ptr;
+    struct kk_device *msc_device;
+    struct kk_bo *msc_table;
++   /* msc_table points here when its range comes from the device arena. */
++   struct kk_bo msc_table_view;
++   uint64_t msc_table_offset;
+    uint32_t msc_base, msc_count;
+    uint8_t *msc_sampler_indices;
+    struct kk_push_descriptor_set *msc_shadow;

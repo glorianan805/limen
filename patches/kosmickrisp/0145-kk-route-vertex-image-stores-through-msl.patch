@@ -1,0 +1,56 @@
+Limen local fix: route vertex image stores through the complete MSL path.
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 plus local patches through 0144.
+Upstream checked 2026-10-23: read changes and public review discussions for
+merged Mesa !38880 (vertexPipelineStoresAndAtomics), !43749 (four-component
+image stores), !22289 (DXIL image readability), and !12048 (DXIL loop continues).
+Their applicable changes are already present; none implements an MSC admission
+boundary or identifies the converter/Metal mechanism behind this failure.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/38880
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/43749
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/22289
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/12048
+
+A vertex image-store shader followed by image readers times out on the MSC path
+on M5 with converter 4.0 beta3, in full and lean mode. CPU-only timeline waits and
+reversing local 0136 do not resolve it. The same CTS readback completes through
+MSL, and compute/fragment image writers remain functional through MSC. This is
+a compatibility mitigation, not a claim to have fixed converter code generation.
+
+Reject the three vertex image-store NIR forms in common resource preflight,
+before cache lookup and shader conversion. The existing caller retains the
+original NIR and chooses complete-pipeline MSL fallback; strict MSC comparison
+still fails explicitly. Keep compute/fragment image stores and vertex SSBO writes
+eligible for MSC. Do not change the Vulkan stores/atomics feature advertisement.
+
+GPU regression: device_host vertex-image-store -> tess-eval, compute, and copy
+readers in dEQP-VK.synchronization.timeline_semaphore, rgba32f 128x128. All three
+change from 35-second Metal queue timeouts to passing byte comparisons in under
+one second. The tess-eval case passes with Metal validation in lean=0 and lean=1;
+strict MSC returns VK_ERROR_UNKNOWN at pipeline creation with the precise reason.
+Local review copy only; no upstream submission or comment was made.
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -1447,6 +1447,21 @@
+    nir_foreach_function_impl(impl, info->nir) {
+       nir_foreach_block(block, impl) {
+          nir_foreach_instr(instr, block) {
++            if (info->stage == MESA_SHADER_VERTEX &&
++                instr->type == nir_instr_type_intrinsic) {
++               nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
++               if (op == nir_intrinsic_image_store ||
++                   op == nir_intrinsic_image_deref_store ||
++                   op == nir_intrinsic_bindless_image_store) {
++                  /* Vertex image stores can stall later image consumers on the
++                   * MSC path. Reject before cache lookup or conversion so the
++                   * caller can select the complete MSL pipeline. Compute and
++                   * fragment image stores, and vertex SSBO writes, stay on MSC.
++                   */
++                  *reason = "vertex image stores require MSL";
++                  return false;
++               }
++            }
+             nir_def *sparse = msc_sparse_result(instr);
+             if (sparse && !msc_sparse_texel_shape(instr) &&
+                 (nir_def_components_read(sparse) &

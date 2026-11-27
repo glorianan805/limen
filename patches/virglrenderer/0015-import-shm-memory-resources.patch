@@ -1,0 +1,283 @@
+Limen local patch: import shared-memory resources across Venus contexts.
+Base: a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e plus builder patches through 0014.
+Upstream checked 2026-10-02: main aafa9bd234a43c31004ec768ce000b21cf7b99ca;
+!1685 head 99697d77c56bbf2fedbdb974e7cbc0a4f88a941c. Its review explicitly
+scopes cross-context SHM import as follow-up work; no implementation found.
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1685
+Retain an fd for SHM resources, create an aligned independent shared mapping,
+and import it with EXT_external_memory_host. Keep mapping and fd alive until
+VkDeviceMemory destruction, including after resource detach. Validate file
+length, alignment and memory-type compatibility; never copy the buffer.
+Also answer SHM resource memory-type/size queries through the same host API.
+No upstream submissions or comments were made.
+
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index 2ea58988..749a0b97 100644
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -189,9 +189,11 @@ static inline void
+ vkr_context_free_resource(struct hash_entry *entry)
+ {
+    struct vkr_resource *res = entry->data;
+-   if (res->fd_type == VIRGL_RESOURCE_FD_SHM)
++   if (res->fd_type == VIRGL_RESOURCE_FD_SHM) {
+       munmap(res->u.data, res->size);
+-   else if (res->u.fd >= 0)
++      if (res->shm_fd >= 0)
++         close(res->shm_fd);
++   } else if (res->u.fd >= 0)
+       close(res->u.fd);
+    free(res);
+ }
+@@ -237,6 +239,7 @@ vkr_context_import_resource_internal(struct vkr_context *ctx,
+    res->res_id = res_id;
+    res->fd_type = fd_type;
+    res->size = blob_size;
++   res->shm_fd = -1;
+ 
+    /* fd and mmap_ptr cannot be valid at the same time, but allowed to be -1 and NULL */
+    assert(fd < 0 || !mmap_ptr);
+@@ -265,11 +268,18 @@ vkr_context_import_resource_from_shm(struct vkr_context *ctx,
+    if (mmap_ptr == MAP_FAILED)
+       return false;
+ 
++   int owned_fd = os_dupfd_cloexec(fd);
++   if (owned_fd < 0) {
++      munmap(mmap_ptr, blob_size);
++      return false;
++   }
+    if (!vkr_context_import_resource_internal(ctx, res_id, blob_size,
+                                              VIRGL_RESOURCE_FD_SHM, -1, mmap_ptr)) {
+       munmap(mmap_ptr, blob_size);
++      close(owned_fd);
+       return false;
+    }
++   vkr_context_get_resource(ctx, res_id)->shm_fd = owned_fd;
+ 
+    return true;
+ }
+@@ -292,15 +302,7 @@ vkr_context_create_resource_from_shm(struct vkr_context *ctx,
+    if (fd < 0)
+       return false;
+ 
+-   void *mmap_ptr = mmap(NULL, alloc_size, PROT_WRITE | PROT_READ, MAP_SHARED, fd, 0);
+-   if (mmap_ptr == MAP_FAILED) {
+-      close(fd);
+-      return false;
+-   }
+-
+-   if (!vkr_context_import_resource_internal(ctx, res_id, alloc_size,
+-                                             VIRGL_RESOURCE_FD_SHM, -1, mmap_ptr)) {
+-      munmap(mmap_ptr, alloc_size);
++   if (!vkr_context_import_resource_from_shm(ctx, res_id, alloc_size, fd)) {
+       close(fd);
+       return false;
+    }
+@@ -345,8 +347,18 @@ vkr_context_create_resource_from_device_memory(struct vkr_context *ctx,
+       }
+    }
+ 
+-   if (!vkr_context_import_resource_internal(ctx, res_id, blob_size, blob.type, res_fd,
+-                                             NULL)) {
++   bool imported;
++   if (blob.type == VIRGL_RESOURCE_FD_SHM) {
++      imported = vkr_context_import_resource_from_shm(ctx, res_id, blob_size, blob.u.fd);
++      if (res_fd >= 0) {
++         close(res_fd);
++         res_fd = -1;
++      }
++   } else {
++      imported = vkr_context_import_resource_internal(ctx, res_id, blob_size,
++                                                      blob.type, res_fd, NULL);
++   }
++   if (!imported) {
+       if (res_fd >= 0)
+          close(res_fd);
+       close(blob.u.fd);
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+index 12541a72..d403f6c3 100644
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -32,6 +32,7 @@ struct vkr_resource {
+    } u;
+ 
+    size_t size;
++   int shm_fd;
+ };
+ 
+ enum vkr_context_validate_level {
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index e3cef61f..1dd14035 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -264,17 +264,33 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+ 
+    /* translate VkImportMemoryResourceInfoMESA into VkImportMemoryFdInfoKHR in place */
+    VkImportMemoryFdInfoKHR local_import_info = { .fd = -1 };
++   struct vkr_shm *shm = NULL;
+    VkImportMemoryResourceInfoMESA *res_info = NULL;
+    void *prev_of_res_info = vkr_find_prev_struct(
+       alloc_info, VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA);
+    if (prev_of_res_info) {
+       res_info = (VkImportMemoryResourceInfoMESA *)vkr_pnext_get_next(prev_of_res_info);
+-      if (!vkr_get_fd_info_from_resource_info(ctx, res_info, &local_import_info)) {
+-         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+-         return;
++      struct vkr_resource *res = vkr_context_get_resource(ctx, res_info->resourceId);
++      if (res && res->fd_type == VIRGL_RESOURCE_FD_SHM &&
++          physical_dev->use_host_memory_import) {
++         if (alloc_info->allocationSize > res->size) {
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
++         shm = vkr_shm_import(res->shm_fd, res->size,
++                              physical_dev->min_imported_host_pointer_alignment);
++         if (!shm) {
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
++         vkr_pnext_set_next(prev_of_res_info, res_info->pNext);
++      } else {
++         if (!vkr_get_fd_info_from_resource_info(ctx, res_info, &local_import_info)) {
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
++         vkr_pnext_set_next(prev_of_res_info, &local_import_info);
+       }
+-
+-      vkr_pnext_set_next(prev_of_res_info, &local_import_info);
+    }
+ 
+    VkExportMemoryAllocateInfo *export_info =
+@@ -299,13 +315,12 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    uint32_t valid_fd_types = 0;
+    int udmabuf_fd = -1;
+    void *gbm_bo = NULL;
+-   struct vkr_shm *shm = NULL;
+    VkExportMemoryAllocateInfo local_export_info;
+    VkImportMemoryHostPointerInfoEXT local_host_import;
+ 
+ 
+-   if (physical_dev->use_host_memory_import && !res_info &&
+-       ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) || might_export)) {
++   if (physical_dev->use_host_memory_import && (!res_info || shm) &&
++       ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) || might_export || shm)) {
+       /* Keep explicit device-local exports: desktop scanout uses them too.
+        * These guest fd handles are transport emulation, not host exports. */
+       if (export_info) {
+@@ -313,6 +328,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+              ~(VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT |
+                VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)) {
+             args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            vkr_shm_free(shm);
+             return;
+          }
+          void *prev = vkr_find_prev_struct(
+@@ -320,8 +336,9 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+          vkr_pnext_set_next(prev, export_info->pNext);
+          export_info = NULL;
+       }
+-      shm = vkr_shm_alloc(alloc_info->allocationSize,
+-                          physical_dev->min_imported_host_pointer_alignment);
++      if (!shm)
++         shm = vkr_shm_alloc(alloc_info->allocationSize,
++                             physical_dev->min_imported_host_pointer_alignment);
+       if (!shm) {
+          args->ret = VK_ERROR_OUT_OF_HOST_MEMORY;
+          return;
+@@ -513,6 +530,32 @@ vkr_dispatch_vkGetMemoryResourcePropertiesMESA(
+    }
+ 
+    if (res->fd_type != VIRGL_RESOURCE_FD_DMABUF) {
++      if (res->fd_type == VIRGL_RESOURCE_FD_SHM &&
++          dev->physical_device->use_host_memory_import) {
++         struct vkr_shm *shm = vkr_shm_import(
++            res->shm_fd, res->size,
++            dev->physical_device->min_imported_host_pointer_alignment);
++         if (!shm) {
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
++         VkMemoryHostPointerPropertiesEXT props = {
++            .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
++         };
++         args->ret = dev->GetMemoryHostPointerPropertiesEXT(
++            dev->base.handle.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++            shm->ptr, &props);
++         if (args->ret == VK_SUCCESS) {
++            args->pMemoryResourceProperties->memoryTypeBits = props.memoryTypeBits;
++            VkMemoryResourceAllocationSizePropertiesMESA *size_props = vkr_find_struct(
++               args->pMemoryResourceProperties->pNext,
++               VK_STRUCTURE_TYPE_MEMORY_RESOURCE_ALLOCATION_SIZE_PROPERTIES_MESA);
++            if (size_props)
++               size_props->allocationSize = shm->size;
++         }
++         vkr_shm_free(shm);
++         return;
++      }
+       vkr_log("memory resource properties rejected: resource=%u fd_type=%d size=%zu",
+               res->res_id, res->fd_type, res->size);
+       args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+diff --git a/src/venus/vkr_host_memory.h b/src/venus/vkr_host_memory.h
+index b33851cb..b33cdc15 100644
+--- a/src/venus/vkr_host_memory.h
++++ b/src/venus/vkr_host_memory.h
+@@ -7,6 +7,7 @@
+ #include <stdlib.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
++#include <sys/stat.h>
+ #include "util/anon_file.h"
+ 
+ struct vkr_shm {
+@@ -74,4 +75,50 @@ vkr_shm_free(struct vkr_shm *shm)
+    close(shm->fd);
+    free(shm);
+ }
++
++static inline struct vkr_shm *
++vkr_shm_import(int fd, uint64_t size, uint64_t min_alignment)
++{
++   const uint64_t alignment = MAX2((uint64_t)getpagesize(), min_alignment);
++   if (fd < 0 || !size || !alignment || (alignment & (alignment - 1)) ||
++       alignment > SIZE_MAX || size > INT64_MAX - (alignment - 1))
++      return NULL;
++   const uint64_t aligned_size = (size + alignment - 1) & ~(alignment - 1);
++   if (aligned_size > SIZE_MAX - alignment)
++      return NULL;
++   struct stat st;
++   if (fstat(fd, &st) || st.st_size < 0 || (uint64_t)st.st_size < aligned_size)
++      return NULL;
++   struct vkr_shm *shm = calloc(1, sizeof(*shm));
++   if (!shm)
++      return NULL;
++   shm->fd = os_dupfd_cloexec(fd);
++   if (shm->fd < 0) {
++      free(shm);
++      return NULL;
++   }
++   const size_t reserved_size = aligned_size + alignment;
++   void *reservation = mmap(NULL, reserved_size, PROT_NONE,
++                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++   if (reservation == MAP_FAILED)
++      goto fail;
++   const uintptr_t base = (uintptr_t)reservation;
++   const uintptr_t aligned_base = (base + alignment - 1) & ~(alignment - 1);
++   shm->ptr = mmap((void *)aligned_base, aligned_size, PROT_READ | PROT_WRITE,
++                   MAP_SHARED | MAP_FIXED, shm->fd, 0);
++   if (shm->ptr == MAP_FAILED) {
++      munmap(reservation, reserved_size);
++      goto fail;
++   }
++   const size_t prefix = aligned_base - base;
++   if (prefix)
++      munmap(reservation, prefix);
++   munmap((char *)shm->ptr + aligned_size, reserved_size - prefix - aligned_size);
++   shm->size = aligned_size;
++   return shm;
++fail:
++   close(shm->fd);
++   free(shm);
++   return NULL;
++}
+ #endif

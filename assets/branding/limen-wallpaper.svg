@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="3840" height="2160" viewBox="0 0 3840 2160">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#1c2052"/><stop offset=".55" stop-color="#11143a"/><stop offset="1" stop-color="#07081b"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="2640" cy="1240" r="1500" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#ffc98a" stop-opacity=".34"/><stop offset=".35" stop-color="#ff9a5a" stop-opacity=".12"/><stop offset="1" stop-color="#ff9a5a" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="floor" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#0d0f2c" stop-opacity="0"/><stop offset="1" stop-color="#05060f" stop-opacity=".55"/>
+    </linearGradient>
+    <linearGradient id="door" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#fff8e6"/><stop offset=".7" stop-color="#ffd9a0"/><stop offset="1" stop-color="#ffb46e"/>
+    </linearGradient>
+    <linearGradient id="spill" gradientUnits="userSpaceOnUse" x1="0" y1="1688" x2="0" y2="2160">
+      <stop stop-color="#ffd49a" stop-opacity=".42"/><stop offset="1" stop-color="#ffd49a" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="ell" gradientUnits="userSpaceOnUse" x1="2300" y1="700" x2="3000" y2="1640">
+      <stop stop-color="#f4f2ff"/><stop offset="1" stop-color="#aeb3e8"/>
+    </linearGradient>
+  </defs>
+  <rect width="3840" height="2160" fill="url(#sky)"/>
+  <rect width="3840" height="2160" fill="url(#glow)"/>
+  <rect y="1580" width="3840" height="580" fill="url(#floor)"/>
+  <path d="M2440 1688 L2840 1688 L3460 2160 L1820 2160 Z" fill="url(#spill)"/>
+  <path d="M2470 1596 V930 A170 170 0 0 1 2810 930 V1596 Z" fill="url(#door)"/>
+  <path d="M2290 700 V1640 H3020" fill="none" stroke="url(#ell)" stroke-width="96" stroke-linecap="round" stroke-linejoin="round"/>
+  <g fill="#ffe6c4">
+    <circle cx="2360" cy="1120" r="5" opacity=".35"/><circle cx="2960" cy="980" r="4" opacity=".3"/>
+    <circle cx="2900" cy="1360" r="6" opacity=".25"/><circle cx="2210" cy="1440" r="4" opacity=".2"/>
+    <circle cx="3120" cy="1220" r="3" opacity=".25"/><circle cx="2560" cy="760" r="4" opacity=".22"/>
+  </g>
+</svg>

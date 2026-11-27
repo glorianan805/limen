@@ -1,0 +1,28 @@
+KK: consume binary status for outputless fragment wrappers.
+The integrated CTS push_constant.graphics_pipeline.overwrite case writes only
+a storage image. Its body compiles correctly but the empty-output wrapper loses
+those writes. Consuming the existing discard-status channel keeps the opaque
+call live, fixing the real Vulkan test. Do not restore this path for ordinary
+non-discarding output shaders: local 0047 fixes their Metal depth-clamp behavior.
+Upstream checked 2026-10-16: Mesa main 22055a2fcd8e2dd1d57dcfa0c56c632f6fea868a;
+this corrects the local GPL path, not an upstream driver implementation.
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -2768,7 +2768,13 @@ nir_to_msl(nir_shader *shader, const nir_shader_compiler_options *nir_options,
+       P(&ctx, "gpl_bodies[0](");
+       gpl_parameters(&ctx, &body, true, false);
+       P(&ctx, ");\n");
+-      if (shader->info.stage == MESA_SHADER_FRAGMENT && body.shader->info.fs.uses_discard)
++      /* An outputless wrapper must consume the opaque call's status too:
++       * otherwise Metal drops image/SSBO writes hidden in the binary body.
++       * Keep this off ordinary non-discarding output shaders (depth clamp).
++       */
++      if (shader->info.stage == MESA_SHADER_FRAGMENT &&
++          (body.shader->info.fs.uses_discard || !body.shader->info.outputs_written ||
++           !shader->info.outputs_written))
+          P(&ctx, "if (gpl_out[%u].x != 0u) discard_fragment();\n", NUM_TOTAL_VARYING_SLOTS - 1);
+    }
+    emit_local_vars(&ctx, shader);

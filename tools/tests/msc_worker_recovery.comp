@@ -1,0 +1,10 @@
+#version 450
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) buffer Output { uint values[]; } output_data;
+layout(push_constant) uniform Parameters { uint bias; } parameters;
+layout(constant_id=7) const uint salt=13;
+void main()
+{
+    uint index=gl_GlobalInvocationID.x;
+    output_data.values[index]=(index*1664525u+salt)^parameters.bias;
+}

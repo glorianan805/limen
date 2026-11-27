@@ -1,0 +1,110 @@
+Subject: [LOCAL] Supply a no-output fragment function for mesh pipelines
+
+Base: utmapp/MoltenVK ef1c5461774f5fbd224ddcfd91fd2c0ea23f0384
+(config pin; after Limen patches 0001-0017).
+Checked 2026-10-05: Khronos main fae55a has no mesh geometry path.
+Draft PR 2812 at 609d839efff818a345f1eea6fb1f53a69f450c1d still leaves
+fragmentFunction nil when no Vulkan fragment stage is supplied. Read its
+body, comments and reviews (no technical review or alternative fix).
+https://github.com/KhronosGroup/MoltenVK/pull/2812
+
+Vulkan permits an absent fragment stage; color outputs are undefined while
+depth/stencil operations still apply. Metal rejects a nil fragment function in
+this rasterizing/color-attachment mesh path. Supply an empty function from the
+existing per-device library, with
+color writes disabled. Do not discard fragments or skip draws.
+https://docs.vulkan.org/spec/latest/chapters/pipelines.html
+
+
+
+Assisted-by: LLM
+
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h b/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
+index 4f1e8ac..5bf98c7 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
+@@ -27,6 +27,10 @@ static NSString* _MVKStaticCmdShaderSource = @R"(
+ #include <metal_stdlib>
+ using namespace metal;
+ 
++// Vulkan permits no fragment stage; Metal mesh pipelines require one.
++// Returning normally preserves depth/stencil and occlusion operations.
++fragment void mvkMeshDepthOnlyFragment() {}
++
+ typedef struct {
+ 	float2 a_position [[attribute(0)]];
+ 	float3 a_texCoord [[attribute(1)]];
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.h b/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.h
+index 8b207ba..932efbe 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.h
+@@ -290,6 +290,9 @@ public:
+ 
+ #pragma mark Command resources
+ 
++	/** Returns a retained no-output fragment function for depth-only mesh pipelines. */
++	id<MTLFunction> newMeshDepthOnlyFragmentFunction();
++
+ 	/** Returns a new MTLRenderPipelineState to support certain Vulkan BLIT commands. */
+ 	id<MTLRenderPipelineState> newCmdBlitImageMTLRenderPipelineState(MVKRPSKeyBlitImg& blitKey,
+ 																	 MVKVulkanAPIDeviceObject* owner);
+@@ -397,4 +400,3 @@ protected:
+ 	id<MTLLibrary> _mtlLibrary;
+ 	MVKDeviceMemory* _transferImageMemory;
+ };
+-
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.mm b/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.mm
+index c09f136..641529c 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.mm
+@@ -598,6 +598,10 @@ id<MTLComputePipelineState> MVKCommandResourceFactory::newConvertUint8IndicesMTL
+ 
+ #pragma mark Support methods
+ 
++id<MTLFunction> MVKCommandResourceFactory::newMeshDepthOnlyFragmentFunction() {
++	return newFunctionNamed("mvkMeshDepthOnlyFragment");
++}
++
+ // Returns the retained MTLFunction with the name.
+ // The caller is responsible for releasing the returned function object.
+ id<MTLFunction> MVKCommandResourceFactory::newFunctionNamed(const char* funcName) {
+@@ -696,4 +700,3 @@ MVKCommandResourceFactory::~MVKCommandResourceFactory() {
+ 	_mtlLibrary = nil;
+ 	if (_transferImageMemory) { _transferImageMemory->destroy(); }
+ }
+-
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index fbead64..adc8c77 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -18,6 +18,7 @@
+ 
+ #include "MVKPipeline.h"
+ #include "MVKCommandBuffer.h"
++#include "MVKCommandResourceFactory.h"
+ #include "MVKInlineObjectConstructor.h"
+ #include "MVKImage.h"
+ #include "MVKFoundation.h"
+@@ -1339,6 +1340,22 @@ MTLMeshRenderPipelineDescriptor* MVKGraphicsPipeline::newMTLMeshRenderPipelineDe
+ 
+ 	addFragmentOutputToPipeline(plDesc, pCreateInfo);
+ 
++	if (!pFragmentSS) {
++		id<MTLFunction> fragment = _device->getCommandResourceFactory()->newMeshDepthOnlyFragmentFunction();
++		if (!fragment) {
++			reportError(VK_ERROR_INITIALIZATION_FAILED, "Missing mesh depth-only fragment function.");
++			[plDesc release];
++			return nullptr;
++		}
++		plDesc.fragmentFunction = fragment;
++		[fragment release];
++		// Color outputs are undefined without a Vulkan fragment stage. Do not
++		// fabricate outputs; depth/stencil still execute with this empty stage.
++		for (uint32_t i = 0; i < 8; i++) {
++			plDesc.colorAttachments[i].writeMask = MTLColorWriteMaskNone;
++		}
++	}
++
+ 	// Metal does not allow the name of the pipeline to be changed after it has been created,
+ 	// and we need to create the Metal pipeline immediately to provide error feedback to app.
+ 	// The best we can do at this point is set the pipeline name from the layout.

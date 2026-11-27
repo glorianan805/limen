@@ -1,0 +1,49 @@
+{
+  "name": "limen-telemetry",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./client": "./src/client.ts"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "check": "wrangler types --include-runtime=false --strict-vars=false --check && drizzle-kit check && tsc --noEmit",
+    "types": "wrangler types --include-runtime=false --strict-vars=false",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "wrangler d1 migrations apply limen-telemetry --remote",
+    "deploy": "npm run check && npm test && npm run db:migrate && wrangler deploy",
+    "rebuild": "node scripts/rebuild-from-raw.mjs"
+  },
+  "devEngines": {
+    "runtime": {
+      "name": "node",
+      "version": ">=22.0.0",
+      "onFail": "error"
+    },
+    "packageManager": {
+      "name": "npm",
+      "version": "12.2.1",
+      "onFail": "warn"
+    }
+  },
+  "dependencies": {
+    "drizzle-orm": "0.45.4",
+    "hono": "4.13.13",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.4.4",
+    "@cloudflare/workers-types": "5.20261016.1",
+    "drizzle-kit": "0.31.11",
+    "typescript": "5.9.3",
+    "vitest": "4.1.12",
+    "wrangler": "4.151.1"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "workerd@1.20261012.1": true,
+    "fsevents": false,
+    "esbuild@0.25.12": false,
+    "esbuild@0.18.20": false
+  }
+}

@@ -1,0 +1,76 @@
+Order native Metal presentation after the assisted CPU submission handoff.
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 and Limen 0035.
+Upstream checked 2026-10-19: main 44fd0fde8187b5bb1e919625f1ba24cb36c18cbc.
+Drawable/kk MR and issue searches found no matching handoff. Read reviews:
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/43491
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/43535
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/43277
+The rejected Metal3 reroute and merged non-opaque workaround address a
+different WindowServer fault. Keep those decisions and semaphore correctness.
+
+With assisted submission QueueSubmit2 can return before the Metal drawable
+wait/blit/signal are issued. Calling present then invalidates drawable state
+while the submit thread still uses it. Drain the blit queue's CPU submissions
+before presenting. This waits for driver_submit to return, not GPU completion;
+the drawable's Metal wait/signal continue to order GPU execution. No sleeps,
+readbacks, QueueWaitIdle or disabling the submit thread.
+Local review copy only; the human rewrites all published prose.
+Assisted-by: LLM
+
+diff --git a/src/vulkan/runtime/vk_queue.c b/src/vulkan/runtime/vk_queue.c
+--- a/src/vulkan/runtime/vk_queue.c
++++ b/src/vulkan/runtime/vk_queue.c
+@@ -556,7 +556,7 @@ vk_queue_push_submit(struct vk_queue *queue,
+    mtx_unlock(&queue->submit.mutex);
+ }
+ 
+-static VkResult
++VkResult
+ vk_queue_drain(struct vk_queue *queue)
+ {
+    VkResult result = VK_SUCCESS;
+diff --git a/src/vulkan/runtime/vk_queue.h b/src/vulkan/runtime/vk_queue.h
+--- a/src/vulkan/runtime/vk_queue.h
++++ b/src/vulkan/runtime/vk_queue.h
+@@ -248,6 +248,12 @@ VkResult vk_queue_enable_submit_thread(struct vk_queue *queue);
+ 
+ VkResult vk_queue_flush(struct vk_queue *queue, uint32_t *submit_count_out);
+ 
++/** Wait for queued CPU submissions to finish driver_submit, not GPU execution.
++ * The caller must externally synchronize the queue. Deferred queues must be
++ * flushed first; this helper does not execute their submissions.
++ */
++VkResult vk_queue_drain(struct vk_queue *queue);
++
+ VkResult PRINTFLIKE(4, 5)
+ _vk_queue_set_lost(struct vk_queue *queue,
+                    const char *file, int line,
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -6,6 +6,7 @@
+ 
+ #include "vk_instance.h"
+ #include "vk_physical_device.h"
++#include "vk_queue.h"
+ #include "vk_util.h"
+ 
+ #include "util/cnd_monotonic.h"
+@@ -698,6 +699,17 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+ 
+    struct wsi_metal_image *image = &chain->images[image_index];
+ 
++   if (!wsi_chain->wsi->sw) {
++      /* QueueSubmit2 may only have handed the blit to a submission thread.
++       * The drawable's wait and signal must reach Metal before present can
++       * invalidate its private state. Drain CPU work, not GPU execution. */
++      VkResult result = vk_queue_drain(wsi_chain->blit.queue);
++      if (result != VK_SUCCESS)
++         return result;
++      if (vk_device_is_lost(wsi_chain->blit.queue->base.device))
++         return VK_ERROR_DEVICE_LOST;
++   }
++
+    if (present_id && wsi_chain->present_wait_enabled) {
+       wsi_metal_retain_present_info(chain->present_info);
+       wsi_metal_layer_add_presented_handler(

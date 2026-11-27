@@ -1,0 +1,25 @@
+From: Limen contributors
+Subject: [PATCH] venus: permit process-local present-wait qualification
+
+Keep 0003's default extension policy. LIMEN_VENUS_PRESENT_WAIT=true opts
+one process into the upstream WSI contract for Xwayland/labwc testing.
+The app's catalogue owns per-title selection; a host shell cannot set it.
+This changes no host shader generation or signed KK bytes.
+
+Upstream checked 2026-11-10: Mesa !45227, !45575 and !45915. This is
+Limen's local qualification policy, not a proposed upstream feature.
+
+# codegen-class: runtime-only
+Assisted-by: LLM
+
+diff --git a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physical_device.c
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -1161,4 +1161,5 @@ vn_physical_device_get_native_extensions(
+-   exts->KHR_present_wait = false;
+-   exts->KHR_present_wait2 = false;
++   exts->KHR_present_wait =
++      debug_get_bool_option("LIMEN_VENUS_PRESENT_WAIT", false);
++   exts->KHR_present_wait2 = exts->KHR_present_wait;
+ #endif /* VK_USE_PLATFORM_WIN32_KHR */
+ 

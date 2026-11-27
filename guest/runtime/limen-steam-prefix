@@ -1,0 +1,41 @@
+#!/usr/bin/python3
+"""Resolve an executable's Steam appmanifest without guessing an app id.
+
+Only an exact installed directory match reuses compatdata. Ambiguous or
+unrecognized installs keep their portable prefix. No account files are read.
+"""
+from pathlib import Path
+import re
+import sys
+
+
+def resolve(target):
+    target = Path(target).resolve()
+    for parent in target.parents:
+        if parent.name != "steamapps" or target.parent == parent:
+            continue
+        matches = []
+        for manifest in sorted(parent.glob("appmanifest_*.acf")):
+            try:
+                text = manifest.read_text()
+                values = dict(re.findall(r'"(appid|installdir)"\s+"([^"\n]+)"', text))
+                appid = values["appid"]
+                install = (parent / "common" / values["installdir"]).resolve()
+                if not appid.isdecimal() or manifest.name != f"appmanifest_{appid}.acf":
+                    continue
+                if not install.is_relative_to((parent / "common").resolve()):
+                    continue
+                if target.is_relative_to(install):
+                    matches.append((appid, str(parent / "compatdata" / appid)))
+            except (OSError, KeyError, ValueError):
+                continue
+        if len(matches) == 1:
+            return matches[0]
+    return None
+
+
+if __name__ == "__main__":
+    match = resolve(sys.argv[1])
+    if match:
+        print(match[0])
+        print(match[1])

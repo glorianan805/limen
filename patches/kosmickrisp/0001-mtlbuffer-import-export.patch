@@ -1,0 +1,300 @@
+Tracks-upstream: https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1685
+Checked: 2026-10-01 UTC. Local compatibility pending both-driver guest gates.
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_buffer.c b/src/kosmickrisp/vulkan/kk_buffer.c
+index 73fd1f5b..79a6cd9a 100644
+--- a/src/kosmickrisp/vulkan/kk_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_buffer.c
+@@ -129,6 +129,10 @@ kk_GetPhysicalDeviceExternalBufferProperties(
+       pExternalBufferProperties->externalMemoryProperties =
+          kk_mtlheap_mem_props;
+       return;
++   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT:
++      pExternalBufferProperties->externalMemoryProperties =
++         kk_mtlbuffer_mem_props;
++      return;
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT:
+       pExternalBufferProperties->externalMemoryProperties = kk_host_mem_props;
+diff --git a/src/kosmickrisp/vulkan/kk_device_memory.c b/src/kosmickrisp/vulkan/kk_device_memory.c
+index e658bd7d..3b3ef69e 100644
+--- a/src/kosmickrisp/vulkan/kk_device_memory.c
++++ b/src/kosmickrisp/vulkan/kk_device_memory.c
+@@ -30,6 +30,14 @@ const VkExternalMemoryProperties kk_mtlheap_mem_props = {
+    .compatibleHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT,
+ };
+ 
++const VkExternalMemoryProperties kk_mtlbuffer_mem_props = {
++   .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
++                             VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
++   .exportFromImportedHandleTypes =
++      VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT,
++   .compatibleHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT,
++};
++
+ const VkExternalMemoryProperties kk_host_mem_props = {
+    .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
+    .exportFromImportedHandleTypes = 0,
+@@ -46,18 +54,20 @@ kk_GetMemoryMetalHandlePropertiesEXT(
+    VkMemoryMetalHandlePropertiesEXT *pMemoryMetalHandleProperties)
+ {
+    VK_FROM_HANDLE(kk_device, dev, device);
+-   struct kk_physical_device *pdev = kk_device_physical(dev);
+ 
+-   /* We only support heaps since that's the backing for all our memory and
+-    * simplifies implementation */
+    switch (handleType) {
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT:
++      pMemoryMetalHandleProperties->memoryTypeBits =
++         BITFIELD_BIT(KK_MEMORY_TYPE_DEVICE_LOCAL);
++      break;
++   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT:
++      pMemoryMetalHandleProperties->memoryTypeBits =
++         BITFIELD_BIT(KK_MEMORY_TYPE_DEVICE_LOCAL) |
++         BITFIELD_BIT(KK_MEMORY_TYPE_HOST_VISIBLE);
+       break;
+    default:
+       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+    }
+-   pMemoryMetalHandleProperties->memoryTypeBits =
+-      BITFIELD_MASK(pdev->mem_type_count);
+ 
+    return VK_SUCCESS;
+ }
+@@ -70,17 +80,16 @@ kk_GetMemoryHostPointerPropertiesEXT(
+    VkMemoryHostPointerPropertiesEXT *pMemoryHostPointerProperties)
+ {
+    VK_FROM_HANDLE(kk_device, dev, device);
+-   struct kk_physical_device *pdev = kk_device_physical(dev);
+ 
+    switch (handleType) {
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT:
++      pMemoryHostPointerProperties->memoryTypeBits =
++         BITFIELD_BIT(KK_MEMORY_TYPE_HOST_VISIBLE);
+       break;
+    default:
+       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+    }
+-   pMemoryHostPointerProperties->memoryTypeBits =
+-      BITFIELD_MASK(pdev->mem_type_count);
+ 
+    return VK_SUCCESS;
+ }
+@@ -119,27 +128,65 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
+       }
+ 
+       if (import_metal) {
+-         assert(metal_info->handleType ==
+-                VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT);
+-
+-         /* We only support heaps since that's the backing for all our memory
+-          * and simplifies implementation */
+-         mem->bo->mtl_handle = mtl_retain(metal_info->handle);
+-         mem->bo->map =
+-            mtl_new_buffer_with_length(mem->bo->mtl_handle, mem->vk.size, 0u);
+-         mem->bo->size_B = mtl_heap_get_size(mem->bo->mtl_handle);
+-         kk_device_add_heap_to_residency_set(dev, mem->bo->mtl_handle);
++         switch (metal_info->handleType) {
++         case VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT:
++            if (pAllocateInfo->memoryTypeIndex != KK_MEMORY_TYPE_DEVICE_LOCAL) {
++               result = vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++               goto fail_bo;
++            }
++            mem->bo->mtl_handle = mtl_retain(metal_info->handle);
++            mem->bo->map =
++               mtl_new_buffer_with_length(mem->bo->mtl_handle, mem->vk.size, 0u);
++            if (!mem->bo->map) {
++               result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++               goto fail_bo;
++            }
++            mem->bo->size_B = mtl_heap_get_size(mem->bo->mtl_handle);
++            break;
++         case VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT:
++            if (pAllocateInfo->memoryTypeIndex != KK_MEMORY_TYPE_DEVICE_LOCAL &&
++                pAllocateInfo->memoryTypeIndex != KK_MEMORY_TYPE_HOST_VISIBLE) {
++               result = vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++               goto fail_bo;
++            }
++            mem->bo->map = mtl_retain(metal_info->handle);
++            mem->bo->size_B = mtl_buffer_get_length(mem->bo->map);
++            if (mem->vk.size > mem->bo->size_B) {
++               result = vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++               goto fail_bo;
++            }
++            break;
++         default:
++            result = vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++            goto fail_bo;
++         }
+       } else if (import_host) {
++         if (pAllocateInfo->memoryTypeIndex != KK_MEMORY_TYPE_HOST_VISIBLE) {
++            result = vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++            goto fail_bo;
++         }
+          /* We can't create a heap from a host pointer. The imported memory will
+           * only be usable for buffers */
+          mem->bo->map = mtl_new_buffer_with_bytes_no_copy(
+             dev->mtl_handle, host_info->pHostPointer, mem->vk.size);
++         if (!mem->bo->map) {
++            result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++            goto fail_bo;
++         }
+          mem->bo->size_B = mtl_buffer_get_length(mem->bo->map);
+-         kk_device_add_buffer_to_residency_set(dev, mem->bo->map);
+       }
+ 
+       mem->bo->gpu = mtl_buffer_get_gpu_address(mem->bo->map);
+       mem->bo->cpu = mtl_get_contents(mem->bo->map);
++      if (!mem->bo->cpu) {
++         result = vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
++         goto fail_bo;
++      }
++
++      if (mem->bo->mtl_handle)
++         kk_device_add_heap_to_residency_set(dev, mem->bo->mtl_handle);
++      else
++         kk_device_add_buffer_to_residency_set(dev, mem->bo->map);
+    } else {
+       result =
+          kk_alloc_bo(dev, &dev->vk.base, aligned_size, alignment, &mem->bo);
+@@ -151,6 +198,14 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
+ 
+    return VK_SUCCESS;
+ 
++fail_bo:
++   if (mem->bo) {
++      if (mem->bo->map)
++         mtl_release(mem->bo->map);
++      if (mem->bo->mtl_handle)
++         mtl_release(mem->bo->mtl_handle);
++      FREE(mem->bo);
++   }
+ fail_alloc:
+    vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
+    return result;
+@@ -289,23 +344,28 @@ kk_GetMemoryMetalHandleEXT(
+    VkDevice device, const VkMemoryGetMetalHandleInfoEXT *pGetMetalHandleInfo,
+    void **pHandle)
+ {
+-   /* We only support heaps since that's the backing for all our memory and
+-    * simplifies implementation */
+-   assert(pGetMetalHandleInfo->handleType ==
+-          VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT);
++   VK_FROM_HANDLE(kk_device, dev, device);
+    VK_FROM_HANDLE(kk_device_memory, mem, pGetMetalHandleInfo->memory);
+ 
+-   /* In some cases, such as host pointer imports, we don't have a MTLHeap */
+-   if (!mem->bo->mtl_handle)
+-      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+-
+    /* From the Vulkan spec of vkGetMemoryMetalHandleEXT:
+     *
+     *    "Unless the app retains the handle object returned by the call,
+     *     the lifespan will be the same as the associated VkDeviceMemory"
+     */
+-   *pHandle = mem->bo->mtl_handle;
+-   return VK_SUCCESS;
++   switch (pGetMetalHandleInfo->handleType) {
++   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT:
++      if (!mem->bo->mtl_handle)
++         return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++      *pHandle = mem->bo->mtl_handle;
++      return VK_SUCCESS;
++   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT:
++      if (!mem->bo->map)
++         return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++      *pHandle = mem->bo->map;
++      return VK_SUCCESS;
++   default:
++      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++   }
+ }
+ #endif /* VK_USE_PLATFORM_METAL_EXT */
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_device_memory.h b/src/kosmickrisp/vulkan/kk_device_memory.h
+index fee1d212..65852101 100644
+--- a/src/kosmickrisp/vulkan/kk_device_memory.h
++++ b/src/kosmickrisp/vulkan/kk_device_memory.h
+@@ -26,6 +26,7 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(kk_device_memory, vk.base, VkDeviceMemory,
+                                VK_OBJECT_TYPE_DEVICE_MEMORY)
+ 
+ extern const VkExternalMemoryProperties kk_mtlheap_mem_props;
++extern const VkExternalMemoryProperties kk_mtlbuffer_mem_props;
+ extern const VkExternalMemoryProperties kk_host_mem_props;
+ 
+ void kk_device_memory_set_label(struct kk_device_memory *dev_mem,
+diff --git a/src/kosmickrisp/vulkan/kk_image.c b/src/kosmickrisp/vulkan/kk_image.c
+index de27a6d6..5ef545e2 100644
+--- a/src/kosmickrisp/vulkan/kk_image.c
++++ b/src/kosmickrisp/vulkan/kk_image.c
+@@ -399,6 +399,13 @@ kk_GetPhysicalDeviceImageFormatProperties2(
+       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT:
+          ext_mem_props = &kk_mtlheap_mem_props;
+          break;
++      case VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT:
++         if (pImageFormatInfo->tiling != VK_IMAGE_TILING_LINEAR) {
++            return vk_errorf(pdev, VK_ERROR_FORMAT_NOT_SUPPORTED,
++                             "MTLBuffer import image must be linear");
++         }
++         ext_mem_props = &kk_mtlbuffer_mem_props;
++         break;
+       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
+       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT: {
+          if (pImageFormatInfo->tiling != VK_IMAGE_TILING_LINEAR) {
+@@ -677,6 +684,12 @@ kk_get_image_memory_requirements(struct kk_device *dev, struct kk_image *image,
+       }
+    }
+ 
++   bool has_nonlinear_plane = false;
++   for (unsigned plane = 0; plane < image->plane_count; plane++)
++      has_nonlinear_plane |= !image->planes[plane].layout.linear;
++   if (has_nonlinear_plane)
++      memory_types &= BITFIELD_BIT(KK_MEMORY_TYPE_DEVICE_LOCAL);
++
+    // TODO hope for the best?
+ 
+    uint64_t size_B = 0;
+@@ -852,7 +865,8 @@ kk_image_plane_bind(struct kk_device *dev, struct kk_image *image,
+                                &plane_align_B);
+    *offset_B = align64(*offset_B, plane_align_B);
+ 
+-   assert(plane->layout.linear || mem->bo->mtl_handle);
++   if (!plane->layout.linear && !mem->bo->mtl_handle)
++      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+ 
+    /* Linear textures in Metal need to be allocated through a buffer... */
+    plane->mem = mem;
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 2d5be6bd..b3f3077c 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -1192,6 +1193,11 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
+       .used = kk_get_sysmem_heap_used,
+    };
+ 
++   pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
++      .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
++      .heapIndex = sysmem_heap_idx,
++   };
++
+    pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
+       .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.h b/src/kosmickrisp/vulkan/kk_physical_device.h
+index 283dc9fb..a5cb685d 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.h
++++ b/src/kosmickrisp/vulkan/kk_physical_device.h
+@@ -35,6 +35,11 @@ struct kk_memory_heap {
+    uint64_t (*used)(struct kk_physical_device *pdev);
+ };
+ 
++enum kk_memory_type {
++   KK_MEMORY_TYPE_DEVICE_LOCAL = 0,
++   KK_MEMORY_TYPE_HOST_VISIBLE = 1,
++};
++
+ struct kk_device_info {
+    uint32_t max_workgroup_count[3];
+    uint32_t max_workgroup_invocations;

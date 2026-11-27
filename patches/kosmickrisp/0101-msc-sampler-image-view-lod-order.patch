@@ -1,0 +1,753 @@
+Reference-commit: 73a62223796ae3231e662436ae53083f529a9c6b
+
+Subject: [PATCH] kosmickrisp: apply image-view min LOD after sampler clamps
+
+Apply after 0100-msc-image-view-min-lod.patch. Preserve the sampler's
+pre-view min/mag selection and original footprint when a view minimum exceeds
+its LOD interval. Shared NIR uses unclamped sampler companions for affected
+taps, clamps aggregate bias for original and affected samples, and preserves
+the selected mip and filter for sparse residency queries. The public converter
+and descriptor ABI remain unchanged.
+
+
+
+Assisted-by: LLM
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set.c b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set.c
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+@@ -109,6 +109,12 @@
+          desc[plane].sampler_lod_min_fp16 = sampler->lod_min_fp16;
+          desc[plane].sampler_lod_max_fp16 = sampler->lod_max_fp16;
+          desc[plane].sampler_filter_flags = sampler->filter_flags;
++         desc[plane].sampler_aniso_reduction = sampler->aniso_reduction;
++         for (unsigned f = 0; f < 2; f++)
++            desc[plane].sampler_view_lod_indices[f] =
++               sampler->planes[sampler_plane].view_lod[f] ?
++                  sampler->planes[sampler_plane].view_lod[f]->index :
++                  desc[plane].sampler_index;
+          desc[plane].clamp_0_sampler_index_or_negative = -1;
+          desc[plane].sampler_residency_index = sampler->residency_hw
+                                                   ? sampler->residency_hw->index
+@@ -122,6 +128,11 @@
+          assert(sampler->plane_count == 2);
+          desc[0].clamp_0_sampler_index_or_negative =
+             sampler->planes[1].hw->index;
++         for (unsigned f = 0; f < 2; f++)
++            desc[0].sampler_view_lod_indices[2 + f] =
++               sampler->planes[1].view_lod[f] ?
++                  sampler->planes[1].view_lod[f]->index :
++                  sampler->planes[1].hw->index;
+ 
+          assert(desc[0].clamp_0_sampler_index_or_negative >= 0 &&
+                 "we have a border colour");
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_types.h b/src/kosmickrisp/vulkan/kk_descriptor_types.h
+--- a/src/kosmickrisp/vulkan/kk_descriptor_types.h
++++ b/src/kosmickrisp/vulkan/kk_descriptor_types.h
+@@ -44,8 +44,8 @@
+    uint16_t residency_base_level;
+    uint16_t sampler_residency_index;
+    uint16_t sampler_gather_index;
+-   uint16_t pad16;
+-   uint64_t pad64;
++   uint16_t sampler_aniso_reduction;
++   uint16_t sampler_view_lod_indices[4];
+ };
+ 
+ static_assert(sizeof(struct kk_sampled_image_descriptor) == 64,
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -228,6 +228,7 @@
+    rc->refcount--;
+ 
+    if (rc->refcount == 0) {
++      kk_msc_sampler_lod_finish(dev, rc->index);
+       mtl_release(rc->handle);
+       kk_query_table_remove(dev, &h->table, rc->index);
+       _mesa_hash_table_remove_key(h->ht, &rc->key);
+diff --git a/src/kosmickrisp/vulkan/kk_msc.h b/src/kosmickrisp/vulkan/kk_msc.h
+--- a/src/kosmickrisp/vulkan/kk_msc.h
++++ b/src/kosmickrisp/vulkan/kk_msc.h
+@@ -15,6 +15,7 @@
+ struct kk_graphics_state;
+ struct kk_buffer_view;
+ struct kk_buffer;
++struct kk_rc_sampler;
+ struct msc_address_snapshot;
+ struct kk_msc_device {
+    void *cache;
+@@ -43,6 +44,11 @@
+ const unsigned char *kk_msc_identity(void);
+ VkResult kk_msc_device_init(struct kk_device *dev);
+ void kk_msc_device_finish(struct kk_device *dev);
++VkResult kk_msc_sampler_lod_init(struct kk_device *dev,
++                                const struct kk_rc_sampler *original,
++                                const struct kk_rc_sampler *min_filter,
++                                const struct kk_rc_sampler *mag_filter);
++void kk_msc_sampler_lod_finish(struct kk_device *dev, uint32_t index);
+ void kk_msc_enable_attribute_strides(void *descriptor);
+ void kk_msc_release_cmd(struct kk_cmd_buffer *cmd);
+ void kk_msc_register_buffer(struct kk_device *dev, struct kk_buffer *buffer);
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -19,6 +19,8 @@
+ #include "microsoft/compiler/nir_to_dxil.h"
+ #include "microsoft/spirv_to_dxil/dxil_spirv_nir.h"
+ #include "nir_builder.h"
++#include "kk_nir_view_lod.h"
++#include "kosmickrisp/compiler/nir_to_msl.h"
+ #include "util/half_float.h"
+ #include "util/blob.h"
+ #include <Foundation/Foundation.h>
+@@ -40,6 +42,10 @@
+ #define MSC_SAMPLER_OFFSET (MSC_SLOTS * sizeof(struct kk_msc_entry))
+ #define MSC_MIN_LOD_OFFSET (2 * MSC_SAMPLER_OFFSET)
+ #define MSC_MIN_LOD_SLOT 1
++#define MSC_SAMPLER_LOD_SLOT 2
++#define MSC_SAMPLER_READ_SLOT 3
++#define MSC_SAMPLER_LOD_OFFSET (MSC_MIN_LOD_OFFSET + MSC_SLOTS * sizeof(uint64_t))
++struct msc_sampler_lod { float min, max; uint32_t aniso_reduction, base; };
+ struct msc_allocation { uint32_t base, count; };
+ #include "kk_msc_vertex.h"
+ #include "kk_msc_address_runtime.h"
+@@ -183,7 +189,7 @@
+    id<MTLDevice> metal = (id<MTLDevice>)dev->mtl_handle;
+    struct blob b;
+    blob_init(&b);
+-   const char abi[] = "limen-msc-cache-v6-sm66-val18-root32-runtime256-metal3-bounds-minlod-bias-naninf-pullv2-bdav1-coherentv1-sparsestatusv1-minlodv2";
++   const char abi[] = "limen-msc-cache-v6-sm66-val18-root32-runtime256-metal3-bounds-minlod-bias-naninf-pullv2-bdav1-coherentv1-sparsestatusv1-minlodv3-samplerorder";
+    blob_write_bytes(&b, abi, sizeof(abi));
+    blob_write_bytes(&b, pdev->vk.properties.pipelineCacheUUID, VK_UUID_SIZE);
+    blob_write_bytes(&b, pdev->vk.properties.deviceUUID, VK_UUID_SIZE);
+@@ -459,7 +465,7 @@
+       return VK_SUCCESS;
+    struct kk_msc_device *msc = calloc(1, sizeof(*msc));
+    if (!msc) return VK_ERROR_OUT_OF_HOST_MEMORY;
+-   VkResult result = kk_alloc_bo(dev, NULL, MSC_MIN_LOD_OFFSET + MSC_SLOTS * sizeof(uint64_t), 64, &msc->heap);
++   VkResult result = kk_alloc_bo(dev, NULL, MSC_SAMPLER_LOD_OFFSET + MSL_MAX_SAMPLERS * sizeof(struct msc_sampler_lod), 64, &msc->heap);
+    if (result != VK_SUCCESS) { free(msc); return result; }
+    result = kk_alloc_bo(dev, NULL, 8, 8, &msc->null_table);
+    if (result != VK_SUCCESS) { kk_destroy_bo(dev, msc->heap); free(msc); return result; }
+@@ -470,8 +476,16 @@
+       .address = msc->heap->gpu + MSC_MIN_LOD_OFFSET,
+       .metadata = MSC_SLOTS * sizeof(uint64_t),
+    };
+-   util_vma_heap_init(&msc->slots, MSC_MIN_LOD_SLOT + 1,
+-                      MSC_SLOTS - MSC_MIN_LOD_SLOT - 1);
++   ((struct kk_msc_entry *)msc->heap->cpu)[MSC_SAMPLER_LOD_SLOT] = (struct kk_msc_entry){
++      .address = msc->heap->gpu + MSC_SAMPLER_LOD_OFFSET,
++      .metadata = MSL_MAX_SAMPLERS * sizeof(struct msc_sampler_lod),
++   };
++   ((struct kk_msc_entry *)msc->heap->cpu)[MSC_SAMPLER_READ_SLOT] = (struct kk_msc_entry){
++      .address = msc->heap->gpu + MSC_SAMPLER_OFFSET,
++      .metadata = MSC_SAMPLER_OFFSET,
++   };
++   util_vma_heap_init(&msc->slots, MSC_SAMPLER_READ_SLOT + 1,
++                      MSC_SLOTS - MSC_SAMPLER_READ_SLOT - 1);
+    list_inithead(&msc->address_buffers);
+    dev->msc = msc;
+    @autoreleasepool { msc->cache = [[KKMSCCache alloc] initWithDevice:dev]; }
+@@ -490,6 +504,62 @@
+    simple_mtx_destroy(&dev->msc->lock);
+    free(dev->msc);
+    dev->msc = NULL;
++}
++
++static struct msc_sampler_lod *
++msc_sampler_lods(struct kk_device *dev)
++{
++   return (void *)((char *)dev->msc->heap->cpu + MSC_SAMPLER_LOD_OFFSET);
++}
++
++VkResult
++kk_msc_sampler_lod_init(struct kk_device *dev,
++                        const struct kk_rc_sampler *original,
++                        const struct kk_rc_sampler *min_filter,
++                        const struct kk_rc_sampler *mag_filter)
++{
++   if (!dev->msc)
++      return VK_SUCCESS;
++   assert(original->index < MSL_MAX_SAMPLERS);
++   simple_mtx_lock(&dev->msc->lock);
++   struct msc_sampler_lod *entry = &msc_sampler_lods(dev)[original->index];
++   uint32_t base = entry->base;
++   if (!base)
++      base = util_vma_heap_alloc(&dev->msc->slots, 2, 1);
++   if (!base) {
++      simple_mtx_unlock(&dev->msc->lock);
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
++   struct kk_msc_entry *samplers =
++      (void *)((char *)dev->msc->heap->cpu + MSC_SAMPLER_OFFSET);
++   samplers[base] = (struct kk_msc_entry){
++      .address = mtl_sampler_get_gpu_resource_id(min_filter->handle),
++   };
++   samplers[base + 1] = (struct kk_msc_entry){
++      .address = mtl_sampler_get_gpu_resource_id(mag_filter->handle),
++   };
++   *entry = (struct msc_sampler_lod){
++      .min = original->key.min_lod,
++      .max = original->key.max_lod,
++      .aniso_reduction = original->key.max_anisotropy |
++                        (original->key.reduction_mode << 8),
++      .base = base,
++   };
++   simple_mtx_unlock(&dev->msc->lock);
++   return VK_SUCCESS;
++}
++
++void
++kk_msc_sampler_lod_finish(struct kk_device *dev, uint32_t index)
++{
++   if (!dev->msc)
++      return;
++   simple_mtx_lock(&dev->msc->lock);
++   struct msc_sampler_lod *entry = &msc_sampler_lods(dev)[index];
++   if (entry->base)
++      util_vma_heap_free(&dev->msc->slots, entry->base, 2);
++   memset(entry, 0, sizeof(*entry));
++   simple_mtx_unlock(&dev->msc->lock);
+ }
+ 
+ void
+@@ -706,6 +776,7 @@
+       memcpy(&entry.metadata, &lod, sizeof(lod));
+       min_lod = desc->image_min_lod_uint16 | (entry.metadata << 32);
+       if (type == VK_DESCRIPTOR_TYPE_SAMPLER || type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
++         min_lod |= (uint64_t)desc->sampler_index << 16;
+          sampler.address = ((uint64_t *)dev->samplers.table.bo->cpu)[desc->sampler_index];
+          float bias = _mesa_half_to_float(desc->sampler_lod_bias_fp16);
+          memcpy(&sampler.metadata, &bias, sizeof(bias));
+@@ -1074,6 +1145,22 @@
+    return true;
+ }
+ 
++static nir_def *
++msc_lod_table(nir_builder *b, uint32_t slot)
++{
++   return msc_address_heap_descriptor(b, nir_imm_int(b, slot),
++                                       nir_descriptor_type_storage_buffer);
++}
++
++static void
++msc_view_lod_sampler(nir_builder *b, nir_tex_instr *tex, nir_def *magnified,
++                     void *data)
++{
++   nir_steal_tex_src(tex, nir_tex_src_sampler_handle);
++   nir_tex_instr_add_src(tex, nir_tex_src_sampler_handle,
++      nir_iadd(b, (nir_def *)data, nir_b2i32(b, magnified)));
++}
++
+ static bool
+ msc_lower_image_view_min_lod(nir_builder *b, nir_tex_instr *tex, void *data)
+ {
+@@ -1093,16 +1180,28 @@
+       .align_mul = 8, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+    if (tex->op != nir_texop_txf && tex->op != nir_texop_txf_ms &&
+        tex->op != nir_texop_tg4) {
+-      nir_tex_src_type source = tex->op == nir_texop_txl ?
+-         nir_tex_src_lod : nir_tex_src_min_lod;
+-      nir_def *min_lod = nir_channel(b, clamps, 1);
+-      nir_def *original = nir_steal_tex_src(tex, source);
+-      if (original)
+-         min_lod = nir_fmax(b, nir_f2f32(b, original), min_lod);
+-      nir_tex_instr_add_src(tex, source, min_lod);
+-      return true;
+-   }
+-   nir_def *min_lod = nir_channel(b, clamps, 0);
++      nir_def *sampler = kk_view_lod_src(tex, nir_tex_src_sampler_handle);
++      if (!sampler)
++         return false;
++      nir_def *packed = nir_load_ssbo(b, 1, 32, table,
++         nir_imul_imm(b, sampler, sizeof(uint64_t)),
++         .align_mul = 8, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
++      nir_def *index = nir_ushr_imm(b, packed, 16);
++      nir_def *state = nir_load_ssbo(b, 4, 32,
++         msc_lod_table(b, MSC_SAMPLER_LOD_SLOT),
++         nir_imul_imm(b, index, sizeof(struct msc_sampler_lod)),
++         .align_mul = 16, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
++      nir_def *bias = nir_load_ssbo(b, 1, 32,
++         msc_lod_table(b, MSC_SAMPLER_READ_SLOT),
++         nir_iadd_imm(b, nir_imul_imm(b, sampler, sizeof(struct kk_msc_entry)),
++                      offsetof(struct kk_msc_entry, metadata)),
++         .align_mul = 8, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
++      return kk_nir_apply_view_lod(b, tex, nir_channel(b, clamps, 1),
++         nir_channel(b, state, 0), nir_channel(b, state, 1),
++         nir_channel(b, state, 2), bias, nir_imm_float(b, 0.0f),
++         msc_view_lod_sampler, nir_channel(b, state, 3));
++   }
++   nir_def *min_lod = nir_iand_imm(b, nir_channel(b, clamps, 0), 65535);
+    int lod_src = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+    nir_def *lod = lod_src >= 0 ? nir_u2u32(b, tex->src[lod_src].src.ssa) :
+                                  nir_imm_int(b, 0);
+@@ -1273,6 +1372,7 @@
+    dxil_spirv_nir_lower_bindless(nir, &bindless);
+    NIR_PASS(_, nir, nir_shader_tex_pass, msc_lower_image_view_min_lod,
+             nir_metadata_none, NULL);
++   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+    *reason = "descriptor not in pipeline layout";
+    if (layout.missing) goto done;
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+@@ -810,7 +810,7 @@
+    } else if (tex->op == nir_texop_tg4) {
+       view_code = gather_residency(b, tex, residency, sampler, fbase,
+                                    plane_offset_B, ctx);
+-   } else if (minmax) {
++   } else if (minmax || (tex->backend_flags & KK_TEXTURE_FLAG_VIEW_MIN_LOD)) {
+       nir_def *last = nir_fadd_imm(
+          b, tex_query(b, tex, nir_texop_query_levels, view, 1), -1.0f);
+       lod = nir_fadd(b, nir_fmin(b, nir_fmax_imm(b, lod, 0.0f), last), fbase);
+@@ -1105,9 +1105,21 @@
+          offs = offsetof(struct kk_sampled_image_descriptor,
+                          clamp_0_sampler_index_or_negative);
+ 
+-      nir_def *index = load_resource_deref_desc(
+-         b, 1, 16, nir_src_as_deref(nir_src_for_ssa(sampler)),
+-         plane_offset_B + offs, ctx);
++      nir_def *index;
++      if (tex->backend_flags & KK_TEXTURE_FLAG_VIEW_MIN_LOD) {
++         offs = offsetof(struct kk_sampled_image_descriptor,
++                         sampler_view_lod_indices) + (clamp_to_0 ? 4 : 0);
++         nir_def *indices = load_resource_deref_desc(
++            b, 2, 16, nir_src_as_deref(nir_src_for_ssa(sampler)),
++            plane_offset_B + offs, ctx);
++         nir_def *magnified = nir_steal_tex_src(tex, nir_tex_src_max_lod_kk);
++         index = nir_bcsel(b, magnified, nir_channel(b, indices, 1),
++                                         nir_channel(b, indices, 0));
++      } else {
++         index = load_resource_deref_desc(
++            b, 1, 16, nir_src_as_deref(nir_src_for_ssa(sampler)),
++            plane_offset_B + offs, ctx);
++      }
+ 
+       nir_tex_instr_add_src(tex, nir_tex_src_sampler_handle,
+                             nir_load_sampler_handle_kk(b, index));
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_image_view_min_lod.c b/src/kosmickrisp/vulkan/kk_nir_lower_image_view_min_lod.c
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_image_view_min_lod.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_image_view_min_lod.c
+@@ -11,6 +11,8 @@
+ #include "kk_private.h"
+ 
+ #include "kk_shader.h"
++#include "kk_descriptor_types.h"
++#include "kk_nir_view_lod.h"
+ 
+ #include "nir.h"
+ #include "nir_builder.h"
+@@ -24,6 +26,26 @@
+    nir_alu_type T = int_min_lod ? nir_type_uint16 : nir_type_float16;
+    return nir_build_texture_query(b, tex, nir_texop_image_min_lod_agx, 1, T,
+                                   false, false);
++}
++
++static nir_def *
++sampler_state(nir_builder *b, nir_tex_instr *tex, unsigned components,
++              unsigned bits, unsigned offset)
++{
++   nir_def *sampler = kk_view_lod_src(tex, nir_tex_src_sampler_deref);
++   nir_def *plane = kk_view_lod_src(tex, nir_tex_src_plane);
++   if (plane)
++      offset += nir_src_as_uint(nir_src_for_ssa(plane)) *
++                sizeof(struct kk_sampled_image_descriptor);
++   return nir_load_sampler_state_kk(b, components, bits, sampler, .base = offset);
++}
++
++static void
++view_lod_sampler(nir_builder *b, nir_tex_instr *tex, nir_def *magnified,
++                  UNUSED void *data)
++{
++   tex->backend_flags |= KK_TEXTURE_FLAG_VIEW_MIN_LOD;
++   nir_tex_instr_add_src(tex, nir_tex_src_max_lod_kk, magnified);
+ }
+ 
+ static bool
+@@ -63,13 +85,17 @@
+       nir_def *new_ = nir_bcsel(b, oob, zero, old);
+       nir_def_rewrite_uses_after(old, new_);
+    } else {
+-      /* Clamp min LOD value, or clamp LOD value if explicit LOD */
+-      nir_tex_src_type other_src =
+-         tex->op == nir_texop_txl ? nir_tex_src_lod : nir_tex_src_min_lod;
+-      nir_def *other = nir_steal_tex_src(tex, other_src);
+-      if (other)
+-         min_lod = nir_fmax(b, nir_f2fN(b, other, min_lod->bit_size), min_lod);
+-      nir_tex_instr_add_src(tex, other_src, min_lod);
++      nir_def *clamps = nir_f2f32(b, sampler_state(b, tex, 2, 16,
++         offsetof(struct kk_sampled_image_descriptor, sampler_lod_min_fp16)));
++      nir_def *aniso = nir_u2u32(b, sampler_state(b, tex, 1, 16,
++         offsetof(struct kk_sampled_image_descriptor, sampler_aniso_reduction)));
++      nir_def *gradient_bias = nir_f2f32(b, sampler_state(b, tex, 1, 16,
++         offsetof(struct kk_sampled_image_descriptor, sampler_lod_bias_fp16)));
++      return kk_nir_apply_view_lod(b, tex, nir_f2f32(b, min_lod),
++         nir_channel(b, clamps, 0), nir_channel(b, clamps, 1), aniso,
++         nir_imm_float(b, 0.0f), tex->op == nir_texop_txd ? gradient_bias :
++                                                        nir_imm_float(b, 0.0f),
++         view_lod_sampler, NULL);
+    }
+ 
+    return true;
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_sampler_minmax.c b/src/kosmickrisp/vulkan/kk_nir_lower_sampler_minmax.c
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_sampler_minmax.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_sampler_minmax.c
+@@ -66,10 +66,22 @@
+          lod = nir_fadd(b, lod, nir_f2f32(b, src(tex, nir_tex_src_bias)));
+    }
+    lod = nir_f2f32(b, lod);
+-   nir_def *clamp = nir_f2f32(b, load_state(b, sampler, 2, 16,
+-      offsetof(struct kk_sampled_image_descriptor, sampler_lod_min_fp16)));
+-   lod = nir_fmin(b, nir_fmax(b, lod, nir_channel(b, clamp, 0)),
+-                  nir_channel(b, clamp, 1));
++   if (tex->backend_flags & KK_TEXTURE_FLAG_VIEW_MIN_LOD) {
++      nir_def *magnified = src(tex, nir_tex_src_max_lod_kk);
++      nir_def *linear = nir_bcsel(b, magnified,
++         nir_test_mask(b, flags, KK_SAMPLER_MAG_LINEAR),
++         nir_test_mask(b, flags, KK_SAMPLER_MIN_LINEAR));
++      flags = nir_ior(b, nir_iand_imm(b, flags,
++         ~(KK_SAMPLER_MIN_LINEAR | KK_SAMPLER_MAG_LINEAR)),
++         nir_bcsel(b, linear,
++            nir_imm_int(b, KK_SAMPLER_MIN_LINEAR | KK_SAMPLER_MAG_LINEAR),
++            nir_imm_int(b, 0)));
++   } else {
++      nir_def *clamp = nir_f2f32(b, load_state(b, sampler, 2, 16,
++         offsetof(struct kk_sampled_image_descriptor, sampler_lod_min_fp16)));
++      lod = nir_fmin(b, nir_fmax(b, lod, nir_channel(b, clamp, 0)),
++                     nir_channel(b, clamp, 1));
++   }
+    if (src(tex, nir_tex_src_min_lod))
+       lod = nir_fmax(b, lod, nir_f2f32(b, src(tex, nir_tex_src_min_lod)));
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_nir_view_lod.h b/src/kosmickrisp/vulkan/kk_nir_view_lod.h
+new file mode 100644
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_nir_view_lod.h
+@@ -0,0 +1,212 @@
++#ifndef KK_NIR_VIEW_LOD_H
++#define KK_NIR_VIEW_LOD_H
++
++#include "kk_private.h"
++#include "nir_builder.h"
++#include "nir_builtin_builder.h"
++
++typedef void (*kk_view_lod_sampler_cb)(nir_builder *, nir_tex_instr *,
++                                       nir_def *, void *);
++
++static nir_def *
++kk_view_lod_src(nir_tex_instr *tex, nir_tex_src_type type)
++{
++   int i = nir_tex_instr_src_index(tex, type);
++   return i < 0 ? NULL : tex->src[i].src.ssa;
++}
++
++static nir_def *
++kk_view_lod_cube_gradient(nir_builder *b, nir_def *coord, nir_def *gradient)
++{
++   nir_def *a = nir_fabs(b, coord);
++   nir_def *x = nir_channel(b, a, 0);
++   nir_def *y = nir_channel(b, a, 1);
++   nir_def *z = nir_channel(b, a, 2);
++   nir_def *mx = nir_iand(b, nir_fge(b, x, y), nir_fge(b, x, z));
++   nir_def *my = nir_fge(b, y, z);
++   nir_def *major = nir_bcsel(b, mx, nir_channel(b, coord, 0),
++      nir_bcsel(b, my, nir_channel(b, coord, 1), nir_channel(b, coord, 2)));
++   nir_def *dm = nir_bcsel(b, mx, nir_channel(b, gradient, 0),
++      nir_bcsel(b, my, nir_channel(b, gradient, 1),
++                       nir_channel(b, gradient, 2)));
++   nir_def *uv = nir_bcsel(b, mx, nir_channels(b, coord, 6),
++      nir_bcsel(b, my, nir_channels(b, coord, 5), nir_channels(b, coord, 3)));
++   nir_def *dg = nir_bcsel(b, mx, nir_channels(b, gradient, 6),
++      nir_bcsel(b, my, nir_channels(b, gradient, 5),
++                       nir_channels(b, gradient, 3)));
++   nir_def *denom = nir_fmax_imm(b, nir_fmul(b, major, major), 1.0e-30f);
++   return nir_fmul_imm(b, nir_fdiv(b,
++      nir_fsub(b, nir_fmul(b, dg, major), nir_fmul(b, uv, dm)), denom), 0.5f);
++}
++
++static nir_def *
++kk_view_lod_point(nir_builder *b, nir_tex_instr *tex, nir_def *coord,
++                  nir_def *lod, nir_def *magnified,
++                  kk_view_lod_sampler_cb select_sampler, void *data)
++{
++   nir_tex_instr *copy = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
++   nir_builder_instr_insert(b, &copy->instr);
++   b->cursor = nir_before_instr(&copy->instr);
++   copy->op = nir_texop_txl;
++   nir_steal_tex_src(copy, nir_tex_src_bias);
++   nir_steal_tex_src(copy, nir_tex_src_lod);
++   nir_steal_tex_src(copy, nir_tex_src_ddx);
++   nir_steal_tex_src(copy, nir_tex_src_ddy);
++   nir_steal_tex_src(copy, nir_tex_src_min_lod);
++   nir_steal_tex_src(copy, nir_tex_src_coord);
++   nir_tex_instr_add_src(copy, nir_tex_src_lod, lod);
++   nir_tex_instr_add_src(copy, nir_tex_src_coord, coord);
++   select_sampler(b, copy, magnified, data);
++   b->cursor = nir_after_instr(&copy->instr);
++   return &copy->def;
++}
++
++static bool
++kk_nir_apply_view_lod(nir_builder *b, nir_tex_instr *tex, nir_def *view_min,
++                      nir_def *sampler_min, nir_def *sampler_max,
++                      nir_def *aniso_reduction, nir_def *extra_bias,
++                      nir_def *gradient_bias,
++                      kk_view_lod_sampler_cb select_sampler, void *data)
++{
++   nir_def *coord = kk_view_lod_src(tex, nir_tex_src_coord);
++   if (!coord || (tex->op != nir_texop_tex && tex->op != nir_texop_txb &&
++                  tex->op != nir_texop_txl && tex->op != nir_texop_txd))
++      return false;
++
++   b->cursor = nir_before_instr(&tex->instr);
++   const unsigned dims = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ? 3 :
++                         tex->coord_components - tex->is_array;
++   nir_def *spatial = nir_f2f32(b, nir_trim_vector(b, coord, dims));
++   nir_def *dx = kk_view_lod_src(tex, nir_tex_src_ddx);
++   nir_def *dy = kk_view_lod_src(tex, nir_tex_src_ddy);
++   nir_def *lod = kk_view_lod_src(tex, nir_tex_src_lod);
++   nir_def *major = nir_imm_zero(b, dims, 32);
++   nir_def *eta = nir_imm_float(b, 1.0f);
++   if (!lod && !dx && nir_shader_supports_implicit_lod(b->shader)) {
++      dx = nir_ddx(b, spatial);
++      dy = nir_ddy(b, spatial);
++   }
++   if (dx && dy) {
++      dx = nir_f2f32(b, dx);
++      dy = nir_f2f32(b, dy);
++      nir_def *unbias = nir_fexp2(b, nir_fneg(b, gradient_bias));
++      dx = nir_fmul(b, dx, unbias);
++      dy = nir_fmul(b, dy, unbias);
++      bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
++      unsigned size_dims = cube ? 2 : dims;
++      nir_def *size = nir_build_texture_query(b, tex, nir_texop_txs,
++         size_dims + tex->is_array, nir_type_int32, false, true);
++      size = nir_i2f32(b, nir_trim_vector(b, size, size_dims));
++      nir_def *gx = cube ? kk_view_lod_cube_gradient(b, spatial, dx) : dx;
++      nir_def *gy = cube ? kk_view_lod_cube_gradient(b, spatial, dy) : dy;
++      gx = nir_fmul(b, gx, size);
++      gy = nir_fmul(b, gy, size);
++      nir_def *rx = nir_fsqrt(b, nir_fdot(b, gx, gx));
++      nir_def *ry = nir_fsqrt(b, nir_fdot(b, gy, gy));
++      nir_def *rmax = nir_fmax(b, rx, ry);
++      nir_def *rmin = nir_fmin(b, rx, ry);
++      nir_def *max_aniso = nir_fmax_imm(b,
++         nir_u2f32(b, nir_iand_imm(b, aniso_reduction, 255)), 1.0f);
++      eta = nir_fmin(b, max_aniso,
++         nir_fmax_imm(b, nir_fdiv(b, rmax, nir_fmax_imm(b, rmin, 1.0e-30f)), 1.0f));
++      eta = nir_bcsel(b, nir_feq_imm(b, rmax, 0.0f),
++                      nir_imm_float(b, 1.0f), eta);
++      major = nir_bcsel(b, nir_flt(b, ry, rx), dx, dy);
++      lod = nir_flog2(b,
++         nir_fmax_imm(b, nir_fdiv(b, rmax, eta), 1.0e-30f));
++   }
++   if (!lod)
++      lod = nir_imm_float(b, 0.0f);
++   nir_def *total_bias = nir_fadd(b, extra_bias, gradient_bias);
++   nir_def *bias = kk_view_lod_src(tex, nir_tex_src_bias);
++   if (bias)
++      total_bias = nir_fadd(b, total_bias, nir_f2f32(b, bias));
++   total_bias = nir_fmin_imm(b,
++      nir_fmax_imm(b, total_bias, -KK_MAX_SAMPLER_LOD_BIAS),
++      KK_MAX_SAMPLER_LOD_BIAS);
++   if (tex->op == nir_texop_tex || tex->op == nir_texop_txb) {
++      nir_steal_tex_src(tex, nir_tex_src_bias);
++      tex->op = nir_texop_txb;
++      nir_tex_instr_add_src(tex, nir_tex_src_bias,
++         nir_fsub(b, total_bias, extra_bias));
++   }
++   lod = nir_fadd(b, nir_f2f32(b, lod), total_bias);
++   nir_def *minimum = kk_view_lod_src(tex, nir_tex_src_min_lod);
++   if (minimum)
++      sampler_min = nir_fmax(b, sampler_min, nir_f2f32(b, minimum));
++   lod = nir_fmin(b, nir_fmax(b, lod, sampler_min), sampler_max);
++   nir_def *magnified = nir_fge(b, nir_imm_float(b, 0.0f), lod);
++   nir_def *affected = nir_flt(b, nir_fmax_imm(b, lod, 0.0f), view_min);
++
++   b->cursor = nir_after_instr(&tex->instr);
++   nir_push_if(b, affected);
++   nir_def *result;
++   if (nir_alu_type_get_base_type(tex->dest_type) != nir_type_float) {
++      result = kk_view_lod_point(b, tex, coord, view_min, magnified,
++                                 select_sampler, data);
++   } else {
++      nir_def *n = nir_f2u32(b, nir_fceil(b, eta));
++      nir_def *fn = nir_u2f32(b, n);
++      nir_def *step = nir_frcp(b, nir_fadd_imm(b, fn, 1.0f));
++      nir_def *first_offset = nir_fadd_imm(b, step, -0.5f);
++      nir_def *first_spatial = nir_ffma(b, major, first_offset, spatial);
++      nir_def *first_coord = nir_f2fN(b, first_spatial, coord->bit_size);
++      if (tex->is_array)
++         first_coord = nir_vector_insert_imm(b, nir_pad_vector(b, first_coord, dims + 1),
++            nir_channel(b, coord, dims), dims);
++      result = kk_view_lod_point(b, tex, first_coord, view_min, magnified,
++                                 select_sampler, data);
++      unsigned channels = tex->def.num_components;
++      const struct glsl_type *vt = glsl_vector_type(
++         tex->def.bit_size == 16 ? GLSL_TYPE_FLOAT16 : GLSL_TYPE_FLOAT, channels);
++      nir_variable *sum = nir_local_variable_create(b->impl, vt, "view_lod_sum");
++      nir_variable *iter = nir_local_variable_create(b->impl, glsl_uint_type(),
++                                                    "view_lod_iteration");
++      nir_store_var(b, sum, result, (1u << channels) - 1);
++      nir_store_var(b, iter, nir_imm_int(b, 1), 1);
++      nir_push_loop(b);
++      nir_def *i = nir_load_var(b, iter);
++      nir_break_if(b, nir_uge(b, i, n));
++      nir_def *offset = nir_fadd_imm(b,
++         nir_fmul(b, nir_u2f32(b, nir_iadd_imm(b, i, 1)), step), -0.5f);
++      nir_def *point = nir_f2fN(b, nir_ffma(b, major, offset, spatial),
++                              coord->bit_size);
++      if (tex->is_array)
++         point = nir_vector_insert_imm(b, nir_pad_vector(b, point, dims + 1),
++            nir_channel(b, coord, dims), dims);
++      nir_def *value = kk_view_lod_point(b, tex, point, view_min, magnified,
++                                        select_sampler, data);
++      nir_def *old = nir_load_var(b, sum);
++      nir_def *reduction = nir_ushr_imm(b, aniso_reduction, 8);
++      nir_def *combined = nir_bcsel(b, nir_ieq_imm(b, reduction, 1),
++         nir_fmin(b, old, value), nir_bcsel(b, nir_ieq_imm(b, reduction, 2),
++         nir_fmax(b, old, value), nir_fadd(b, old, value)));
++      if (tex->is_sparse) {
++         unsigned code = channels - 1;
++         combined = nir_vector_insert_imm(b, combined,
++            nir_sparse_residency_code_and(b, nir_channel(b, old, code),
++                                           nir_channel(b, value, code)), code);
++      }
++      nir_store_var(b, sum, combined, (1u << channels) - 1);
++      nir_store_var(b, iter, nir_iadd_imm(b, i, 1), 1);
++      nir_pop_loop(b, NULL);
++      result = nir_load_var(b, sum);
++      nir_def *average = nir_fmul(b, result,
++                                  nir_f2fN(b, nir_frcp(b, fn), result->bit_size));
++      if (tex->is_sparse)
++         average = nir_vector_insert_imm(b, average,
++            nir_channel(b, result, channels - 1), channels - 1);
++      result = nir_bcsel(b, nir_ieq_imm(b,
++         nir_ushr_imm(b, aniso_reduction, 8), 0), average, result);
++   }
++   nir_push_else(b, NULL);
++   nir_def *original = nir_mov(b, &tex->def);
++   nir_pop_if(b, NULL);
++   nir_def *merged = nir_if_phi(b, result, original);
++   nir_foreach_use_including_if_safe(use, &tex->def) {
++      if (nir_src_is_if(use) || nir_src_use_instr(use) != nir_def_instr(original))
++         nir_src_rewrite(use, merged);
++   }
++   return true;
++}
++#endif
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -648,7 +648,7 @@
+       .mipmapPrecisionBits = 8,
+       .maxDrawIndexedIndexValue = UINT32_MAX,
+       .maxDrawIndirectCount = UINT16_MAX,
+-      .maxSamplerLodBias = 15,
++      .maxSamplerLodBias = KK_MAX_SAMPLER_LOD_BIAS,
+       .maxSamplerAnisotropy = 16,
+       .maxViewports = KK_MAX_VIEWPORTS,
+       .maxViewportDimensions = {32768, 32768},
+diff --git a/src/kosmickrisp/vulkan/kk_private.h b/src/kosmickrisp/vulkan/kk_private.h
+--- a/src/kosmickrisp/vulkan/kk_private.h
++++ b/src/kosmickrisp/vulkan/kk_private.h
+@@ -20,6 +20,7 @@
+ #define KK_MAX_DYNAMIC_BUFFERS           64
+ #define KK_MAX_RTS                       8
+ #define KK_MAX_SAMPLES                   8
++#define KK_MAX_SAMPLER_LOD_BIAS          15.0f
+ #define KK_MIN_SSBO_ALIGNMENT            16
+ #define KK_MIN_TEXEL_BUFFER_ALIGNMENT    16
+ #define KK_MAX_TEXEL_BUFFER_ELEMENTS     (16384u * 16384u)
+diff --git a/src/kosmickrisp/vulkan/kk_sampler.c b/src/kosmickrisp/vulkan/kk_sampler.c
+--- a/src/kosmickrisp/vulkan/kk_sampler.c
++++ b/src/kosmickrisp/vulkan/kk_sampler.c
+@@ -8,6 +8,7 @@
+ #include "kk_sampler.h"
+ 
+ #include "kk_entrypoints.h"
++#include "kk_msc.h"
+ #include "kk_descriptor_types.h"
+ #include "kk_physical_device.h"
+ 
+@@ -292,9 +293,37 @@
+          (pCreateInfo->unnormalizedCoordinates ? KK_SAMPLER_UNNORMALIZED : 0);
+    }
+ 
++   sampler->aniso_reduction = packed.max_anisotropy |
++      ((uint16_t)packed.reduction_mode << 8);
++   if (dev->vk.enabled_features.minLod) {
++      for (unsigned p = 0; p < sampler->plane_count; p++) {
++         const struct mtl_sampler_packed *original = &sampler->planes[p].hw->key;
++         for (unsigned f = 0; f < 2; f++) {
++            struct mtl_sampler_packed companion = *original;
++            companion.min_lod = 0.0f;
++            companion.max_lod = FLT_MAX;
++            companion.max_anisotropy = 1;
++            companion.min_filter = companion.mag_filter =
++               f ? original->mag_filter : original->min_filter;
++            result = kk_sampler_heap_add(dev, companion,
++                                          &sampler->planes[p].view_lod[f]);
++            if (result != VK_SUCCESS)
++               goto fail_view_lod;
++         }
++         result = kk_msc_sampler_lod_init(dev, sampler->planes[p].hw,
++            sampler->planes[p].view_lod[0], sampler->planes[p].view_lod[1]);
++         if (result != VK_SUCCESS)
++            goto fail_view_lod;
++      }
++   }
++
+    *pSampler = kk_sampler_to_handle(sampler);
+ 
+    return VK_SUCCESS;
++
++fail_view_lod:
++   kk_DestroySampler(device, kk_sampler_to_handle(sampler), pAllocator);
++   return result;
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+@@ -307,8 +336,12 @@
+    if (!sampler)
+       return;
+ 
+-   for (uint8_t plane = 0; plane < sampler->plane_count; plane++)
++   for (uint8_t plane = 0; plane < sampler->plane_count; plane++) {
++      for (unsigned f = 0; f < 2; f++)
++         if (sampler->planes[plane].view_lod[f])
++            kk_sampler_heap_remove(dev, sampler->planes[plane].view_lod[f]);
+       kk_sampler_heap_remove(dev, sampler->planes[plane].hw);
++   }
+    if (sampler->residency_hw)
+       kk_sampler_heap_remove(dev, sampler->residency_hw);
+    if (sampler->gather_hw)
+diff --git a/src/kosmickrisp/vulkan/kk_sampler.h b/src/kosmickrisp/vulkan/kk_sampler.h
+--- a/src/kosmickrisp/vulkan/kk_sampler.h
++++ b/src/kosmickrisp/vulkan/kk_sampler.h
+@@ -29,9 +29,11 @@
+    uint16_t lod_min_fp16;
+    uint16_t lod_max_fp16;
+    uint16_t filter_flags;
++   uint16_t aniso_reduction;
+ 
+    struct {
+       struct kk_rc_sampler *hw;
++      struct kk_rc_sampler *view_lod[2];
+    } planes[2];
+ 
+    /* For residency queries through views with baseMipLevel > 0 (struct
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -226,6 +226,7 @@
+ 
+ /* Indicates that the sampler should be overridden to clamp to 0 instead of 1 */
+ #define KK_TEXTURE_FLAG_CLAMP_TO_0 (1 << 0)
++#define KK_TEXTURE_FLAG_VIEW_MIN_LOD (1 << 1)
+ 
+ bool kk_nir_lower_custom_border(nir_shader *nir);
+ bool kk_nir_lower_image_view_min_lod(nir_shader *nir);

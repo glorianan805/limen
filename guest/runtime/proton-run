@@ -1,0 +1,510 @@
+#!/bin/sh
+set -eu
+
+if test "$#" -lt 1; then
+    echo "usage: proton-run /path/to/program.exe [arguments...]" >&2
+    exit 2
+fi
+
+proton=/opt/limen/proton
+launcher_dir=${LIMEN_STEAM_TOOL_ROOT:-/usr/local/bin}
+profile_env=/usr/local/lib/limen/graphics-profile-env
+test -z "${LIMEN_STEAM_TOOL_ROOT:-}" || profile_env="$LIMEN_STEAM_TOOL_ROOT/graphics-profile-env"
+route_notice() {
+    notice_helper="$launcher_dir/limen-game-diagnostics"
+    if test -f "$notice_helper"; then
+        python3 -I "$notice_helper" route-notice "$*"
+    else
+        printf '%s\n' "$*" >&2
+    fi
+}
+route_rejected() {
+    notice_helper="$launcher_dir/limen-game-diagnostics"
+    if test -f "$notice_helper"; then
+        python3 -I "$notice_helper" route-notice "$*"
+    else
+        printf '%s\n' "$*" >&2
+    fi
+    exit 2
+}
+steam_verb=
+shader_replay=0
+if test "$1" = --shader-replay; then
+    shader_replay=1
+    export STEAM_COMPAT_APP_ID=${2:?replay requires title ID}
+    shift 2
+    # Reuse the Steam settings/title resolver below, without entering Wine.
+    steam_verb=shader-replay
+fi
+if test "$1" = --steam; then
+    shift
+    steam_verb=${1:?Steam verb required}
+    shift
+    case "$steam_verb" in
+        run|waitforexitandrun) ;;
+        *) exec python3 "$proton/proton" "$steam_verb" "$@" ;;
+    esac
+fi
+program=$1
+shift
+
+case "$program" in
+    /*) ;;
+    *) program="$(pwd)/$program" ;;
+esac
+
+test -f "$program" || {
+    echo "program not found: $program" >&2
+    exit 1
+}
+
+# Steam uses these small Windows programs to discover shader-cache buckets.
+# They aren't games: their caller-owned Mesa output must stay in Steam's
+# temporary discovery directory, and they must not run a game warm-up.
+steam_driver_probe=0
+unset LIMEN_STEAM_DRIVER_PROBE
+case "${program##*/}" in
+    d3ddriverquery.exe|d3ddriverquery32.exe|d3ddriverquery64.exe)
+        if test -n "$steam_verb"; then
+            steam_driver_probe=1
+            export LIMEN_STEAM_DRIVER_PROBE=1
+            # Steam parses this program's stdout. Proton logging captures that
+            # stream, so even optional game diagnostics must stay off here.
+            export LIMEN_CRASH_DIAGNOSTICS=0 PROTON_LOG=0 WINEDEBUG=-all
+        fi
+        ;;
+esac
+
+# The measurement harness runs as root and therefore retains its historical
+# location. A desktop or Steam launch arrives with HOME=/home/limen; do
+# not replace it, or prefixes, Steam discovery and shader caches become
+# root-owned halfway through an otherwise unprivileged session.
+export HOME="${HOME:-/root}"
+# Desktop launches set a per-game prefix so one game's installer cannot
+# corrupt another's. An unset value keeps the original shared prefix, which
+# the host measurement harness still relies on.
+export STEAM_COMPAT_DATA_PATH="${STEAM_COMPAT_DATA_PATH:-/var/lib/limen/proton-prefix}"
+# Steam supplies its own client directory for library launches. Preserve it:
+# replacing it with the historical empty stub breaks Steam's compatibility-tool
+# contract. Standalone portable executables retain the stub as a deliberately
+# offline client directory until the real Steam workflow owns the prefix.
+if test -z "${STEAM_COMPAT_CLIENT_INSTALL_PATH:-}"; then
+    if test -d "$HOME/.local/share/Steam"; then
+        export STEAM_COMPAT_CLIENT_INSTALL_PATH="$HOME/.local/share/Steam"
+    else
+        export STEAM_COMPAT_CLIENT_INSTALL_PATH=/opt/limen/steam-stub
+    fi
+fi
+steam_title_id=${STEAM_COMPAT_APP_ID:-${SteamAppId:-}}
+# A discovery job has no game ID. Inventing one registers a game shader
+# directory with Steam instead of keeping the probe in its discovery job.
+if test "$steam_driver_probe" = 0; then
+    export SteamAppId="${SteamAppId:-480}"
+    export SteamGameId="${SteamGameId:-$SteamAppId}"
+fi
+export PROTON_USE_ARM64=1
+export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.json
+export WINEDLLOVERRIDES='d3d11=n;dxgi=n'
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
+# The base image leaves FEX's unbounded persistent cache off. Keep that
+# policy for desktop/Steam launches even if this helper is invoked outside
+# the normal init path. The root-owned validator may opt into a bounded tmpfs
+# namespace before calling Proton.
+export FEX_DISKCACHE="${FEX_DISKCACHE:-0}"
+# A launch consumes one complete host policy generation. The old env file is
+# only a fallback for hosts that have not published a snapshot yet.
+live_routes=/mnt/mac/Shared/LimenSettings/graphics-routes.env
+policy_snapshot=/mnt/mac/Shared/LimenSettings/graphics-title-routes.json
+boot_cmdline=$(cat /proc/cmdline 2>/dev/null || true)
+settings_reported_gpu= settings_shader_model= settings_feature_level=
+# These are outputs from this launch's validated title snapshot, never inputs
+# inherited from a different launcher or game process.
+unset LIMEN_TITLE_REPORTED_GPU LIMEN_TITLE_D3D12_SHADER_MODEL LIMEN_TITLE_D3D12_FEATURE_LEVEL LIMEN_FRAME_RATE_LIMIT
+unset LIMEN_GRAPHICS_POLICY_GENERATION
+unset LIMEN_ROUTE_TITLE_ID LIMEN_ROUTE_LAUNCH_TOKEN LIMEN_ROUTE_KEEP_DXMT LIMEN_ROUTE_KEEP_D3D10 LIMEN_ROUTE_KEEP_D3D11
+for api in VULKAN OPENGL D3D8 D3D9 D3D10 D3D11 D3D12; do
+    unset "LIMEN_API_${api}_STATE"
+    unset "LIMEN_API_${api}_REQUESTED" "LIMEN_ACK_${api}"
+done
+# Steam's policy sanitizes renderer variables. Restore the trusted boot lane
+# here too, so direct desktop launches survive an equally sparse environment.
+for word in $boot_cmdline; do
+    case "$word" in
+        limen.vulkan_lane=*) export LIMEN_VULKAN_LANE="${LIMEN_VULKAN_LANE:-${word#*=}}" ;;
+        limen.desktop_profile=*) export LIMEN_DESKTOP_PROFILE="${LIMEN_DESKTOP_PROFILE:-${word#*=}}" ;;
+        limen.vulkan_lane_qualified=*) export LIMEN_VULKAN_LANE_QUALIFIED="${LIMEN_VULKAN_LANE_QUALIFIED:-${word#*=}}" ;;
+        # Validate session defaults now; apply them after the title snapshot
+        # so an explicit title choice can override or disable a session spoof.
+        limen.reported_gpu=*)
+            ids=${word#*=}
+            case "$ids" in
+                [0-9a-f][0-9a-f][0-9a-f][0-9a-f]:[0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+                *) route_rejected "LIMEN_GAME_PROFILE_REJECTED:requested=reported-gpu-$ids:actual=none:reason=invalid-settings-gpu-identity" ;;
+            esac
+            settings_reported_gpu=$ids ;;
+        limen.d3d12_shader_model=*)
+            model=${word#*=}
+            case "$model" in
+                6_6) ;;
+                *) route_rejected "LIMEN_GAME_PROFILE_REJECTED:requested=shader-model-$model:actual=none:reason=invalid-settings-shader-model" ;;
+            esac
+            settings_shader_model=$model ;;
+        limen.d3d12_feature_level=*)
+            level=${word#*=}
+            case "$level" in
+                12_0|12_1) ;;
+                *) route_rejected "LIMEN_GAME_PROFILE_REJECTED:requested=feature-level-$level:actual=none:reason=invalid-settings-feature-level" ;;
+            esac
+            settings_feature_level=$level ;;
+    esac
+done
+# Explicit standalone launch choices win over the saved policy; inherited
+# boot choices do not. Steam routes come exclusively from the host snapshot.
+limen_launch_overrides_route() {
+    test -z "$steam_verb" || return 1
+    key=$1
+    eval "current_set=\${$key+x}"
+    test "$current_set" = x || return 1
+    api=${key#LIMEN_API_}
+    api=$(printf '%s' "${api%_PROFILE}" | tr '[:upper:]' '[:lower:]')
+    boot=
+    for word in $boot_cmdline; do
+        case "$word" in "limen.api_profile_$api="*) boot=${word#*=} ;; esac
+    done
+    test "$api" != d3d11 || boot=${boot:-${LIMEN_GAME_GRAPHICS_PROFILE:-}}
+    eval "current=\${$key-}"
+    test "$current" != "$boot"
+}
+if test -e "$policy_snapshot"; then
+    policy_title_id=unknown
+    test -z "$steam_title_id" || policy_title_id=$steam_title_id
+    if test "$shader_replay" = 1; then
+        # The replay executable is not the app whose pipelines we prepare.
+        # Select that app's saved policy without observing or gating the helper.
+        policy_exports=$(python3 -I "$launcher_dir/limen-title-routes" \
+            "$policy_snapshot" "$policy_title_id") || route_rejected 'LIMEN_GAME_PROFILE_REJECTED:requested=host-policy:actual=none:reason=policy-reader-failed'
+    else
+        policy_exports=$(python3 -I "$launcher_dir/limen-title-routes" \
+            "$policy_snapshot" "$policy_title_id" "$program") || route_rejected 'LIMEN_GAME_PROFILE_REJECTED:requested=host-policy:actual=none:reason=policy-reader-failed'
+    fi
+    test -n "$policy_exports" || route_rejected 'LIMEN_GAME_PROFILE_REJECTED:requested=host-policy:actual=none:reason=empty-host-policy'
+    manual_profile_keys=' '
+    while IFS= read -r assignment; do
+        case "$assignment" in
+            'export LIMEN_API_'*'_PROFILE='*)
+                key=${assignment#export }
+                key=${key%%=*}
+                if limen_launch_overrides_route "$key"; then
+                    manual_profile_keys="$manual_profile_keys$key "
+                    continue
+                fi ;;
+            'export LIMEN_API_'*'_STATE='*)
+                key=${assignment#export }
+                key=${key%%=*}
+                case "$manual_profile_keys" in
+                    *" ${key%_STATE}_PROFILE "*) export "$key=selected"; continue ;;
+                esac ;;
+        esac
+        # The bounded reader emits only validated names and shell-quoted data.
+        eval "$assignment"
+    done <<EOF
+$policy_exports
+EOF
+elif test -r "$live_routes"; then
+    while IFS='=' read -r key value; do
+        case "$key" in
+            LIMEN_VULKAN_LANE|\#\ lane)
+                case "$value" in
+                    moltenvk|kosmickrisp) export LIMEN_VULKAN_LANE="$value" ;;
+                    *) route_rejected "LIMEN_GAME_PROFILE_REJECTED:requested=lane-$value:actual=none:reason=invalid-settings-lane" ;;
+                esac
+                continue ;;
+            LIMEN_API_VULKAN_PROFILE|LIMEN_API_OPENGL_PROFILE|LIMEN_API_D3D8_PROFILE|LIMEN_API_D3D9_PROFILE|LIMEN_API_D3D10_PROFILE|LIMEN_API_D3D11_PROFILE|LIMEN_API_D3D12_PROFILE) ;;
+            *) continue ;;
+        esac
+        case "$value" in
+            *[!a-z0-9-]*) route_rejected "LIMEN_GAME_PROFILE_REJECTED:requested=$key:actual=none:reason=invalid-settings-profile" ;;
+        esac
+        limen_launch_overrides_route "$key" && continue
+        # An explicit empty route is a denial, not permission to use a default.
+        export "$key=$value"
+    done < "$live_routes"
+fi
+# Player launch options (including an explicit empty value) win. A present but
+# empty title value means actual/off; an absent title value inherits Settings.
+ids=${LIMEN_TITLE_REPORTED_GPU-$settings_reported_gpu}
+model=${LIMEN_TITLE_D3D12_SHADER_MODEL-$settings_shader_model}
+level=${LIMEN_TITLE_D3D12_FEATURE_LEVEL-$settings_feature_level}
+notice_reported_gpu= notice_shader_model= notice_feature_level=
+if test -n "$ids" || test "${LIMEN_TITLE_REPORTED_GPU+x}" = x; then
+    # The policy reader may already have supplied GPL/compute configuration.
+    # Merge IDs per key with that value; presence alone isn't a user override.
+    gpu_exports=$(python3 -I "$launcher_dir/limen-title-routes" --reported-gpu-config "$ids") || \
+        route_rejected 'LIMEN_GAME_PROFILE_REJECTED:requested=reported-gpu:actual=none:reason=config-merge-failed'
+    eval "$gpu_exports"
+fi
+if test "${VKD3D_SHADER_MODEL+x}" != x; then
+    if test -n "$model"; then
+        export VKD3D_SHADER_MODEL="$model"
+        notice_shader_model=$model
+    elif test "${LIMEN_TITLE_D3D12_SHADER_MODEL+x}" = x; then
+        notice_shader_model=off
+    fi
+fi
+if test "${VKD3D_FEATURE_LEVEL+x}" != x; then
+    if test -n "$level"; then
+        export VKD3D_FEATURE_LEVEL="$level"
+        notice_feature_level=$level
+    elif test "${LIMEN_TITLE_D3D12_FEATURE_LEVEL+x}" = x; then
+        notice_feature_level=actual
+    fi
+fi
+unset LIMEN_TITLE_REPORTED_GPU LIMEN_TITLE_D3D12_SHADER_MODEL LIMEN_TITLE_D3D12_FEATURE_LEVEL
+# Settings > Frame rate. Drawing faster than the display only wastes power
+# and heat. The launch-only Vulkan layer paces native Vulkan and GL on Zink;
+# DXVK and vkd3d instances bypass it and keep their translator limiters.
+# Never export its path or enable flag in the Steam/desktop session.
+if test "$steam_driver_probe" = 0 && test "$shader_replay" = 0; then
+    if test -r /opt/limen/frame-limiter/frame-rate-env; then
+        . /opt/limen/frame-limiter/frame-rate-env
+    else
+        # A partial/manual install mustn't stop a game. Report the missing payload.
+        # The signed runtime's frame-limiter component prevents this in a refresh.
+        route_notice "LIMEN_GRAPHICS_COMPATIBILITY:option=frame-rate-limit:value=${LIMEN_FRAME_RATE_LIMIT:-0}:vulkan=unavailable"
+    fi
+fi
+unset LIMEN_FRAME_RATE_LIMIT
+# A compatibility option must never be invisible in a bug report or an A/B.
+test -z "$notice_reported_gpu" || \
+    route_notice "LIMEN_GRAPHICS_COMPATIBILITY:option=reported-gpu:value=$notice_reported_gpu"
+test -z "$notice_shader_model" || \
+    route_notice "LIMEN_GRAPHICS_COMPATIBILITY:option=d3d12-shader-model:value=$notice_shader_model"
+test -z "$notice_feature_level" || \
+    route_notice "LIMEN_GRAPHICS_COMPATIBILITY:option=d3d12-claimed-feature-level:value=$notice_feature_level"
+cache_helper="$launcher_dir/limen-shader-cache"
+if test "$shader_replay" = 1; then
+    replay_apis=$(python3 -I "$cache_helper" replay-apis "$steam_title_id") || exit 2
+    export LIMEN_PROCESS_APIS="$replay_apis"
+fi
+# API metadata comes from the launch resolver, not a new per-title setting.
+# A desktop or Steam launch doesn't know the program's API: on a Venus
+# or VirGL (ANGLE, CGL) desktop it composes every per-API route (process graphics routing);
+# both VirGL renderers import Venus and Neptune frames.
+case "${LIMEN_GAME_API:-auto}" in
+    auto)
+        case "${LIMEN_DESKTOP_PROFILE:-}" in
+            opengl-zink-*|opengl-virgl)
+                profile=composed
+                if test -z "${LIMEN_PROCESS_APIS:-}"; then
+                    LIMEN_PROCESS_APIS=$(python3 -I "$launcher_dir/limen-pe-apis" "$program" "$@" || true)
+                fi
+                export LIMEN_PROCESS_APIS
+                ;;
+            *) profile=${LIMEN_API_D3D11_PROFILE-${LIMEN_GAME_GRAPHICS_PROFILE:-dxvk-${LIMEN_VULKAN_LANE:-}}} ;;
+        esac
+        ;;
+    vulkan) profile=${LIMEN_API_VULKAN_PROFILE:-} ;;
+    opengl|open-gl) profile=${LIMEN_API_OPENGL_PROFILE:-} ;;
+    d3d8) profile=${LIMEN_API_D3D8_PROFILE:-} ;;
+    d3d9) profile=${LIMEN_API_D3D9_PROFILE:-} ;;
+    d3d10) profile=${LIMEN_API_D3D10_PROFILE:-} ;;
+    d3d11) profile=${LIMEN_API_D3D11_PROFILE-${LIMEN_GAME_GRAPHICS_PROFILE:-dxvk-${LIMEN_VULKAN_LANE:-}}} ;;
+    d3d12) profile=${LIMEN_API_D3D12_PROFILE:-} ;;
+    *) route_rejected "LIMEN_GAME_PROFILE_REJECTED:requested=${LIMEN_GAME_API:-auto}:actual=none:reason=unknown-api" ;;
+esac
+test -n "$profile" || route_rejected "LIMEN_GAME_PROFILE_REJECTED:requested=${LIMEN_GAME_API:-auto}:actual=none:reason=no-policy-for-api"
+# A known D3D/Vulkan API still starts Wine helpers that can use OpenGL.
+# Keep the desktop's selected GL route when composing these hardware routes;
+# a single-API environment reset otherwise silently sends those helpers to
+# Debian VirGL, which cannot export its textures to a Zink XWayland.
+case "${LIMEN_GAME_API:-auto}:${LIMEN_DESKTOP_PROFILE:-}" in
+    auto:*) ;;
+    *:opengl-zink-*|*:opengl-virgl)
+        case "$profile" in
+            dxvk-moltenvk|dxvk-kosmickrisp|vkd3d-proton-moltenvk|vkd3d-proton-kosmickrisp|wine-vkd3d-moltenvk|wine-vkd3d-kosmickrisp|venus-moltenvk|venus-kosmickrisp)
+                # Use the caller's known API instead of inherited desktop
+                # metadata when choosing this process's Vulkan device.
+                export LIMEN_PROCESS_APIS="$LIMEN_GAME_API"
+                # D3D11 also accepts the older single-game policy variable.
+                if test "$LIMEN_GAME_API" = d3d11; then
+                    export LIMEN_API_D3D11_PROFILE="$profile"
+                fi
+                profile=composed
+                ;;
+        esac
+        ;;
+esac
+export LIMEN_GRAPHICS_PROFILE="$profile"
+export LIMEN_VULKAN_LANE="${LIMEN_VULKAN_LANE:-}"
+export LIMEN_VULKAN_LANE_QUALIFIED="${LIMEN_VULKAN_LANE_QUALIFIED:-0}"
+if test "$steam_driver_probe" = 1; then
+    . "$profile_env" >&2
+else
+    . "$profile_env"
+fi
+# Steam Runtime owns /usr, so the tool carries the exact same pinned Venus
+# driver/manifest in its own read-only /opt payload. Preserve explicit CPU
+# ICD selections; unavailable routes fail rather than changing translators.
+if test -n "${LIMEN_STEAM_TOOL_ROOT:-}" &&
+   test "$VK_DRIVER_FILES" = /usr/share/vulkan/icd.d/virtio_icd.json; then
+    export VK_DRIVER_FILES="$LIMEN_STEAM_TOOL_ROOT/virtio_icd.json"
+    export LIMEN_D3D_HARDWARE_ICD="$VK_DRIVER_FILES"
+fi
+if test -f "$cache_helper"; then
+    shader_title_id=$(python3 -I "$cache_helper" launch-identity "$steam_title_id" "$program") || exit 2
+    if test "$shader_replay" = 0 && test -z "${LIMEN_ROUTE_TITLE_ID:-}"; then
+        case "$shader_title_id" in
+            exe-*) export LIMEN_ROUTE_TITLE_ID="$shader_title_id" ;;
+            *) export LIMEN_ROUTE_TITLE_ID="steam-$shader_title_id" ;;
+        esac
+    fi
+    cache_environment=$(python3 -I "$cache_helper" environment "$shader_title_id" "$program" "$shader_replay") || exit 2
+    eval "$cache_environment"
+fi
+cache_exec() {
+    if test -n "${LIMEN_SHADER_CACHE_ROOT:-}"; then
+        exec python3 -I "$cache_helper" execute "$@"
+    fi
+    exec "$@"
+}
+if test "$shader_replay" = 1; then
+    cache_exec python3 -I "$cache_helper" replay "$program" "$@"
+fi
+if test "$steam_driver_probe" = 0 && test -n "${LIMEN_SHADER_CACHE_ROOT:-}"; then
+    # The existing recording opt-in also prepares closed recordings on the
+    # next launch. An explicit off remains off; first launch has no inputs.
+    if test -n "${LIMEN_SHADER_CAPTURE_APPLICATION:-}" && test -z "${LIMEN_SHADER_PRECOMPILE+x}"; then
+        export LIMEN_SHADER_PRECOMPILE=recorded
+        export LIMEN_SHADER_PRECOMPILE_EXACT_ONLY=1
+    fi
+    # An explicit per-game launch option waits for available recorded/downloaded
+    # pipelines before Wine starts. The replay uses the same saved route/lease.
+    case "${LIMEN_SHADER_PRECOMPILE:-off}" in
+        off) ;;
+        *)
+            if python3 -I "$cache_helper" precompile "$shader_title_id"; then
+                :
+            else
+                case "$?" in
+                    # The collector already logged one skipped marker. Do not
+                    # retry capture or log the same failure again in Proton.
+                    75) unset LIMEN_SHADER_CAPTURE_APPLICATION ;;
+                    *) exit 2 ;;
+                esac
+            fi
+            ;;
+    esac
+fi
+# A crashing game otherwise starts winedbg. Under FEX its crash handler can
+# crash too and leave the game's dead fullscreen window over the desktop, so
+# let the process exit; the launcher still reports its failure and log.
+diagnostic_env=$(python3 -I "$launcher_dir/limen-game-diagnostics" environment)
+eval "$diagnostic_env"
+# Proton runs FEX's x87 at 64-bit precision. Delphi/C++Builder programs (Inno
+# Setup and GOG installers among them) copy memory through the x87 stack and
+# need the full 80-bit model. Children such as the installer's setup engine
+# inherit it. An explicit setting wins.
+if test -z "${FEX_X87REDUCEDPRECISION:-}" && test -f "$program" &&
+    test "$(python3 -I "$launcher_dir/limen-game-diagnostics" x87-precision "$program")" = full; then
+    export FEX_X87REDUCEDPRECISION=0
+    printf '%s\n' 'LIMEN_FEX_X87:precision=full:reason=borland-runtime' >&2
+fi
+test -z "${PROTON_LOG_DIR:-}" || mkdir -p "$PROTON_LOG_DIR" || true
+# Heaven.exe does not match Mesa's lowercase, case-sensitive drirc entry.
+# Select the existing upstream application profile, rather than relaxing GLSL
+# validation for every game. Preserve an explicit diagnostic/user override.
+heaven_gl=$profile
+test "$profile" != composed || heaven_gl=${LIMEN_API_OPENGL_PROFILE:-}
+case "$heaven_gl:$(basename "$program")" in
+    wined3d-zink-*:Heaven.exe|wined3d-zink-*:heaven.exe|wined3d-gl:Heaven.exe|wined3d-gl:heaven.exe|virgl-cgl:Heaven.exe|virgl-cgl:heaven.exe)
+        if test -z "${MESA_DRICONF_EXECUTABLE_OVERRIDE:-}"; then
+            export MESA_DRICONF_EXECUTABLE_OVERRIDE=heaven.exe
+            echo 'LIMEN_MESA_APPLICATION_PROFILE:heaven.exe' >&2
+        fi
+        ;;
+esac
+mkdir -p "$STEAM_COMPAT_DATA_PATH" "$STEAM_COMPAT_CLIENT_INSTALL_PATH" "$XDG_CACHE_HOME"
+
+# Pinned Proton uses steam_app_<SteamAppId> for WM_CLASS, including the
+# standalone fallback 480. Install by that exact name, ahead of desktop-entry
+# lookup; NoDisplay entries do not supply sfwbar icons.
+if test -z "$steam_verb" && test -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" \
+    && test -f "$launcher_dir/limen-exe-icon"; then
+    python3 -I "$launcher_dir/limen-exe-icon" "$program" "steam_app_$SteamAppId" || true
+fi
+
+# Steam's iscriptevaluator and tool probes retain Valve's own install-script
+# path. Only game EXEs are scanned; never select dependencies for an installer.
+case "$(basename "$program" | tr '[:upper:]' '[:lower:]')" in
+    iscriptevaluator.exe|steam.exe|wineboot.exe|*setup*.exe|*install*.exe) ;;
+    *.exe)
+        if test "$steam_driver_probe" = 0 && test "${LIMEN_DEPS_RELAUNCH:-0}" != 1 && test -x "$launcher_dir/limen-deps"; then
+            if python3 -I "$launcher_dir/limen-deps" "$STEAM_COMPAT_DATA_PATH" \
+                --offer --program "$program" --appid "$SteamAppId"; then
+                :
+            else
+                deps_status=$?
+                test "$deps_status" = 10 || exit "$deps_status"
+            fi
+        fi
+        ;;
+esac
+
+# Installer transactions take an exclusive lock; launches retain a shared
+# lock until Proton exits. A second title cannot mutate this active prefix.
+exec 9>"$STEAM_COMPAT_DATA_PATH/limen-dependencies.lock"
+flock -s -n 9 || { echo 'LIMEN_DEPS:prefix installer in progress; launch stopped' >&2; exit 1; }
+
+if test -n "$steam_verb"; then
+    # Steam's verbs update the prefix on every invocation. Restore the selected
+    # graphics DLLs after that update, before starting Wine.
+    cache_exec python3 "$launcher_dir/limen-proton-steam" "$steam_verb" "$program" "$@"
+fi
+python3 -I "$launcher_dir/limen-game-diagnostics" proton "$proton/proton" prepareprefix
+python3 -I "$launcher_dir/limen-game-diagnostics" prefix "$proton/files/bin-arm64/wine"
+limen_install_dxmt_prefix
+limen_install_d3d_routes
+cd "$(dirname "$program")"
+case "$program" in
+    *.[Ee][Xx][Ee])
+        # Keep loader-lock diagnostics for closed-game recovery even when
+        # optional verbose game logging is off. Window ownership gates it.
+        # An explicit PROTON_LOG=+fex enables per-fault diagnostics. Ordinary
+        # recovery logging must not turn those on or overwrite that choice.
+        case "${PROTON_LOG:-0}" in
+            0|'')
+                export PROTON_LOG=-fex
+                # Without diagnostics, keep only Wine's err: channel (where
+                # loader-lock timeouts appear); Proton's log mode would add
+                # +debugstr, +loaddll and DXVK info, which games can emit
+                # every frame. Proton keeps a WINEDEBUG that is already set.
+                # Same policy as minimal_log_environment in
+                # limen-game-diagnostics: Proton's log mode would also turn on
+                # per-call vkd3d warnings, and route setup has usually added
+                # +loaddll already, so fixme-all is appended, not defaulted.
+                if test "${LIMEN_CRASH_DIAGNOSTICS:-0}" != 1; then
+                    case "${WINEDEBUG:-}" in
+                        *fixme*|*all*) ;;
+                        *) export WINEDEBUG="${WINEDEBUG:+$WINEDEBUG,}fixme-all" ;;
+                    esac
+                    export DXVK_LOG_LEVEL="${DXVK_LOG_LEVEL:-warn}"
+                    export VKD3D_DEBUG="${VKD3D_DEBUG:-err}"
+                    export VKD3D_SHADER_DEBUG="${VKD3D_SHADER_DEBUG:-err}"
+                    export DXVK_NVAPI_LOG_LEVEL="${DXVK_NVAPI_LOG_LEVEL:-none}"
+                fi
+                ;;
+        esac
+        export PROTON_LOG_DIR="${PROTON_LOG_DIR:-$XDG_CACHE_HOME/limen/game-recovery-$$}"
+        mkdir -p "$PROTON_LOG_DIR" || true
+        cache_exec python3 /usr/local/bin/proton-loader-watch \
+            python3 -I "$launcher_dir/limen-game-diagnostics" proton "$proton/proton" runinprefix "$program" "$@"
+        ;;
+esac
+case "$program" in
+    *.[Mm][Ss][Ii])
+        cache_exec python3 -I "$launcher_dir/limen-game-diagnostics" proton "$proton/proton" runinprefix msiexec /i "$program" "$@"
+        ;;
+    *)
+        cache_exec python3 -I "$launcher_dir/limen-game-diagnostics" proton "$proton/proton" runinprefix "$program" "$@"
+        ;;
+esac

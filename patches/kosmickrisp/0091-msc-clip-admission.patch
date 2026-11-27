@@ -1,0 +1,28 @@
+Generated-by: LLM
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -1060,6 +1060,21 @@
+       state && state->ms && state->ms->sample_shading_enable;
+    conf.shader_model_max = SHADER_MODEL_6_6;
+    struct dxil_spirv_metadata metadata = {0};
++   if (state) {
++      nir_variable_mode modes = info->stage == MESA_SHADER_VERTEX ?
++         nir_var_shader_out : nir_var_shader_in;
++      NIR_PASS(_, nir, nir_remove_dead_variables, modes, NULL);
++      nir_foreach_variable_with_modes(var, nir, modes) {
++         if (var->data.location == VARYING_SLOT_CLIP_DIST0 ||
++             var->data.location == VARYING_SLOT_CLIP_DIST1 ||
++             var->data.location == VARYING_SLOT_CULL_DIST0) {
++            fprintf(stderr, "LIMEN_KK_MSC unsupported_builtin stage=%u location=%d\n",
++                    info->stage, var->data.location);
++            *reason = "graphics builtin varying ABI unsupported";
++            goto done;
++         }
++      }
++   }
+    dxil_spirv_nir_prep(nir);
+    if (!msc_lower_buffer_pointer_shapes(nir, reason)) goto done;
+    msc_lower_vertex_inputs(nir);

@@ -1,0 +1,29 @@
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -1186,1 +1186,6 @@
+-	                     !active_output_builtins.get(BuiltInPosition) && !msl_options.for_mesh_pipeline;
++	                     !active_output_builtins.get(BuiltInPosition) && !msl_options.for_mesh_pipeline;
++	// Metal mesh vertex types require position even for XFB-only pipelines.
++	// Do not add it to the vertex/object stage's inter-stage payload.
++	if (get_execution_model() == ExecutionModelGeometry && msl_options.for_mesh_pipeline)
++		need_position = !active_output_builtins.get(BuiltInPosition);
++
+@@ -15731,1 +15736,1 @@
+-	return !has_descriptor_side_effects_buffer && !capture_output_to_buffer;
++	return !has_descriptor_side_effects_buffer && !capture_output_to_buffer && !xfb_buffer_id;
+@@ -16844,3 +16849,4 @@
+ void CompilerMSL::fix_up_shader_inputs_outputs()
+ {
+ 	auto &entry_func = this->get<SPIRFunction>(ir.default_entry_point);
++	bool geometry_xfb_vertex_index_declared = false;
+@@ -16966,1 +16972,1 @@
+-	ir.for_each_typed_id<SPIRVariable>([this, &entry_func](uint32_t, SPIRVariable &var) {
++	ir.for_each_typed_id<SPIRVariable>([this, &entry_func, &geometry_xfb_vertex_index_declared](uint32_t, SPIRVariable &var) {
+@@ -17488,0 +17495,3 @@
++			const bool declare_geometry_xfb_vertex_index =
++			    get_execution_model() == ExecutionModelGeometry && !geometry_xfb_vertex_index_declared;
++			geometry_xfb_vertex_index_declared |= declare_geometry_xfb_vertex_index;
+@@ -17496,1 +17506,1 @@
+-				if (get_execution_model() == ExecutionModelGeometry)
++				if (declare_geometry_xfb_vertex_index)

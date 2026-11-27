@@ -1,0 +1,398 @@
+Subject: [PATCH 0208] kk: update only changed MSC draw records, opt in
+
+What: separate graphics descriptor and vertex-buffer generations, update only
+changed descriptor slots/counts plus the top table, and handle DrawID-only
+changes without rebuilding vertex inputs. Retain vertex-layout metadata across
+offset-only buffer binds using dirty-state generations. Restrict MSC binding
+invalidation to its actual dynamic inputs and avoid rebinding an identical
+resolved shader object.
+
+Why: descriptor, dynamic-offset, vertex-buffer and multi-indirect profiles
+repeat MSC bookkeeping whose other inputs did not change. Pipeline switching
+also invalidates these tables for unrelated state such as cull mode.
+
+Switches (all default OFF; 0207's argument shadow and bind skip must be enabled):
+  LIMEN_KK_MSC_PARTIAL_BIND=1: descriptor, buffer-address and DrawID partial path.
+  LIMEN_KK_MSC_VERTEX_LAYOUT_REUSE=1: cached vertex-layout generation checks.
+  LIMEN_KK_MSC_BIND_INPUTS_ONLY=1: narrow invalidation/identical-shader reuse.
+Each accepts =verify. For full verification also set ARG_SHADOW=verify and
+MSC_BIND_SKIP=verify using their full LIMEN_KK_ names. Verify reconstructs the
+full draw records, compares layout state and checks shader-binding metadata.
+
+Environment mode caches and verification log limits use relaxed atomics so
+concurrent recording threads do not race during initialization or reporting.
+
+Vertex layout is invalidated by VI, binding-validity and binding-stride dirty
+bits before they are cleared, by dirty-all, and by attribute-mask differences.
+Descriptor binds mark their affected slots; push descriptors and meta work
+remain full invalidators. Buffer address/range changes have a separate epoch;
+old heap metadata remains command-owned. Shader/index/draw keys remain exact.
+The narrow dynamic list is VI/binding validity/strides, viewport count/values,
+clip-depth convention and blend constants. A rebind that restores an original
+pipeline over an upgraded MSC variant forces the full bind. Render starts,
+meta begin/end and reset still invalidate the cache.
+
+This reduces CPU work inside a multi-indirect loop; it does not remove that
+loop or claim ICB execution. The residual vertex-buffer, pipeline and indirect
+ratios still exceed 1.25x MoltenVK and are not excused as Metal-only costs.
+Apply after 0207. Do not enable by default before the requested final gates.
+
+Upstream check: 2026-11-24
+Mesa main: afcfe21a2b90a78192e944777e0c9d3797d0af31
+https://gitlab.freedesktop.org/mesa/mesa/-/commit/afcfe21a2b90a78192e944777e0c9d3797d0af31
+Open KK list and recent merged KK requests checked through the GitLab API.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests?scope=all&state=opened&search=kk%3A
+!46247 (open, rework barriers) reviewed, including public discussion; this
+patch does not change barriers or adopt the measurement-only endstages.diff.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46247
+!46361 (open, indirect-count ICBs) reviewed, including public discussion.
+Its compiler/pipeline ABI changes are not imported by this runtime-only work.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46361
+!46515 (open, load/store pass stitching) reviewed; not duplicated here.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46515
+
+The compiler, shader ABI and shader cache keys are unchanged. The final local
+build reports codegen identity
+955aed64428cc0b2ab7b2d2b273c74c52ce1e67028356c4bc0bf18323b2f9445,
+identical to the supplied suite driver. This is a local research candidate,
+not a qualified default. Full acceptance and game gates remain incomplete.
+No upstream submission or community comment was made. The human submitter
+must review the code and write any published prose personally.
+
+Generated-by: LLM
+Assisted-by: LLM
+---
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -485,6 +485,19 @@
+    }
+ }
+ 
++
++int
++kk_msc_bind_inputs_mode(void)
++{
++   static int cached_mode = -1;
++   int mode = __atomic_load_n(&cached_mode, __ATOMIC_RELAXED);
++   if (mode < 0) {
++      const char *v = getenv("LIMEN_KK_MSC_BIND_INPUTS_ONLY");
++      mode = !v || !strcmp(v, "0") ? 0 : !strcmp(v, "verify") ? 2 : 1;
++      __atomic_store_n(&cached_mode, mode, __ATOMIC_RELAXED);
++   }
++   return mode;
++}
+ 
+ int
+ kk_arg_shadow_mode(void)
+@@ -707,8 +720,10 @@
+ {
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+ 
+-   kk_msc_bind_invalidate(cmd);
+    if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS) {
++      cmd->msc_desc_gen++;
++      for (uint32_t i = 0; i < pBindDescriptorSetsInfo->descriptorSetCount; i++)
++         cmd->msc_desc_dirty |= BITFIELD_BIT(pBindDescriptorSetsInfo->firstSet + i);
+       kk_bind_descriptor_sets(&cmd->state.gfx.descriptors,
+                               pBindDescriptorSetsInfo);
+    }
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -312,6 +312,11 @@
+    /* Bumped when only graphics push constants changed. */
+    uint32_t msc_push_gen;
+    uint32_t msc_bind_last_push_gen;
++   uint64_t msc_desc_gen, msc_bind_last_desc_gen;
++   uint64_t msc_vb_gen, msc_bind_last_vb_gen;
++   uint32_t msc_desc_dirty;
++   uint32_t msc_bind_last_runtime[64];
++   uint64_t msc_vertex_layout_gen;
+    uint64_t msc_bind_last_addresses[32];
+    struct {
+       bool valid;
+@@ -437,6 +442,7 @@
+ void cs_end(struct kk_cmd_buffer *cmd);
+ int kk_arg_shadow_mode(void);
+ bool kk_arg_shadow_enabled(void);
++int kk_msc_bind_inputs_mode(void);
+ 
+ static inline void
+ kk_msc_bind_invalidate(struct kk_cmd_buffer *cmd)
+@@ -472,6 +478,7 @@
+    cmd->state.gfx.dirty = ~0u;
+    cmd->state.gfx.descriptors.root_dirty = true;
+    kk_msc_bind_invalidate(cmd);
++   cmd->msc_vertex_layout_gen++;
+ 
+    /* We just flushed out the heap use. If we want to use it again, we'll need
+     * to queue a free for it again.
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -2058,10 +2058,24 @@
+ 
+    /* Shader, vertex buffer and dynamic state changes all pass through here
+     * before a draw; they are inputs of kk_msc_bind_draw. */
+-   if (cmd->state.dirty_shaders || cmd->state.gfx.dirty ||
+-       vk_dynamic_graphics_state_any_dirty(&cmd->vk.dynamic_graphics_state))
++   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
++   if (cmd->state.gfx.dirty & KK_DIRTY_VB)
++      cmd->msc_vb_gen++;
++   if (!kk_msc_bind_inputs_mode()) {
++      if (cmd->state.dirty_shaders || (cmd->state.gfx.dirty & ~KK_DIRTY_VB) ||
++          vk_dynamic_graphics_state_any_dirty(dyn))
++         kk_msc_bind_invalidate(cmd);
++   } else if (IS_DIRTY(VI) || IS_DIRTY(VI_BINDINGS_VALID) ||
++              IS_DIRTY(VI_BINDING_STRIDES) || IS_DIRTY(VP_VIEWPORT_COUNT) ||
++              IS_DIRTY(VP_VIEWPORTS) || IS_DIRTY(VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
++              IS_DIRTY(CB_BLEND_CONSTANTS) ||
++              (IS_SHADER_DIRTY(VERTEX) && cmd->msc_bind_last.valid &&
++               cmd->msc_bind_last.shader != cmd->msc_bind_last.original)) {
+       kk_msc_bind_invalidate(cmd);
+-
++   }
++
++   if (IS_DIRTY(VI) || IS_DIRTY(VI_BINDINGS_VALID) || IS_DIRTY(VI_BINDING_STRIDES))
++      cmd->msc_vertex_layout_gen++;
+    kk_flush_dynamic_state(cmd);
+ 
+    cmd->state.dirty_shaders = 0u;
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -3358,6 +3358,61 @@
+    return ptr;
+ }
+ 
++static int
++msc_partial_bind_mode(void)
++{
++   static int cached_mode = -1;
++   int mode = __atomic_load_n(&cached_mode, __ATOMIC_RELAXED);
++   if (mode < 0) {
++      const char *v = getenv("LIMEN_KK_MSC_PARTIAL_BIND");
++      mode = !v || !strcmp(v, "0") ? 0 : !strcmp(v, "verify") ? 2 : 1;
++      __atomic_store_n(&cached_mode, mode, __ATOMIC_RELAXED);
++   }
++   return mode;
++}
++
++static bool
++msc_partial_draw_records(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
++                         uint32_t draw_id, bool descriptors, bool push,
++                         bool vertex, uint64_t addresses[32], uint32_t runtime[64])
++{
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   struct kk_descriptor_state *desc = &cmd->state.gfx.descriptors;
++   memcpy(addresses, cmd->msc_bind_last_addresses, sizeof(cmd->msc_bind_last_addresses));
++   memcpy(runtime, cmd->msc_bind_last_runtime, sizeof(cmd->msc_bind_last_runtime));
++   if (descriptors) {
++      u_foreach_bit(s, cmd->msc_desc_dirty) {
++         if (s >= 30) continue;
++         const bool pushed = desc->msc_push_active & BITFIELD_BIT(s);
++         addresses[s] = pushed ? desc->push[s]->msc_table :
++            desc->sets[s] && desc->sets[s]->msc_table ?
++            desc->sets[s]->msc_table->gpu : dev->msc->null_table->gpu;
++         runtime[32 + s] = pushed ? desc->push[s]->msc_count :
++            desc->sets[s] ? desc->sets[s]->msc_count : 0;
++      }
++      if (shader->msc.dynamic_count) {
++         uint64_t dynamic = msc_dynamic_table(cmd, shader, desc);
++         if (!dynamic) return false;
++         addresses[29] = dynamic;
++         runtime[32 + 29] = shader->msc.dynamic_count;
++      }
++   }
++   runtime[offsetof(struct dxil_spirv_vertex_runtime_data, draw_id) / sizeof(uint32_t)] = draw_id;
++   if (vertex && !msc_vertex_metadata(cmd, shader, &runtime[MSC_VERTEX_RUNTIME_WORD]))
++      return false;
++   if (descriptors || vertex || draw_id != cmd->msc_bind_last.draw_id) {
++      struct kk_ptr rt = msc_draw_upload(cmd, 1, runtime, sizeof(cmd->msc_bind_last_runtime), 16);
++      if (!rt.gpu) return false;
++      addresses[31] = rt.gpu;
++   }
++   if (push) {
++      struct kk_ptr p = msc_draw_upload(cmd, 0, desc->root.push, sizeof(desc->root.push), 16);
++      if (!p.gpu) return false;
++      addresses[30] = p.gpu;
++   }
++   return true;
++}
++
+ void
+ kk_msc_bind_draw(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+                   uint64_t args, bool indexed, uint32_t index_size,
+@@ -3374,14 +3429,21 @@
+       const char *value = getenv("LIMEN_KK_MSC_BIND_SKIP");
+       skip_mode = !kk_arg_shadow_enabled() ? 0 : !value ? 0 :
+                   !strcmp(value, "verify") ? 2 : strcmp(value, "0") != 0;
++      if (kk_msc_bind_inputs_mode() == 2) skip_mode = 2;
+       __atomic_store_n(&cached_skip_mode, skip_mode, __ATOMIC_RELAXED);
+    }
++   const int partial_mode = msc_partial_bind_mode();
++   const bool desc_changed = cmd->msc_bind_last_desc_gen != cmd->msc_desc_gen;
++   const bool vb_changed = cmd->msc_bind_last_vb_gen != cmd->msc_vb_gen;
++   const bool draw_id_changed = cmd->msc_bind_last.draw_id != draw_id;
+    const uint64_t heap_gpu = dev->msc->heap->gpu;
+    const bool unchanged = skip_mode && cmd->msc_bind_last.valid &&
+       cmd->msc_bind_last.gen == cmd->msc_bind_gen &&
+       cmd->msc_bind_last.original == original &&
+       cmd->msc_bind_last.shader == shader &&
+-      cmd->msc_bind_last.draw_id == draw_id &&
++      (partial_mode || !draw_id_changed) &&
++      (partial_mode || !desc_changed) &&
++      (partial_mode || !vb_changed) &&
+       cmd->msc_bind_last.indexed == indexed &&
+       cmd->msc_bind_last.index_size == index_size &&
+       (cmd->arg_shadow_valid & 0x37) == 0x37 &&
+@@ -3395,7 +3457,34 @@
+    /* The draw argument record is its own table entry and feeds nothing else
+     * built here, so a draw that differs only in it rebinds only that entry. */
+    const bool push_changed = cmd->msc_bind_last_push_gen != cmd->msc_push_gen;
+-   if (unchanged && skip_mode == 1) {
++   uint64_t partial_addresses[32];
++   uint32_t partial_runtime[64];
++   const bool partial = unchanged && partial_mode &&
++      (desc_changed || draw_id_changed || push_changed || vb_changed);
++   if (partial && !msc_partial_draw_records(cmd, shader, draw_id, desc_changed,
++                                           push_changed, vb_changed, partial_addresses,
++                                           partial_runtime)) {
++      cmd->msc_bind_last.valid = false;
++      return;
++   }
++   if (partial && partial_mode == 1 && skip_mode == 1) {
++      struct kk_ptr t = msc_draw_upload(cmd, 3, partial_addresses,
++                                       sizeof(partial_addresses), 8);
++      if (!t.gpu) { cmd->msc_bind_last.valid = false; return; }
++      kk_cmd_set_address(cmd, t.gpu, 2);
++      kk_cmd_set_address(cmd, args, 4);
++      cmd->msc_bind_last.top = t.gpu;
++      cmd->msc_bind_last.args = args;
++      cmd->msc_bind_last.draw_id = draw_id;
++      cmd->msc_bind_last_push_gen = cmd->msc_push_gen;
++      cmd->msc_bind_last_desc_gen = cmd->msc_desc_gen;
++      cmd->msc_bind_last_vb_gen = cmd->msc_vb_gen;
++      cmd->msc_desc_dirty = 0;
++      memcpy(cmd->msc_bind_last_addresses, partial_addresses, sizeof(partial_addresses));
++      memcpy(cmd->msc_bind_last_runtime, partial_runtime, sizeof(partial_runtime));
++      return;
++   }
++   if (unchanged && !partial && skip_mode == 1 && partial_mode != 2) {
+       if (push_changed) {
+          /* Push constants are one address in the top-level table: upload the
+           * new constants and a copy of the table that points at them. */
+@@ -3462,7 +3551,13 @@
+    kk_cmd_set_address(cmd, top.gpu, 2);
+    kk_cmd_set_address(cmd, args, 4);
+    kk_cmd_set_address(cmd, draw_info.gpu, 5);
+-   if (unchanged && push_changed) {
++   if (partial) {
++      static unsigned reported;
++      if ((memcmp(partial_addresses, addresses, sizeof(addresses)) ||
++           memcmp(partial_runtime, runtime, sizeof(runtime)) ||
++           draw_info.gpu != cmd->msc_bind_last.draw_info) && __atomic_fetch_add(&reported, 1, __ATOMIC_RELAXED) < 16)
++         fprintf(stderr, "LIMEN_KK_MSC_PARTIAL_BIND mismatch records\n");
++   } else if (unchanged && push_changed) {
+       /* Verify mode: only the push constant address may differ. */
+       uint64_t expect[32];
+       memcpy(expect, cmd->msc_bind_last_addresses, sizeof(expect));
+@@ -3490,5 +3585,9 @@
+    cmd->msc_bind_last.top = top.gpu;
+    cmd->msc_bind_last.draw_info = draw_info.gpu;
+    cmd->msc_bind_last_push_gen = cmd->msc_push_gen;
++   cmd->msc_bind_last_desc_gen = cmd->msc_desc_gen;
++   cmd->msc_bind_last_vb_gen = cmd->msc_vb_gen;
++   cmd->msc_desc_dirty = 0;
++   memcpy(cmd->msc_bind_last_runtime, runtime, sizeof(runtime));
+    memcpy(cmd->msc_bind_last_addresses, addresses, sizeof(addresses));
+ }
+--- a/src/kosmickrisp/vulkan/kk_msc_vertex.h
++++ b/src/kosmickrisp/vulkan/kk_msc_vertex.h
+@@ -59,7 +59,21 @@
+    struct kk_addr_range ranges[KK_MAX_VBUFS];
+    uint16_t strides[MESA_VK_MAX_VERTEX_BINDINGS];
+    uint32_t attributes, used_bindings, layout_index, metadata_index;
++   uint64_t layout_gen;
+ };
++
++static int
++msc_vertex_layout_mode(void)
++{
++   static int cached_mode = -1;
++   int mode = __atomic_load_n(&cached_mode, __ATOMIC_RELAXED);
++   if (mode < 0) {
++      const char *v = getenv("LIMEN_KK_MSC_VERTEX_LAYOUT_REUSE");
++      mode = !v || !strcmp(v, "0") ? 0 : !strcmp(v, "verify") ? 2 : 1;
++      __atomic_store_n(&cached_mode, mode, __ATOMIC_RELAXED);
++   }
++   return mode;
++}
+ 
+ static_assert(sizeof(struct dxil_spirv_vertex_runtime_data) <=
+               MSC_VERTEX_RUNTIME_WORD * sizeof(uint32_t), "runtime overlap");
+@@ -183,10 +197,19 @@
+ 
+    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+    struct msc_vertex_snapshot *snapshot = cmd->msc_vertex_snapshot;
+-   bool layout_changed = !snapshot || !snapshot->metadata_index ||
+-      snapshot->attributes != attributes ||
++   const int layout_mode = msc_vertex_layout_mode();
++   const bool layout_stable = layout_mode && snapshot && snapshot->metadata_index &&
++      snapshot->attributes == attributes &&
++      snapshot->layout_gen == cmd->msc_vertex_layout_gen;
++   bool layout_changed = layout_mode == 1 && layout_stable ? false :
++      !snapshot || !snapshot->metadata_index || snapshot->attributes != attributes ||
+       memcmp(&snapshot->vi, dyn->vi, sizeof(snapshot->vi)) ||
+       memcmp(snapshot->strides, dyn->vi_binding_strides, sizeof(snapshot->strides));
++   if (layout_mode == 2 && layout_stable && layout_changed) {
++      static unsigned reported;
++      if (__atomic_fetch_add(&reported, 1, __ATOMIC_RELAXED) < 16)
++         fprintf(stderr, "LIMEN_KK_MSC_VERTEX_LAYOUT_REUSE mismatch layout\n");
++   }
+    if (!layout_changed &&
+        !memcmp(snapshot->ranges, cmd->state.gfx.vb.addr_range, sizeof(snapshot->ranges))) {
+       *metadata_index = snapshot->metadata_index;
+@@ -320,9 +343,12 @@
+       .metadata = draw_bytes,
+    };
+ 
+-   snapshot->vi = *dyn->vi;
++   if (!layout_mode || layout_changed) {
++      snapshot->vi = *dyn->vi;
++      memcpy(snapshot->strides, dyn->vi_binding_strides, sizeof(snapshot->strides));
++   }
++   snapshot->layout_gen = cmd->msc_vertex_layout_gen;
+    memcpy(snapshot->ranges, cmd->state.gfx.vb.addr_range, sizeof(snapshot->ranges));
+-   memcpy(snapshot->strides, dyn->vi_binding_strides, sizeof(snapshot->strides));
+    snapshot->attributes = attributes;
+    snapshot->used_bindings = used_bindings;
+    snapshot->layout_index = layout_index;
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -3020,6 +3020,13 @@
+                             const mesa_shader_stage stage,
+                             struct kk_shader *shader)
+ {
++   int reuse = kk_msc_bind_inputs_mode();
++   bool same = cmd->state.shaders[stage] == shader && (!shader || !shader->future);
++   if (same && reuse == 1)
++      return;
++   mtl_depth_stencil_state *old_ds = cmd->state.gfx.depth_stencil_state;
++   bool old_dynamic = cmd->state.gfx.is_depth_stencil_dynamic;
++   uint32_t old_samples = cmd->state.gfx.pipeline_sample_count;
+    cmd->state.shaders[stage] = shader;
+    cmd->state.dirty_shaders |= BITFIELD_BIT(stage);
+ 
+@@ -3043,6 +3050,14 @@
+    cmd->state.gfx.dirty |= KK_DIRTY_VB;
+ 
+    cmd->state.gfx.pipeline_sample_count = shader->info.vs.sample_count;
++   if (same && reuse == 2 &&
++       (old_ds != cmd->state.gfx.depth_stencil_state ||
++        old_dynamic != cmd->state.gfx.is_depth_stencil_dynamic ||
++        old_samples != cmd->state.gfx.pipeline_sample_count)) {
++      static unsigned reported;
++      if (__atomic_fetch_add(&reported, 1, __ATOMIC_RELAXED) < 16)
++         fprintf(stderr, "LIMEN_KK_MSC_BIND_INPUTS_ONLY mismatch shader-bind\n");
++   }
+ }
+ 
+ static void

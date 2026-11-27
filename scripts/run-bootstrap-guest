@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+boot_dir="$project_dir/build/boot/alpine-3.24.2"
+disk="$project_dir/build/guest/bootstrap-root.ext4"
+
+for artifact in "$boot_dir/Image-virt" "$boot_dir/initramfs-limen" "$disk"; do
+    if ! test -f "$artifact"; then
+        printf '%s\n' "missing $artifact; run scripts/build-bootstrap-guest first" >&2
+        exit 1
+    fi
+done
+
+exec "$project_dir/scripts/run-vmm" boot \
+    --kernel "$boot_dir/Image-virt" \
+    --initrd "$boot_dir/initramfs-limen" \
+    --disk "$disk" \
+    --control \
+    --command-line 'console=hvc0 root=/dev/vda rootfstype=ext4 rootflags=rw modules=virtio_blk,ext4' \
+    "$@"

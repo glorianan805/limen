@@ -1,0 +1,211 @@
+Subject: [PATCH] kk: share a bounded pool of MSC compiler workers
+
+Each compiling thread used to own a worker process (a thread-local key), so a
+guest compiling on many threads (DXVK uses one compiler thread per core, 16
+on an M5 Max) produced as many concurrent converter processes on the host.
+They saturated the CPU the game itself needs: a Warframe session showed ~16
+workers at ~47% each next to the VMM, with severe stutter and ~5 fps.
+
+Keep process isolation but share one process-wide pool. LIMEN_KK_MSC_WORKERS
+sets its size; the default is a quarter of the online CPUs clamped to 2..8.
+Requests beyond the limit wait for an idle worker until their deadline.
+Retirement rules are unchanged: transport failures, malformed frames and
+unusable payloads replace the worker, clean rejections and successes return
+it to the pool. The last MSC device to finish retires idle workers.
+
+
+
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+index fb91724..981fd47 100644
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -504,6 +504,8 @@ msc_finish_cached_stage(struct kk_device *dev, struct vk_shader_compile_info *in
+    return ok;
+ }
+ 
++static void msc_worker_pool_hold(bool hold);
++
+ VkResult
+ kk_msc_device_init(struct kk_device *dev)
+ {
+@@ -540,6 +542,7 @@ kk_msc_device_init(struct kk_device *dev)
+    list_inithead(&msc->address_buffers);
+    dev->msc = msc;
+    @autoreleasepool { msc->cache = [[KKMSCCache alloc] initWithDevice:dev]; }
++   msc_worker_pool_hold(true);
+    return VK_SUCCESS;
+ }
+ 
+@@ -557,6 +560,7 @@ kk_msc_device_finish(struct kk_device *dev)
+    simple_mtx_destroy(&dev->msc->lock);
+    free(dev->msc);
+    dev->msc = NULL;
++   msc_worker_pool_hold(false);
+ }
+ 
+ /* The descriptor and constant page are immutable while a sparse buffer/view
+diff --git a/src/kosmickrisp/vulkan/kk_msc_worker.h b/src/kosmickrisp/vulkan/kk_msc_worker.h
+index e44348a..dde3a17 100644
+--- a/src/kosmickrisp/vulkan/kk_msc_worker.h
++++ b/src/kosmickrisp/vulkan/kk_msc_worker.h
+@@ -2,6 +2,7 @@
+ #define KK_MSC_WORKER_H
+ 
+ #include <pthread/spawn.h>
++#include <sys/time.h>
+ 
+ static bool
+ msc_worker_profile_enabled(void)
+@@ -14,23 +15,35 @@ msc_worker_profile_enabled(void)
+    return enabled;
+ }
+ 
+-static pthread_key_t msc_worker_key;
+-static pthread_once_t msc_worker_once = PTHREAD_ONCE_INIT;
+-static int msc_worker_key_error;
++/* One process-wide pool of compiler workers shared by every compiling thread.
++ * A guest that compiles on many threads (DXVK uses one per core) must not get
++ * one converter process per host thread: that saturates the host while the
++ * game itself needs the CPU. Requests beyond the limit wait for a worker. */
++#define MSC_WORKER_POOL_MAX 16
++static struct {
++   pthread_mutex_t lock;
++   pthread_cond_t available;
++   struct msc_worker *idle[MSC_WORKER_POOL_MAX];
++   unsigned idle_count, live, limit, devices;
++} msc_pool = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER };
+ 
+-static void
+-msc_worker_make_key(void)
++static unsigned
++msc_worker_pool_limit(void)
+ {
+-   msc_worker_key_error = pthread_key_create(&msc_worker_key, msc_worker_destroy);
++   const char *value = getenv("LIMEN_KK_MSC_WORKERS");
++   long limit = value ? strtol(value, NULL, 10) : 0;
++   if (limit <= 0) {
++      long cpus = sysconf(_SC_NPROCESSORS_ONLN);
++      limit = cpus > 0 ? cpus / 4 : 2;
++      limit = limit < 2 ? 2 : limit > 8 ? 8 : limit;
++   }
++   return limit > MSC_WORKER_POOL_MAX ? MSC_WORKER_POOL_MAX : (unsigned)limit;
+ }
+ 
+ static struct msc_worker *
+-msc_worker_get(void)
++msc_worker_spawn(void)
+ {
+-   if (pthread_once(&msc_worker_once, msc_worker_make_key) || msc_worker_key_error)
+-      return NULL;
+-   struct msc_worker *w = pthread_getspecific(msc_worker_key);
+-   if (w) return w;
++   struct msc_worker *w = NULL;
+    Dl_info image;
+    if (!dladdr((void *)kk_msc_compile_stage, &image) || !image.dli_fname) return NULL;
+    NSString *driver = [@(image.dli_fname) stringByResolvingSymlinksInPath];
+@@ -97,7 +110,6 @@ msc_worker_get(void)
+    close(child_input); close(child_output);
+    close(input[0]); close(output[1]);
+    w->input = input[1]; w->output = output[0];
+-   if (pthread_setspecific(msc_worker_key, w)) { msc_worker_destroy(w); return NULL; }
+    return w;
+ failed:
+    if (attributes_ready) posix_spawnattr_destroy(&attributes);
+@@ -111,6 +123,73 @@ failed:
+    return NULL;
+ }
+ 
++static struct msc_worker *
++msc_worker_get(int64_t deadline)
++{
++   pthread_mutex_lock(&msc_pool.lock);
++   if (!msc_pool.limit) msc_pool.limit = msc_worker_pool_limit();
++   while (!msc_pool.idle_count && msc_pool.live >= msc_pool.limit) {
++      int64_t left = deadline - msc_worker_now();
++      if (left <= 0) { pthread_mutex_unlock(&msc_pool.lock); errno = ETIMEDOUT; return NULL; }
++      struct timeval now;
++      gettimeofday(&now, NULL);
++      int64_t until = (int64_t)now.tv_sec * 1000000000ll + now.tv_usec * 1000ll + left;
++      struct timespec abstime = { until / 1000000000ll, until % 1000000000ll };
++      pthread_cond_timedwait(&msc_pool.available, &msc_pool.lock, &abstime);
++   }
++   if (msc_pool.idle_count) {
++      struct msc_worker *w = msc_pool.idle[--msc_pool.idle_count];
++      pthread_mutex_unlock(&msc_pool.lock);
++      return w;
++   }
++   msc_pool.live++;
++   pthread_mutex_unlock(&msc_pool.lock);
++   struct msc_worker *w = msc_worker_spawn();
++   if (!w) {
++      pthread_mutex_lock(&msc_pool.lock);
++      msc_pool.live--;
++      pthread_cond_signal(&msc_pool.available);
++      pthread_mutex_unlock(&msc_pool.lock);
++   }
++   return w;
++}
++
++static void
++msc_worker_put(struct msc_worker *w, bool retire)
++{
++   pthread_mutex_lock(&msc_pool.lock);
++   if (!retire && msc_pool.devices && msc_pool.idle_count < MSC_WORKER_POOL_MAX) {
++      msc_pool.idle[msc_pool.idle_count++] = w;
++      w = NULL;
++   } else {
++      msc_pool.live--;
++   }
++   pthread_cond_signal(&msc_pool.available);
++   pthread_mutex_unlock(&msc_pool.lock);
++   if (w) msc_worker_destroy(w);
++}
++
++/* Devices hold the pool; the last MSC device to finish retires idle workers so
++ * none outlives the API objects that used it. */
++static void
++msc_worker_pool_hold(bool hold)
++{
++   struct msc_worker *retired[MSC_WORKER_POOL_MAX];
++   unsigned count = 0;
++   pthread_mutex_lock(&msc_pool.lock);
++   if (hold) {
++      msc_pool.devices++;
++   } else if (msc_pool.devices && !--msc_pool.devices) {
++      count = msc_pool.idle_count;
++      memcpy(retired, msc_pool.idle, count * sizeof(*retired));
++      msc_pool.live -= count;
++      msc_pool.idle_count = 0;
++   }
++   pthread_mutex_unlock(&msc_pool.lock);
++   for (unsigned i = 0; i < count; i++)
++      msc_worker_destroy(retired[i]);
++}
++
+ static uint32_t
+ msc_worker_fault_requested(void)
+ {
+@@ -181,7 +260,7 @@ msc_compile_isolated(struct kk_device *dev, struct vk_shader_compile_info *info,
+    nir_serialize(&request, info->nir, false);
+    if (profile) serialized = msc_worker_now();
+    struct msc_worker *worker = request.out_of_memory || !msc_worker_remaining(deadline) ?
+-      NULL : msc_worker_get();
++      NULL : msc_worker_get(deadline);
+    if (profile) acquired = transported = msc_worker_now();
+    if (worker) worker_pid = worker->pid;
+    *reason = "MSC compiler worker unavailable";
+@@ -233,10 +312,8 @@ msc_compile_isolated(struct kk_device *dev, struct vk_shader_compile_info *info,
+    if (ok && key) msc_cache_write(dev->msc->cache, key, &record);
+ done:
+    if (profile) finalized = msc_worker_now();
+-   if (!ok && !keep_worker && worker) {
+-      pthread_setspecific(msc_worker_key, NULL);
+-      msc_worker_destroy(worker);
+-   }
++   if (worker)
++      msc_worker_put(worker, !ok && !keep_worker);
+    free(response);
+    size_t request_size = request.size;
+    blob_finish(&request);

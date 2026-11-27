@@ -1,0 +1,336 @@
+Subject: [PATCH] local opt-in frame timeline instrumentation
+
+Checked upstream 2026-10-29: Mesa 77452b9092cc; virgl e0a1caf3b147.
+Ring offsets join transport without changing the wire ABI. No synchronization
+policy changes. One isolated synchronous clock probe per second when enabled.
+Assisted-by: LLM
+
+--- /dev/null
++++ b/src/virtio/vulkan/vn_frame_timeline.h
+@@ -0,0 +1,15 @@
++/* SPDX-License-Identifier: MIT; Assisted-by: LLM */
++#ifndef VN_FRAME_TIMELINE_H
++#define VN_FRAME_TIMELINE_H
++#include <stdint.h>
++enum { VN_LFT_SUBMIT_BEGIN=1,VN_LFT_SUBMIT_END,VN_LFT_PRESENT_BEGIN,VN_LFT_PRESENT_END,
++VN_LFT_ACQUIRE_BEGIN,VN_LFT_ACQUIRE_END,VN_LFT_WAIT_BEGIN,VN_LFT_WAIT_END };
++struct vn_lft_scope { uint64_t parent,span,frame,object; };
++struct vn_lft_scope vn_lft_begin(uint64_t event,uint64_t object);
++void vn_lft_end(struct vn_lft_scope scope,uint64_t event,int64_t result);
++void vn_lft_wire(uint64_t ring,uint32_t begin,uint32_t end);
++void vn_lft_syncobj(uint64_t object,uint64_t value);
++int vn_lft_enabled(void);
++struct vn_device;
++void vn_lft_clock(struct vn_device *dev);
++#endif
+--- /dev/null
++++ b/src/virtio/vulkan/vn_frame_timeline.c
+@@ -0,0 +1,58 @@
++/* SPDX-License-Identifier: MIT; Assisted-by: LLM */
++#include <stdatomic.h>
++#include "vn_frame_timeline.h"
++#include "vn_device.h"
++#include "vn_ring.h"
++#include "vn_sync.h"
++#include "venus-protocol/vn_protocol_driver_semaphore.h"
++#define LFT_STREAM "guest"
++#include "limen_frame_timeline.h"
++static atomic_uint_fast64_t frame,serial;
++static _Thread_local uint64_t active_span;
++int vn_lft_enabled(void) { return lft_enabled(); }
++struct vn_lft_scope vn_lft_begin(uint64_t event,uint64_t object) {
++   struct vn_lft_scope s={.parent=active_span,.object=object};
++   if(!lft_enabled()) return s;
++   s.span=atomic_fetch_add(&serial,1)+1; s.frame=atomic_load(&frame);
++   active_span=s.span;
++   lft_emit(event,s.frame,s.span,object,s.parent,0,0,0); return s;
++}
++void vn_lft_end(struct vn_lft_scope s,uint64_t event,int64_t result) {
++   if(!s.span) return;
++   lft_emit(event,s.frame,s.span,s.object,(uint64_t)result,0,0,0);
++   if(event==LFT_PRESENT_END && (result==VK_SUCCESS || result==VK_SUBOPTIMAL_KHR))
++      atomic_fetch_add(&frame,1);
++   active_span=s.parent;
++}
++void vn_lft_wire(uint64_t ring,uint32_t begin,uint32_t end) {
++   if(active_span) lft_emit(LFT_WIRE,atomic_load(&frame),active_span,ring,begin,end,0,0);
++}
++void vn_lft_syncobj(uint64_t object,uint64_t value) {
++   if(active_span) lft_emit(LFT_SYNCOBJ,atomic_load(&frame),active_span,object,value,0,0,0);
++}
++void vn_lft_clock(struct vn_device *dev) {
++   if(!lft_enabled()) return;
++   /* A nonblocking trylock keeps concurrent presents from adding probes. */
++   static pthread_mutex_t mutex=PTHREAD_MUTEX_INITIALIZER;
++   static uint64_t last;
++   if(pthread_mutex_trylock(&mutex)) return;
++   uint64_t now=lft_now();
++   if(now-last>=1000000000ull && dev->base.vk.enabled_features.timelineSemaphore) {
++      last=now;
++      if(!dev->limen_timeline_clock) {
++         VkSemaphoreTypeCreateInfo type={.sType=VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
++            .semaphoreType=VK_SEMAPHORE_TYPE_TIMELINE};
++         VkSemaphoreCreateInfo info={.sType=VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,.pNext=&type};
++         vn_CreateSemaphore(vn_device_to_handle(dev),&info,NULL,&dev->limen_timeline_clock);
++      }
++      if(dev->limen_timeline_clock) {
++         VkSemaphoreSignalInfo info={.sType=VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
++            .semaphore=dev->limen_timeline_clock,.value=now};
++         uint64_t object=vn_semaphore_from_handle(dev->limen_timeline_clock)->base.id;
++         lft_emit(LFT_CLOCK_BEGIN,0,now,object,0,0,0,0);
++         VkResult result=vn_call_vkSignalSemaphore(dev->primary_ring,vn_device_to_handle(dev),&info);
++         lft_emit(LFT_CLOCK_END,0,now,object,result,0,0,0);
++      }
++   }
++   pthread_mutex_unlock(&mutex);
++}
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -86,6 +86,7 @@
+   'vn_present_telemetry.c',
+   'vn_query_pool.c',
+   'vn_queue.c',
++  'vn_frame_timeline.c',
+   'vn_render_pass.c',
+   'vn_ring.c',
+   'vn_renderer_internal.c',
+--- a/src/virtio/vulkan/vn_device.h
++++ b/src/virtio/vulkan/vn_device.h
+@@ -20,6 +20,7 @@
+ 
+ struct vn_device {
+    struct vn_device_base base;
++   VkSemaphore limen_timeline_clock;
+ 
+    struct vn_instance *instance;
+    struct vn_physical_device *physical_device;
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -677,6 +677,8 @@
+ 
+    vn_present_telemetry_destroy(dev->present_telemetry);
+    vn_limen_draw_frame_fini(dev);
++   if(dev->limen_timeline_clock)
++      vn_DestroySemaphore(device,dev->limen_timeline_clock,NULL);
+ 
+    assert(list_is_empty(&dev->chains));
+    simple_mtx_destroy(&dev->mutex);
+--- a/src/virtio/vulkan/vn_queue.c
++++ b/src/virtio/vulkan/vn_queue.c
+@@ -8,6 +8,7 @@
+  * Copyright © 2016 Bas Nieuwenhuizen
+  */
+ 
++#include "vn_frame_timeline.h"
+ #include "vn_queue.h"
+ 
+ #include "venus-protocol/vn_protocol_driver_queue.h"
+@@ -1298,8 +1299,8 @@
+    return queue->can_feedback;
+ }
+ 
+-VKAPI_ATTR VkResult VKAPI_CALL
+-vn_QueueSubmit(VkQueue queue,
++static VkResult
++vn_QueueSubmit_lft_impl(VkQueue queue,
+                uint32_t submitCount,
+                const VkSubmitInfo *pSubmits,
+                VkFence fence)
+@@ -1498,8 +1499,8 @@
+    return vn_queue_submit(&submit);
+ }
+ 
+-VKAPI_ATTR VkResult VKAPI_CALL
+-vn_QueueSubmit2(VkQueue queue,
++static VkResult
++vn_QueueSubmit2_lft_impl(VkQueue queue,
+                 uint32_t submitCount,
+                 const VkSubmitInfo2 *pSubmits,
+                 VkFence fence)
+@@ -1599,3 +1600,21 @@
+ 
+    return vn_result(dev->instance, result);
+ }
++
++VKAPI_ATTR VkResult VKAPI_CALL
++vn_QueueSubmit(VkQueue queue,uint32_t submitCount,const VkSubmitInfo *pSubmits,VkFence fence)
++{
++   struct vn_lft_scope scope=vn_lft_begin(VN_LFT_SUBMIT_BEGIN,vn_queue_from_handle(queue)->base.id);
++   VkResult result=vn_QueueSubmit_lft_impl(queue,submitCount,pSubmits,fence);
++   vn_lft_end(scope,VN_LFT_SUBMIT_END,result);
++   return result;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++vn_QueueSubmit2(VkQueue queue,uint32_t submitCount,const VkSubmitInfo2 *pSubmits,VkFence fence)
++{
++   struct vn_lft_scope scope=vn_lft_begin(VN_LFT_SUBMIT_BEGIN,vn_queue_from_handle(queue)->base.id);
++   VkResult result=vn_QueueSubmit2_lft_impl(queue,submitCount,pSubmits,fence);
++   vn_lft_end(scope,VN_LFT_SUBMIT_END,result);
++   return result;
++}
+--- a/src/virtio/vulkan/vn_wsi.c
++++ b/src/virtio/vulkan/vn_wsi.c
+@@ -8,6 +8,7 @@
+  * Copyright © 2016 Bas Nieuwenhuizen
+  */
+ 
++#include "vn_frame_timeline.h"
+ #include <stdatomic.h>
+ #include "vn_wsi.h"
+ 
+@@ -910,8 +911,8 @@
+    return wsi_DestroySwapchainKHR(device, swapchain, pAllocator);
+ }
+ 
+-VKAPI_ATTR VkResult VKAPI_CALL
+-vn_AcquireNextImage2KHR(VkDevice device,
++static VkResult
++vn_AcquireNextImage2KHR_lft_impl(VkDevice device,
+                         const VkAcquireNextImageInfoKHR *pAcquireInfo,
+                         uint32_t *pImageIndex)
+ {
+@@ -1081,8 +1082,8 @@
+       vn_DestroySemaphore(vn_device_to_handle(dev), dev->limen_draw_frame_semaphore, NULL);
+ }
+ 
+-VKAPI_ATTR VkResult VKAPI_CALL
+-vn_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
++static VkResult
++vn_QueuePresentKHR_lft_impl(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
+ {
+    VN_TRACE_FUNC();
+    VK_FROM_HANDLE(vk_queue, queue_vk, _queue);
+@@ -1128,3 +1129,22 @@
+                            result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR);
+    return result;
+ }
++
++VKAPI_ATTR VkResult VKAPI_CALL
++vn_AcquireNextImage2KHR(VkDevice device,const VkAcquireNextImageInfoKHR *pAcquireInfo,uint32_t *pImageIndex)
++{
++   struct vn_lft_scope scope=vn_lft_begin(VN_LFT_ACQUIRE_BEGIN,(uintptr_t)pAcquireInfo->swapchain);
++   VkResult result=vn_AcquireNextImage2KHR_lft_impl(device,pAcquireInfo,pImageIndex);
++   vn_lft_end(scope,VN_LFT_ACQUIRE_END,result);
++   return result;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++vn_QueuePresentKHR(VkQueue _queue,const VkPresentInfoKHR *pPresentInfo)
++{
++   struct vn_lft_scope scope=vn_lft_begin(VN_LFT_PRESENT_BEGIN,(uintptr_t)_queue);
++   VkResult result=vn_QueuePresentKHR_lft_impl(_queue,pPresentInfo);
++   vn_lft_end(scope,VN_LFT_PRESENT_END,result);
++   vn_lft_clock(vn_device_from_handle(vk_device_to_handle(vn_queue_from_handle(_queue)->base.vk.base.device)));
++   return result;
++}
+--- a/src/virtio/vulkan/vn_sync.c
++++ b/src/virtio/vulkan/vn_sync.c
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include "vn_frame_timeline.h"
+ #include "vn_sync.h"
+ #include "util/u_debug.h"
+ 
+@@ -245,8 +246,8 @@
+    return result;
+ }
+ 
+-VKAPI_ATTR VkResult VKAPI_CALL
+-vn_WaitForFences(VkDevice device,
++static VkResult
++vn_WaitForFences_lft_impl(VkDevice device,
+                  uint32_t fenceCount,
+                  const VkFence *pFences,
+                  VkBool32 waitAll,
+@@ -778,8 +779,8 @@
+    return vn_result(dev->instance, result);
+ }
+ 
+-VKAPI_ATTR VkResult VKAPI_CALL
+-vn_WaitSemaphores(VkDevice device,
++static VkResult
++vn_WaitSemaphores_lft_impl(VkDevice device,
+                   const VkSemaphoreWaitInfo *pWaitInfo,
+                   uint64_t timeout)
+ {
+@@ -1086,3 +1087,21 @@
+ 
+    return VK_SUCCESS;
+ }
++
++VKAPI_ATTR VkResult VKAPI_CALL
++vn_WaitForFences(VkDevice device,uint32_t fenceCount,const VkFence *pFences,VkBool32 waitAll,uint64_t timeout)
++{
++   struct vn_lft_scope scope=vn_lft_begin(VN_LFT_WAIT_BEGIN,fenceCount ? vn_fence_from_handle(pFences[0])->base.id : 0);
++   VkResult result=vn_WaitForFences_lft_impl(device,fenceCount,pFences,waitAll,timeout);
++   vn_lft_end(scope,VN_LFT_WAIT_END,result);
++   return result;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++vn_WaitSemaphores(VkDevice device,const VkSemaphoreWaitInfo *pWaitInfo,uint64_t timeout)
++{
++   struct vn_lft_scope scope=vn_lft_begin(VN_LFT_WAIT_BEGIN,pWaitInfo->semaphoreCount ? vn_semaphore_from_handle(pWaitInfo->pSemaphores[0])->base.id : 0);
++   VkResult result=vn_WaitSemaphores_lft_impl(device,pWaitInfo,timeout);
++   vn_lft_end(scope,VN_LFT_WAIT_END,result);
++   return result;
++}
+--- a/src/virtio/vulkan/vn_renderer_virtgpu.c
++++ b/src/virtio/vulkan/vn_renderer_virtgpu.c
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include "vn_frame_timeline.h"
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <stdio.h>
+@@ -152,6 +153,9 @@
+    else
+       snprintf(debug_name, sizeof(debug_name), "%s", process ? process : "");
+ 
++   const char *session=getenv("LIMEN_FRAME_TIMELINE_SESSION");
++   if(session && strlen(session)==32 && strspn(session,"0123456789abcdef")==32)
++      snprintf(debug_name,sizeof(debug_name),"limen-lane=%s:ft=%s",lane ? lane : "",session);
+    struct drm_virtgpu_context_set_param ctx_set_params[4] = {
+       {
+          .param = VIRTGPU_CONTEXT_PARAM_CAPSET_ID,
+@@ -811,6 +815,9 @@
+    uint64_t abs_timeout_ns = os_time_get_absolute_timeout(wait->timeout);
+    abs_timeout_ns = MIN2(abs_timeout_ns, (uint64_t)INT64_MAX);
+ 
++   struct vn_lft_scope scope=vn_lft_begin(VN_LFT_WAIT_BEGIN,0);
++   for(uint32_t i=0;i<wait->sync_count;i++)
++      vn_lft_syncobj(syncobj_handles[i],wait->sync_values[i]);
+    int ret;
+    if (renderer->info.has_timeline_sync) {
+       ret = gpu->sync->timeline_wait(
+@@ -821,6 +828,7 @@
+                             abs_timeout_ns, flags, NULL);
+    }
+ 
++   vn_lft_end(scope,VN_LFT_WAIT_END,ret);
+    STACK_ARRAY_FINISH(syncobj_handles);
+ 
+    if (ret && errno != ETIME)
+--- a/src/virtio/vulkan/vn_ring.c
++++ b/src/virtio/vulkan/vn_ring.c
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include "vn_frame_timeline.h"
+ #include "vn_ring.h"
+ #include "vn_pipeline_dependency.h"
+ 
+@@ -481,6 +482,7 @@
+       vn_ring_write_buffer(ring, buf->base, buf->committed_size);
+    }
+ 
++   vn_lft_wire(ring->id,ring->cur-vn_cs_encoder_get_len(cs),ring->cur);
+    vn_ring_store_tail(ring);
+    const VkRingStatusFlagsMESA status = vn_ring_load_status(ring);
+    if (status & VK_RING_STATUS_FATAL_BIT_MESA) {

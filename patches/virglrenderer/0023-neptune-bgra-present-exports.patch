@@ -1,0 +1,283 @@
+Limen local patch: show R8G8B8A8 Neptune presents correctly through Xwayland.
+Base: a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e plus patches 0001-0022.
+Upstream checked 2026-10-12: utmapp/virglrenderer Neptune exports carry the
+DXGI format as a virgl format, which vrend honors; nothing helps a Venus
+importer, and DRI3 pixmaps carry no channel order.
+
+DXMT exports the swapchain's R8G8B8A8 present images. Xwayland reads every
+DRI3 pixmap as BGRX, so on Limen's Zink desktop red and blue were swapped.
+With LIMEN_NPT_EXPORT_BGRA=1 (set by the VMM for the Zink desktop only), an
+R8G8B8A8 export is advertised as B8G8R8A8. A CopyResource into it marks it;
+the next ID3D11DeviceContext4::Signal waits for the GPU with an EVENT query
+and swaps the channels in the shared memory before the guest's fence can
+signal. The wait costs CPU/GPU overlap on the ring thread; a GPU-side
+conversion is the follow-up.
+
+Assisted-by: LLM
+No upstream submissions or comments were made.
+
+--- a/src/neptune/npt_shared.h
++++ b/src/neptune/npt_shared.h
+@@ -54,4 +54,15 @@
+ npt_shared_open_res(struct npt_context *ctx, uint64_t device_id,
+                     const struct npt_cmd_shared_open_res *cmd);
+ 
++/* Limen: with LIMEN_NPT_EXPORT_BGRA=1, an R8G8B8A8 export is advertised as
++ * B8G8R8A8 and converted in place after each copy into it, because a DRI3
++ * pixmap carries no channel order and Xwayland reads it as BGRX.  The copy
++ * hook marks the texture; the fence-signal hook waits for the GPU and
++ * converts before the fence the guest waits on can signal. */
++void
++npt_shared_bgra_mark_copy(void *dst_resource);
++
++void
++npt_shared_bgra_convert_pending(void *device_context);
++
+ #endif /* NPT_SHARED_H */
+--- a/src/neptune/npt_shared.c
++++ b/src/neptune/npt_shared.c
+@@ -14,7 +14,10 @@
+ 
+ #include "npt_shared.h"
+ 
++#include <stdbool.h>
++#include <stdlib.h>
+ #include <string.h>
++#include <sys/mman.h>
+ #include <time.h>
+ #include <unistd.h>
+ 
+@@ -98,6 +101,163 @@
+ #define NPT_SHARED_ATTACH_WAIT_MS   1000
+ #define NPT_SHARED_ATTACH_POLL_MS   2
+ 
++#ifdef __APPLE__
++#define NPT_BGRA_EXPORTS 16
++struct npt_bgra_export {
++   void *texture;
++   uint8_t *map;
++   size_t map_len;
++   uint64_t offset, stride;
++   uint32_t width, height;
++   bool dirty;
++};
++static struct npt_bgra_export npt_bgra_exports[NPT_BGRA_EXPORTS];
++static mtx_t npt_bgra_mutex;
++static once_flag npt_bgra_once = ONCE_FLAG_INIT;
++static bool npt_bgra_enabled;
++static bool npt_bgra_any_dirty;
++static void *npt_bgra_query;
++static void *npt_bgra_query_device;
++
++static void
++npt_bgra_init(void)
++{
++   mtx_init(&npt_bgra_mutex, mtx_plain);
++   const char *value = getenv("LIMEN_NPT_EXPORT_BGRA");
++   npt_bgra_enabled = value && value[0] == '1';
++}
++
++/* Track an R8G8B8A8 export; the caller then advertises B8G8R8A8.  A slot
++ * that held a destroyed texture at the same address is reused. */
++static bool
++npt_bgra_track(void *texture, int fd, uint64_t map_len, uint64_t offset,
++               uint64_t stride, uint32_t width, uint32_t height)
++{
++   call_once(&npt_bgra_once, npt_bgra_init);
++   if (!npt_bgra_enabled || offset + stride * height > map_len)
++      return false;
++   uint8_t *map = mmap(NULL, map_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++   if (map == MAP_FAILED) {
++      npt_log("shared: BGRA export: mmap of %" PRIu64 " bytes failed", map_len);
++      return false;
++   }
++   mtx_lock(&npt_bgra_mutex);
++   struct npt_bgra_export *slot = NULL;
++   for (unsigned i = 0; i < NPT_BGRA_EXPORTS && !slot; i++) {
++      if (npt_bgra_exports[i].texture == texture)
++         slot = &npt_bgra_exports[i];
++   }
++   for (unsigned i = 0; i < NPT_BGRA_EXPORTS && !slot; i++) {
++      if (!npt_bgra_exports[i].texture)
++         slot = &npt_bgra_exports[i];
++   }
++   /* Full: replace the first slot; its texture is the oldest export. */
++   if (!slot)
++      slot = &npt_bgra_exports[0];
++   if (slot->map)
++      munmap(slot->map, slot->map_len);
++   *slot = (struct npt_bgra_export){
++      .texture = texture, .map = map, .map_len = map_len, .offset = offset,
++      .stride = stride, .width = width, .height = height,
++   };
++   mtx_unlock(&npt_bgra_mutex);
++   return true;
++}
++#endif
++
++void
++npt_shared_bgra_mark_copy(void *dst_resource)
++{
++#ifdef __APPLE__
++   call_once(&npt_bgra_once, npt_bgra_init);
++   if (!npt_bgra_enabled || !dst_resource)
++      return;
++   mtx_lock(&npt_bgra_mutex);
++   for (unsigned i = 0; i < NPT_BGRA_EXPORTS; i++) {
++      if (npt_bgra_exports[i].texture == dst_resource) {
++         npt_bgra_exports[i].dirty = true;
++         npt_bgra_any_dirty = true;
++      }
++   }
++   mtx_unlock(&npt_bgra_mutex);
++#else
++   (void)dst_resource;
++#endif
++}
++
++void
++npt_shared_bgra_convert_pending(void *dc)
++{
++#ifdef __APPLE__
++   call_once(&npt_bgra_once, npt_bgra_init);
++   if (!npt_bgra_enabled || !dc)
++      return;
++   mtx_lock(&npt_bgra_mutex);
++   if (!npt_bgra_any_dirty) {
++      mtx_unlock(&npt_bgra_mutex);
++      return;
++   }
++
++   /* Wait until the GPU has finished the copies: an EVENT query ended
++    * after them completes when they do. */
++   void *device = NULL;
++   NPT_COM_VTBL_FUNC(PFN_ID3D11DeviceChild_GetDevice, npt_com_vtable(dc),
++                     NPT_VTBL_ID3D11DeviceChild_GetDevice)(dc, (ID3D11Device **)&device);
++   if (device && device != npt_bgra_query_device) {
++      if (npt_bgra_query)
++         npt_com_release(npt_bgra_query);
++      npt_bgra_query = NULL;
++      const D3D11_QUERY_DESC desc = { .Query = 0 /* D3D11_QUERY_EVENT */ };
++      if (NPT_FAILED(NPT_COM_VTBL_FUNC(PFN_ID3D11Device_CreateQuery,
++                                       npt_com_vtable(device),
++                                       NPT_VTBL_ID3D11Device_CreateQuery)(
++                        device, &desc, (ID3D11Query **)&npt_bgra_query)))
++         npt_bgra_query = NULL;
++      npt_bgra_query_device = device;
++   }
++   if (device)
++      npt_com_release(device);
++   bool done = false;
++   if (npt_bgra_query) {
++      NPT_COM_VTBL_FUNC(PFN_ID3D11DeviceContext_End, npt_com_vtable(dc),
++                        NPT_VTBL_ID3D11DeviceContext_End)(dc, npt_bgra_query);
++      NPT_COM_VTBL_FUNC(PFN_ID3D11DeviceContext_Flush, npt_com_vtable(dc),
++                        NPT_VTBL_ID3D11DeviceContext_Flush)(dc);
++      PFN_ID3D11DeviceContext_GetData get_data =
++         NPT_COM_VTBL_FUNC(PFN_ID3D11DeviceContext_GetData, npt_com_vtable(dc),
++                           NPT_VTBL_ID3D11DeviceContext_GetData);
++      const struct timespec pause = { .tv_nsec = 50000 };
++      for (unsigned spin = 0; spin < 40000 && !done; spin++) {
++         done = get_data(dc, npt_bgra_query, NULL, 0, 0) == 0 /* S_OK */;
++         if (!done)
++            nanosleep(&pause, NULL);
++      }
++   }
++   if (!done)
++      npt_log("shared: BGRA export: GPU copy did not complete; frame left unconverted");
++
++   for (unsigned i = 0; i < NPT_BGRA_EXPORTS; i++) {
++      struct npt_bgra_export *e = &npt_bgra_exports[i];
++      if (!e->dirty)
++         continue;
++      e->dirty = false;
++      if (!done)
++         continue;
++      for (uint32_t y = 0; y < e->height; y++) {
++         uint32_t *row = (uint32_t *)(e->map + e->offset + y * e->stride);
++         for (uint32_t x = 0; x < e->width; x++) {
++            const uint32_t p = row[x];
++            row[x] = (p & 0xff00ff00u) | ((p & 0xffu) << 16) | ((p >> 16) & 0xffu);
++         }
++      }
++   }
++   npt_bgra_any_dirty = false;
++   mtx_unlock(&npt_bgra_mutex);
++#else
++   (void)dc;
++#endif
++}
++
+ HRESULT
+ npt_shared_export_blob(struct npt_context *ctx, uint64_t texture_id,
+                        uint64_t blob_id, uint32_t data_res_id,
+@@ -231,8 +391,17 @@
+    /* The channel order the exporter actually used.  An importer cannot
+     * derive it: DRI3 carries no fourcc, so it can only guess from
+     * depth/bpp and always guesses the screen visual's BGRA. */
+-   const uint32_t export_virgl_format =
++   uint32_t export_virgl_format =
+       npt_shared_dxgi_to_virgl_format(NPT_SHARED_EXPORT_FORMAT(desc));
++#ifdef __APPLE__
++   if (export_virgl_format == VIRGL_FORMAT_R8G8B8A8_UNORM &&
++       npt_bgra_track(texture, export_fd, export_size, desc->offset, desc->stride,
++                      desc->width, desc->height)) {
++      export_virgl_format = VIRGL_FORMAT_B8G8R8A8_UNORM;
++      npt_log("shared: blob_id %" PRIu64 " exported as BGRA; converted after each copy",
++              blob_id);
++   }
++#endif
+ 
+    /* Publish the export-level facts into the exporter's shmem window. */
+    struct npt_resource *data_res = npt_context_get_resource(ctx, data_res_id);
+--- a/src/neptune/npt_overrides_d3d11_query.c
++++ b/src/neptune/npt_overrides_d3d11_query.c
+@@ -12,6 +12,7 @@
+ #include "npt_context.h"
+ #include "npt_feedback.h"
+ #include "npt_overrides.h"
++#include "npt_shared.h"
+ 
+ #include "neptune-protocol/npt_protocol_host_dispatch_types.h"
+ #include "neptune-protocol/npt_protocol_host_id3d11devicecontext.h"
+@@ -33,7 +34,20 @@
+    npt_feedback_query_mark_end(ctx, args->_self, args->pAsync);
+ }
+ 
++/* Limen: a copy into an R8G8B8A8 export advertised as BGRA marks it for
++ * conversion at the next fence signal. */
++static void
++npt_override_DC_CopyResource(struct npt_dispatch_context *dctx,
++                             struct npt_command_ID3D11DeviceContext_CopyResource *args,
++                             PFN_ID3D11DeviceContext_CopyResource original)
++{
++   (void)dctx;
++   original(args->_self, args->pDstResource, args->pSrcResource);
++   npt_shared_bgra_mark_copy(args->pDstResource);
++}
++
+ struct npt_dispatch_id3d11devicecontext_overrides
+ npt_query_dc_overrides = {
+    .End = npt_override_DC_End,
++   .CopyResource = npt_override_DC_CopyResource,
+ };
+--- a/src/neptune/npt_overrides_d3d11_fence.c
++++ b/src/neptune/npt_overrides_d3d11_fence.c
+@@ -10,6 +10,7 @@
+ #include "npt_context.h"
+ #include "npt_feedback.h"
+ #include "npt_overrides.h"
++#include "npt_shared.h"
+ 
+ #include "neptune-protocol/npt_protocol_host_dispatch_types.h"
+ #include "neptune-protocol/npt_protocol_host_id3d11devicecontext.h"
+@@ -23,6 +24,9 @@
+                         struct npt_command_ID3D11DeviceContext4_Signal *args,
+                         PFN_ID3D11DeviceContext4_Signal original)
+ {
++   /* Limen: convert marked BGRA exports before the guest's present fence
++    * can signal. A no-op unless LIMEN_NPT_EXPORT_BGRA=1. */
++   npt_shared_bgra_convert_pending(args->_self);
+    args->ret = original(args->_self, args->pFence, args->Value);
+ 
+    if (NPT_SUCCEEDED(args->ret) && args->pFence) {

@@ -1,0 +1,539 @@
+#!/bin/sh
+# Build the virtualization-capable MoltenVK fork, without changing Homebrew.
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+. "$project_dir/scripts/lib/public-build-env"
+source_dir=${LIMEN_MOLTENVK_SOURCE_DIR:-"$project_dir/build/upstream/moltenvk-utm"}
+output_dir=${LIMEN_MOLTENVK_OUTPUT_DIR:-"$project_dir/build/runtime/moltenvk"}
+wrapper_dir=${LIMEN_MOLTENVK_WRAPPER_DIR:-"$project_dir/build/tools/moltenvk-arm64"}
+revision=ef1c5461774f5fbd224ddcfd91fd2c0ea23f0384
+depth_clip_patch="$project_dir/patches/moltenvk/0001-upstream-depth-clip-enable.patch"
+depth_clip_upstream_pr=a81425051d171ddd4fa683398b78e5c752738d59
+depth_clip_msl_patch="$project_dir/patches/moltenvk/0000-upstream-depth-clip-msl.patch"
+depth_clip_msl_sha256=$(shasum -a 256 "$depth_clip_msl_patch" | awk '{print $1}')
+geometry_patch="$project_dir/patches/moltenvk/0002-geometry-inline-shader-modules.patch"
+geometry_xfb_patch="$project_dir/patches/moltenvk/0003-geometry-transform-feedback-msl.patch"
+geometry_xfb_runtime_patch="$project_dir/patches/moltenvk/0004-transform-feedback-mesh-capture.patch"
+geometry_xfb_emit_patch="$project_dir/patches/moltenvk/0005-geometry-xfb-write-on-emit.patch"
+geometry_payload_layout_patch="$project_dir/patches/moltenvk/0006-geometry-payload-position-layout.patch"
+geometry_xfb_counter_patch=${LIMEN_MOLTENVK_GEOMETRY_XFB_COUNTER_PATCH:-"$project_dir/patches/moltenvk/0007-geometry-xfb-counter-buffers.patch"}
+geometry_gl_in_payload_patch="$project_dir/patches/moltenvk/0008-geometry-gl-in-payload.patch"
+geometry_builtin_payload_layout_patch="$project_dir/patches/moltenvk/0009-geometry-builtin-payload-layout.patch"
+geometry_xfb_indirect_byte_count_patch="$project_dir/patches/moltenvk/0010-transform-feedback-indirect-byte-count.patch"
+geometry_xfb_capacity_patch="$project_dir/patches/moltenvk/0011-transform-feedback-capacity.patch"
+geometry_xfb_order_patch="$project_dir/patches/moltenvk/0012-transform-feedback-primitive-order.patch"
+semaphore_lifetime_patch=${LIMEN_MOLTENVK_SEMAPHORE_LIFETIME_PATCH:-"$project_dir/patches/moltenvk/0013-binary-semaphore-sync-fd-lifetime.patch"}
+residency_retirement_patch="$project_dir/patches/moltenvk/0016-residency-set-retirement.patch"
+host_pointer_patch="$project_dir/patches/moltenvk/0017-host-pointer-device-local.patch"
+mesh_no_fragment_patch="$project_dir/patches/moltenvk/0018-mesh-no-fragment.patch"
+geometry_adjacency_patch="$project_dir/patches/moltenvk/0019-geometry-adjacency.patch"
+pipeline_cache_patch="$project_dir/patches/moltenvk/0020-pipeline-cache-completeness.patch"
+reserved_types_patch="$project_dir/patches/moltenvk/0021-upstream-msl-reserved-types.patch"
+mesh_buffer_array_patch="$project_dir/patches/moltenvk/0022-mesh-buffer-array-arguments.patch"
+dynamic_cache_patch="$project_dir/patches/moltenvk/0029-upstream-symmetric-dynamic-cache-matching.patch"
+effective_topology_patch="$project_dir/patches/moltenvk/0031-upstream-effective-topology.patch"
+draw_index_patch="$project_dir/patches/moltenvk/0032-upstream-draw-index.patch"
+attachment_patch="$project_dir/patches/moltenvk/0033-reject-dead-render-attachments.patch"
+blend_patch="$project_dir/patches/moltenvk/0034-upstream-nonblendable-formats.patch"
+blend_warning_patch="$project_dir/patches/moltenvk/0035-upstream-blend-warning.patch"
+opaque_patch="$project_dir/patches/moltenvk/0036-upstream-opaque-temporaries.patch"
+cache_size_patch="$project_dir/patches/moltenvk/0037-detroit-cache-data-size.patch"
+legacy_robust_patch="$project_dir/patches/moltenvk/0038-legacy-robust-buffer-msl.patch"
+# Credited fxgl/steamac 6ef3992 MoltenVK/SPIRV-Cross adoption (two upstream
+
+# Literal paths keep these patches visible to tools/graphics_provenance.py.
+steamac_patch_files="
+$project_dir/patches/moltenvk/0039-upstream-query-availability-range.patch
+$project_dir/patches/moltenvk/0040-upstream-pixel-formats-null-device.patch
+$project_dir/patches/moltenvk/0041-null-descriptor-set-handles.patch
+$project_dir/patches/moltenvk/0042-vertex-input-validation.patch
+$project_dir/patches/moltenvk/0043-zero-missing-vertex-attributes.patch
+$project_dir/patches/moltenvk/0044-robust-small-buffer-binding.patch
+$project_dir/patches/moltenvk/0045-msl-workgroup-size-and-variables.patch
+$project_dir/patches/moltenvk/0046-msl-device-address-vector-atomics.patch
+$project_dir/patches/moltenvk/0047-msl-overlapping-binding-restrict.patch
+$project_dir/patches/moltenvk/0048-single-texel-alignment.patch
+"
+steamac_patch_files_reversed=
+for patch in $steamac_patch_files; do
+    steamac_patch_files_reversed="$patch $steamac_patch_files_reversed"
+done
+# Driftline lifetime candidates are deliberately opt-in until each has a
+# failing-before/passing-after regression. They are not part of the canonical
+# production baseline merely because they address a plausible upstream gap.
+argument_buffer_hazard_patch=${LIMEN_MOLTENVK_ARGUMENT_BUFFER_HAZARD_PATCH:-}
+texture_view_residency_patch=${LIMEN_MOLTENVK_TEXTURE_VIEW_RESIDENCY_PATCH:-}
+extra_patch=${LIMEN_MOLTENVK_EXTRA_PATCH:-}
+# Optional, hashed diagnostic applied after the canonical patch sequence.
+post_patch=${LIMEN_MOLTENVK_POST_PATCH:-}
+jobs=${LIMEN_BUILD_JOBS:-2}
+case "$jobs" in ''|*[!0-9]*|0) echo 'LIMEN_BUILD_JOBS must be a positive integer' >&2; exit 2;; esac
+export LIMEN_BUILD_JOBS="$jobs"
+
+checkout() {
+    directory=$1
+    repository=$2
+    commit=$3
+    if test ! -d "$directory/.git"; then
+        mkdir -p "$directory"
+        git -C "$directory" init -q
+        git -C "$directory" remote add origin "$repository"
+        git -C "$directory" fetch --depth 1 origin "$commit"
+        git -C "$directory" -c advice.detachedHead=false checkout --detach FETCH_HEAD
+    fi
+    test "$(git -C "$directory" rev-parse HEAD)" = "$commit" || {
+        echo "unexpected revision in $directory; refusing to reset it" >&2
+        exit 1
+    }
+    test -z "$(git -C "$directory" status --porcelain --untracked-files=no)" || {
+        echo "modified dependency source: $directory" >&2
+        exit 1
+    }
+}
+
+# A killed build may have left only Limen's known patch applied. Remove it
+# before enforcing the clean pinned source boundary; any unrelated source edit
+# will still make checkout() fail closed.
+if test -d "$source_dir/.git"; then
+    if test -n "$post_patch" && git -C "$source_dir" apply --reverse --check "$post_patch" 2>/dev/null; then
+        git -C "$source_dir" apply --reverse "$post_patch"
+    fi
+    for local_patch in $steamac_patch_files_reversed "$legacy_robust_patch" "$cache_size_patch" "$opaque_patch" "$blend_warning_patch" "$blend_patch" "$attachment_patch" "$draw_index_patch" "$dynamic_cache_patch" "$mesh_buffer_array_patch" "$reserved_types_patch" "$pipeline_cache_patch" "$mesh_no_fragment_patch" "$geometry_adjacency_patch" "$effective_topology_patch"; do
+        if git -C "$source_dir" apply --reverse --check "$local_patch" 2>/dev/null; then
+            git -C "$source_dir" apply --reverse "$local_patch"
+        fi
+    done
+    if git -C "$source_dir" apply --reverse --check "$mesh_no_fragment_patch" 2>/dev/null; then
+        git -C "$source_dir" apply --reverse "$mesh_no_fragment_patch"
+    fi
+    if git -C "$source_dir" apply --reverse --check "$host_pointer_patch" 2>/dev/null; then
+        git -C "$source_dir" apply --reverse "$host_pointer_patch"
+    fi
+    if test -n "$extra_patch" && git -C "$source_dir" apply --reverse --check "$extra_patch" 2>/dev/null; then
+        git -C "$source_dir" apply --reverse "$extra_patch"
+    fi
+    if test -n "$texture_view_residency_patch" && git -C "$source_dir" apply --reverse --check "$texture_view_residency_patch" 2>/dev/null; then
+        git -C "$source_dir" apply --reverse "$texture_view_residency_patch"
+    fi
+    if test -n "$argument_buffer_hazard_patch" && git -C "$source_dir" apply --reverse --check "$argument_buffer_hazard_patch" 2>/dev/null; then
+        git -C "$source_dir" apply --reverse "$argument_buffer_hazard_patch"
+    fi
+    if git -C "$source_dir" apply --reverse --check "$residency_retirement_patch" 2>/dev/null; then
+        git -C "$source_dir" apply --reverse "$residency_retirement_patch"
+    fi
+    if git -C "$source_dir" apply --reverse --check "$semaphore_lifetime_patch" 2>/dev/null; then
+        git -C "$source_dir" apply --reverse "$semaphore_lifetime_patch"
+    fi
+    if git -C "$source_dir" apply --reverse --check "$depth_clip_msl_patch" 2>/dev/null; then
+        git -C "$source_dir" apply --reverse "$depth_clip_msl_patch"
+    fi
+    if git -C "$source_dir" apply --reverse --check "$geometry_xfb_order_patch" 2>/dev/null; then
+        git -C "$source_dir" apply --reverse "$geometry_xfb_order_patch"
+    fi
+    if git -C "$source_dir" apply --reverse --unidiff-zero --check "$geometry_xfb_capacity_patch" 2>/dev/null; then
+        git -C "$source_dir" apply --reverse --unidiff-zero "$geometry_xfb_capacity_patch"
+    fi
+    if git -C "$source_dir" apply --reverse --check "$geometry_xfb_indirect_byte_count_patch" 2>/dev/null; then
+        git -C "$source_dir" apply --reverse "$geometry_xfb_indirect_byte_count_patch"
+    fi
+    if git -C "$source_dir" apply --reverse --unidiff-zero --check "$geometry_builtin_payload_layout_patch" 2>/dev/null; then
+        git -C "$source_dir" apply --reverse --unidiff-zero "$geometry_builtin_payload_layout_patch"
+    fi
+    if git -C "$source_dir" apply --reverse --unidiff-zero --check "$geometry_gl_in_payload_patch" 2>/dev/null; then
+        git -C "$source_dir" apply --reverse --unidiff-zero "$geometry_gl_in_payload_patch"
+    fi
+    # Remove only Limen's known patches before enforcing the clean pinned
+    # source boundary. Any unrelated source edit still makes checkout() fail
+    # closed below.
+    if git -C "$source_dir" apply --reverse --unidiff-zero --check "$geometry_xfb_counter_patch" 2>/dev/null; then
+        git -C "$source_dir" apply --reverse --unidiff-zero "$geometry_xfb_counter_patch"
+    fi
+    if git -C "$source_dir" apply --reverse --unidiff-zero --check "$geometry_payload_layout_patch" 2>/dev/null; then
+        git -C "$source_dir" apply --reverse --unidiff-zero "$geometry_payload_layout_patch"
+    fi
+    if git -C "$source_dir" apply --reverse --unidiff-zero --check "$geometry_xfb_emit_patch" 2>/dev/null; then
+        git -C "$source_dir" apply --reverse --unidiff-zero "$geometry_xfb_emit_patch"
+    fi
+    if git -C "$source_dir" apply --reverse --unidiff-zero --check "$geometry_xfb_runtime_patch" 2>/dev/null; then
+        git -C "$source_dir" apply --reverse --unidiff-zero "$geometry_xfb_runtime_patch"
+    fi
+    if git -C "$source_dir" apply --reverse --unidiff-zero --check "$geometry_xfb_patch" 2>/dev/null; then
+        git -C "$source_dir" apply --reverse --unidiff-zero "$geometry_xfb_patch"
+    fi
+    if git -C "$source_dir" apply --reverse --check "$geometry_patch" 2>/dev/null; then
+        git -C "$source_dir" apply --reverse "$geometry_patch"
+    fi
+    if git -C "$source_dir" apply --reverse --check "$depth_clip_patch" 2>/dev/null; then
+        git -C "$source_dir" apply --reverse "$depth_clip_patch"
+    fi
+fi
+checkout "$source_dir" https://github.com/utmapp/MoltenVK.git "$revision"
+patches_applied=0
+depth_clip_msl_applied=0
+residency_retirement_applied=0
+host_pointer_applied=0
+argument_buffer_hazard_applied=0
+texture_view_residency_applied=0
+extra_patch_applied=0
+post_patch_applied=0
+mesh_no_fragment_applied=0
+cleanup_patches() {
+    if test "$post_patch_applied" = 1; then
+        git -C "$source_dir" apply --reverse "$post_patch" || true
+    fi
+    for local_patch in $steamac_patch_files_reversed "$legacy_robust_patch" "$cache_size_patch" "$opaque_patch" "$blend_warning_patch" "$blend_patch" "$attachment_patch" "$draw_index_patch" "$dynamic_cache_patch" "$mesh_buffer_array_patch" "$reserved_types_patch" "$pipeline_cache_patch" "$mesh_no_fragment_patch" "$geometry_adjacency_patch" "$effective_topology_patch"; do
+        if git -C "$source_dir" apply --reverse --check "$local_patch" 2>/dev/null; then
+            git -C "$source_dir" apply --reverse "$local_patch"
+        fi
+    done
+    if test "$host_pointer_applied" = 1; then
+        git -C "$source_dir" apply --reverse "$host_pointer_patch" || true
+    fi
+    if test "$extra_patch_applied" = 1; then
+        git -C "$source_dir" apply --reverse "$extra_patch" || true
+    fi
+    if test "$texture_view_residency_applied" = 1; then
+        git -C "$source_dir" apply --reverse "$texture_view_residency_patch" || true
+    fi
+    if test "$argument_buffer_hazard_applied" = 1; then
+        git -C "$source_dir" apply --reverse "$argument_buffer_hazard_patch" || true
+    fi
+    if test "$residency_retirement_applied" = 1; then
+        git -C "$source_dir" apply --reverse "$residency_retirement_patch" || true
+    fi
+    if test "$depth_clip_msl_applied" = 1; then
+        git -C "$source_dir" apply --reverse "$depth_clip_msl_patch" || true
+    fi
+    depth_clip_msl_applied=0
+    if test "$patches_applied" -ge 13; then
+        git -C "$source_dir" apply --reverse "$semaphore_lifetime_patch" || true
+    fi
+    if test "$patches_applied" -ge 12; then
+        git -C "$source_dir" apply --reverse "$geometry_xfb_order_patch" || true
+    fi
+    if test "$patches_applied" -ge 11; then
+        git -C "$source_dir" apply --reverse --unidiff-zero "$geometry_xfb_capacity_patch" || true
+    fi
+    if test "$patches_applied" -ge 10; then
+        git -C "$source_dir" apply --reverse "$geometry_xfb_indirect_byte_count_patch" || true
+    fi
+    if test "$patches_applied" -ge 9; then
+        git -C "$source_dir" apply --reverse --unidiff-zero "$geometry_builtin_payload_layout_patch" || true
+    fi
+    if test "$patches_applied" -ge 8; then
+        git -C "$source_dir" apply --reverse --unidiff-zero "$geometry_gl_in_payload_patch" || true
+    fi
+    if test "$patches_applied" -ge 7; then
+        git -C "$source_dir" apply --reverse --unidiff-zero "$geometry_xfb_counter_patch" || true
+    fi
+    if test "$patches_applied" -ge 6; then
+        git -C "$source_dir" apply --reverse --unidiff-zero "$geometry_payload_layout_patch" || true
+    fi
+    if test "$patches_applied" -ge 5; then
+        git -C "$source_dir" apply --reverse --unidiff-zero "$geometry_xfb_emit_patch" || true
+    fi
+    if test "$patches_applied" -ge 4; then
+        git -C "$source_dir" apply --reverse --unidiff-zero "$geometry_xfb_runtime_patch" || true
+    fi
+    if test "$patches_applied" -ge 3; then
+        git -C "$source_dir" apply --reverse --unidiff-zero "$geometry_xfb_patch" || true
+    fi
+    if test "$patches_applied" -ge 2; then
+        git -C "$source_dir" apply --reverse "$geometry_patch" || true
+    fi
+    if test "$patches_applied" -ge 1; then
+        git -C "$source_dir" apply --reverse "$depth_clip_patch" || true
+    fi
+    patches_applied=0
+    residency_retirement_applied=0
+    argument_buffer_hazard_applied=0
+    texture_view_residency_applied=0
+    extra_patch_applied=0
+    mesh_no_fragment_applied=0
+}
+trap cleanup_patches EXIT HUP INT TERM
+
+git -C "$source_dir" apply --check "$depth_clip_patch"
+git -C "$source_dir" apply "$depth_clip_patch"
+patches_applied=1
+git -C "$source_dir" apply --check "$geometry_patch"
+git -C "$source_dir" apply "$geometry_patch"
+patches_applied=2
+
+mkdir -p "$output_dir" "$wrapper_dir"
+depth_clip_patch_sha256=$(shasum -a 256 "$depth_clip_patch" | awk '{print $1}')
+geometry_patch_sha256=$(shasum -a 256 "$geometry_patch" | awk '{print $1}')
+geometry_xfb_patch_sha256=$(shasum -a 256 "$geometry_xfb_patch" | awk '{print $1}')
+geometry_xfb_runtime_patch_sha256=$(shasum -a 256 "$geometry_xfb_runtime_patch" | awk '{print $1}')
+geometry_xfb_emit_patch_sha256=$(shasum -a 256 "$geometry_xfb_emit_patch" | awk '{print $1}')
+geometry_payload_layout_patch_sha256=$(shasum -a 256 "$geometry_payload_layout_patch" | awk '{print $1}')
+geometry_xfb_counter_patch_sha256=$(shasum -a 256 "$geometry_xfb_counter_patch" | awk '{print $1}')
+geometry_gl_in_payload_patch_sha256=$(shasum -a 256 "$geometry_gl_in_payload_patch" | awk '{print $1}')
+geometry_builtin_payload_layout_patch_sha256=$(shasum -a 256 "$geometry_builtin_payload_layout_patch" | awk '{print $1}')
+geometry_xfb_indirect_byte_count_patch_sha256=$(shasum -a 256 "$geometry_xfb_indirect_byte_count_patch" | awk '{print $1}')
+geometry_xfb_capacity_patch_sha256=$(shasum -a 256 "$geometry_xfb_capacity_patch" | awk '{print $1}')
+geometry_xfb_order_patch_sha256=$(shasum -a 256 "$geometry_xfb_order_patch" | awk '{print $1}')
+semaphore_lifetime_patch_sha256=$(shasum -a 256 "$semaphore_lifetime_patch" | awk '{print $1}')
+residency_retirement_patch_sha256=$(shasum -a 256 "$residency_retirement_patch" | awk '{print $1}')
+host_pointer_patch_sha256=$(shasum -a 256 "$host_pointer_patch" | awk '{print $1}')
+mesh_no_fragment_patch_sha256=$(shasum -a 256 "$mesh_no_fragment_patch" | awk '{print $1}')
+if test -n "$argument_buffer_hazard_patch"; then
+    argument_buffer_hazard_patch_sha256=$(shasum -a 256 "$argument_buffer_hazard_patch" | awk '{print $1}')
+else
+    argument_buffer_hazard_patch_sha256=none
+fi
+if test -n "$texture_view_residency_patch"; then
+    texture_view_residency_patch_sha256=$(shasum -a 256 "$texture_view_residency_patch" | awk '{print $1}')
+else
+    texture_view_residency_patch_sha256=none
+fi
+if test -n "$extra_patch"; then
+    extra_patch_sha256=$(shasum -a 256 "$extra_patch" | awk '{print $1}')
+else
+    extra_patch_sha256=none
+fi
+inputs=$(printf '%s\n' "$revision" "$depth_clip_upstream_pr" "$depth_clip_msl_sha256" "$depth_clip_patch_sha256" "$geometry_patch_sha256" "$geometry_xfb_patch_sha256" "$geometry_xfb_runtime_patch_sha256" "$geometry_xfb_emit_patch_sha256" "$geometry_payload_layout_patch_sha256" "$geometry_xfb_counter_patch_sha256" "$geometry_gl_in_payload_patch_sha256" "$geometry_builtin_payload_layout_patch_sha256" "$geometry_xfb_indirect_byte_count_patch_sha256" "$geometry_xfb_capacity_patch_sha256" "$geometry_xfb_order_patch_sha256" "$semaphore_lifetime_patch_sha256" "$residency_retirement_patch_sha256" "$argument_buffer_hazard_patch_sha256" "$texture_view_residency_patch_sha256" "$extra_patch_sha256" "$(xcodebuild -version)" "$(xcrun --sdk macosx --show-sdk-version)" 'arm64 Release deployment=26.0'; shasum -a 256 "$0")
+inputs=$(printf '%s\n' "$inputs" "$host_pointer_patch_sha256" "$mesh_no_fragment_patch_sha256")
+geometry_adjacency_patch_sha256=$(shasum -a 256 "$geometry_adjacency_patch" | awk '{print $1}')
+pipeline_cache_patch_sha256=$(shasum -a 256 "$pipeline_cache_patch" | awk '{print $1}')
+inputs=$(printf '%s\n' "$inputs" "$geometry_adjacency_patch_sha256" "$pipeline_cache_patch_sha256")
+reserved_types_patch_sha256=$(shasum -a 256 "$reserved_types_patch" | awk '{print $1}')
+inputs=$(printf '%s\n' "$inputs" "$reserved_types_patch_sha256")
+mesh_buffer_array_patch_sha256=$(shasum -a 256 "$mesh_buffer_array_patch" | awk '{print $1}')
+inputs=$(printf '%s\n' "$inputs" "$mesh_buffer_array_patch_sha256")
+if test -n "$post_patch"; then
+    post_patch_sha256=$(shasum -a 256 "$post_patch" | awk '{print $1}')
+else
+    post_patch_sha256=none
+fi
+dynamic_cache_patch_sha256=$(shasum -a 256 "$dynamic_cache_patch" | awk '{print $1}')
+effective_topology_patch_sha256=$(shasum -a 256 "$effective_topology_patch" | awk '{print $1}')
+inputs=$(printf '%s\n' "$inputs" "$post_patch_sha256" "$dynamic_cache_patch_sha256" "$effective_topology_patch_sha256")
+draw_index_patch_sha256=$(shasum -a 256 "$draw_index_patch" | awk '{print $1}')
+inputs=$(printf '%s\n' "$inputs" "$draw_index_patch_sha256")
+attachment_patch_sha256=$(shasum -a 256 "$attachment_patch" | awk '{print $1}')
+inputs=$(printf '%s\n' "$inputs" "$attachment_patch_sha256")
+blend_patch_sha256=$(shasum -a 256 "$blend_patch" | awk '{print $1}')
+blend_warning_patch_sha256=$(shasum -a 256 "$blend_warning_patch" | awk '{print $1}')
+opaque_patch_sha256=$(shasum -a 256 "$opaque_patch" | awk '{print $1}')
+inputs=$(printf '%s\n' "$inputs" "$blend_patch_sha256" "$blend_warning_patch_sha256" "$opaque_patch_sha256")
+cache_size_patch_sha256=$(shasum -a 256 "$cache_size_patch" | awk '{print $1}')
+inputs=$(printf '%s\n' "$inputs" "$cache_size_patch_sha256")
+legacy_robust_patch_sha256=$(shasum -a 256 "$legacy_robust_patch" | awk '{print $1}')
+inputs=$(printf '%s\n' "$inputs" "$legacy_robust_patch_sha256")
+steamac_patch_sha256=
+for patch in $steamac_patch_files; do
+    steamac_patch_sha256="$steamac_patch_sha256 $(basename "$patch" .patch)=$(shasum -a 256 "$patch" | awk '{print $1}')"
+done
+inputs=$(printf '%s\n' "$inputs" $steamac_patch_sha256)
+if test -f "$output_dir/build.inputs" && test -f "$output_dir/libMoltenVK.dylib" &&
+   test "$(cat "$output_dir/build.inputs")" = "$inputs" &&
+   (cd "$output_dir" && shasum -a 256 -c artifacts.sha256 >/dev/null 2>&1); then
+    printf '%s\n' 'pinned ARM64 MoltenVK is already built'
+    exit 0
+fi
+
+# Pre-fetch shallow, pinned dependencies. fetchDependencies will then reuse
+# these repositories, rather than cloning their entire histories.
+while IFS='|' read -r name repository path; do
+    commit=$(cat "$source_dir/ExternalRevisions/${name}_repo_revision")
+    checkout "$source_dir/External/$path" "$repository" "$commit"
+done <<'DEPS'
+cereal|https://github.com/USCiLab/cereal.git|cereal
+Vulkan-Headers|https://github.com/KhronosGroup/Vulkan-Headers.git|Vulkan-Headers
+SPIRV-Cross|https://github.com/utmapp/SPIRV-Cross.git|SPIRV-Cross
+SPIRV-Tools|https://github.com/KhronosGroup/SPIRV-Tools.git|SPIRV-Tools
+SPIRV-Headers|https://github.com/KhronosGroup/SPIRV-Headers.git|SPIRV-Tools/external/spirv-headers
+Vulkan-Tools|https://github.com/KhronosGroup/Vulkan-Tools.git|Vulkan-Tools
+Volk|https://github.com/zeux/Volk.git|Volk
+DEPS
+
+# Upstream invokes xcodebuild recursively. Scope this wrapper to this build;
+# do not change global Xcode preferences or allow automatic host-wide jobs.
+cat > "$wrapper_dir/xcodebuild" <<'WRAPPER'
+#!/bin/sh
+for argument do
+    case "$argument" in
+        -create-xcframework|-version|-showsdks) exec /usr/bin/xcodebuild "$@" ;;
+    esac
+done
+exec /usr/bin/xcodebuild -jobs "${LIMEN_BUILD_JOBS:-2}" "$@" \
+    ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO \
+    MACOSX_DEPLOYMENT_TARGET=26.0 COMPILER_INDEX_STORE_ENABLE=NO \
+    "OTHER_CFLAGS=\$(inherited) $CFLAGS" \
+    "OTHER_CPLUSPLUSFLAGS=\$(inherited) $CXXFLAGS"
+WRAPPER
+chmod 0755 "$wrapper_dir/xcodebuild"
+# fetchDependencies force-checks out its dependencies. Fetch first, then
+# patch and build explicitly; otherwise it silently removes the MSL fix.
+(
+    cd "$source_dir"
+    ./fetchDependencies --none --keep-cache
+) > "$output_dir/build.log" 2>&1
+git -C "$source_dir" apply --unidiff-zero --check "$geometry_xfb_patch"
+git -C "$source_dir" apply --unidiff-zero "$geometry_xfb_patch"
+patches_applied=3
+git -C "$source_dir" apply --unidiff-zero --check "$geometry_xfb_runtime_patch"
+git -C "$source_dir" apply --unidiff-zero "$geometry_xfb_runtime_patch"
+patches_applied=4
+git -C "$source_dir" apply --unidiff-zero --check "$geometry_xfb_emit_patch"
+git -C "$source_dir" apply --unidiff-zero "$geometry_xfb_emit_patch"
+patches_applied=5
+git -C "$source_dir" apply --unidiff-zero --check "$geometry_payload_layout_patch"
+git -C "$source_dir" apply --unidiff-zero "$geometry_payload_layout_patch"
+patches_applied=6
+git -C "$source_dir" apply --unidiff-zero --check "$geometry_xfb_counter_patch"
+git -C "$source_dir" apply --unidiff-zero "$geometry_xfb_counter_patch"
+patches_applied=7
+git -C "$source_dir" apply --unidiff-zero --check "$geometry_gl_in_payload_patch"
+git -C "$source_dir" apply --unidiff-zero "$geometry_gl_in_payload_patch"
+patches_applied=8
+git -C "$source_dir" apply --unidiff-zero --check "$geometry_builtin_payload_layout_patch"
+git -C "$source_dir" apply --unidiff-zero "$geometry_builtin_payload_layout_patch"
+patches_applied=9
+git -C "$source_dir" apply --check "$geometry_xfb_indirect_byte_count_patch"
+git -C "$source_dir" apply "$geometry_xfb_indirect_byte_count_patch"
+patches_applied=10
+git -C "$source_dir" apply --unidiff-zero --check "$geometry_xfb_capacity_patch"
+git -C "$source_dir" apply --unidiff-zero "$geometry_xfb_capacity_patch"
+patches_applied=11
+git -C "$source_dir" apply --check "$geometry_xfb_order_patch"
+git -C "$source_dir" apply "$geometry_xfb_order_patch"
+patches_applied=12
+git -C "$source_dir" apply --check "$depth_clip_msl_patch"
+git -C "$source_dir" apply "$depth_clip_msl_patch"
+depth_clip_msl_applied=1
+git -C "$source_dir" apply --check "$semaphore_lifetime_patch"
+git -C "$source_dir" apply "$semaphore_lifetime_patch"
+patches_applied=13
+git -C "$source_dir" apply --check "$residency_retirement_patch"
+git -C "$source_dir" apply "$residency_retirement_patch"
+residency_retirement_applied=1
+git -C "$source_dir" apply --check "$host_pointer_patch"
+git -C "$source_dir" apply "$host_pointer_patch"
+host_pointer_applied=1
+if test -n "$argument_buffer_hazard_patch"; then
+    git -C "$source_dir" apply --check "$argument_buffer_hazard_patch"
+    git -C "$source_dir" apply "$argument_buffer_hazard_patch"
+    argument_buffer_hazard_applied=1
+fi
+if test -n "$texture_view_residency_patch"; then
+    git -C "$source_dir" apply --check "$texture_view_residency_patch"
+    git -C "$source_dir" apply "$texture_view_residency_patch"
+    texture_view_residency_applied=1
+fi
+if test -n "$extra_patch"; then
+    git -C "$source_dir" apply --check "$extra_patch"
+    git -C "$source_dir" apply "$extra_patch"
+    extra_patch_applied=1
+fi
+for local_patch in "$effective_topology_patch" "$geometry_adjacency_patch" "$mesh_no_fragment_patch" "$pipeline_cache_patch" "$reserved_types_patch" "$mesh_buffer_array_patch" "$dynamic_cache_patch" "$draw_index_patch" "$attachment_patch" "$blend_patch" "$blend_warning_patch" "$opaque_patch" "$cache_size_patch" "$legacy_robust_patch" $steamac_patch_files; do
+    git -C "$source_dir" apply --check "$local_patch"
+    git -C "$source_dir" apply "$local_patch"
+done
+mesh_no_fragment_applied=1
+# Validate the canonical schema before an explicitly hashed candidate changes
+# code generation and supplies its own incompatible cache UUID.
+rg -Fq 'NSSwapHostIntToBig(0x4c4d0003)' "$source_dir/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm"
+if test -n "$post_patch"; then
+    git -C "$source_dir" apply --check "$post_patch"
+    git -C "$source_dir" apply "$post_patch"
+    post_patch_applied=1
+fi
+rg -q 'payload\.primitiveIndex = positionInGrid\.x' "$source_dir/External/SPIRV-Cross/spirv_msl.cpp"
+rg -q 'spvPrimitiveIndex' "$source_dir/External/SPIRV-Cross/spirv_msl.cpp"
+rg -q 'spvXfbBaseBuffer' "$source_dir/External/SPIRV-Cross/spirv_msl.cpp"
+rg -q 'spvXfbVertexOrdinal = spvPrimitiveIndex \*' "$source_dir/External/SPIRV-Cross/spirv_msl.cpp"
+rg -q 'xfb_counter_buffer_index' "$source_dir/External/SPIRV-Cross/spirv_msl.hpp"
+rg -q 'xfb_base_buffer_index' "$source_dir/External/SPIRV-Cross/spirv_msl.hpp"
+rg -q 'builtin_block_type_is_required = is_mesh_shader() || msl_options.for_mesh_pipeline' "$source_dir/External/SPIRV-Cross/spirv_msl.cpp"
+rg -q '_limen_per_vertex' "$source_dir/External/SPIRV-Cross/spirv_msl.cpp"
+rg -q 'atomic_fetch_max_explicit' "$source_dir/External/SPIRV-Cross/spirv_msl.cpp"
+rg -Fq 'MVKAddCmd(DrawIndirectByteCount' "$source_dir/MoltenVK/MoltenVK/Vulkan/vulkan.mm"
+rg -Fq 'zero_missing_vertex_attributes = true' "$source_dir/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm"
+"$project_dir/scripts/check-moltenvk-geometry-patch" "$source_dir"
+(
+    cd "$source_dir"
+    export PATH="$wrapper_dir:$PATH"
+    SKIP_PACKAGING=Y xcodebuild build -project ExternalDependencies.xcodeproj \
+        -scheme ExternalDependencies-macOS -destination 'generic/platform=macOS' \
+        -configuration Release -derivedDataPath External/build/Intermediates/macOS
+    PROJECT_DIR="$source_dir" CONFIGURATION=Release KEEP_CACHE=Y \
+        bash Scripts/create_ext_lib_xcframeworks.sh
+    PROJECT_DIR="$source_dir" CONFIGURATION=Release KEEP_CACHE=Y \
+        bash Scripts/package_ext_libs_finish.sh
+    "$project_dir/scripts/check-moltenvk-geometry-patch" "$source_dir"
+    xcodebuild build -project MoltenVKPackaging.xcodeproj \
+        -scheme 'MoltenVK Package (macOS only)' -configuration Release \
+        -sdk macosx -arch arm64
+) >> "$output_dir/build.log" 2>&1
+
+artifact="$source_dir/Package/Release/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib"
+# Keep the compiler ABI used for native regressions. Cleanup reverses patches
+# in the source checkout; its headers then no longer match this static library.
+mkdir -p "$output_dir/compiler/include"
+cp "$source_dir/External/SPIRV-Cross/"*.hpp "$source_dir/External/SPIRV-Cross/"*.h "$output_dir/compiler/include/"
+cp "$source_dir/External/build/Release/SPIRVCross.xcframework/macos-arm64/libSPIRVCross.a" "$output_dir/compiler/"
+test "$(lipo -archs "$artifact")" = arm64 || {
+    echo 'MoltenVK is not ARM64-only' >&2
+    exit 1
+}
+install -m 0755 "$artifact" "$output_dir/libMoltenVK.dylib"
+install_name_tool -id '@rpath/libMoltenVK.dylib' "$output_dir/libMoltenVK.dylib"
+codesign --force --sign - "$output_dir/libMoltenVK.dylib"
+cp "$source_dir/LICENSE" "$output_dir/LICENSE"
+{
+    printf 'moltenvk_revision=%s\n' "$revision"
+    printf 'depth_clip_upstream_pr=%s\ndepth_clip_patch_sha256=%s\n' "$depth_clip_upstream_pr" "$depth_clip_patch_sha256"
+    printf 'depth_clip_msl_patch_sha256=%s\n' "$depth_clip_msl_sha256"
+    printf 'geometry_patch_sha256=%s\n' "$geometry_patch_sha256"
+    printf 'geometry_xfb_patch_sha256=%s\n' "$geometry_xfb_patch_sha256"
+    printf 'geometry_xfb_runtime_patch_sha256=%s\n' "$geometry_xfb_runtime_patch_sha256"
+    printf 'geometry_xfb_emit_patch_sha256=%s\n' "$geometry_xfb_emit_patch_sha256"
+    printf 'geometry_payload_layout_patch_sha256=%s\n' "$geometry_payload_layout_patch_sha256"
+    printf 'geometry_xfb_counter_patch_sha256=%s\n' "$geometry_xfb_counter_patch_sha256"
+    printf 'geometry_gl_in_payload_patch_sha256=%s\n' "$geometry_gl_in_payload_patch_sha256"
+    printf 'geometry_builtin_payload_layout_patch_sha256=%s\n' "$geometry_builtin_payload_layout_patch_sha256"
+    printf 'geometry_xfb_indirect_byte_count_patch_sha256=%s\n' "$geometry_xfb_indirect_byte_count_patch_sha256"
+    printf 'geometry_xfb_capacity_patch_sha256=%s\n' "$geometry_xfb_capacity_patch_sha256"
+    printf 'geometry_xfb_order_patch_sha256=%s\n' "$geometry_xfb_order_patch_sha256"
+    printf 'semaphore_lifetime_patch_sha256=%s\n' "$semaphore_lifetime_patch_sha256"
+    printf 'residency_retirement_patch_sha256=%s\n' "$residency_retirement_patch_sha256"
+    printf 'host_pointer_upstream_head=2c8ec932c183f00ddc8324a295de6d4b1b93d980\n'
+    printf 'host_pointer_patch_sha256=%s\n' "$host_pointer_patch_sha256"
+    printf 'mesh_no_fragment_patch_sha256=%s\n' "$mesh_no_fragment_patch_sha256"
+    printf 'geometry_adjacency_patch_sha256=%s\n' "$geometry_adjacency_patch_sha256"
+    printf 'pipeline_cache_patch_sha256=%s\n' "$pipeline_cache_patch_sha256"
+    printf 'reserved_types_upstream_commit=cd3fcb2603ede297edb90ab5a679e4ac814055e2\nreserved_types_patch_sha256=%s\n' "$reserved_types_patch_sha256"
+    printf 'mesh_buffer_array_patch_sha256=%s\n' "$mesh_buffer_array_patch_sha256"
+    printf 'dynamic_cache_upstream_commit=cbe497918d1d24772de4753eaa199be74fa62d07\ndynamic_cache_patch_sha256=%s\n' "$dynamic_cache_patch_sha256"
+    printf 'effective_topology_upstream_commit=368e50db3326e8d98294ae5a1fdd94acacde99e5\neffective_topology_patch_sha256=%s\n' "$effective_topology_patch_sha256"
+    printf 'draw_index_upstream_pr=2742\ndraw_index_spirv_cross_upstream_pr=2634\ndraw_index_patch_sha256=%s\n' "$draw_index_patch_sha256"
+    printf 'dead_attachment_upstream_issue=2810\nattachment_patch_sha256=%s\n' "$attachment_patch_sha256"
+    printf 'blend_upstream_commit=fb9f6c70d03e9fbd9860d87115d24a6c64ee43cb\nblend_patch_sha256=%s\n' "$blend_patch_sha256"
+    printf 'blend_warning_upstream_commit=f92b64c3a5084c6cfa78f581e0b863b40d2d16fa\nblend_warning_patch_sha256=%s\n' "$blend_warning_patch_sha256"
+    printf 'opaque_upstream_commit=2549b079220cd6cc02005e99967aba6eb3b05ea6\nopaque_patch_sha256=%s\n' "$opaque_patch_sha256"
+    printf 'argument_buffer_hazard_patch_sha256=%s\n' "$argument_buffer_hazard_patch_sha256"
+    printf 'texture_view_residency_patch_sha256=%s\n' "$texture_view_residency_patch_sha256"
+    printf 'extra_patch_sha256=%s\n' "$extra_patch_sha256"
+    printf 'post_patch_sha256=%s\n' "$post_patch_sha256"
+    printf 'architecture=arm64\nconfiguration=Release\nminimum_macos=26.0\n'
+    printf 'cache_size_upstream_commit=75b2e473005c6f5cfe99cfc558465fddd0781b4a\ncache_size_patch_sha256=%s\n' "$cache_size_patch_sha256"
+    printf 'legacy_robust_struct_upstream_pr=https://github.com/utmapp/SPIRV-Cross/pull/1\nlegacy_robust_patch_sha256=%s\n' "$legacy_robust_patch_sha256"
+    printf 'steamac_origin=https://github.com/fxgl/steamac/tree/6ef3992d869e41291bb2841bef2e71ae318d2a02\n'
+    printf 'query_availability_upstream_commit=701747d61a0484e91c205e081a24ca592ffa12b4\npixel_formats_upstream_commit=2da7c3cb62b30794d279a5c895bee17de0d98aab\n'
+    for entry in $steamac_patch_sha256; do
+        printf 'patch_sha256_%s\n' "$entry"
+    done
+    for pin in "$source_dir"/ExternalRevisions/*_repo_revision; do
+        printf '%s=%s\n' "$(basename "$pin")" "$(cat "$pin")"
+    done
+    xcodebuild -version
+    xcrun --sdk macosx --show-sdk-version
+} > "$output_dir/build.lock"
+(cd "$output_dir" && shasum -a 256 libMoltenVK.dylib > artifacts.sha256)
+printf '%s\n' "$inputs" > "$output_dir/build.inputs"
+otool -L "$output_dir/libMoltenVK.dylib" > "$output_dir/linked-libraries.txt"
+file "$output_dir/libMoltenVK.dylib"
+cat "$output_dir/artifacts.sha256"

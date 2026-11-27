@@ -1,0 +1,596 @@
+Subject: [PATCH] proxy/server: bound Darwin stream records before receiving them
+
+The SOCK_STREAM receive paths replaced the caller's iovec capacity with the
+peer's header length, so a longer record overwrote the caller's buffer (the
+proxy's create_context and create_resource replies are on the stack). The
+proxy also accepted a short fixed reply, leaving the reply partly unset.
+Received fds leaked when a read failed after the header, and later reads
+reused the control buffer, so a second SCM_RIGHTS could overwrite them.
+
+Check the header length before receiving payload: proxy replies must be
+exactly the caller's size, as the SOCK_SEQPACKET path already requires;
+server requests must be nonzero and fit, and keep their per-opcode size
+check. Every failure closes the received fds and shuts the stream down,
+since a rejected record leaves the stream unsynchronized.
+
+XNU installs every attached fd even when the receiver's control buffer is
+too small, sets MSG_CTRUNC and reports the untruncated cmsg_len, so fds that
+do not fit are open but invisible. The Darwin path therefore receives the
+first segment into an internal 64-fd control buffer (protocol maximum 8),
+fails when more fds arrive than the caller accepts, and only then copies
+them into the caller's buffer. XNU also installs fds attached to a later
+segment when the read has no control buffer, without MSG_CTRUNC, so later
+reads use a second internal buffer and any fds there fail the record. Every
+fd count derived from cmsg_len is clamped to msg_controllen. Fds beyond the
+internal buffer cannot be reclaimed; such a record still fails closed.
+Both paths also reject more fds than requested (CMSG_SPACE padding admits
+two in a one-fd buffer on LP64 Linux) and skip memcpy with no fds (as
+upstream 06abc4f6 does for the server).
+
+Upstream checked 2026-11-02: virglrenderer main e0a1caf3b147 and UTM
+macos-next b6c4d36e1240 carry the same Darwin code from !1600; no open or
+merged MR changes it.
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1600
+Apply after 0006. Assisted-by: LLM
+
+diff --git a/server/render_socket.c b/server/render_socket.c
+index 464b24f6..6c4f405b 100644
+--- a/server/render_socket.c
++++ b/server/render_socket.c
+@@ -79,19 +79,95 @@ render_socket_fini(struct render_socket *socket)
+    close(socket->fd);
+ }
+ 
++/* Whole fds a SCM_RIGHTS cmsg carries inside msg's control buffer.  Darwin
++ * reports the untruncated cmsg_len after MSG_CTRUNC, so never trust it past
++ * msg_controllen. */
++static int
++cmsg_fd_count(const struct msghdr *msg, const struct cmsghdr *cmsg)
++{
++   if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS ||
++       cmsg->cmsg_len < CMSG_LEN(0))
++      return 0;
++   const char *data = (const char *)CMSG_DATA(cmsg);
++   const char *end = (const char *)msg->msg_control + msg->msg_controllen;
++   size_t len = cmsg->cmsg_len - CMSG_LEN(0);
++   const size_t avail = data < end ? (size_t)(end - data) : 0;
++   if (len > avail)
++      len = avail;
++   return (int)(len / sizeof(int));
++}
++
+ static const int *
+ get_received_fds(const struct msghdr *msg, int *out_count)
+ {
+-   const struct cmsghdr *cmsg = CMSG_FIRSTHDR(msg);
+-   if (unlikely(!cmsg || cmsg->cmsg_level != SOL_SOCKET ||
+-                cmsg->cmsg_type != SCM_RIGHTS || cmsg->cmsg_len < CMSG_LEN(0))) {
+-      *out_count = 0;
+-      return NULL;
++   const struct cmsghdr *cmsg = msg->msg_control ? CMSG_FIRSTHDR(msg) : NULL;
++   *out_count = cmsg ? cmsg_fd_count(msg, cmsg) : 0;
++   return *out_count ? (const int *)CMSG_DATA(cmsg) : NULL;
++}
++
++/* Close every descriptor delivered with a message that is being rejected. */
++static void
++close_received_fds(const struct msghdr *msg)
++{
++   if (!msg->msg_control)
++      return;
++   for (const struct cmsghdr *cmsg = CMSG_FIRSTHDR(msg); cmsg;
++        cmsg = CMSG_NXTHDR((struct msghdr *)msg, (struct cmsghdr *)cmsg)) {
++      const int *fds = (const int *)CMSG_DATA(cmsg);
++      const int count = cmsg_fd_count(msg, cmsg);
++      for (int i = 0; i < count; i++)
++         close(fds[i]);
++   }
++}
++
++#ifdef __APPLE__
++/* The first segment is received into an internal control buffer sized well
++ * above the protocol's 8-fd maximum.  XNU installs every attached fd even
++ * when the receiver's buffer cannot hold its number (it sets MSG_CTRUNC and
++ * reports the full cmsg_len), so a caller-sized buffer would leak fds it
++ * cannot see.  Fds beyond this buffer still cannot be reclaimed; such a
++ * record fails closed. */
++#define SOCKET_RECEIVE_CONTROL_FDS 64
++
++/* Move fds from the internal control buffer into the caller's.  Fails
++ * without closing them when they do not all fit. */
++static bool
++deliver_received_fds(const struct msghdr *received, struct msghdr *msg)
++{
++   int total = 0;
++   if (received->msg_controllen) {
++      for (const struct cmsghdr *cmsg = CMSG_FIRSTHDR(received); cmsg;
++           cmsg = CMSG_NXTHDR((struct msghdr *)received, (struct cmsghdr *)cmsg))
++         total += cmsg_fd_count(received, cmsg);
++   }
++
++   const size_t capacity = msg->msg_control && msg->msg_controllen >= CMSG_LEN(0)
++                              ? (msg->msg_controllen - CMSG_LEN(0)) / sizeof(int)
++                              : 0;
++   if ((size_t)total > capacity) {
++      render_log("failed to receive message: %d fds, room for %zu", total, capacity);
++      return false;
++   }
++   if (!total) {
++      msg->msg_controllen = 0;
++      return true;
+    }
+ 
+-   *out_count = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+-   return (const int *)CMSG_DATA(cmsg);
++   struct cmsghdr *out = CMSG_FIRSTHDR(msg);
++   out->cmsg_level = SOL_SOCKET;
++   out->cmsg_type = SCM_RIGHTS;
++   out->cmsg_len = CMSG_LEN(sizeof(int) * total);
++   char *dst = (char *)CMSG_DATA(out);
++   for (const struct cmsghdr *cmsg = CMSG_FIRSTHDR(received); cmsg;
++        cmsg = CMSG_NXTHDR((struct msghdr *)received, (struct cmsghdr *)cmsg)) {
++      const size_t size = sizeof(int) * cmsg_fd_count(received, cmsg);
++      memcpy(dst, CMSG_DATA(cmsg), size);
++      dst += size;
++   }
++   msg->msg_controllen = CMSG_LEN(sizeof(int) * total);
++   return true;
+ }
++#endif
+ 
+ #ifdef __APPLE__
+ enum socket_state {
+@@ -105,9 +181,24 @@ static bool
+ render_socket_recvmsg(struct render_socket *socket, struct msghdr *msg, size_t *out_size)
+ {
+ #ifdef __APPLE__
+-   enum socket_state state = SOCKET_STATE_FIRST_MSG;
++   /* A stream socket has no record boundaries: each record is a length
++    * header and payload, and SCM_RIGHTS arrive with the header's first
++    * segment.  They are received into an internal control buffer and moved
++    * to the caller's only on success; every failure closes them and shuts
++    * the socket down, because a rejected record leaves the stream
++    * unsynchronized.  XNU installs fds attached to any segment even when a
++    * read passes no control buffer, without reporting MSG_CTRUNC, so every
++    * read passes one: later segments use a second buffer, and any fds they
++    * deliver are closed and fail the record. */
+    struct render_context_socket_header hdr = {0};
+-   ssize_t want = sizeof(hdr);
++   const size_t capacity = msg->msg_iov[0].iov_len;
++   size_t want = sizeof(hdr);
++   bool in_header = true;
++   union {
++      char buf[CMSG_SPACE(sizeof(int) * SOCKET_RECEIVE_CONTROL_FDS)];
++      struct cmsghdr align;
++   } control, late_control;
++   bool first_segment = true;
+    struct msghdr _msg = {
+       .msg_iov =
+          &(struct iovec){
+@@ -115,68 +206,80 @@ render_socket_recvmsg(struct render_socket *socket, struct msghdr *msg, size_t *
+             .iov_len = want,
+          },
+       .msg_iovlen = 1,
+-      .msg_control = msg->msg_control,
+-      .msg_controllen = msg->msg_controllen,
+    };
+-   socklen_t _msg_controllen;
++   struct msghdr received = { .msg_control = control.buf };
+ 
+    assert(msg->msg_iovlen == 1);
+-
+    *out_size = 0;
+-   do {
++   while (true) {
++      /* Keep the first segment's fds in control; later reads must not
++       * overwrite them. */
++      _msg.msg_control = first_segment ? control.buf : late_control.buf;
++      _msg.msg_controllen = sizeof(control.buf);
+       const ssize_t s = recvmsg(socket->fd, &_msg, MSG_CMSG_CLOEXEC);
+       if (unlikely(s < 0)) {
+          if (errno == EAGAIN || errno == EINTR)
+             continue;
+ 
+          render_log("failed to receive message: %s", strerror(errno));
+-         return false;
++         goto fail;
+       }
+       if (unlikely(s == 0)) {
+-         /* Peer closed the socket. */
+          render_log("socket disconnected");
+-         return false;
++         goto fail;
+       }
+ 
+-      if (state == SOCKET_STATE_FIRST_MSG) {
+-         _msg_controllen = _msg.msg_controllen;
+-         state = SOCKET_STATE_HEADER;
+-      } else {
+-         /* retain the cmsg from first message */
+-         assert(_msg.msg_controllen == 0);
++      if (first_segment) {
++         received.msg_controllen = _msg.msg_controllen;
++         first_segment = false;
++      } else if (unlikely(_msg.msg_controllen)) {
++         /* No sender attaches fds after the header's first segment. */
++         close_received_fds(&_msg);
++         render_log("failed to receive message: fds on a later segment");
++         goto fail;
+       }
+ 
++      /* Still set with the internal buffer: more fds than it holds were
++       * attached.  Close the visible ones; XNU's excess cannot be reached. */
+       if (unlikely(_msg.msg_flags & MSG_CTRUNC)) {
+          render_log("failed to receive message: truncated");
+-
+-         int fd_count;
+-         const int *fds = get_received_fds(&_msg, &fd_count);
+-         for (int i = 0; i < fd_count; i++)
+-            close(fds[i]);
+-
+-         return false;
+-      }
+-
+-      if (s <= want) {
+-         _msg.msg_iov[0].iov_base = (char *)_msg.msg_iov[0].iov_base + s;
+-         _msg.msg_iov[0].iov_len -= s;
+-         want -= s;
++         goto fail;
+       }
+ 
+-      if (state == SOCKET_STATE_DATA) {
+-         *out_size += s;
+-      }
+-
+-      if (!want && state == SOCKET_STATE_HEADER) {
+-         want = ntohl(hdr.length);
++      assert((size_t)s <= want);
++      _msg.msg_iov[0].iov_base = (char *)_msg.msg_iov[0].iov_base + s;
++      _msg.msg_iov[0].iov_len -= s;
++      want -= s;
++      if (want)
++         continue;
++
++      if (in_header) {
++         const uint32_t length = ntohl(hdr.length);
++         /* Requests vary in size; the dispatcher checks each opcode's exact
++          * size.  Never receive more than the caller's buffer holds. */
++         if (unlikely(!length || length > capacity)) {
++            render_log("failed to receive message: length %u, capacity %zu", length,
++                       capacity);
++            goto fail;
++         }
++         in_header = false;
++         want = length;
+          _msg.msg_iov[0].iov_base = msg->msg_iov[0].iov_base;
+          _msg.msg_iov[0].iov_len = want;
+-         state = SOCKET_STATE_DATA;
+-      } else if (!want && state == SOCKET_STATE_DATA) {
+-         msg->msg_controllen = _msg_controllen;
+-         break;
++         continue;
+       }
+-   } while (true);
++
++      if (!deliver_received_fds(&received, msg))
++         goto fail;
++      *out_size = (size_t)((char *)_msg.msg_iov[0].iov_base -
++                           (char *)msg->msg_iov[0].iov_base);
++      return true;
++   }
++
++fail:
++   close_received_fds(&received);
++   shutdown(socket->fd, SHUT_RDWR);
++   return false;
+ #else
+    do {
+       const ssize_t s = recvmsg(socket->fd, msg, MSG_CMSG_CLOEXEC);
+@@ -194,10 +297,7 @@ render_socket_recvmsg(struct render_socket *socket, struct msghdr *msg, size_t *
+       if (unlikely(msg->msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
+          render_log("failed to receive message: truncated");
+ 
+-         int fd_count;
+-         const int *fds = get_received_fds(msg, &fd_count);
+-         for (int i = 0; i < fd_count; i++)
+-            close(fds[i]);
++         close_received_fds(msg);
+ 
+          return false;
+       }
+@@ -245,9 +345,16 @@ render_socket_receive_request_internal(struct render_socket *socket,
+    if (max_fd_count) {
+       int received_fd_count;
+       const int *received_fds = get_received_fds(&msg, &received_fd_count);
+-      assert(received_fd_count <= max_fd_count);
++      /* CMSG_SPACE padding can admit more fds than requested. */
++      if (unlikely(received_fd_count > max_fd_count)) {
++         render_log("failed to receive message: %d fds, expected at most %d",
++                   received_fd_count, max_fd_count);
++         close_received_fds(&msg);
++         return false;
++      }
+ 
+-      memcpy(fds, received_fds, sizeof(*fds) * received_fd_count);
++      if (received_fd_count)
++         memcpy(fds, received_fds, sizeof(*fds) * received_fd_count);
+       *out_fd_count = received_fd_count;
+    } else if (out_fd_count) {
+       *out_fd_count = 0;
+diff --git a/src/proxy/proxy_socket.c b/src/proxy/proxy_socket.c
+index f86ff832..e6b7d0ed 100644
+--- a/src/proxy/proxy_socket.c
++++ b/src/proxy/proxy_socket.c
+@@ -117,19 +117,95 @@ proxy_socket_is_connected(const struct proxy_socket *socket)
+    }
+ }
+ 
++/* Whole fds a SCM_RIGHTS cmsg carries inside msg's control buffer.  Darwin
++ * reports the untruncated cmsg_len after MSG_CTRUNC, so never trust it past
++ * msg_controllen. */
++static int
++cmsg_fd_count(const struct msghdr *msg, const struct cmsghdr *cmsg)
++{
++   if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS ||
++       cmsg->cmsg_len < CMSG_LEN(0))
++      return 0;
++   const char *data = (const char *)CMSG_DATA(cmsg);
++   const char *end = (const char *)msg->msg_control + msg->msg_controllen;
++   size_t len = cmsg->cmsg_len - CMSG_LEN(0);
++   const size_t avail = data < end ? (size_t)(end - data) : 0;
++   if (len > avail)
++      len = avail;
++   return (int)(len / sizeof(int));
++}
++
+ static const int *
+ get_received_fds(const struct msghdr *msg, int *out_count)
+ {
+-   const struct cmsghdr *cmsg = CMSG_FIRSTHDR(msg);
+-   if (unlikely(!cmsg || cmsg->cmsg_level != SOL_SOCKET ||
+-                cmsg->cmsg_type != SCM_RIGHTS || cmsg->cmsg_len < CMSG_LEN(0))) {
+-      *out_count = 0;
+-      return NULL;
++   const struct cmsghdr *cmsg = msg->msg_control ? CMSG_FIRSTHDR(msg) : NULL;
++   *out_count = cmsg ? cmsg_fd_count(msg, cmsg) : 0;
++   return *out_count ? (const int *)CMSG_DATA(cmsg) : NULL;
++}
++
++/* Close every descriptor delivered with a message that is being rejected. */
++static void
++close_received_fds(const struct msghdr *msg)
++{
++   if (!msg->msg_control)
++      return;
++   for (const struct cmsghdr *cmsg = CMSG_FIRSTHDR(msg); cmsg;
++        cmsg = CMSG_NXTHDR((struct msghdr *)msg, (struct cmsghdr *)cmsg)) {
++      const int *fds = (const int *)CMSG_DATA(cmsg);
++      const int count = cmsg_fd_count(msg, cmsg);
++      for (int i = 0; i < count; i++)
++         close(fds[i]);
++   }
++}
++
++#ifdef __APPLE__
++/* The first segment is received into an internal control buffer sized well
++ * above the protocol's 8-fd maximum.  XNU installs every attached fd even
++ * when the receiver's buffer cannot hold its number (it sets MSG_CTRUNC and
++ * reports the full cmsg_len), so a caller-sized buffer would leak fds it
++ * cannot see.  Fds beyond this buffer still cannot be reclaimed; such a
++ * record fails closed. */
++#define SOCKET_RECEIVE_CONTROL_FDS 64
++
++/* Move fds from the internal control buffer into the caller's.  Fails
++ * without closing them when they do not all fit. */
++static bool
++deliver_received_fds(const struct msghdr *received, struct msghdr *msg)
++{
++   int total = 0;
++   if (received->msg_controllen) {
++      for (const struct cmsghdr *cmsg = CMSG_FIRSTHDR(received); cmsg;
++           cmsg = CMSG_NXTHDR((struct msghdr *)received, (struct cmsghdr *)cmsg))
++         total += cmsg_fd_count(received, cmsg);
++   }
++
++   const size_t capacity = msg->msg_control && msg->msg_controllen >= CMSG_LEN(0)
++                              ? (msg->msg_controllen - CMSG_LEN(0)) / sizeof(int)
++                              : 0;
++   if ((size_t)total > capacity) {
++      proxy_log("failed to receive message: %d fds, room for %zu", total, capacity);
++      return false;
++   }
++   if (!total) {
++      msg->msg_controllen = 0;
++      return true;
+    }
+ 
+-   *out_count = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+-   return (const int *)CMSG_DATA(cmsg);
++   struct cmsghdr *out = CMSG_FIRSTHDR(msg);
++   out->cmsg_level = SOL_SOCKET;
++   out->cmsg_type = SCM_RIGHTS;
++   out->cmsg_len = CMSG_LEN(sizeof(int) * total);
++   char *dst = (char *)CMSG_DATA(out);
++   for (const struct cmsghdr *cmsg = CMSG_FIRSTHDR(received); cmsg;
++        cmsg = CMSG_NXTHDR((struct msghdr *)received, (struct cmsghdr *)cmsg)) {
++      const size_t size = sizeof(int) * cmsg_fd_count(received, cmsg);
++      memcpy(dst, CMSG_DATA(cmsg), size);
++      dst += size;
++   }
++   msg->msg_controllen = CMSG_LEN(sizeof(int) * total);
++   return true;
+ }
++#endif
+ 
+ #ifdef __APPLE__
+ enum socket_state {
+@@ -143,9 +219,24 @@ static bool
+ proxy_socket_recvmsg(struct proxy_socket *socket, struct msghdr *msg)
+ {
+ #ifdef __APPLE__
+-   enum socket_state state = SOCKET_STATE_FIRST_MSG;
++   /* A stream socket has no record boundaries: each record is a length
++    * header and payload, and SCM_RIGHTS arrive with the header's first
++    * segment.  They are received into an internal control buffer and moved
++    * to the caller's only on success; every failure closes them and shuts
++    * the socket down, because a rejected record leaves the stream
++    * unsynchronized.  XNU installs fds attached to any segment even when a
++    * read passes no control buffer, without reporting MSG_CTRUNC, so every
++    * read passes one: later segments use a second buffer, and any fds they
++    * deliver are closed and fail the record. */
+    struct render_context_socket_header hdr = {0};
+-   ssize_t want = sizeof(hdr);
++   const size_t capacity = msg->msg_iov[0].iov_len;
++   size_t want = sizeof(hdr);
++   bool in_header = true;
++   union {
++      char buf[CMSG_SPACE(sizeof(int) * SOCKET_RECEIVE_CONTROL_FDS)];
++      struct cmsghdr align;
++   } control, late_control;
++   bool first_segment = true;
+    struct msghdr _msg = {
+       .msg_iov =
+          &(struct iovec){
+@@ -153,62 +244,79 @@ proxy_socket_recvmsg(struct proxy_socket *socket, struct msghdr *msg)
+             .iov_len = want,
+          },
+       .msg_iovlen = 1,
+-      .msg_control = msg->msg_control,
+-      .msg_controllen = msg->msg_controllen,
+    };
+-   socklen_t _msg_controllen;
++   struct msghdr received = { .msg_control = control.buf };
+ 
+    assert(msg->msg_iovlen == 1);
+ 
+-   do {
++   while (true) {
++      /* Keep the first segment's fds in control; later reads must not
++       * overwrite them. */
++      _msg.msg_control = first_segment ? control.buf : late_control.buf;
++      _msg.msg_controllen = sizeof(control.buf);
+       const ssize_t s = recvmsg(socket->fd, &_msg, MSG_CMSG_CLOEXEC);
+       if (unlikely(s < 0)) {
+          if (errno == EAGAIN || errno == EINTR)
+             continue;
+ 
+          proxy_log("failed to receive message: %s", strerror(errno));
+-         return false;
++         goto fail;
+       }
+       if (unlikely(s == 0)) {
+          proxy_log("socket disconnected");
+-         return false;
++         goto fail;
+       }
+ 
+-      if (state == SOCKET_STATE_FIRST_MSG) {
+-         _msg_controllen = _msg.msg_controllen;
+-         state = SOCKET_STATE_HEADER;
+-      } else {
+-         /* retain the cmsg from first message */
+-         assert(_msg.msg_controllen == 0);
++      if (first_segment) {
++         received.msg_controllen = _msg.msg_controllen;
++         first_segment = false;
++      } else if (unlikely(_msg.msg_controllen)) {
++         /* No sender attaches fds after the header's first segment. */
++         close_received_fds(&_msg);
++         proxy_log("failed to receive message: fds on a later segment");
++         goto fail;
+       }
+ 
++      /* Still set with the internal buffer: more fds than it holds were
++       * attached.  Close the visible ones; XNU's excess cannot be reached. */
+       if (unlikely(_msg.msg_flags & MSG_CTRUNC)) {
+          proxy_log("failed to receive message: truncated");
+-
+-         int fd_count;
+-         const int *fds = get_received_fds(&_msg, &fd_count);
+-         for (int i = 0; i < fd_count; i++)
+-            close(fds[i]);
+-
+-         return false;
+-      }
+-
+-      if (s <= want) {
+-         _msg.msg_iov[0].iov_base = (char *)_msg.msg_iov[0].iov_base + s;
+-         _msg.msg_iov[0].iov_len -= s;
+-         want -= s;
++         goto fail;
+       }
+ 
+-      if (!want && state == SOCKET_STATE_HEADER) {
+-         want = ntohl(hdr.length);
++      assert((size_t)s <= want);
++      _msg.msg_iov[0].iov_base = (char *)_msg.msg_iov[0].iov_base + s;
++      _msg.msg_iov[0].iov_len -= s;
++      want -= s;
++      if (want)
++         continue;
++
++      if (in_header) {
++         const uint32_t length = ntohl(hdr.length);
++         /* Every reply has a fixed size: reject a longer record before
++          * receiving it into the caller's buffer, and a shorter one rather
++          * than return a partly filled reply. */
++         if (unlikely(length != capacity)) {
++            proxy_log("failed to receive message: length %u, expected %zu", length,
++                      capacity);
++            goto fail;
++         }
++         in_header = false;
++         want = length;
+          _msg.msg_iov[0].iov_base = msg->msg_iov[0].iov_base;
+          _msg.msg_iov[0].iov_len = want;
+-         state = SOCKET_STATE_DATA;
+-      } else if (!want && state == SOCKET_STATE_DATA) {
+-         msg->msg_controllen = _msg_controllen;
+-         break;
++         continue;
+       }
+-   } while (true);
++
++      if (!deliver_received_fds(&received, msg))
++         goto fail;
++      return true;
++   }
++
++fail:
++   close_received_fds(&received);
++   shutdown(socket->fd, SHUT_RDWR);
++   return false;
+ #else
+    do {
+       const ssize_t s = recvmsg(socket->fd, msg, MSG_CMSG_CLOEXEC);
+@@ -225,10 +333,7 @@ proxy_socket_recvmsg(struct proxy_socket *socket, struct msghdr *msg)
+                    msg->msg_iov[0].iov_len != (size_t)s)) {
+          proxy_log("failed to receive message: truncated or incomplete");
+ 
+-         int fd_count;
+-         const int *fds = get_received_fds(msg, &fd_count);
+-         for (int i = 0; i < fd_count; i++)
+-            close(fds[i]);
++         close_received_fds(msg);
+ 
+          return false;
+       }
+@@ -274,9 +379,16 @@ proxy_socket_receive_reply_internal(struct proxy_socket *socket,
+    if (max_fd_count) {
+       int received_fd_count;
+       const int *received_fds = get_received_fds(&msg, &received_fd_count);
+-      assert(received_fd_count <= max_fd_count);
++      /* CMSG_SPACE padding can admit more fds than requested. */
++      if (unlikely(received_fd_count > max_fd_count)) {
++         proxy_log("failed to receive message: %d fds, expected at most %d",
++                   received_fd_count, max_fd_count);
++         close_received_fds(&msg);
++         return false;
++      }
+ 
+-      memcpy(fds, received_fds, sizeof(*fds) * received_fd_count);
++      if (received_fd_count)
++         memcpy(fds, received_fds, sizeof(*fds) * received_fd_count);
+       *out_fd_count = received_fd_count;
+    } else if (out_fd_count) {
+       *out_fd_count = 0;

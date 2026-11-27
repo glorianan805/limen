@@ -1,0 +1,20 @@
+diff --git a/meson.build b/meson.build
+index f10f83b266e31cbed758c75451b5aa66353e7ee9..844b251ea68c8361bf6ea8a755136617a56eaaea 100644
+--- a/meson.build
++++ b/meson.build
+@@ -649,13 +649,14 @@ subdir('tools')
+ subdir('vulkan')
+ 
+ vk_c_args = []
+-inc_vk = include_directories('vulkan')
++inc_vk = [include_directories('vulkan')]
+ inc_src = include_directories('src')
+ 
+ with_moltenvk_dir = get_option('moltenvk-dir')
+ # MoltenVK options
+ if with_moltenvk_dir != ''
+   inc_vk += [include_directories( join_paths(with_moltenvk_dir, 'include') )]
++  vk_c_args += ['-DVK_USE_PLATFORM_METAL_EXT', '-DVK_USE_PLATFORM_MACOS_MVK', '-DVK_ENABLE_BETA_EXTENSIONS']
+   vk_c_args += ['-x','objective-c'] # Put compiler into objective-C mode to allow for MacOS types, like IOSurface and CAMetalLayer
+   vk_c_args += ['-iframework' , 'Foundation']
+ endif

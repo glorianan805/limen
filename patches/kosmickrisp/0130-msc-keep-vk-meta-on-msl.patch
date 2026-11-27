@@ -1,0 +1,54 @@
+Subject: [PATCH] kk: keep vk_meta shaders on MSL when MSC is selected
+
+vk_meta's fill-buffer, update-buffer and copy kernels store through
+vk_buffer_address() on buffers that need not have the device-address usage.
+The MSC path resolves addresses only through its directory of
+device-address buffers (0084), so those stores were silently dropped:
+vkCmdFillBuffer and vkCmdUpdateBuffer wrote nothing while the command buffer
+completed normally.
+
+Venus reports fence, semaphore and event completion to the guest through
+exactly these writes. With MSC selected the guest never observed completion
+and waited for its own timeouts: Warframe logged Dx11State::WaitForFrameFence
+time-outs every ~6.4 s with a black screen, although every host fence retired
+within 287 ms. A host probe reads back 0 for all 200 fill/update writes on
+builds 20, 22 and 29 in MSC mode and the correct values on MSL.
+
+Route shaders whose NIR name starts with "vk-meta-" through the existing MSL
+preparation and log them as path=meta-msl, so strict-MSC checks on
+application shaders keep their meaning. These shaders are compiled once per
+device.
+
+
+
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -2340,7 +2340,25 @@
+ 
+    enum kk_feature_key features = kk_make_feature_key(enabled_features);
+ 
+-   if (kk_msc_requested()) {
++   /* vk_meta's buffer kernels store through vk_buffer_address() on buffers
++    * created without the device-address usage. MSC resolves addresses only
++    * through its directory of device-address buffers, so those stores were
++    * dropped: vkCmdFillBuffer/vkCmdUpdateBuffer wrote nothing, including
++    * Venus fence and semaphore feedback. Keep runtime-internal shaders on MSL;
++    * they are compiled once per device. */
++   bool meta = false;
++   for (uint32_t i = 0; i < shader_count; i++) {
++      const char *name = infos[i].nir->info.name;
++      meta |= name && !strncmp(name, "vk-meta-", 8);
++   }
++   if (kk_msc_requested() && meta) {
++      fprintf(stderr, "LIMEN_KK_SHADER_COMPILER path=meta-msl stages=%u\n", shader_count);
++      for (uint32_t i = 0; i < shader_count; i++) {
++         msl_preprocess_nir(infos[i].nir);
++         nir_lower_compute_system_values_options csv = {.has_base_workgroup_id = true};
++         NIR_PASS(_, infos[i].nir, nir_lower_compute_system_values, &csv);
++      }
++   } else if (kk_msc_requested()) {
+       const char *reason;
+       if (kk_msc_compile(dev, shader_count, infos, state, pAllocator, shaders_out, &reason)) {
+          for (uint32_t i = 0; i < shader_count; i++)

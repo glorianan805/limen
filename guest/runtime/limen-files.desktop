@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Files
+Comment=Browse your files and downloads
+Exec=/usr/bin/pcmanfm-qt --profile=limen
+Icon=system-file-manager
+Terminal=false
+Categories=System;FileTools;FileManager;

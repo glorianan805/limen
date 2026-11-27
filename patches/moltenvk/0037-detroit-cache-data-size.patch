@@ -1,0 +1,44 @@
+Backport from alexdremov/DiAvisoo Detroit downstream, 2026-06-04.
+Original author: alexdremov <dremov.me@gmail.com>
+Commit: 75b2e473005c6f5cfe99cfc558465fddd0781b4a
+Upstream: https://github.com/DiAvisoo/MoltenVK-Detroit/commit/75b2e473005c6f5cfe99cfc558465fddd0781b4a
+Checked 2026-10-16: Khronos main 5189f8de86ec365860f63bf1da736815cfaea5cd
+and UTM main 8961682137e3db280100bb7b2b2645153610e560 still size the
+cache only on the pData == nullptr path. A valid direct write after
+pipeline creation returns VK_INCOMPLETE/0 bytes. Count before either path.
+Native before/after fixture compares direct and two-call archive bytes.
+No serialized fields change; retain archive marker 4c4d0002.
+Assisted-by: LLM
+
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index b033ed17..1b621f40 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -2705,6 +2705,13 @@ VkResult MVKPipelineCache::writeDataImpl(size_t* pDataSize, void* pData) {
+ 
+ 		if ( !pDataSize ) { return VK_SUCCESS; }
+ 
++		if (_dataSize == 0) {
++			mvk::countbuf cb;
++			ostream outStream(&cb);
++			writeData(outStream, true);
++			_dataSize = cb.buffSize;
++		}
++
+ 		if (pData) {
+ 			if (*pDataSize >= _dataSize) {
+ 				mvk::membuf mb((char*)pData, _dataSize);
+@@ -2717,12 +2724,6 @@ VkResult MVKPipelineCache::writeDataImpl(size_t* pDataSize, void* pData) {
+ 				return VK_INCOMPLETE;
+ 			}
+ 		} else {
+-			if (_dataSize == 0) {
+-				mvk::countbuf cb;
+-				ostream outStream(&cb);
+-				writeData(outStream, true);
+-				_dataSize = cb.buffSize;
+-			}
+ 			*pDataSize = _dataSize;
+ 			return VK_SUCCESS;
+ 		}
+

@@ -1,0 +1,19 @@
+#!/bin/sh
+# Explicit guest correctness candidate; installed/default runtimes unchanged.
+set -eu
+root=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+out=${1:?usage: build-zink-moltenvk-guest-candidate NEW_RESULT_DIRECTORY}
+test -z "${LIMEN_ZINK_POST_PATCH:-}" || {
+    echo 'this candidate owns the post-patch sequence' >&2; exit 2;
+}
+combined=$(mktemp "${TMPDIR:-/tmp}/limen-zink-guest.XXXXXX")
+trap 'rm -f "$combined"' EXIT HUP INT TERM
+for name in 0009-zink-geometry-primitive-id-input 0010-upstream-software-fp64-rounding; do
+    cat "$root/patches/mesa/candidates/$name.patch" >> "$combined"
+done
+LIMEN_ZINK_DESKTOP=1 LIMEN_ZINK_DESKTOP_SHADOW=1 \
+    LIMEN_ZINK_EXPERIMENTAL_BUILD_ROOT="$out" LIMEN_ZINK_POST_PATCH="$combined" \
+    "$root/scripts/build-zink-guest"
+for name in 0009-zink-geometry-primitive-id-input 0010-upstream-software-fp64-rounding; do
+    shasum -a 256 "$root/patches/mesa/candidates/$name.patch"
+done > "$out/runtime/candidate-patches.sha256"

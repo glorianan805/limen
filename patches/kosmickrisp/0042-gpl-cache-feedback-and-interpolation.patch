@@ -1,0 +1,51 @@
+Subject: gpl cache feedback and interpolation
+Reference-commit: 3923c34547dc1fe0d46ed01fe6234833b40c56b7
+
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index f605311c..22a33b4e 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -820,7 +820,7 @@ kk_get_device_properties(
+ 
+       /* VK_EXT_graphics_pipeline_library */
+       .graphicsPipelineLibraryFastLinking = false,
+-      .graphicsPipelineLibraryIndependentInterpolationDecoration = false,
++      .graphicsPipelineLibraryIndependentInterpolationDecoration = true,
+ 
+       /* VK_KHR_line_rasterization */
+       .lineSubPixelPrecisionBits = 8,
+diff --git a/src/vulkan/runtime/vk_pipeline.c b/src/vulkan/runtime/vk_pipeline.c
+index cd6c9aaf..25c24414 100644
+--- a/src/vulkan/runtime/vk_pipeline.c
++++ b/src/vulkan/runtime/vk_pipeline.c
+@@ -875,6 +875,7 @@ struct vk_pipeline_stage {
+    bool linked:1;
+    /* Whether the shader was imported from a library (Gfx pipelines only) */
+    bool imported:1;
++   bool precomp_cache_hit;
+ 
+    /* Hash used to lookup the precomp */
+    blake3_hash precomp_key;
+@@ -919,7 +920,7 @@ vk_pipeline_precompile_shader(struct vk_device *device,
+                                          stage->precomp_key,
+                                          sizeof(stage->precomp_key),
+                                          &pipeline_precomp_shader_cache_ops,
+-                                         NULL /* cache_hit */);
++                                         &stage->precomp_cache_hit);
+       if (cache_obj != NULL) {
+          stage->precomp = vk_pipeline_precomp_shader_from_cache_obj(cache_obj);
+          return VK_SUCCESS;
+@@ -2163,6 +2164,11 @@ vk_create_graphics_pipeline(struct vk_device *device,
+          if (result != VK_SUCCESS)
+             goto fail_stages;
+ 
++         if (is_library && device->shader_ops->graphics_requires_complete_state &&
++             pipeline_stage->precomp_cache_hit && cache != device->mem_cache)
++            stage_feedbacks[stage].flags |=
++               VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT;
++
+          const int64_t stage_end = os_time_get_nano();
+          stage_feedbacks[stage].duration += stage_end - stage_start;
+       }

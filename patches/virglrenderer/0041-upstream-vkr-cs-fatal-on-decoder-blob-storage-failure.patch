@@ -1,0 +1,40 @@
+From: Yiwei Zhang <zzyiwei@chromium.org>
+Date: Wed, 26 Aug 2026 16:23:47 -0700
+Subject: [PATCH] vkr: set CS fatal upon vkr_cs_decoder_get_blob_storage
+ failure
+
+Part-of: <https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1676>
+
+Limen backport of an upstream virglrenderer hardening commit.
+Upstream MR: https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1676 (merged 2026-08-31)
+Upstream commit: https://gitlab.freedesktop.org/virgl/virglrenderer/-/commit/8746136f31c611c0d1f146b3deef2d34133cc4ce
+Checked 2026-11-02: merged on main (head e0a1caf3b147); no revert, follow-up or
+objection in the MR discussion.
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e plus
+patches 0001-0040.
+Adaptation: none; the upstream diff applies unchanged.
+Assisted-by: LLM (backport integration)
+---
+ src/venus/vkr_cs.h | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/src/venus/vkr_cs.h b/src/venus/vkr_cs.h
+index 04e312dd..dbbc00e6 100644
+--- a/src/venus/vkr_cs.h
++++ b/src/venus/vkr_cs.h
+@@ -408,7 +408,14 @@ vkr_cs_decoder_alloc_temp_array(struct vkr_cs_decoder *dec, size_t size, size_t
+ static inline void *
+ vkr_cs_decoder_get_blob_storage(struct vkr_cs_decoder *dec, size_t size)
+ {
+-   return unlikely(size > (size_t)(dec->end - dec->cur)) ? NULL : (void *)dec->cur;
++   if (unlikely(size > (size_t)(dec->end - dec->cur))) {
++      vkr_log("decoder requested blob storage %zu exceeds %zu", size,
++              (size_t)(dec->end - dec->cur));
++      vkr_cs_decoder_set_fatal(dec);
++      return NULL;
++   }
++
++   return (void *)dec->cur;
+ }
+ 
+ static inline void *

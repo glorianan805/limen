@@ -1,0 +1,162 @@
+Reference-commit: 31e9a6b2e95e30d84bf3177d1f497d063e59b6b2
+
+From: Limen local patches
+Subject: [LOCAL EXPERIMENT] Query renderability before choosing native WSI images
+
+
+
+Opt-in LIMEN_VENUS_WSI_RENDERABLE_MODIFIERS=1. Query each compositor
+modifier with the actual swapchain usage, mutable formats and compression
+parameters. Select existing prime buffer blit only if every offered modifier
+returns VK_ERROR_FORMAT_NOT_SUPPORTED and LINEAR is offered for the export.
+Do not mask OOM/device errors, fake linear attachment features, or change
+native WSI when a renderable modifier exists. This is a local prototype,
+not desktop qualification or a runtime default.
+
+Assisted-by: LLM
+Generated-by: LLM
+---
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+index a51c985..1dd3052 100644
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -397,10 +397,12 @@ wsi_device_setup_syncobj_fd(struct wsi_device *wsi_device,
+ }
+ 
+ static enum wsi_swapchain_blit_type
+-get_blit_type(const struct wsi_device *wsi,
++get_blit_type(const struct wsi_swapchain *chain,
+               const struct wsi_base_image_params *params,
+-              VkDevice device)
++              VkDevice device,
++              const VkSwapchainCreateInfoKHR *pCreateInfo)
+ {
++   const struct wsi_device *wsi = chain->wsi;
+    switch (params->image_type) {
+    case WSI_IMAGE_TYPE_CPU: {
+       const struct wsi_cpu_image_params *cpu_params =
+@@ -412,7 +414,7 @@ get_blit_type(const struct wsi_device *wsi,
+    case WSI_IMAGE_TYPE_DRM: {
+       const struct wsi_drm_image_params *drm_params =
+          container_of(params, const struct wsi_drm_image_params, base);
+-      return wsi_drm_image_needs_buffer_blit(wsi, drm_params) ?
++      return wsi_drm_image_needs_buffer_blit(chain, drm_params, pCreateInfo) ?
+          WSI_SWAPCHAIN_BUFFER_BLIT : WSI_SWAPCHAIN_NO_BLIT;
+    }
+ #endif
+@@ -507,7 +509,7 @@ wsi_swapchain_init(const struct wsi_device *wsi,
+    chain->wsi = wsi;
+    chain->device = _device;
+    chain->alloc = *pAllocator;
+-   chain->blit.type = get_blit_type(wsi, image_params, _device);
++   chain->blit.type = get_blit_type(chain, image_params, _device, pCreateInfo);
+    chain->present_wait_enabled =
+       device->enabled_features.presentWait ||
+       (pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR);
+diff --git a/src/vulkan/wsi/wsi_common_drm.c b/src/vulkan/wsi/wsi_common_drm.c
+index dbf65b2..04919a7 100644
+--- a/src/vulkan/wsi/wsi_common_drm.c
++++ b/src/vulkan/wsi/wsi_common_drm.c
+@@ -907,15 +907,84 @@ wsi_configure_prime_image(UNUSED const struct wsi_swapchain *chain,
+ }
+ 
+ bool
+-wsi_drm_image_needs_buffer_blit(const struct wsi_device *wsi,
+-                                const struct wsi_drm_image_params *params)
++wsi_drm_image_needs_buffer_blit(const struct wsi_swapchain *chain,
++                                const struct wsi_drm_image_params *params,
++                                const VkSwapchainCreateInfoKHR *pCreateInfo)
+ {
++   const struct wsi_device *wsi = chain->wsi;
+    if (WSI_DEBUG & WSI_DEBUG_BUFFER)
+       return true;
+ 
+    if (!params->same_gpu)
+       return true;
+ 
++   if (debug_get_bool_option("LIMEN_VENUS_WSI_RENDERABLE_MODIFIERS", false) &&
++       params->num_modifier_lists > 0) {
++      struct wsi_image_info info;
++      if (wsi_configure_image(chain, pCreateInfo,
++                             VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++                             &info) != VK_SUCCESS)
++         return false;
++      bool has_linear = false;
++      bool unsupported = true;
++      for (uint32_t l = 0; l < params->num_modifier_lists; l++) {
++         for (uint32_t i = 0; i < params->num_modifiers[l]; i++) {
++            uint64_t modifier = params->modifiers[l][i];
++            has_linear |= modifier == DRM_FORMAT_MOD_LINEAR;
++            VkPhysicalDeviceImageDrmFormatModifierInfoEXT mod_info = {
++               .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
++               .drmFormatModifier = modifier,
++               .sharingMode = pCreateInfo->imageSharingMode,
++               .queueFamilyIndexCount = pCreateInfo->queueFamilyIndexCount,
++               .pQueueFamilyIndices = pCreateInfo->pQueueFamilyIndices,
++            };
++            struct wsi_image_create_info wsi_info = {
++               .sType = VK_STRUCTURE_TYPE_WSI_IMAGE_CREATE_INFO_MESA,
++               .pNext = &mod_info,
++            };
++            VkImageUsageFlags2CreateInfoKHR usage_info = {
++               .sType = VK_STRUCTURE_TYPE_IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR,
++               .pNext = &wsi_info,
++               .usage = vk_swapchain_usage_flags(pCreateInfo),
++            };
++            VkPhysicalDeviceImageFormatInfo2 format_info = {
++               .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
++               .pNext = &usage_info,
++               .format = pCreateInfo->imageFormat,
++               .type = VK_IMAGE_TYPE_2D,
++               .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
++               .usage = vk_swapchain_usage_flags(pCreateInfo),
++               .flags = info.create.flags,
++            };
++            VkImageFormatListCreateInfo format_list;
++            if (info.create.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) {
++               format_list = info.format_list;
++               format_list.pNext = NULL;
++               __vk_append_struct(&format_info, &format_list);
++            }
++            VkImageCompressionControlEXT compression;
++            if (info.img_compr_ctrl.sType == VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT) {
++               compression = info.img_compr_ctrl;
++               compression.pNext = NULL;
++               __vk_append_struct(&format_info, &compression);
++            }
++            VkImageFormatProperties2 format_props = {
++               .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
++            };
++            VkResult result = wsi->GetPhysicalDeviceImageFormatProperties2(
++               wsi->pdevice, &format_info, &format_props);
++            if (result != VK_ERROR_FORMAT_NOT_SUPPORTED) {
++               unsupported = false;
++               goto queried;
++            }
++         }
++      }
++queried:
++      wsi_destroy_image_info(chain, &info);
++      if (has_linear && unsupported)
++         return true;
++   }
++
+    if (params->num_modifier_lists > 0 || wsi->supports_scanout)
+       return false;
+ 
+diff --git a/src/vulkan/wsi/wsi_common_private.h b/src/vulkan/wsi/wsi_common_private.h
+index 3d2cd7d..88d231f 100644
+--- a/src/vulkan/wsi/wsi_common_private.h
++++ b/src/vulkan/wsi/wsi_common_private.h
+@@ -380,8 +380,9 @@ wsi_select_device_memory_type(const struct wsi_device *wsi,
+                               uint32_t type_bits);
+ 
+ bool
+-wsi_drm_image_needs_buffer_blit(const struct wsi_device *wsi,
+-                                const struct wsi_drm_image_params *params);
++wsi_drm_image_needs_buffer_blit(const struct wsi_swapchain *chain,
++                                const struct wsi_drm_image_params *params,
++                                const VkSwapchainCreateInfoKHR *pCreateInfo);
+ 
+ enum wsi_swapchain_blit_type
+ wsi_dxgi_image_needs_blit(const struct wsi_device *wsi,

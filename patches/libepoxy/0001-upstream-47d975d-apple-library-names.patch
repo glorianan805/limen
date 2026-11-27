@@ -1,0 +1,28 @@
+Backport: libepoxy 47d975d726ece5747333ccd9c96d2d76ac753924.
+Author: Akihiko Odaki <odaki@rsg.ci.i.u-tokyo.ac.jp>
+Upstream: https://github.com/anholt/libepoxy/commit/47d975d726ece5747333ccd9c96d2d76ac753924
+Checked: 2026-10-05, present in upstream d1f952c4565c389d82fd1657153e84e050f35b27.
+Backport the upstream Apple library names to UTM 5014658. The fork already
+enables EGL dispatch and resolves pinned EGL/GLES dependencies explicitly;
+the optional Qt discovery hunks are not needed by this builder. Keep the
+fork's iOS framework branch: Limen builds macOS ARM64 only. No macOS loader
+delta from upstream; includes its GLES1 name as well as EGL and GLES2.
+Drop on the next libepoxy pin that contains upstream's Apple loader names.
+
+diff --git a/src/dispatch_common.c b/src/dispatch_common.c
+--- a/src/dispatch_common.c
++++ b/src/dispatch_common.c
+@@ -177,10 +177,10 @@
+ #include <TargetConditionals.h>
+ #if TARGET_OS_OSX
+ #define GLX_LIB "/opt/X11/lib/libGL.1.dylib"
+-#define EGL_LIB "EGL.framework/Versions/Current/EGL"
++#define EGL_LIB "libEGL.dylib"
+ #define OPENGL_LIB "/System/Library/Frameworks/OpenGL.framework/Versions/Current/OpenGL"
+-#define GLES1_LIB "GLESv1_CM.framework/Versions/Current/GLESv1_CM"
+-#define GLES2_LIB "GLESv2.framework/Versions/Current/GLESv2"
++#define GLES1_LIB "libGLESv1_CM.dylib"
++#define GLES2_LIB "libGLESv2.dylib"
+ #elif TARGET_OS_IPHONE
+ #define GLX_LIB "/opt/X11/lib/libGL.1.dylib"
+ #define EGL_LIB "EGL.framework/EGL"

@@ -1,0 +1,24 @@
+# Sourced by both desktop sessions after their D-Bus re-exec, before clients.
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/pulse/native"
+audio_session_pid=
+stop_audio_session() {
+    if test -n "$audio_session_pid"; then
+        kill "$audio_session_pid" 2>/dev/null || true
+        wait "$audio_session_pid" 2>/dev/null || true
+    fi
+}
+if /usr/local/bin/limen-audio-session --check-runtime; then
+    rm -f "$XDG_RUNTIME_DIR/limen-audio.ready" "$XDG_RUNTIME_DIR/limen-audio.failed"
+    /usr/local/bin/limen-audio-session &
+    audio_session_pid=$!
+    for _audio_attempt in $(seq 1 120); do
+        test ! -e "$XDG_RUNTIME_DIR/limen-audio.ready" || break
+        test ! -e "$XDG_RUNTIME_DIR/limen-audio.failed" || break
+        kill -0 "$audio_session_pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    if test ! -e "$XDG_RUNTIME_DIR/limen-audio.ready"; then
+        echo LIMEN_AUDIO_SERVER_FAILED:desktop-startup >&2
+    fi
+fi

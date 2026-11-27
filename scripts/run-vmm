@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+binary="$project_dir/target/debug/limen-vmm"
+entitlements="$project_dir/config/limen-vmm.entitlements"
+
+cargo build --manifest-path "$project_dir/Cargo.toml" -p limen-vmm
+codesign --force --sign - --entitlements "$entitlements" "$binary"
+exec "$binary" "$@"

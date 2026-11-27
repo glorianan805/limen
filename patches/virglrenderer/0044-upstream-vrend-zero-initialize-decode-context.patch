@@ -1,0 +1,57 @@
+From: Honglei Huang <honghuan@amd.com>
+Date: Wed, 9 Sep 2026 09:48:47 +0800
+Subject: [PATCH] vrend: zero-initialize the decode context
+
+vrend_renderer_context_create() allocates struct vrend_decode_ctx with
+malloc(), and vrend_decode_ctx_init_base() only assigns the callbacks
+that vrend actually implements. Every other member of the embedded
+struct virgl_context keeps whatever the heap happened to hold. The
+caller fills in capset_id, fence_retire and in_fence_fd, but nothing
+initializes supports_fence_sharing, export_opaque_handle, get_device_fd
+or resource_map.
+
+The core treats those members as optional and probes them for NULL:
+
+  virgl_renderer_resource_map()               if (!ctx->resource_map)
+  virgl_renderer_resource_map_fixed()         if (!ctx->resource_map)
+  virgl_renderer_get_dev_fd()                 if (!ctx->get_device_fd)
+  virgl_renderer_context_attach_in_fences()   if (!ctx->supports_fence_sharing)
+
+and virgl_resource_export_fd() calls ctx->export_opaque_handle()
+with no check at all. Non-zero garbage defeats every one of those
+guards, so the call lands on a wild pointer and the faulting address
+differs from run to run.
+
+All the other backends (amdgpu, msm, i915, asahi, panfrost) allocate
+their context with calloc(); vrend is the only one that does not.
+Make it match.
+
+Signed-off-by: Honglei Huang <Honglei1.Huang@amd.com>
+Part-of: <https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1683>
+
+Limen backport of an upstream virglrenderer hardening commit.
+Upstream MR: https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1683 (merged 2026-09-21)
+Upstream commit: https://gitlab.freedesktop.org/virgl/virglrenderer/-/commit/7d4eb14cc20be87d6c4eae984352d56f1ac24ba6
+Checked 2026-11-02: merged on main (head e0a1caf3b147); no revert, follow-up or
+objection in the MR discussion.
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e plus
+patches 0001-0043.
+Adaptation: none; the upstream diff applies unchanged.
+Assisted-by: LLM (backport integration)
+---
+ src/vrend/vrend_decode.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/vrend/vrend_decode.c b/src/vrend/vrend_decode.c
+index 7774a253..8ae44f8b 100644
+--- a/src/vrend/vrend_decode.c
++++ b/src/vrend/vrend_decode.c
+@@ -1642,7 +1642,7 @@ struct virgl_context *vrend_renderer_context_create(uint32_t handle,
+ {
+    struct vrend_decode_ctx *dctx;
+ 
+-   dctx = malloc(sizeof(struct vrend_decode_ctx));
++   dctx = calloc(1, sizeof(struct vrend_decode_ctx));
+    if (!dctx)
+       return NULL;
+ 

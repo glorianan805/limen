@@ -1,0 +1,56 @@
+@@meminfo
+MemTotal:        4012345 kB
+MemFree:          204800 kB
+MemAvailable:     307200 kB
+Buffers:           10240 kB
+Cached:          2252800 kB
+SwapCached:        51200 kB
+Shmem:            204800 kB
+AnonPages:       1024000 kB
+Slab:             102400 kB
+KernelStack:       10240 kB
+PageTables:        20480 kB
+SwapTotal:       6062664 kB
+SwapFree:        5038664 kB
+@@vmstat
+pswpin 1200
+pswpout 9000
+pgmajfault 5000
+oom_kill 0
+@@zram
+zram0 6208167936 1073741824 268435456 285212672 0 300000000 1000 0 0
+@@swaps
+Filename				Type		Size		Used		Priority
+/dev/zram0                              partition	6062664		1024000		100
+@@psi
+some avg10=12.50 avg60=3.00 avg300=1.00 total=123456
+full avg10=2.00 avg60=0.50 avg300=0.10 total=23456
+@@cmdline
+console=ttyAMA0 root=/dev/vda rw limen.graphics_memory_mib=2048 limen.control=1
+@@rollup
+/proc/100/smaps_rollup:Rss:              512000 kB
+/proc/100/smaps_rollup:Pss:              409600 kB
+/proc/100/smaps_rollup:SwapPss:          102400 kB
+/proc/101/smaps_rollup:Pss:              204800 kB
+/proc/101/smaps_rollup:SwapPss:               0 kB
+/proc/102/smaps_rollup:Pss:              307200 kB
+/proc/102/smaps_rollup:SwapPss:           20480 kB
+/proc/103/smaps_rollup:Pss:              102400 kB
+/proc/104/smaps_rollup:Pss:               51200 kB
+/proc/105/smaps_rollup:Pss:               10240 kB
+/proc/106/smaps_rollup:Pss:               20480 kB
+/proc/107/smaps_rollup:Pss:               30720 kB
+/proc/108/smaps_rollup:Pss:                5120 kB
+/proc/109/smaps_rollup:Pss:                1024 kB
+@@cmd
+100	TmForever.exe	S:\steamapps\common\TrackMania Nations Forever\TmForever.exe
+101	steamwebhelper	/home/limen/.local/share/Steam/ubuntu12_64/steamwebhelper -lang=en_US
+102	steam	/home/limen/.local/share/Steam/ubuntu12_32/steam -srt-logger-opened
+103	wineserver	/opt/limen/proton/files/bin-arm64/wineserver
+104	labwc	labwc -s limen-session
+105	pipewire	/usr/bin/pipewire
+106	Xwayland	Xwayland :0 -rootless
+107	limen-guest-con	/usr/local/bin/limen-guest-control --serve
+108	services.exe	C:\windows\system32\services.exe
+109	bash	-bash
+@@end

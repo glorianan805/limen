@@ -1,0 +1,755 @@
+Subject: [PATCH] kk: observed-object lean variants with submit-time UAB guard
+
+Compile only observed emulation paths, prepare new immutable mask variants in
+the background, and re-encode retained commands when a first-kind object
+appears after recording. Retain even one-time command streams in this mode.
+The feature lock closes the first-submit/first-object race; later object kinds
+force another encoding before commit. Null sparse views retain zero residency.
+Private worker wire version 6 carries the expanded mask without overlapping
+feature bits. Default off. No upstream code copied.
+
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_buffer.c
+@@ -73,6 +73,8 @@
+ 
+    kk_msc_register_buffer(dev, buffer);
+    *pBuffer = kk_buffer_to_handle(buffer);
++   if (pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)
++      kk_msc_note_object(dev, KK_MSC_EMULATE_SPARSE, KK_MSC_EMULATE_SPARSE);
+ 
+    return VK_SUCCESS;
+ }
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -14,6 +14,7 @@
+ #include "kk_format.h"
+ #include "kk_image_view.h"
+ #include "kk_query_pool.h"
++#include "kk_msc.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ #include "kosmickrisp/bridge/mtl_command_buffer.h"
+@@ -234,7 +235,9 @@
+ 
+    vk_command_buffer_begin(&cmd->vk, pBeginInfo);
+    cmd->one_time_submit =
+-      pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++      (pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) &&
++      !kk_msc_observed_enabled();
++   cmd->msc_recorded_emulation = kk_msc_observed_state(kk_cmd_buffer_device(cmd));
+ 
+    /* vk_command_buffer_begin will reset the command buffer meaning the
+     * allocator may be returned to the pool. Request a new one. */
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -334,6 +334,7 @@
+    /* Does the command buffer use the geometry heap? */
+    bool uses_heap;
+    unsigned msc_meta_depth;
++   uint32_t msc_recorded_emulation;
+    /* Set at vkBeginCommandBuffer. One-time-submit buffers skip command
+     * enqueueing in the trampolines since they can never be replayed. */
+    bool one_time_submit;
+--- a/src/kosmickrisp/vulkan/kk_image.c
++++ b/src/kosmickrisp/vulkan/kk_image.c
+@@ -13,6 +13,7 @@
+ #include "kk_format.h"
+ #include "kk_physical_device.h"
+ #include "kk_sparse.h"
++#include "kk_msc.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ #include "kosmickrisp/bridge/vk_to_mtl_map.h"
+@@ -713,6 +714,8 @@
+       kk_image_plane_add_to_residency_set(dev, &image->planes[0]);
+ 
+    *pImage = kk_image_to_handle(image);
++   if (pCreateInfo->flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)
++      kk_msc_note_object(dev, KK_MSC_EMULATE_SPARSE, KK_MSC_EMULATE_SPARSE);
+ 
+    return VK_SUCCESS;
+ }
+--- a/src/kosmickrisp/vulkan/kk_msc.h
++++ b/src/kosmickrisp/vulkan/kk_msc.h
+@@ -35,6 +35,9 @@
+    struct msc_address_snapshot *address_snapshot;
+    /* KK_MSC_EMULATE_* bits whose trigger objects this device has created. */
+    uint32_t emulation;
++   uint32_t observed_kinds;
++   simple_mtx_t observed_lock;
++   struct list_head recipes;
+    /* One resident buffer backs every descriptor set's slot table. */
+    struct kk_bo *table_arena;
+    struct util_vma_heap table_heap;
+@@ -58,9 +61,13 @@
+    KK_MSC_EMULATE_CUSTOM_BORDER = 1u << 0,
+    KK_MSC_EMULATE_CUSTOM_MINMAX = 1u << 1,
+    KK_MSC_EMULATE_VIEW_MIN_LOD = 1u << 2,
+-   KK_MSC_EMULATE_ALL = 0x7,
++   KK_MSC_EMULATE_SPARSE = 1u << 3,
++   KK_MSC_EMULATE_ALL = 0xf,
+ };
+ void kk_msc_note_emulation(struct kk_device *dev, uint32_t bits);
++void kk_msc_note_object(struct kk_device *dev, uint32_t kind, uint32_t required);
++bool kk_msc_observed_enabled(void);
++uint32_t kk_msc_observed_state(struct kk_device *dev);
+ void kk_msc_shader_ref(struct kk_shader *shader);
+ void kk_msc_shader_finish(struct kk_device *dev, struct kk_shader *shader);
+ struct kk_shader *kk_msc_shader_for_record(struct kk_cmd_buffer *cmd,
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -217,10 +217,12 @@
+    MSC_COMPILE_CUSTOM_BORDER = 1u << 0,
+    MSC_COMPILE_SAMPLER_MINMAX = 1u << 1,
+    MSC_COMPILE_VIEW_MIN_LOD = 1u << 5,
+-   MSC_COMPILE_EMULATION_SHIFT = 2,
++   MSC_COMPILE_SPARSE = 1u << 6,
++   MSC_COMPILE_EMULATION_SHIFT = 8,
+    MSC_COMPILE_FEATURE_MASK = MSC_COMPILE_CUSTOM_BORDER |
+                               MSC_COMPILE_SAMPLER_MINMAX |
+                               MSC_COMPILE_VIEW_MIN_LOD |
++                              MSC_COMPILE_SPARSE |
+                               (KK_MSC_EMULATE_ALL << MSC_COMPILE_EMULATION_SHIFT),
+ };
+ 
+@@ -248,8 +250,23 @@
+ {
+    return (dev->vk.enabled_features.customBorderColors ? KK_MSC_EMULATE_CUSTOM_BORDER : 0) |
+           (dev->vk.enabled_features.customBorderColors && dev->vk.enabled_features.samplerFilterMinmax ? KK_MSC_EMULATE_CUSTOM_MINMAX : 0) |
+-          (dev->vk.enabled_features.minLod ? KK_MSC_EMULATE_VIEW_MIN_LOD : 0);
+-}
++          (dev->vk.enabled_features.minLod ? KK_MSC_EMULATE_VIEW_MIN_LOD : 0) |
++          (dev->vk.enabled_features.sparseBinding ? KK_MSC_EMULATE_SPARSE : 0);
++}
++
++bool
++kk_msc_observed_enabled(void)
++{
++   return msc_lean() && debug_get_bool_option("LIMEN_KK_MSC_OBSERVED", false);
++}
++
++uint32_t
++kk_msc_observed_state(struct kk_device *dev)
++{
++   return dev->msc && kk_msc_observed_enabled() ? p_atomic_read(&dev->msc->emulation) : 0;
++}
++
++static void msc_prepare_observed_variants(struct kk_device *dev, uint32_t mask);
+ 
+ static bool
+ msc_prune(void)
+@@ -261,7 +278,7 @@
+ msc_effective_emulation(struct kk_device *dev)
+ {
+    uint32_t bits = msc_lean() ? p_atomic_read(&dev->msc->emulation) : KK_MSC_EMULATE_ALL;
+-   return msc_prune() ? bits & msc_supported_emulation(dev) : bits;
++   return msc_prune() || kk_msc_observed_enabled() ? bits & msc_supported_emulation(dev) : bits;
+ }
+ 
+ static uint32_t
+@@ -269,7 +286,8 @@
+ {
+    return (features->customBorderColors ? MSC_COMPILE_CUSTOM_BORDER : 0) |
+           (features->samplerFilterMinmax ? MSC_COMPILE_SAMPLER_MINMAX : 0) |
+-          (features->minLod ? MSC_COMPILE_VIEW_MIN_LOD : 0);
++          (features->minLod ? MSC_COMPILE_VIEW_MIN_LOD : 0) |
++          (features->sparseBinding ? MSC_COMPILE_SPARSE : 0);
+ }
+ 
+ /* The cache identity uses msc_compile_features(); each key and worker request
+@@ -285,6 +303,7 @@
+ static uint32_t
+ msc_shader_emulation(struct kk_device *dev, const struct vk_shader_compile_info *info)
+ {
++   if (kk_msc_observed_enabled()) return msc_effective_emulation(dev);
+    for (unsigned s = 0; s < info->set_layout_count; s++) {
+       if (info->set_layouts[s] &&
+           (vk_to_kk_descriptor_set_layout(info->set_layouts[s])->flags &
+@@ -297,12 +316,26 @@
+ void
+ kk_msc_note_emulation(struct kk_device *dev, uint32_t bits)
+ {
+-   if (!dev->msc || (p_atomic_read(&dev->msc->emulation) & bits) == bits)
+-      return;
++   kk_msc_note_object(dev, bits, bits);
++}
++
++void
++kk_msc_note_object(struct kk_device *dev, uint32_t kind, uint32_t bits)
++{
++   if (!dev->msc) return;
++   simple_mtx_lock(&dev->msc->observed_lock);
++   uint32_t kinds = dev->msc->observed_kinds;
++   dev->msc->observed_kinds |= kind;
+    uint32_t old = __atomic_fetch_or(&dev->msc->emulation, bits, __ATOMIC_SEQ_CST);
++   simple_mtx_unlock(&dev->msc->observed_lock);
++   if ((kinds & kind) != kind)
++      fprintf(stderr, "LIMEN_MSC_OBJECT:worker=%d kinds=%u required=%u total=%u observed=%d\n",
++              getpid(), kinds | kind, bits, old | bits, kk_msc_observed_enabled());
+    if ((old & bits) != bits)
+       fprintf(stderr, "LIMEN_KK_MSC emulation-triggered bits=0x%x total=0x%x lean=%d\n",
+               bits & ~old, old | bits, msc_lean());
++   if ((old & bits) != bits && kk_msc_observed_enabled())
++      msc_prepare_observed_variants(dev, (old | bits) & msc_supported_emulation(dev));
+ }
+ 
+ @interface KKMSCCache : NSObject {
+@@ -447,6 +480,7 @@
+    blob_write_bytes(&b, cache->identity, 32);
+    blob_write_uint32(&b, emulation);
+    blob_write_uint32(&b, msc_prune());
++   blob_write_uint32(&b, kk_msc_observed_enabled());
+    blob_write_uint32(&b, info->stage);
+    blob_write_uint32(&b, info->flags);
+    blob_write_uint64(&b, info->rt_flags);
+@@ -667,6 +701,8 @@
+    memset(msc->null_table->cpu, 0, 8);
+    memset(msc->heap->cpu, 0, msc->heap->size_B);
+    simple_mtx_init(&msc->lock, mtx_plain);
++   simple_mtx_init(&msc->observed_lock, mtx_plain);
++   list_inithead(&msc->recipes);
+    ((struct kk_msc_entry *)msc->heap->cpu)[MSC_MIN_LOD_SLOT] = (struct kk_msc_entry){
+       .address = msc->heap->gpu + MSC_MIN_LOD_OFFSET,
+       .metadata = MSC_SLOTS * sizeof(uint64_t),
+@@ -696,6 +732,8 @@
+       kk_msc_device_finish(dev);
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
++   fprintf(stderr, "LIMEN_MSC_OBSERVED:worker=%d enabled=%d kinds=0 required=0\n",
++           getpid(), kk_msc_observed_enabled());
+    return VK_SUCCESS;
+ }
+ 
+@@ -704,6 +742,8 @@
+ {
+    if (!dev->msc) return;
+    msc_future_pool_finish(dev);
++   fprintf(stderr, "LIMEN_MSC_OBJECT_SUMMARY:worker=%d kinds=%u required=%u\n",
++           getpid(), dev->msc->observed_kinds, dev->msc->emulation);
+    [(KKMSCCache *)dev->msc->cache release];
+    msc_address_unref_locked(dev, dev->msc->address_snapshot);
+    kk_destroy_bo(dev, dev->msc->heap);
+@@ -716,6 +756,7 @@
+    }
+    util_vma_heap_finish(&dev->msc->slots);
+    simple_mtx_destroy(&dev->msc->lock);
++   simple_mtx_destroy(&dev->msc->observed_lock);
+    free(dev->msc);
+    dev->msc = NULL;
+    msc_worker_pool_hold(false);
+@@ -1979,7 +2020,7 @@
+       msc_audit_lowering(nir, "after-custom-border");
+    }
+    NIR_PASS(_, nir, nir_shader_instructions_pass, msc_lower_sparse_texel,
+-            nir_metadata_none, NULL);
++            nir_metadata_none, (void *)(uintptr_t)emulation);
+    msc_audit_lowering(nir, "after-sparse-texel");
+    /* The min/max footprint leaves point samples for this pass to finish. */
+    if ((emulation & KK_MSC_EMULATE_VIEW_MIN_LOD) ||
+@@ -2212,9 +2253,12 @@
+ }
+ 
+ 
++#include "kk_pipeline_future.h"
+ #include "kk_msc_worker.h"
+ #include "kk_msc_lean.h"
+ #include "kk_msc_futures.h"
++
++static _Thread_local bool msc_building_variant;
+ 
+ static bool
+ msc_compile_stage(struct kk_device *dev, struct vk_shader_compile_info *info,
+@@ -2293,6 +2337,8 @@
+             *out = NULL;
+             ok = false;
+          }
++         if (ok && info->stage == MESA_SHADER_COMPUTE)
++            msc_recipe_register(dev, shader->msc.recipe, emulation);
+       }
+       msc_dump_end(dump, ok, *reason);
+       return ok;
+@@ -2409,7 +2455,7 @@
+       for (unsigned i = 0; i < count; i++)
+          emulation &= shaders[i]->msc.emulation;
+       uint32_t complete = msc_prune() ? msc_supported_emulation(dev) : KK_MSC_EMULATE_ALL;
+-      if (emulation != complete) {
++      if (!msc_building_variant && emulation != complete) {
+          struct vk_shader_compile_info infos[2];
+          struct kk_msc_recipe *sources[2];
+          for (unsigned i = 0; i < count; i++) {
+@@ -2429,6 +2475,8 @@
+          vs->msc.recipe = recipe;
+          vs->msc.emulation = emulation;
+       }
++      if (!msc_building_variant)
++         msc_recipe_register(dev, vs->msc.recipe, emulation);
+       return true;
+    }
+ }
+@@ -2483,7 +2531,7 @@
+ 
+ static bool
+ msc_upgrade_compile(struct kk_device *dev, struct kk_msc_recipe *recipe,
+-                    struct vk_shader **out, const char **reason)
++                    struct vk_shader **out, const char **reason, uint32_t emulation)
+ {
+    struct kk_shader *compiled[2] = {0};
+    const struct vk_graphics_pipeline_state *state =
+@@ -2499,81 +2547,137 @@
+          return false;
+       }
+       bool ok = msc_compile_stage(dev, &info, state, &dev->vk.alloc,
+-                                 &out[i], reason, msc_prune() ? msc_supported_emulation(dev) : KK_MSC_EMULATE_ALL);
++                                 &out[i], reason, emulation);
+       ralloc_free(info.nir);
+       if (!ok)
+          return false;
+       compiled[i] = container_of(out[i], struct kk_shader, vk);
+    }
+-   return recipe->infos[0].stage != MESA_SHADER_VERTEX ||
++   bool previous = msc_building_variant;
++   msc_building_variant = true;
++   bool ok = recipe->infos[0].stage != MESA_SHADER_VERTEX ||
+       kk_msc_graphics_pipeline(dev, compiled, recipe->count, state, reason);
+-}
+-
+-struct kk_shader *
+-kk_msc_shader_for_record(struct kk_cmd_buffer *cmd, struct kk_shader *shader)
+-{
+-   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+-   uint32_t missing = msc_effective_emulation(dev) & ~shader->msc.emulation;
+-   if (!missing)
+-      return shader;
+-   struct kk_msc_recipe *recipe = shader->msc.recipe;
+-   if (!recipe) {
+-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
+-      return NULL;
+-   }
++   msc_building_variant = previous;
++   return ok;
++}
++
++/* The recipe lock serializes creation and adoption of each immutable variant.
++ * A background task holds a recipe reference until its output is published. */
++static void
++msc_schedule_variant(struct kk_device *dev, struct kk_msc_recipe *recipe,
++                     uint32_t mask, bool background)
++{
++   assert(mask < 16);
++   if (background && !dev->msc->future_pool) return;
+    simple_mtx_lock(&recipe->lock);
+-   if (!recipe->upgraded[0]) {
+-      struct vk_shader *out[2] = {0};
++   if (!recipe->upgraded[mask][0]) {
++      struct vk_shader *out[MESA_SHADER_STAGES] = {0};
+       const char *reason = "MSC lean upgrade failed";
+       bool ok = false;
+       if (dev->msc->future_pool) {
+-         struct kk_msc_future_data *data = calloc(1, sizeof(*data));
+-         if (data) {
+-            data->dev = dev;
+-            data->recipe = recipe;
+-            data->count = recipe->count;
+-            data->full_emulation = true;
+-            p_atomic_inc(&recipe->refs);
+-            msc_future_identity(data);
+-            msc_future_event(data, "enqueue", VK_SUCCESS, 0);
+-            struct kk_future *job = kk_future_submit(dev->msc->future_pool,
+-               NULL, data, msc_future_run, msc_future_destroy);
+-            if (job) {
++         if (!recipe->upgrade_jobs[mask]) {
++            struct kk_msc_future_data *data = calloc(1, sizeof(*data));
++            if (data) {
++               data->dev = dev; data->recipe = recipe; data->count = recipe->count;
++               data->full_emulation = true; data->target_emulation = mask;
++               p_atomic_inc(&recipe->refs);
++               msc_future_identity(data);
++               msc_future_event(data, "enqueue", VK_SUCCESS, 0);
++               recipe->upgrade_jobs[mask] = kk_future_submit(dev->msc->future_pool,
++                  NULL, recipe->count == 1 && recipe->infos[0].stage == MESA_SHADER_COMPUTE,
++                  data, msc_future_run, msc_future_destroy);
++            }
++         }
++         struct kk_future *job = recipe->upgrade_jobs[mask];
++         /* An unused base compile may finish during device teardown. Closing
++          * the pool rejects new preparation; no compiler job failed. Demand
++          * creation still reports an allocation/submission failure below. */
++         if (!job && background) {
++            fprintf(stderr, "LIMEN_MSC_VARIANT:phase=preparation-not-enqueued mask=%u\n", mask);
++            goto unlock;
++         }
++         if (job) {
++            int32_t result;
++            bool ready = kk_future_ready_result(job, &result);
++            if (background && !ready) goto unlock;
++            struct kk_msc_future_data *data = job->data;
++            if (!ready) {
+                int64_t started = os_time_get_nano();
+-               VkResult result = kk_future_wait(job,
++               result = kk_future_wait(job,
+                   debug_get_bool_option("LIMEN_KK_PIPELINE_PROMOTE", true));
+                msc_future_event(data, "wait", result, os_time_get_nano() - started);
+-               ok = result == VK_SUCCESS;
+-               if (ok) {
+-                  for (unsigned i = 0; i < recipe->count; ++i) {
+-                     out[i] = data->out[i];
+-                     data->out[i] = NULL;
+-                  }
++            }
++            ok = result == VK_SUCCESS;
++            if (ok)
++               for (unsigned i = 0; i < recipe->count; ++i) {
++                  out[i] = data->out[i]; data->out[i] = NULL;
+                }
+-               kk_future_unref(job);
+-            }
++            recipe->upgrade_jobs[mask] = NULL;
++            kk_future_unref(job);
+          }
+       } else {
+-         ok = msc_upgrade_compile(dev, recipe, out, &reason);
++         ok = msc_upgrade_compile(dev, recipe, out, &reason, mask);
+       }
+       if (ok) {
+          for (unsigned i = 0; i < recipe->count; i++)
+-            recipe->upgraded[i] = container_of(out[i], struct kk_shader, vk);
+-         fprintf(stderr, "LIMEN_KK_MSC lean-upgrade stage=%u missing=0x%x complete=1\n",
+-                 shader->info.stage, missing);
++            recipe->upgraded[mask][i] = container_of(out[i], struct kk_shader, vk);
++         fprintf(stderr, "LIMEN_KK_MSC lean-upgrade stage=%u mask=0x%x background=%d complete=1\n",
++                 recipe->infos[0].stage, mask, background);
+       } else {
+          for (unsigned i = 0; i < recipe->count; i++)
+             if (out[i])
+                out[i]->ops->destroy(&dev->vk, out[i], &dev->vk.alloc);
+          fprintf(stderr, "LIMEN_KK_MSC lean-upgrade-failed reason=%s\n", reason);
+-         vk_command_buffer_set_error(&cmd->vk, dev->msc->future_pool ?
+-            VK_ERROR_DEVICE_LOST : VK_ERROR_UNKNOWN);
+-         if (dev->msc->future_pool)
+-            vk_device_set_lost(&dev->vk, "deferred lean shader upgrade failed");
+-      }
+-   }
+-   struct kk_shader *result = recipe->upgraded[0];
++         vk_device_set_lost(&dev->vk, "lean shader variant failed");
++      }
++   }
++unlock:
+    simple_mtx_unlock(&recipe->lock);
++}
++
++static void
++msc_prepare_observed_variants(struct kk_device *dev, uint32_t mask)
++{
++   if (!mask || !dev->msc->future_pool) return;
++   struct util_dynarray pending;
++   util_dynarray_init(&pending, NULL);
++   simple_mtx_lock(&dev->msc->lock);
++   list_for_each_entry(struct kk_msc_recipe, recipe, &dev->msc->recipes, observed_link) {
++      if (!(mask & ~recipe->base_emulation)) continue;
++      struct kk_msc_recipe **slot = util_dynarray_grow(&pending, struct kk_msc_recipe *, 1);
++      if (!slot) break; /* Demand still retries any variant not prepared here. */
++      p_atomic_inc(&recipe->refs);
++      *slot = recipe;
++   }
++   simple_mtx_unlock(&dev->msc->lock);
++   util_dynarray_foreach(&pending, struct kk_msc_recipe *, recipe) {
++      msc_schedule_variant(dev, *recipe, mask, true);
++      msc_recipe_unref(dev, *recipe);
++   }
++   util_dynarray_fini(&pending);
++}
++
++struct kk_shader *
++kk_msc_shader_for_record(struct kk_cmd_buffer *cmd, struct kk_shader *shader)
++{
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   uint32_t current = msc_effective_emulation(dev);
++   if (!(current & ~shader->msc.emulation)) return shader;
++   struct kk_msc_recipe *recipe = shader->msc.recipe;
++   if (!recipe) {
++      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
++      return NULL;
++   }
++   uint32_t target = kk_msc_observed_enabled() ? current :
++      (msc_prune() ? msc_supported_emulation(dev) : KK_MSC_EMULATE_ALL);
++   msc_schedule_variant(dev, recipe, target, false);
++   simple_mtx_lock(&recipe->lock);
++   struct kk_shader *result = NULL;
++   for (unsigned i = 0; i < recipe->count; ++i)
++      if (recipe->infos[i].stage == shader->info.stage)
++         result = recipe->upgraded[target][i];
++   simple_mtx_unlock(&recipe->lock);
++   if (!result) vk_command_buffer_set_error(&cmd->vk, VK_ERROR_DEVICE_LOST);
+    return result;
+ }
+ 
+--- a/src/kosmickrisp/vulkan/kk_msc_lean.h
++++ b/src/kosmickrisp/vulkan/kk_msc_lean.h
+@@ -12,22 +12,59 @@
+    bool has_state;
+    struct vk_graphics_pipeline_state state;
+    void *state_memory;
+-   struct kk_shader *upgraded[MESA_SHADER_STAGES];
++   struct kk_shader *upgraded[16][MESA_SHADER_STAGES];
++   struct kk_future *upgrade_jobs[16];
++   struct list_head observed_link;
++   bool registered;
++   uint32_t base_emulation;
+ };
++
++static void msc_schedule_variant(struct kk_device *dev, struct kk_msc_recipe *recipe,
++                                uint32_t mask, bool background);
++
++static void
++msc_recipe_register(struct kk_device *dev, struct kk_msc_recipe *recipe, uint32_t mask)
++{
++   if (!recipe || !kk_msc_observed_enabled()) return;
++   const char *hold_app = getenv("LIMEN_KK_TEST_REGISTER_HOLD_APP");
++   const char *app = dev->vk.physical->instance->app_info.app_name;
++   if (hold_app && app && !strcmp(hold_app, app) && kk_pipeline_future_id == 2) {
++      /* Deterministic teardown regression: an unused lean compile publishes
++       * after its caller has used another pipeline and started closing. */
++      fprintf(stderr, "LIMEN_MSC_VARIANT:phase=test-register-held future=2\n");
++      usleep(1000000);
++   }
++   simple_mtx_lock(&dev->msc->lock);
++   if (!recipe->registered) {
++      recipe->registered = true;
++      recipe->base_emulation = mask;
++      list_addtail(&recipe->observed_link, &dev->msc->recipes);
++   }
++   simple_mtx_unlock(&dev->msc->lock);
++   uint32_t current = msc_effective_emulation(dev);
++   if (current & ~mask) msc_schedule_variant(dev, recipe, current, true);
++}
+ 
+ static void
+ msc_recipe_unref(struct kk_device *dev, struct kk_msc_recipe *recipe)
+ {
+-   if (!recipe || !p_atomic_dec_zero(&recipe->refs))
+-      return;
++   if (!recipe) return;
++   simple_mtx_lock(&dev->msc->lock);
++   bool release = p_atomic_dec_zero(&recipe->refs);
++   if (release && recipe->registered) list_del(&recipe->observed_link);
++   simple_mtx_unlock(&dev->msc->lock);
++   if (!release) return;
+    for (unsigned i = 0; i < recipe->count; i++) {
+       for (unsigned s = 0; s < recipe->infos[i].set_layout_count; s++)
+          if (recipe->infos[i].set_layouts[s])
+             vk_descriptor_set_layout_unref(&dev->vk, recipe->infos[i].set_layouts[s]);
+-      if (recipe->upgraded[i])
+-         recipe->upgraded[i]->vk.ops->destroy(&dev->vk, &recipe->upgraded[i]->vk,
+-                                             &dev->vk.alloc);
++      for (unsigned mask = 0; mask < 16; ++mask)
++         if (recipe->upgraded[mask][i])
++            recipe->upgraded[mask][i]->vk.ops->destroy(&dev->vk,
++               &recipe->upgraded[mask][i]->vk, &dev->vk.alloc);
+    }
++   for (unsigned mask = 0; mask < 16; ++mask)
++      if (recipe->upgrade_jobs[mask]) kk_future_unref(recipe->upgrade_jobs[mask]);
+    vk_free(&dev->vk.alloc, recipe->state_memory);
+    simple_mtx_destroy(&recipe->lock);
+    ralloc_free(recipe);
+--- a/src/kosmickrisp/vulkan/kk_msc_sparse.h
++++ b/src/kosmickrisp/vulkan/kk_msc_sparse.h
+@@ -83,7 +83,7 @@
+ }
+ 
+ static nir_def *
+-msc_sparse_texel_resident(nir_builder *b, nir_def *handle, nir_def *x)
++msc_sparse_texel_resident(nir_builder *b, nir_def *handle, nir_def *x, bool sparse)
+ {
+    nir_def *table = msc_address_heap_descriptor(b,
+       nir_imm_int(b, MSC_MIN_LOD_SLOT), nir_descriptor_type_storage_buffer);
+@@ -93,6 +93,9 @@
+    nir_def *slot = nir_iand_imm(b, nir_channel(b, meta, 0),
+                               KK_MSC_SPARSE_SLOT_MASK);
+    nir_def *dense = nir_b2i32(b, nir_ine_imm(b, nir_channel(b, meta, 0), 0));
++   /* Null views retain the existing zero-residency policy. Until a sparse
++    * object exists every non-null view is dense; no page-table walk is needed. */
++   if (!sparse) return dense;
+    nir_push_if(b, nir_ine_imm(b, slot, 0));
+    nir_def *last = nir_load_ssbo(b, 1, 32, table,
+       nir_imul_imm(b, slot, sizeof(uint64_t)), .align_mul = 8,
+@@ -144,7 +147,8 @@
+       x = nir_channel(b, intr->src[1].ssa, 0);
+    }
+    b->cursor = nir_before_instr(instr);
+-   nir_def *resident = msc_sparse_texel_resident(b, handle, x);
++   nir_def *resident = msc_sparse_texel_resident(b, handle, x,
++      (uintptr_t)data & KK_MSC_EMULATE_SPARSE);
+    nir_instr *copy = nir_instr_clone(b->shader, instr);
+    nir_def *colour;
+    if (copy->type == nir_instr_type_tex) {
+--- a/src/kosmickrisp/vulkan/kk_msc_worker.h
++++ b/src/kosmickrisp/vulkan/kk_msc_worker.h
+@@ -38,6 +38,25 @@
+    unsigned idle_count, live, limit, devices;
+    bool warming, warm_ready;
+ } msc_pool = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER };
++
++static _Thread_local const unsigned *msc_waiter_urgent;
++
++static bool
++msc_waiter_is_urgent(void)
++{
++   if (msc_waiter_urgent) return __atomic_load_n(msc_waiter_urgent, __ATOMIC_ACQUIRE);
++   const char *background = getenv("LIMEN_KK_COMPILE_BACKGROUND");
++   return !background || strcmp(background, "1");
++}
++
++static void
++msc_pool_priority_changed(void *unused)
++{
++   (void)unused;
++   pthread_mutex_lock(&msc_pool.lock);
++   pthread_cond_broadcast(&msc_pool.available);
++   pthread_mutex_unlock(&msc_pool.lock);
++}
+ 
+ static unsigned
+ msc_worker_pool_limit(void)
+@@ -160,7 +179,11 @@
+ {
+    pthread_mutex_lock(&msc_pool.lock);
+    if (!msc_pool.limit) msc_pool.limit = msc_worker_pool_limit();
+-   while (!msc_pool.idle_count && msc_pool.live >= msc_pool.limit) {
++   for (;;) {
++      unsigned busy = msc_pool.live - msc_pool.idle_count;
++      bool reserve = msc_compile_qos_enabled() && msc_pool.limit > 1 &&
++                     !msc_waiter_is_urgent() && busy >= msc_pool.limit - 1;
++      if (!reserve && (msc_pool.idle_count || msc_pool.live < msc_pool.limit)) break;
+       int64_t left = deadline - msc_worker_now();
+       if (left <= 0) { pthread_mutex_unlock(&msc_pool.lock); errno = ETIMEDOUT; return NULL; }
+       struct timeval now;
+@@ -180,7 +203,7 @@
+    if (!w) {
+       pthread_mutex_lock(&msc_pool.lock);
+       msc_pool.live--;
+-      pthread_cond_signal(&msc_pool.available);
++      pthread_cond_broadcast(&msc_pool.available);
+       pthread_mutex_unlock(&msc_pool.lock);
+    }
+    return w;
+@@ -196,7 +219,7 @@
+    } else {
+       msc_pool.live--;
+    }
+-   pthread_cond_signal(&msc_pool.available);
++   pthread_cond_broadcast(&msc_pool.available);
+    pthread_mutex_unlock(&msc_pool.lock);
+    if (w) msc_worker_destroy(w);
+ }
+@@ -301,7 +324,7 @@
+    uint32_t response_size = 0;
+    struct blob request;
+    blob_init(&request);
+-   blob_write_uint32(&request, 5);
++   blob_write_uint32(&request, 6);
+    size_t priority_offset = request.size;
+    uint64_t request_sequence = 0;
+    uint32_t request_urgent = 0;
+@@ -333,8 +356,12 @@
+                     info->push_constant_range_count * sizeof(VkPushConstantRange));
+    nir_serialize(&request, info->nir, false);
+    if (profile) serialized = msc_worker_now();
++   msc_waiter_urgent = kk_future_current ? &kk_future_current->urgent : NULL;
++   kk_future_set_priority_wakeup(msc_pool_priority_changed, NULL);
+    struct msc_worker *worker = request.out_of_memory || !msc_worker_remaining(deadline) ?
+       NULL : msc_worker_get(deadline);
++   kk_future_set_priority_wakeup(NULL, NULL);
++   msc_waiter_urgent = NULL;
+    if (profile) acquired = transported = msc_worker_now();
+    if (worker) worker_pid = worker->pid;
+    *reason = "MSC compiler worker unavailable";
+@@ -446,7 +473,7 @@
+       @autoreleasepool {
+          struct blob_reader r;
+          blob_reader_init(&r, request, size);
+-         if (blob_read_uint32(&r) != 5) { free(request); return 2; }
++         if (blob_read_uint32(&r) != 6) { free(request); return 2; }
+          uint64_t request_sequence;
+          const void *sequence_bytes = blob_read_bytes(&r, sizeof(request_sequence));
+          if (r.overrun) { free(request); return 2; }
+@@ -517,6 +544,7 @@
+          dev.vk.enabled_features.samplerFilterMinmax =
+             (features & MSC_COMPILE_SAMPLER_MINMAX) != 0;
+          dev.vk.enabled_features.minLod = (features & MSC_COMPILE_VIEW_MIN_LOD) != 0;
++         dev.vk.enabled_features.sparseBinding = (features & MSC_COMPILE_SPARSE) != 0;
+          /* The parent chose the emulation set; lean mode is implied by it. */
+          msc.emulation = (features >> MSC_COMPILE_EMULATION_SHIFT) & KK_MSC_EMULATE_ALL;
+          struct blob compiled, response;
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -120,6 +120,7 @@
+     * ensure the access to queue resources is safe. */
+    mtx_lock(&queue->mutex);
+ 
++retry_observed:
+    if (util_dynarray_num_elements(&queue->free_cmd_buffers,
+                                   struct vk_command_buffer *) > 0u) {
+       vk_cmd = util_dynarray_pop(&queue->free_cmd_buffers,
+@@ -167,8 +168,19 @@
+    /* Need to ensure the new buffers allocated at record are resident. */
+    kk_device_make_resources_resident(dev);
+ 
++   bool observed = dev->msc && kk_msc_observed_enabled();
++   if (observed) {
++      simple_mtx_lock(&dev->msc->observed_lock);
++      if (rerecord->msc_recorded_emulation != kk_msc_observed_state(dev)) {
++         simple_mtx_unlock(&dev->msc->observed_lock);
++         vk_free(&dev->vk.alloc, commit);
++         kk_queue_release_cmd_buffer_locked(queue, rerecord);
++         goto retry_observed;
++      }
++   }
+    queue->commits_in_flight++;
+    kk_queue_commit(queue, rerecord, rerecord_commit_callback, commit);
++   if (observed) simple_mtx_unlock(&dev->msc->observed_lock);
+ 
+    mtx_unlock(&queue->mutex);
+    return VK_SUCCESS;
+@@ -274,12 +286,22 @@
+ 
+       /* Metal's command buffers are one time use, re-record multiple
+        * submissions. */
+-      if (cmd_buffer->submitted) {
++      bool observed = dev->msc && kk_msc_observed_enabled();
++      if (observed) simple_mtx_lock(&dev->msc->observed_lock);
++      bool stale = observed && cmd_buffer->msc_recorded_emulation != kk_msc_observed_state(dev);
++      if (cmd_buffer->submitted || stale) {
++         if (observed) simple_mtx_unlock(&dev->msc->observed_lock);
++         if (stale)
++            fprintf(stderr, "LIMEN_MSC_SUBMIT:worker=%d rerecord=1 recorded=%u current=%u\n",
++                    getpid(), cmd_buffer->msc_recorded_emulation, kk_msc_observed_state(dev));
+          VkResult result = rerecord_and_commit_cmd_buffer(queue, cmd_buffer);
+          if (result != VK_SUCCESS)
+             return result;
+       } else if (kk_cmd_buffer_has_work(cmd_buffer)) {
+          kk_queue_commit(queue, cmd_buffer, commit_callback, dev);
++         if (observed) simple_mtx_unlock(&dev->msc->observed_lock);
++      } else {
++         if (observed) simple_mtx_unlock(&dev->msc->observed_lock);
+       }
+ 
+       cmd_buffer->submitted = true;
+--- a/src/kosmickrisp/vulkan/kk_sampler.c
++++ b/src/kosmickrisp/vulkan/kk_sampler.c
+@@ -324,6 +324,14 @@
+    if (result != VK_SUCCESS)
+       goto fail_view_lod;
+ 
++   uint32_t observed = 0;
++   if (pCreateInfo->borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT ||
++       pCreateInfo->borderColor == VK_BORDER_COLOR_INT_CUSTOM_EXT)
++      observed |= KK_MSC_EMULATE_CUSTOM_BORDER;
++   if (packed.reduction_mode != MTL_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE)
++      observed |= KK_MSC_EMULATE_CUSTOM_MINMAX;
++   if (observed) kk_msc_note_object(dev, observed, 0);
++
+    *pSampler = kk_sampler_to_handle(sampler);
+ 
+    return VK_SUCCESS;

@@ -1,0 +1,27 @@
+#!/bin/sh
+# Native MoltenVK texture-view residency regression; no VM/game state.
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+source_dir=${LIMEN_MOLTENVK_SOURCE_DIR:-"$project_dir/build/upstream/moltenvk-utm"}
+runtime_dir=${LIMEN_MOLTENVK_RUNTIME_DIR:-"$project_dir/build/runtime/moltenvk"}
+output_dir=${LIMEN_MOLTENVK_VIEW_TEST_OUTPUT:-"$project_dir/build/results/moltenvk-texture-view-residency"}
+
+mkdir -p "$output_dir"
+glslangValidator -V --target-env vulkan1.3 \
+    "$project_dir/tools/tests/moltenvk_texture_view_residency.vert" \
+    -o "$output_dir/view.vert.spv"
+glslangValidator -V --target-env vulkan1.3 \
+    "$project_dir/tools/tests/moltenvk_texture_view_residency.frag" \
+    -o "$output_dir/view.frag.spv"
+xcrun clang -std=c11 -Wall -Wextra -Werror \
+    -I"$source_dir/External/Vulkan-Headers/include" \
+    "$project_dir/tools/tests/moltenvk_texture_view_residency.c" \
+    -L"$runtime_dir" -lMoltenVK -Wl,-rpath,"$runtime_dir" \
+    -o "$output_dir/moltenvk-texture-view-residency"
+
+MTL_DEBUG_LAYER=${MTL_DEBUG_LAYER:-1} \
+MTL_SHADER_VALIDATION=${MTL_SHADER_VALIDATION:-1} \
+MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=1 \
+    exec "$output_dir/moltenvk-texture-view-residency" \
+    "$output_dir/view.vert.spv" "$output_dir/view.frag.spv"

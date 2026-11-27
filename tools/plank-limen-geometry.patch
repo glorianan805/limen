@@ -1,0 +1,37 @@
+--- a/lib/PositionManager.vala
++++ b/lib/PositionManager.vala
+@@ -65,7 +65,7 @@
+ 			screen.composited_changed.connect (screen_composited_changed);
+ 			
+ 			// NOTE don't call update_monitor_geo to avoid a double-call of dockwindow.set_size on startup
+-			monitor_geo = screen.get_monitor_workarea (find_monitor_number (screen, controller.prefs.Monitor));
++			update_monitor_geometry (screen);
+ 			
+ 			screen_is_composited = screen.is_composited ();
+ 		}
+@@ -130,11 +130,24 @@
+ 			screen_changed (controller.window.get_screen ());
+ 		}
+ 
++		// A dock must anchor to the monitor, not its own reserved work area.
++		// Debian's resize patch also shadowed the member with a local variable;
++		// update_dimensions then continued using the startup geometry forever.
++		void update_monitor_geometry (Gdk.Screen screen)
++		{
++			int monitor = find_monitor_number (screen, controller.prefs.Monitor);
++			if (Environment.get_variable ("XDG_CURRENT_DESKTOP") == "Limen") {
++				screen.get_monitor_geometry (monitor, out monitor_geo);
++			} else {
++				monitor_geo = screen.get_monitor_workarea (monitor);
++			}
++		}
++
+ 		void screen_changed (Gdk.Screen screen)
+ 		{
+ 			var old_monitor_geo = monitor_geo;
+ 			
+-			var monitor_geo = screen.get_monitor_workarea (find_monitor_number (screen, controller.prefs.Monitor));
++			update_monitor_geometry (screen);
+ 			
+ 			// No need to do anything if nothing has actually changed
+ 			if (old_monitor_geo.x == monitor_geo.x

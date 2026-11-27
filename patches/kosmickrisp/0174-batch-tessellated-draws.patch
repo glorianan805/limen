@@ -1,0 +1,176 @@
+From: Limen contributors
+Subject: [PATCH] kk: batch tessellated multi-draws so one render pass serves several
+
+Each draw of a tessellated multi-draw ran its tessellation compute and then
+its draw, so every draw ended the render encoder and stored and reloaded the
+attachments (upstream !43697 accepts this split). RE4 issues about 270
+tessellated multi-draws per 5 s with about 100 draws each, about 36,000
+render pass breaks per 5 s.
+
+Run the tessellation compute of up to LIMEN_KK_TESS_BATCH draws (default 8,
+1 restores the old order, at most 64) first, then draw them in one render
+encoder. Poly heap allocations already accumulate between resets and each
+draw gets its own grids, draw arguments and per-draw data, so only the heap
+has to hold the batch: it grows from 128 to 512 MB while batching. GS,
+polygon-point and MSC vertex paths keep the per-draw order. Counts batches,
+batched draws and the heap high-water mark (read at each heap reset) through
+0172. No shader codegen change.
+
+Assisted-by: LLM
+---
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index 4740131..3c80ffc 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -308,6 +308,7 @@ struct kk_cmd_buffer {
+    uint64_t es_prev_sig;
+    uint32_t es_passes;
+    uint8_t es_between;
++   uint64_t es_per_draw_addr;
+ 
+    struct {
+       struct kk_graphics_state gfx;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index f4b8026..3f85334 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1312,13 +1312,31 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
+    }
+ }
+ 
++static unsigned
++kk_tess_batch(void)
++{
++   static int value = -1;
++   if (value < 0) {
++      const char *env = getenv("LIMEN_KK_TESS_BATCH");
++      int parsed = env ? atoi(env) : 8;
++      value = CLAMP(parsed, 1, 64);
++   }
++   return value;
++}
++
++static unsigned
++kk_tess_heap_mb(void)
++{
++   return kk_tess_batch() > 1 ? 512 : 128;
++}
++
+ static void
+ kk_init_heap(const void *data)
+ {
+    struct kk_cmd_buffer *cmd = (struct kk_cmd_buffer *)data;
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+ 
+-   size_t size = 128 * 1024 * 1024;
++   size_t size = (size_t)kk_tess_heap_mb() * 1024 * 1024;
+    kk_alloc_bo(dev, &dev->vk.base, size, 0, &dev->heap);
+ 
+    struct poly_heap *map = (struct poly_heap *)dev->heap->cpu;
+@@ -1340,6 +1358,8 @@ kk_heap(struct kk_cmd_buffer *cmd)
+    /* We need to free all allocations after each command buffer execution */
+    if (!cmd->uses_heap) {
+       uint64_t addr = dev->heap->gpu;
++      kk_es_max(KK_ES_HEAP_PEAK_KB,
++                ((volatile struct poly_heap *)dev->heap->cpu)->bottom / 1024);
+ 
+       /* Zeroing the allocated index frees everything. Force compute encoder
+        * since this path is only taken by tessellation, GS and unroll, which
+@@ -2714,6 +2734,7 @@ kk_upload_per_draw_data(struct kk_cmd_buffer *cmd, uint32_t upload_mask,
+       return false;
+ 
+    mtl_set_address(cmd->argument_table, shader_data_gpu.gpu, 2u);
++   cmd->es_per_draw_addr = shader_data_gpu.gpu;
+    return true;
+ }
+ 
+@@ -3203,6 +3224,34 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+    if (gs_restart && !kk_convert_to_indirect_draw(cmd, data))
+       return;
+ 
++   struct kk_shader *batch_vs = cmd->state.shaders[MESA_SHADER_VERTEX];
++   if (tess && !geom && data->upload_mask && kk_tess_batch() > 1 &&
++       !(batch_vs && (batch_vs->info.vs.polygon_point || batch_vs->uses_msc))) {
++      struct kk_draw_data batch_draws[64];
++      uint64_t batch_data[64];
++      for (uint32_t base = 0; base < data->draw_count; base += kk_tess_batch()) {
++         uint32_t n = MIN2(kk_tess_batch(), data->draw_count - base);
++         for (uint32_t j = 0; j < n; j++) {
++            batch_draws[j] = build_draw_data(cmd, data, base + j);
++            if (!kk_upload_per_draw_data(cmd, data->upload_mask, base + j,
++                                         &batch_draws[j], false))
++               return;
++            batch_data[j] = cmd->es_per_draw_addr;
++            batch_draws[j] = kk_launch_tess(cmd, batch_draws[j]);
++         }
++         kk_es_add(KK_ES_TESS_BATCHES);
++         for (uint32_t j = 0; j < n; j++)
++            kk_es_add(KK_ES_TESS_BATCHED_DRAWS);
++         if (cmd->state.gfx.need_to_start_render_pass)
++            kk_flush_gfx_state(cmd);
++         for (uint32_t j = 0; j < n; j++) {
++            mtl_set_address(cmd->argument_table, batch_data[j], 2u);
++            kk_dispatch_draw(cmd, batch_draws[j]);
++         }
++      }
++      return;
++   }
++
+    for (uint32_t i = 0; i < data->draw_count; i++) {
+       struct kk_draw_data draw_data = build_draw_data(cmd, data, i);
+       struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+diff --git a/src/kosmickrisp/vulkan/kk_encoder_stats.h b/src/kosmickrisp/vulkan/kk_encoder_stats.h
+index 49b37d8..956336a 100644
+--- a/src/kosmickrisp/vulkan/kk_encoder_stats.h
++++ b/src/kosmickrisp/vulkan/kk_encoder_stats.h
+@@ -53,6 +53,9 @@ enum kk_es {
+    KK_ES_UNROLL_FLATSHADE,
+    KK_ES_UNROLL_ADJACENCY,
+    KK_ES_ROBUST_INDIRECT_SKIPPED,
++   KK_ES_TESS_BATCHES,
++   KK_ES_TESS_BATCHED_DRAWS,
++   KK_ES_HEAP_PEAK_KB,
+    KK_ES_COUNT
+ };
+ 
+@@ -114,6 +117,17 @@ kk_es_add(enum kk_es counter)
+       atomic_fetch_add_explicit(&kk_es.counts[counter], 1, memory_order_relaxed);
+ }
+ 
++static inline void
++kk_es_max(enum kk_es counter, uint64_t value)
++{
++   if (!kk_es_enabled())
++      return;
++   uint64_t current = atomic_load_explicit(&kk_es.counts[counter], memory_order_relaxed);
++   while (value > current &&
++          !atomic_compare_exchange_weak(&kk_es.counts[counter], &current, value))
++      ;
++}
++
+ static inline void
+ kk_es_site(const char *site, bool interrupt, bool encoder)
+ {
+@@ -153,7 +167,8 @@ kk_es_maybe_print(void)
+       "pass_suspending", "pass_load_all", "pass_clear", "cb_no_pass", "cb_one_pass",
+       "draw_tess", "draw_gs", "unroll_fan", "unroll_promote", "unroll_robust",
+       "unroll_restart", "unroll_flatshade", "unroll_adjacency",
+-      "robust_indirect_skipped",
++      "robust_indirect_skipped", "tess_batches", "tess_batched_draws",
++      "heap_peak_kb",
+    };
+    if (!kk_es_enabled())
+       return;
+@@ -171,6 +186,12 @@ kk_es_maybe_print(void)
+                        (int)getpid(), (now - last) / 1e9);
+    for (unsigned i = 0; i < KK_ES_COUNT && size < (int)sizeof(line); i++) {
+       uint64_t value = atomic_load_explicit(&kk_es.counts[i], memory_order_relaxed);
++      if (i == KK_ES_HEAP_PEAK_KB) {
++         size += snprintf(line + size, sizeof(line) - size, ",\"%s\":%llu", names[i],
++                          (unsigned long long)value);
++         atomic_store_explicit(&kk_es.counts[i], 0, memory_order_relaxed);
++         continue;
++      }
+       size += snprintf(line + size, sizeof(line) - size, ",\"%s\":%llu", names[i],
+                        (unsigned long long)(value - kk_es.printed[i]));
+       kk_es.printed[i] = value;

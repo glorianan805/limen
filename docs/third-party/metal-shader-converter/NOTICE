@@ -1,0 +1,28 @@
+Apple Metal Shader Converter
+============================
+
+This distribution includes the unmodified libmetalirconverter.dylib from
+Apple Metal Shader Converter 4.0 beta 3 (CLI version 4.0.3).
+
+Copyright Apple Inc. All rights reserved. The converter library is
+proprietary Apple software, separately licensed under the Apple Software
+License Agreement for Metal Shader Converter, EA1844 (2023-05-31).
+The complete agreement is provided beside this notice as
+LICENSE-EA1844.txt. Apple's SDK LICENSE.txt and Acknowledgements.rtf are
+also preserved as SDK-LICENSE.txt and Acknowledgements.rtf.
+
+Apple's library remains an unmodified, Apple-signed universal binary
+containing ARM64 and x86_64 slices, as required by the accepted
+distribution conditions. Limen loads its ARM64 slice on Apple Silicon;
+it does not use Rosetta. The checksum below identifies the exact distributed
+library. Its original code signature and licence remain intact.
+
+Library SHA-256:
+cc487a757f431c83483346c06a3ae8558910ecc510ce59b1e4f905d5d6d72bd4
+
+Product and documentation:
+https://developer.apple.com/metal/shader-converter/
+
+Apple's converter command-line tool, SDK headers, and examples are not
+included in this runtime distribution. Limen's own compiler worker is a
+separate native ARM64 executable.

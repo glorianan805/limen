@@ -1,0 +1,25 @@
+From: Limen contributors
+Subject: [PATCH] kk: capture test build creates no timestamp counter heaps
+
+PRIVATE CAPTURE TEST ONLY (LIMEN_KK_TEST_GPU_TRIGGER). Metal refuses a GPU
+capture of a device that has a Metal 4 counter heap ("Capturing Metal 4
+Counter Heap is not supported"), and VKD3D-Proton games such as RE4 use
+timestamp queries. KK already treats a missing heap as "no timestamp entry
+left", so timestamp queries return no GPU time in this build.
+
+Assisted-by: LLM
+---
+diff --git a/src/kosmickrisp/bridge/mtl_device.m b/src/kosmickrisp/bridge/mtl_device.m
+--- a/src/kosmickrisp/bridge/mtl_device.m
++++ b/src/kosmickrisp/bridge/mtl_device.m
+@@ -206,5 +206,10 @@
+ mtl_new_timestamp_counter_heap(mtl_device *dev, uint32_t count)
+ {
++#ifdef LIMEN_KK_TEST_GPU_TRIGGER
++   (void)dev;
++   (void)count;
++   return NULL;
++#endif
+    @autoreleasepool {
+       id<MTLDevice> device = (id<MTLDevice>)dev;
+       MTL4CounterHeapDescriptor *desc =

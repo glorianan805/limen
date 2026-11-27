@@ -1,0 +1,46 @@
+#!/bin/sh
+# Limen's compatibility tool for a game's Linux version. Steam starts the
+# container runtime the game requires, then this inside it, then the game.
+# Only a shell is certain to exist in every runtime, so the app's own
+# compilation choices come from a flat file the Mac app writes beside the
+# Proton settings (title_routes.rs). Desktop apps never pass through here.
+settings=/mnt/mac/Shared/LimenSettings/linux-title-compilation.txt
+LIMEN_FRAME_RATE_LIMIT=0
+test "$#" -ge 2 || { echo 'LIMEN_LINUX_TOOL_REJECTED:expected a verb and a command' >&2; exit 2; }
+shift
+id=${STEAM_COMPAT_APP_ID:-${SteamAppId:-}}
+case "$id" in *[!0-9]*) id= ;; esac
+if test -r "$settings"; then
+    for owner in default $id; do
+        while read -r line_id assignment; do
+            test "$line_id" = "$owner" || continue
+            key=${assignment%%=*}
+            value=${assignment#*=}
+            case "$key" in
+                LIMEN_FASTER_SHADER_PREPARATION|VN_LIMEN_PIPELINE_CREATE|\
+                LIMEN_BACKGROUND_SHADER_PREPARATION|LIMEN_BACKGROUND_SHADER_MODE|\
+                VN_LIMEN_DRAW_SKIP|VN_LIMEN_PIPELINE_STATUS|LIMEN_COLD_DRAW_MODE|\
+                LIMEN_COLD_DRAW_WAIT_MS|LIMEN_COLD_DRAW_MIN_FRAMES|\
+                LIMEN_COLD_DRAW_SKIP_OCCLUSION|LIMEN_FRAME_RATE_LIMIT) ;;
+                *) continue ;;
+            esac
+            case "$value" in ''|*[!a-z0-9-]*) continue ;; esac
+            export "$key=$value"
+        done <"$settings"
+    done
+    echo "LIMEN_LINUX_TITLE_COMPILATION:app_id=${id:-unknown}:cold_draws=${LIMEN_COLD_DRAW_MODE:-unset}" >&2
+else
+    echo "LIMEN_LINUX_TITLE_COMPILATION:app_id=${id:-unknown}:source=none" >&2
+fi
+route_notice() { printf '%s\n' "$*" >&2; }
+# The optional Linux Games provider currently has x86 loaders. Do not feed an
+# ARM64 library to them; matching guest-ABI layers need separate qualification.
+case "$(uname -m 2>/dev/null)" in
+    aarch64|arm64)
+        if test -r /opt/limen/frame-limiter/frame-rate-env; then
+            . /opt/limen/frame-limiter/frame-rate-env
+        fi ;;
+    *) route_notice "LIMEN_GRAPHICS_COMPATIBILITY:option=frame-rate-limit:value=$LIMEN_FRAME_RATE_LIMIT:vulkan=unsupported-guest-abi" ;;
+esac
+unset LIMEN_FRAME_RATE_LIMIT
+exec "$@"

@@ -1,0 +1,39 @@
+Subject: [Limen] ntdll: Block late quit signals during final pthread teardown
+
+The media regression's 32-bit joint player intermittently finished playback
+then crashed in ARM64 quit_handler, with NtCurrentTeb() null. A native GDB
+trace shows SIGQUIT interrupting libc's pthread cleanup/free after the
+thread-specific Wine TEB value was cleared, followed by a recursive fault
+in segv_handler. The already-merged winedmo fixes do not fix this race.
+
+Once pthread_exit_wrapper begins, this thread has already committed to
+exiting. Block SIGQUIT before closing server descriptors and entering
+pthread cleanup; a late server termination signal must not inspect its
+expired thread data. Do not change masks or termination of live threads.
+
+Upstream checked 2026-11-04: Valve Wine
+7b3ceaf8644bb5d57140903e12897efac69be16a and WineHQ's current thread.c still
+call pthread_exit here. WineHQ searches for SIGQUIT, TEB, signal and
+pthread_exit include !1088 and its public discussion; no matching late-quit
+fix was found. Current WineHQ's larger thread-data refactor is not a drop-in
+backport to this paired ARM64EC/FEX runtime.
+
+Assisted-by: LLM
+
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1105,6 +1105,13 @@
+  */
+ static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
+ {
++    sigset_t sigset;
++
++    /* pthread_exit clears TEB-specific data before libc finishes cleanup.
++     * This thread is already exiting; a late quit must not use that TEB. */
++    sigemptyset( &sigset );
++    sigaddset( &sigset, SIGQUIT );
++    pthread_sigmask( SIG_BLOCK, &sigset, NULL );
+     close( ntdll_get_thread_data()->alert_fd );
+     close( ntdll_get_thread_data()->wait_fd[0] );
+     close( ntdll_get_thread_data()->wait_fd[1] );

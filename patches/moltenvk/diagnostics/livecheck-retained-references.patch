@@ -1,0 +1,18 @@
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm b/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
+index 42e5646..b233e98 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
+@@ -485,8 +485,11 @@ VkResult MVKQueueCommandBufferSubmission::execute() {
+ // Returns the active MTLCommandBuffer, lazily retrieving it from the queue if needed.
+ id<MTLCommandBuffer> MVKQueueCommandBufferSubmission::getActiveMTLCommandBuffer() {
+ 	if ( !_activeMTLCommandBuffer ) {
+-		bool needsRetain = false;
+-		if (!_device->hasResidencySet() && (getEnabledDescriptorIndexingFeatures().descriptorBindingPartiallyBound || getMVKConfig().liveCheckAllResources)) {
++		// Diagnostic A/B: LIVE_CHECK_ALL_RESOURCES must actually request Metal
++		// retained references even when a residency set exists. Production keeps
++		// the normal residency-set path unless this existing debug knob is enabled.
++		bool needsRetain = getMVKConfig().liveCheckAllResources;
++		if (!needsRetain && !_device->hasResidencySet() && getEnabledDescriptorIndexingFeatures().descriptorBindingPartiallyBound) {
+ 			// Partially bound descriptors will get bound by us even if they're not used at runtime by the shader.
+ 			// The application is free to destroy them even if they're not used at runtime even if we bound them.
+ 			// Metal will be very unhappy if we destroy something we bound, even if it isn't used at runtime.

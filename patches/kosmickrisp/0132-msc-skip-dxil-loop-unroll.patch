@@ -1,0 +1,59 @@
+Subject: [PATCH] kk: skip nir_to_dxil loop unrolling on the MSC path
+
+nir_to_dxil's fixed-point optimisation loop unrolls loops before DXIL
+emission. On the MSC path Apple's converter and Metal's backend optimise and
+unroll again, so early unrolling only enlarges the code that every later
+stage must process. A worker profile on Warframe's corpus attributed ~7% of
+compile time to nir_opt_loop_unroll alone; skipping it cut total compile time
+on a 300-pipeline slice by ~21% (10.0 s to 7.9 s).
+
+Add nir_to_dxil_options::skip_loop_unroll and set it for MSC. All other passes
+in the loop stay: some are required lowering (capping the loop rounds left
+pack_64_2x32_split unlowered and crashed workers). All eleven corpora replay
+with identical pipeline creation and no worker loss.
+
+
+
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+index 981fd47..8a0d9e6 100644
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -1768,6 +1768,8 @@ msc_compile_stage_uncached(struct kk_device *dev, struct vk_shader_compile_info
+       .environment = DXIL_ENVIRONMENT_VULKAN, .shader_model_max = SHADER_MODEL_6_6,
+       .validator_version_max = DXIL_VALIDATOR_1_8,
+       .bindless_buffers_are_coherent = true,
++      /* Metal's backend unrolls during pipeline compilation. */
++      .skip_loop_unroll = true,
+    };
+    struct dxil_logger logger = {.log = msc_log};
+    *reason = "NIR to DXIL failed";
+diff --git a/src/microsoft/compiler/nir_to_dxil.c b/src/microsoft/compiler/nir_to_dxil.c
+index d44e7ac..f62f63c 100644
+--- a/src/microsoft/compiler/nir_to_dxil.c
++++ b/src/microsoft/compiler/nir_to_dxil.c
+@@ -6427,7 +6427,8 @@ optimize_nir(struct nir_shader *s, const struct nir_to_dxil_options *opts)
+       NIR_PASS(progress, s, dxil_nir_lower_upcast_phis, opts->lower_int16 ? 32 : 16);
+       NIR_PASS(progress, s, nir_lower_64bit_phis);
+       NIR_PASS(progress, s, nir_lower_all_phis_to_scalar);
+-      NIR_PASS(progress, s, nir_opt_loop_unroll);
++      if (!opts->skip_loop_unroll)
++         NIR_PASS(progress, s, nir_opt_loop_unroll);
+       NIR_PASS(progress, s, nir_lower_pack);
+       NIR_PASS(progress, s, dxil_nir_remove_oob_array_accesses);
+       NIR_PASS(progress, s, nir_lower_system_values);
+diff --git a/src/microsoft/compiler/nir_to_dxil.h b/src/microsoft/compiler/nir_to_dxil.h
+index 3c306db..44bd2cb 100644
+--- a/src/microsoft/compiler/nir_to_dxil.h
++++ b/src/microsoft/compiler/nir_to_dxil.h
+@@ -77,6 +77,9 @@ enum dxil_environment {
+ 
+ struct nir_to_dxil_options {
+    bool interpolate_at_vertex;
++   /* Leave loops for the consumer's backend to unroll; unrolling here only
++    * grows the code every later stage must process. */
++   bool skip_loop_unroll;
+    bool lower_int16;
+    bool disable_math_refactoring;
+    bool last_ubo_is_not_arrayed;

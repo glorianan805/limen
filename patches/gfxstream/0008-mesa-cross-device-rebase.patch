@@ -1,0 +1,36 @@
+Rebase the local gfxstream cross-device capability fix onto current upstream.
+
+Base: Mesa 4f554dafa8dcd81048916f1382f561ed134db8ec, checked 2026-10-02.
+Adopts merged !44661 handle consolidation (ec1cc058add15f0f163f2866b33c68d9d782efcf)
+and merged !44853-!44856 instead of carrying stale descriptor conversion.
+Keep the original 0007 behavior: only CROSS_DEVICE when its UUID capability
+exists. No new capability is advertised. Private biblioklept copy.
+Generated-by: LLM
+Assisted-by: LLM
+
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+index d6842b77..be9060cb 100644
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -3986,7 +3986,9 @@ VkResult ResourceTracker::on_vkAllocateMemory(void* context, VkResult input_resu
+                 createBlob.blobCmd = reinterpret_cast<uint8_t*>(&create3d);
+                 createBlob.blobCmdSize = sizeof(create3d);
+                 createBlob.blobMem = kBlobMemHost3d;
+-                createBlob.flags = kBlobFlagShareable | kBlobFlagCrossDevice;
++                createBlob.flags = mCaps.params[kParamCrossDevice]
++                                       ? kBlobFlagShareable | kBlobFlagCrossDevice
++                                       : kBlobFlagShareable;
+                 createBlob.blobId = create3d.blobId;
+                 createBlob.size = finalAllocInfo.allocationSize;
+ 
+@@ -4070,7 +4072,9 @@ VkResult ResourceTracker::on_vkAllocateMemory(void* context, VkResult input_resu
+                 createBlob.blobCmd = reinterpret_cast<uint8_t*>(&create3d);
+                 createBlob.blobCmdSize = sizeof(create3d);
+                 createBlob.blobMem = kBlobMemHost3d;
+-                createBlob.flags = kBlobFlagShareable | kBlobFlagCrossDevice;
++                createBlob.flags = mCaps.params[kParamCrossDevice]
++                                       ? kBlobFlagShareable | kBlobFlagCrossDevice
++                                       : kBlobFlagShareable;
+                 createBlob.blobId = create3d.blobId;
+                 createBlob.size = width;
+ 

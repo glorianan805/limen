@@ -1,0 +1,5 @@
+#version 450
+layout(local_size_x=1) in;
+layout(constant_id=0) const uint value=0;
+layout(set=0,binding=0,std430) buffer Output { uint result; };
+void main() { result=value; }

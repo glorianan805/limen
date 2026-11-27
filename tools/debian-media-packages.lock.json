@@ -1,0 +1,35 @@
+{
+  "snapshot": "20260919T000000Z",
+  "packages": [
+    {
+      "Package": "liba52-0.7.4",
+      "Version": "0.7.4-20+b3",
+      "Filename": "pool/main/a/a52dec/liba52-0.7.4_0.7.4-20+b3_arm64.deb",
+      "SHA256": "37be78ae132ca71f307feb0d6deff54c9dbd0cde42f454ebae7bfc4870c14485"
+    },
+    {
+      "Package": "gstreamer1.0-plugins-ugly",
+      "Version": "1.26.3-4+deb13u1",
+      "Filename": "pool/main/g/gst-plugins-ugly1.0/gstreamer1.0-plugins-ugly_1.26.3-4+deb13u1_arm64.deb",
+      "SHA256": "4cb0437c6cb50d39f3d98b9324703b331511ca8aefcfe4d8dca7eb4493427e7e"
+    },
+    {
+      "Package": "libcdio19t64",
+      "Version": "2.2.0-4.1~deb13u1",
+      "Filename": "pool/main/libc/libcdio/libcdio19t64_2.2.0-4.1~deb13u1_arm64.deb",
+      "SHA256": "3c76de181f7018ca14e29f75ba6992cf5ec9099e3c3ee304d9d64454af48062f"
+    },
+    {
+      "Package": "libsidplay1v5",
+      "Version": "1.36.60-1+b2",
+      "Filename": "pool/main/libs/libsidplay/libsidplay1v5_1.36.60-1+b2_arm64.deb",
+      "SHA256": "8dcab51b1e933ac10848ab3c710a076e233fc14ad69ac6af7125ca41a7fedb6d"
+    },
+    {
+      "Package": "libmpeg2-4",
+      "Version": "0.5.1-9+b3",
+      "Filename": "pool/main/m/mpeg2dec/libmpeg2-4_0.5.1-9+b3_arm64.deb",
+      "SHA256": "977960192c6eb6b6a5e58de612bfb4a22bf3d714cd77cabce40c62caaedc942f"
+    }
+  ]
+}

@@ -1,0 +1,60 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_memory_scope_semantics : require
+#ifndef MEMORY_MODEL
+#define MEMORY_MODEL 0
+#endif
+#if MEMORY_MODEL
+#pragma use_vulkan_memory_model
+#endif
+
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Pointers {
+   uint64_t pointer[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer Words {
+   uint word[];
+};
+layout(push_constant, std430) uniform Push {
+   Pointers table;
+   Words output_data;
+   uint round;
+} push_data;
+
+void main()
+{
+   uint lane = gl_LocalInvocationIndex;
+   uint64_t address = push_data.table.pointer[lane];
+   Words target = Words(address);
+   uint value = target.word[0];
+#if MEMORY_MODEL
+   uint old_add = atomicAdd(target.word[1], 7u, gl_ScopeDevice,
+      gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
+   uint old_swap = atomicCompSwap(target.word[2], 0x22000000u + lane,
+      0x33000000u + lane, gl_ScopeDevice, gl_StorageSemanticsBuffer,
+      gl_SemanticsAcquireRelease, gl_StorageSemanticsBuffer, gl_SemanticsAcquire);
+#else
+   uint old_add = atomicAdd(target.word[1], 7u);
+   uint old_swap = atomicCompSwap(target.word[2], 0x22000000u + lane,
+      0x33000000u + lane);
+#endif
+   target.word[3] = value ^ 0x6a5a4321u;
+   target.word[4] = lane + push_data.round * 1000u;
+#if MEMORY_MODEL
+   controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
+      gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
+#else
+   memoryBarrierBuffer();
+   barrier();
+#endif
+   Words next = Words(push_data.table.pointer[(lane + 1u) % 64u]);
+   uint base = lane * 7u;
+   push_data.output_data.word[base + 0u] = value;
+   push_data.output_data.word[base + 1u] = old_add;
+   push_data.output_data.word[base + 2u] = old_swap;
+   push_data.output_data.word[base + 3u] = next.word[4];
+   push_data.output_data.word[base + 4u] = target.word[3];
+   push_data.output_data.word[base + 5u] = uint(address);
+   push_data.output_data.word[base + 6u] = uint(address >> 32);
+}

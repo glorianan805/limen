@@ -1,0 +1,38 @@
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm
+@@ -25,6 +25,8 @@
+ #include "MVKFoundation.h"
+ #include "MVKOSExtensions.h"
+ #include "MVKCodec.h"
++#include <cstdio>
++#include <cstdlib>
+ 
+ #import "MTLSamplerDescriptor+MoltenVK.h"
+ #import "CAMetalLayer+MoltenVK.h"
+@@ -124,8 +126,26 @@
+     MVKDevice* dev = _image->_device;
+     MVKLiveResourceSet& live = dev->getLiveResources();
+     if (id<MTLTexture> tex = _mtlTexture) {
++        const bool traceResidencyOrder = std::getenv("LIMEN_MVK_RESIDENCY_RACE_TRACE") != nullptr;
++        const unsigned long long resourceID = (unsigned long long)tex.gpuResourceID._impl;
++        if (traceResidencyOrder) {
++            std::fprintf(stderr,
++                         "LIMEN_MVK_RESIDENCY_ORDER phase=remove-begin texture=%p resource_id=0x%llx\n",
++                         tex, resourceID);
++        }
+         dev->removeResidency(tex);
++        if (traceResidencyOrder) {
++            std::fprintf(stderr,
++                         "LIMEN_MVK_RESIDENCY_ORDER phase=remove-return texture=%p resource_id=0x%llx\n",
++                         tex, resourceID);
++        }
+         live.remove(tex);
++        if (traceResidencyOrder) {
++            std::fprintf(stderr,
++                         "LIMEN_MVK_RESIDENCY_ORDER phase=objc-release texture=%p resource_id=0x%llx\n",
++                         tex, resourceID);
++            std::fflush(stderr);
++        }
+         [tex release];
+         _mtlTexture = nil;
+     }

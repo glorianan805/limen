@@ -1,0 +1,216 @@
+From: Limen contributors
+Subject: [PATCH] kk: keep deferred MSL pipeline results in the MSC cache
+
+KosmicKrisp creates no Mesa device disk cache, so across launches its
+pipelines persist only through the application's VkPipelineCache data
+(Venus saves it) and the MSC AIR cache. A pipeline deferred to the
+compile-future pool is a pending placeholder when the pipeline cache
+records it, and placeholders decline serialization (uses_msc), so the
+finished shaders never reach the exported data. MSC results are covered
+by the AIR cache, but MSL results are not: pipelines MSC does not take
+(tessellation, sample-rate shading, other rejections) re-ran varying
+linking and MSL generation on every launch.
+
+Renderer samples of a warm Shadow of the Tomb Raider DX12 benchmark
+start on 2026-11-13 (R21, 8 vCPU guest): 48 s of compile-worker time in
+20 s, of which nir_opt_varyings_bulk 37%, kk_compile_shader/nir_to_msl
+43%, kk_compile_graphics_pipeline 8%, kk_msc_compile 7%. About 30% of
+pipeline builds took the MSL path. spirv_to_nir itself was already a
+cache hit (vk_pipeline_precompile_shader 13 samples).
+
+The future job now keeps its MSL result in the MSC cache (memory and
+disk, under the MSC identity), keyed by the inputs it compiles from:
+the MSC/codegen identity, KK's graphics state hash, and per stage the
+stage, flags, set layouts, push constant ranges, robustness and the NIR
+(nir_serialize_for_msc_cache_key). On a hit it deserializes the stage
+shaders through the device's shader ops inside the job, so warm launches
+stay asynchronous. On a miss it compiles as before and stores the
+result only when every stage is a finished non-MSC shader. Stages with
+embedded samplers are not keyed. A record that fails to decode is
+removed and the pipeline compiles normally.
+LIMEN_KK_FUTURE_MSL_CACHE_DISABLE=1 turns the cache off.
+
+Runtime only: generated code and existing cache keys are unchanged.
+
+Upstream checked 2026-11-13 (Mesa MR search for kk/kosmickrisp cache,
+pipeline and async work; latest kk cache change is merged !39454):
+KosmicKrisp upstream has no deferred compile pool (local patches
+0150/0161/0191); synchronous MSL pipelines already go through the
+common vk_pipeline_cache. Nothing upstream to adopt.
+
+Assisted-by: LLM
+---
+diff --git a/src/kosmickrisp/vulkan/kk_msc_futures.h b/src/kosmickrisp/vulkan/kk_msc_futures.h
+index dafc0b4..0280d9d 100644
+--- a/src/kosmickrisp/vulkan/kk_msc_futures.h
++++ b/src/kosmickrisp/vulkan/kk_msc_futures.h
+@@ -79,6 +79,147 @@ msc_future_use_event(struct kk_msc_future_data *data, const char *phase,
+    }
+ }
+ 
++#define KK_FUTURE_MSL_MAGIC 0x4c534d46u
++
++static bool
++msc_future_msl_key(struct kk_msc_future_data *data,
++                   const struct vk_shader_compile_info *infos, uint8_t key[32])
++{
++   struct kk_device *dev = data->dev;
++   struct kk_msc_recipe *recipe = data->recipe;
++   KKMSCCache *cache = dev->msc->cache;
++   if (!cache || cache->disabled ||
++       debug_get_bool_option("LIMEN_KK_FUTURE_MSL_CACHE_DISABLE", false))
++      return false;
++   struct blob b;
++   blob_init(&b);
++   blob_write_uint32(&b, KK_FUTURE_MSL_MAGIC);
++   blob_write_bytes(&b, kk_msc_identity(), 32);
++   blob_write_uint32(&b, recipe->count);
++   blob_write_uint32(&b, recipe->has_state);
++   VkShaderStageFlags stages = 0;
++   for (unsigned i = 0; i < recipe->count; ++i)
++      stages |= mesa_to_vk_shader_stage(infos[i].stage);
++   blake3_hash state_key = {0};
++   if (recipe->has_state)
++      dev->vk.shader_ops->hash_state(dev->vk.physical, &recipe->state,
++         &dev->vk.enabled_features, stages, state_key);
++   blob_write_bytes(&b, state_key, sizeof(state_key));
++   bool ok = true;
++   for (unsigned i = 0; i < recipe->count && ok; ++i) {
++      const struct vk_shader_compile_info *info = &infos[i];
++      ok = info->embedded_sampler_count == 0 && info->nir;
++      blob_write_uint32(&b, info->stage);
++      blob_write_uint32(&b, info->flags);
++      blob_write_uint64(&b, info->rt_flags);
++      blob_write_uint32(&b, info->next_stage_mask);
++      blob_write_uint32(&b, info->set_layout_count);
++      for (unsigned s = 0; s < info->set_layout_count; s++) {
++         blob_write_uint32(&b, info->set_layouts[s] != NULL);
++         if (!info->set_layouts[s]) continue;
++         struct kk_descriptor_set_layout *layout =
++            vk_to_kk_descriptor_set_layout(info->set_layouts[s]);
++         blob_write_uint32(&b, layout->flags);
++         blob_write_bytes(&b, layout->vk.blake3, sizeof(layout->vk.blake3));
++      }
++      blob_write_uint32(&b, info->push_constant_range_count);
++      for (unsigned p = 0; p < info->push_constant_range_count; p++) {
++         blob_write_uint32(&b, info->push_constant_ranges[p].stageFlags);
++         blob_write_uint32(&b, info->push_constant_ranges[p].offset);
++         blob_write_uint32(&b, info->push_constant_ranges[p].size);
++      }
++      blob_write_uint32(&b, info->robustness != NULL);
++      if (info->robustness) {
++         blob_write_uint32(&b, info->robustness->storage_buffers);
++         blob_write_uint32(&b, info->robustness->uniform_buffers);
++         blob_write_uint32(&b, info->robustness->vertex_inputs);
++         blob_write_uint32(&b, info->robustness->images);
++         blob_write_uint32(&b, info->robustness->null_uniform_buffer_descriptor);
++         blob_write_uint32(&b, info->robustness->null_storage_buffer_descriptor);
++      }
++      if (ok)
++         nir_serialize_for_msc_cache_key(&b, info->nir);
++   }
++   ok &= !b.out_of_memory && b.size <= UINT32_MAX;
++   if (ok)
++      CC_SHA256(b.data, (CC_LONG)b.size, key);
++   blob_finish(&b);
++   return ok;
++}
++
++static bool
++msc_future_msl_load(struct kk_msc_future_data *data, const uint8_t key[32])
++{
++   struct kk_device *dev = data->dev;
++   struct kk_msc_recipe *recipe = data->recipe;
++   KKMSCCache *cache = dev->msc->cache;
++   NSData *bytes = [cache read:key];
++   if (!bytes)
++      return false;
++   struct blob_reader r;
++   blob_reader_init(&r, bytes.bytes, bytes.length);
++   bool ok = blob_read_uint32(&r) == KK_FUTURE_MSL_MAGIC &&
++             blob_read_uint32(&r) == recipe->count && !r.overrun;
++   const uint32_t version = dev->vk.physical->properties.shaderBinaryVersion;
++   for (unsigned i = 0; i < recipe->count && ok; ++i) {
++      const uint32_t length = blob_read_uint32(&r);
++      const void *stage_bytes = blob_read_bytes(&r, length);
++      if (r.overrun || !stage_bytes) { ok = false; break; }
++      struct blob_reader sr;
++      blob_reader_init(&sr, stage_bytes, length);
++      ok = dev->vk.shader_ops->deserialize(&dev->vk, &sr, version,
++         &dev->vk.alloc, &data->out[i]) == VK_SUCCESS &&
++         !sr.overrun && sr.current == sr.end &&
++         data->out[i]->stage == recipe->infos[i].stage;
++   }
++   ok &= r.current == r.end;
++   if (!ok) {
++      for (unsigned i = 0; i < recipe->count; ++i) {
++         if (data->out[i])
++            data->out[i]->ops->destroy(&dev->vk, data->out[i], &dev->vk.alloc);
++         data->out[i] = NULL;
++      }
++      [cache remove:key];
++      fprintf(stderr, "LIMEN_KK_FUTURE_MSL_CACHE:result=rejected stages=%u\n", recipe->count);
++      return false;
++   }
++   kk_compiler_event("msl-cache", recipe->count, NULL);
++   fprintf(stderr, "LIMEN_KK_SHADER_COMPILER path=msl-cache stages=%u\n", recipe->count);
++   return true;
++}
++
++static void
++msc_future_msl_store(struct kk_msc_future_data *data, const uint8_t key[32])
++{
++   struct kk_device *dev = data->dev;
++   struct kk_msc_recipe *recipe = data->recipe;
++   for (unsigned i = 0; i < recipe->count; ++i) {
++      struct kk_shader *s = data->out[i] ?
++         container_of(data->out[i], struct kk_shader, vk) : NULL;
++      if (!s || s->uses_msc || s->future)
++         return;
++   }
++   struct blob b;
++   blob_init(&b);
++   blob_write_uint32(&b, KK_FUTURE_MSL_MAGIC);
++   blob_write_uint32(&b, recipe->count);
++   bool ok = true;
++   for (unsigned i = 0; i < recipe->count && ok; ++i) {
++      intptr_t at = blob_reserve_uint32(&b);
++      const size_t start = b.size;
++      ok = at >= 0 && data->out[i]->ops->serialize(&dev->vk, data->out[i], &b) &&
++           b.size - start <= UINT32_MAX;
++      if (ok)
++         blob_overwrite_uint32(&b, at, (uint32_t)(b.size - start));
++   }
++   if (ok && !b.out_of_memory) {
++      [(KKMSCCache *)dev->msc->cache write:key data:b.data size:b.size];
++      fprintf(stderr, "LIMEN_KK_FUTURE_MSL_CACHE:result=stored stages=%u bytes=%zu\n",
++              recipe->count, b.size);
++   }
++   blob_finish(&b);
++}
++
+ static int32_t
+ msc_future_run(void *ptr)
+ {
+@@ -134,9 +275,18 @@ msc_future_run(void *ptr)
+       }
+       if (result == VK_SUCCESS && !data->full_emulation) {
+          kk_pipeline_future_id = data->id;
+-         result = kk_compile_shaders_now(&data->dev->vk, recipe->count, infos,
+-            recipe->has_state ? &recipe->state : NULL,
+-            &data->dev->vk.enabled_features, &data->dev->vk.alloc, data->out);
++         uint8_t msl_key[32];
++         const bool msl_keyed = msc_future_msl_key(data, infos, msl_key);
++         if (msl_keyed && msc_future_msl_load(data, msl_key)) {
++            for (unsigned i = 0; i < recipe->count; ++i)
++               ralloc_free(infos[i].nir);
++         } else {
++            result = kk_compile_shaders_now(&data->dev->vk, recipe->count, infos,
++               recipe->has_state ? &recipe->state : NULL,
++               &data->dev->vk.enabled_features, &data->dev->vk.alloc, data->out);
++            if (result == VK_SUCCESS && msl_keyed)
++               msc_future_msl_store(data, msl_key);
++         }
+          kk_pipeline_future_id = 0;
+       }
+    }

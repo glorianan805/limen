@@ -1,0 +1,41 @@
+#version 460
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x=1) in;
+layout(scalar,set=2,binding=0) buffer B { uint v[]; } b[4];
+layout(scalar,set=2,binding=0) buffer P { uvec4 padding; uint v[]; } p[4];
+layout(scalar,set=2,binding=0) buffer V { uvec4 v[]; } vec[4];
+void main() {
+ uint length=b[3].v.length();
+ uint bad=0u, negbad=0u, atomicbad=0u;
+ [[dont_unroll]] for(int c=1050;c>=-1050;--c) {
+  b[3].v[c]=123u;
+  uint old=atomicAdd(b[3].v[c],10u);
+  uint observed=b[3].v[c];
+  bool valid=c>=0 && uint(c)<length;
+  if(valid) { if(old!=123u) atomicbad++; if(observed!=133u) bad++; }
+  else { if(observed!=0u && observed!=123u) bad++; }
+ }
+ int neg=-1;
+ negbad += b[3].v[neg]!=0u ? 1u:0u;
+ negbad += b[3].v[0x3fffffffu]!=0u ? 1u:0u;
+ uvec4 value=vec[3].v[0];
+ // A vector that straddles the end may read its in-range components or,
+ // checked as one access, all zero. Vulkan allows both.
+ uint vecbad=0u, veczero=0u;
+ for(uint i=0u;i<4u;i++) { if(value[i]!=(i<length?133u:0u)) vecbad++; if(value[i]!=0u) veczero++; }
+ if(length<4u) vecbad=min(vecbad,veczero);
+ vec[3].v[0]=uvec4(42u,43u,44u,45u);
+ value=vec[3].v[0];
+ uint storebad=0u, storezero=0u;
+ for(uint i=0u;i<4u;i++) { if(value[i]!=(i<length?42u+i:0u)) storebad++; if(value[i]!=0u) storezero++; }
+ if(length<4u) storebad=min(storebad,storezero);
+ b[0].v[0]=length;
+ b[0].v[1]=p[3].v.length();
+ b[0].v[2]=bad;
+ b[0].v[3]=atomicbad;
+ b[0].v[4]=negbad;
+ b[0].v[5]=vecbad;
+ b[0].v[6]=storebad;
+ b[0].v[7]=0u;
+}

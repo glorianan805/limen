@@ -1,0 +1,28 @@
+#!/bin/sh
+# Install the locked dependencies without credentials in reach of install
+# scripts. Only the reviewed `allowScripts` entries in package.json may run
+# (npm 12 enforces them; older npm ignores allowScripts, so this runs the
+# pinned npm through npx whatever npm is installed; .npmrc makes unreviewed
+# scripts fatal).
+# The environment is emptied and HOME is a fresh directory, so deploy tokens
+# in the environment, ~/.npmrc auth and ~/.wrangler are not where a script
+# looks. Files elsewhere remain readable by the account: never run
+# this in a shell that holds deploy credentials, and deploy afterwards.
+set -eu
+
+cd -- "$(dirname -- "$0")"
+cache=${LIMEN_NPM_CACHE:-"${HOME:?}/build/limen-npm"}
+mkdir -p "$cache"
+home=$(mktemp -d "${TMPDIR:-/tmp}/limen-npm-home.XXXXXX")
+trap 'rm -rf "$home"' EXIT HUP INT TERM
+# Keep only network trust and proxy settings needed to reach the registry.
+set -- PATH="$PATH" HOME="$home" TMPDIR="${TMPDIR:-/tmp}" LANG=C.UTF-8 \
+    npm_config_userconfig=/dev/null npm_config_cache="$cache" npx --yes npm@12.2.1 ci "$@"
+for name in NODE_EXTRA_CA_CERTS HTTPS_PROXY https_proxy NO_PROXY no_proxy; do
+    value=$(printenv "$name" || true)
+    if test -n "$value"; then
+        set -- "$name=$value" "$@"
+    fi
+done
+# The full path: a user directory early in PATH may hold another `env`.
+/usr/bin/env -i "$@"

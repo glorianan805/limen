@@ -1,0 +1,53 @@
+// Limen session-summary service.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "limen-telemetry",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-10-15",
+  "minify": true,
+  "workers_dev": true,
+  "send_metrics": false,
+  "preview_urls": false,
+  // No request logs, traces or Logpush: nothing about callers is kept.
+  "observability": { "enabled": false },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "limen-telemetry", "database_id": "f6b72c40-ec24-4864-a63d-0409ece18fae", "migrations_dir": "migrations" }
+  ],
+  "r2_buckets": [
+    { "binding": "RAW", "bucket_name": "limen-telemetry-raw" }
+  ],
+  // Counted in memory at the edge only. Uploads and reads fail closed without
+  // them. The app sends one batch a minute while it has a queue, so 4 a
+  // minute leaves room for a few Macs behind one address. The global limit
+  // uses one key; Cloudflare counts it per location, so it is approximate.
+  "ratelimits": [
+    { "name": "UPLOAD_LIMIT", "namespace_id": "4101", "simple": { "limit": 4, "period": 60 } },
+    { "name": "GLOBAL_UPLOAD_LIMIT", "namespace_id": "4102", "simple": { "limit": 600, "period": 60 } },
+    { "name": "READ_LIMIT", "namespace_id": "4103", "simple": { "limit": 60, "period": 60 } },
+    // Problem reports are rare and large: two a minute per address.
+    { "name": "REPORT_LIMIT", "namespace_id": "4104", "simple": { "limit": 2, "period": 60 } }
+  ],
+  // Values are set with `wrangler secret put`; listed here so `wrangler types`
+  // declares them.
+  "secrets": { "required": ["ADMIN_TOKEN", "SOURCE_TAG_SECRET"] },
+  "vars": {
+    // "false" rejects uploads with 503. Without a deploy, use the D1
+    // `controls` row instead.
+    "UPLOADS_ENABLED": "true",
+    // "false" rejects problem reports with 503 (or the `reports` controls row).
+    "REPORTS_ENABLED": "true",
+    // The app does not send proofs yet; turn on only after it does.
+    "REQUIRE_PROOF_OF_WORK": "false",
+    "PROOF_OF_WORK_BITS": "20",
+    "RAW_RETENTION_DAYS": "30",
+    "REPORT_RETENTION_DAYS": "30",
+    "AGGREGATE_RETENTION_DAYS": "730",
+    "PUBLIC_MINIMUM_SESSIONS": "5",
+    "PUBLIC_MINIMUM_SOURCES": "3",
+    "SOURCE_DAILY_SESSIONS": "10",
+    "MAX_DAILY_ROWS": "5000",
+    "MAX_DAILY_TITLES": "2000",
+    "MAX_DAILY_EXCEPTION_KEYS": "1000"
+  },
+  "triggers": { "crons": ["17 3 * * *"] }
+}

@@ -1,0 +1,489 @@
+Limen local fix: upgrade lean shaders before recording late emulation use.
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 plus local patches through 0141.
+Upstream checked 2026-10-23: no upstream MSC path; current Vulkan descriptor
+lifetime rules require complete emulation for update-after-bind layouts.
+https://docs.vulkan.org/refpages/latest/refpages/source/vkUpdateDescriptorSets.html
+https://docs.vulkan.org/refpages/latest/refpages/source/VkDescriptorBindingFlagBits.html
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/43697
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/21967#note_1833535
+
+Retain serialized stage NIR, descriptor layouts, robustness, push ranges and
+final graphics state. Decode NIR only for the one-time complete upgrade; do not
+keep full NIR trees alive for every application pipeline. A late custom-border/min-max sampler or minLOD view upgrades the original
+pipeline's retained, mutex-protected variant to complete emulation before a new
+draw or dispatch. Keep the original PSO alive for already recorded work. GPL
+clones share recipe ownership; destruction releases both complete variants and
+retained inputs. Update-after-bind layouts compile complete emulation upfront,
+since legal descriptor updates after recording cannot change an encoded PSO.
+Normal descriptor updates which would affect existing recorded uses invalidate
+those command buffers; no replay or unbounded command retention is introduced.
+
+Capture the emulation mask once for the cache key, worker request and diagnostic
+dump, fixing the object-creation race between key construction and serialization.
+Lean remains opt-in pending final integrated CTS and default-route qualification.
+The full-emulation override LIMEN_KK_MSC_LEAN=0 remains available.
+
+Assisted-by: LLM
+--- a/src/kosmickrisp/vulkan/kk_msc.h
++++ b/src/kosmickrisp/vulkan/kk_msc.h
+@@ -48,7 +48,7 @@
+    uint8_t attributes[32];
+    bool explicit_root;
+    uint32_t emulation;
+-   bool stale_logged;
++   struct kk_msc_recipe *recipe;
+ };
+ enum kk_msc_emulation {
+    KK_MSC_EMULATE_CUSTOM_BORDER = 1u << 0,
+@@ -57,6 +57,10 @@
+    KK_MSC_EMULATE_ALL = 0x7,
+ };
+ void kk_msc_note_emulation(struct kk_device *dev, uint32_t bits);
++void kk_msc_shader_ref(struct kk_shader *shader);
++void kk_msc_shader_finish(struct kk_device *dev, struct kk_shader *shader);
++struct kk_shader *kk_msc_shader_for_record(struct kk_cmd_buffer *cmd,
++                                           struct kk_shader *shader);
+ bool kk_msc_requested(void);
+ bool kk_msc_strict(void);
+ const unsigned char *kk_msc_identity(void);
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -225,7 +225,9 @@
+  * objects (custom-border samplers, custom-border min/max samplers, image views
+  * with minLod > 0) already exist. Until then the emulated branches are
+  * unreachable, and Metal's back end spends most of its pipeline time on them.
+- * A shader compiled before a later trigger is stale; binding one is counted.
++ * A later trigger upgrades retained shaders before a new draw or dispatch.
++ * Update-after-bind layouts always compile complete emulation because their
++ * descriptor contents can change after command recording.
+  */
+ static bool
+ msc_lean(void)
+@@ -255,10 +257,22 @@
+  * adds the emulation set chosen for that compile.
+  */
+ static uint32_t
+-msc_compile_request_features(struct kk_device *dev)
++msc_compile_request_features(struct kk_device *dev, uint32_t emulation)
+ {
+    return msc_compile_features(&dev->vk.enabled_features) |
+-          (msc_effective_emulation(dev) << MSC_COMPILE_EMULATION_SHIFT);
++          (emulation << MSC_COMPILE_EMULATION_SHIFT);
++}
++
++static uint32_t
++msc_shader_emulation(struct kk_device *dev, const struct vk_shader_compile_info *info)
++{
++   for (unsigned s = 0; s < info->set_layout_count; s++) {
++      if (info->set_layouts[s] &&
++          (vk_to_kk_descriptor_set_layout(info->set_layouts[s])->flags &
++           VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT))
++         return KK_MSC_EMULATE_ALL;
++   }
++   return msc_effective_emulation(dev);
+ }
+ 
+ void
+@@ -2116,12 +2130,13 @@
+ 
+ 
+ #include "kk_msc_worker.h"
++#include "kk_msc_lean.h"
+ 
+ static bool
+ msc_compile_stage(struct kk_device *dev, struct vk_shader_compile_info *info,
+                       const struct vk_graphics_pipeline_state *state,
+                       const VkAllocationCallbacks *alloc, struct vk_shader **out,
+-                      const char **reason)
++                      const char **reason, uint32_t emulation)
+ {
+    @autoreleasepool {
+       *reason = msc_load_reason;
+@@ -2134,10 +2149,6 @@
+       if (!kk_msc_preflight_sample_shading(dev, info, state, reason)) return false;
+       KKMSCCache *cache = dev->msc->cache;
+       uint8_t key[32];
+-      /* A trigger during the compile only adds emulation, so recording the
+-       * set read here can report a fresh shader as stale, never the reverse.
+-       */
+-      const uint32_t emulation = msc_effective_emulation(dev);
+       bool keyed = msc_cache_key(cache, info, state, emulation, key);
+       if (keyed) [cache begin:key];
+       bool ok = false;
+@@ -2161,7 +2172,7 @@
+          msc_cache_log("air", "miss", key);
+       }
+       ok = msc_compile_isolated(dev, info, state, alloc, out, reason,
+-                                keyed ? key : NULL, &rejection);
++                                keyed ? key : NULL, &rejection, emulation);
+       if (!ok && keyed && rejection) {
+          struct kk_msc_cache_record record = {
+             .kind = KK_MSC_CACHE_NEGATIVE, .stage = info->stage, .rejection = rejection,
+@@ -2185,8 +2196,19 @@
+ {
+    @autoreleasepool {
+       msc_dump_diagnostic[0] = 0;
+-      NSString *dump = msc_dump_begin(dev, info, state);
+-      bool ok = msc_compile_stage(dev, info, state, alloc, out, reason);
++      const uint32_t emulation = msc_shader_emulation(dev, info);
++      NSString *dump = msc_dump_begin(dev, info, state, emulation);
++      bool ok = msc_compile_stage(dev, info, state, alloc, out, reason, emulation);
++      if (ok && msc_lean()) {
++         struct kk_shader *shader = container_of(*out, struct kk_shader, vk);
++         shader->msc.recipe = msc_recipe_create(dev, 1, info, state, NULL);
++         if (!shader->msc.recipe) {
++            *reason = "MSC retained compile input allocation failed";
++            shader->vk.ops->destroy(&dev->vk, &shader->vk, alloc);
++            *out = NULL;
++            ok = false;
++         }
++      }
+       msc_dump_end(dump, ok, *reason);
+       return ok;
+    }
+@@ -2298,6 +2320,29 @@
+             state->rp->stencil_attachment_format != VK_FORMAT_UNDEFINED);
+          if (!vs->pipeline.gfx.ds_handle) return false;
+       }
++      uint32_t emulation = KK_MSC_EMULATE_ALL;
++      for (unsigned i = 0; i < count; i++)
++         emulation &= shaders[i]->msc.emulation;
++      if (emulation != KK_MSC_EMULATE_ALL) {
++         struct vk_shader_compile_info infos[2];
++         struct kk_msc_recipe *sources[2];
++         for (unsigned i = 0; i < count; i++) {
++            if (!shaders[i]->msc.recipe) {
++               *reason = "MSC graphics retained stage missing";
++               return false;
++            }
++            sources[i] = shaders[i]->msc.recipe;
++            infos[i] = sources[i]->infos[0];
++         }
++         struct kk_msc_recipe *recipe = msc_recipe_create(dev, count, infos, state, sources);
++         if (!recipe) {
++            *reason = "MSC graphics retained state allocation failed";
++            return false;
++         }
++         msc_recipe_unref(dev, vs->msc.recipe);
++         vs->msc.recipe = recipe;
++         vs->msc.emulation = emulation;
++      }
+       return true;
+    }
+ }
+@@ -2343,29 +2388,76 @@
+       bool ok = msc_compile(dev, count, infos, state, alloc, out, reason);
+       if (!ok) {
+          for (unsigned i = 0; i < count; i++)
+-            msc_dump_end(msc_dump_begin(dev, &infos[i], state), false, *reason);
++            msc_dump_end(msc_dump_begin(dev, &infos[i], state,
++               msc_shader_emulation(dev, &infos[i])), false, *reason);
+       }
+       return ok;
+    }
+ }
+ 
+-static void
+-msc_check_stale(struct kk_device *dev, struct kk_shader *shader)
+-{
+-   uint32_t missing = p_atomic_read(&dev->msc->emulation) & ~shader->msc.emulation;
+-   if (likely(!missing) || shader->msc.stale_logged)
+-      return;
+-   shader->msc.stale_logged = true;
+-   static uint32_t stale_count;
+-   fprintf(stderr, "LIMEN_KK_MSC lean-stale-shader stage=%u missing=0x%x count=%u entry=%s\n",
+-           shader->info.stage, missing, p_atomic_inc_return(&stale_count), shader->msc.entry);
+-}
++struct kk_shader *
++kk_msc_shader_for_record(struct kk_cmd_buffer *cmd, struct kk_shader *shader)
++{
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   uint32_t missing = msc_effective_emulation(dev) & ~shader->msc.emulation;
++   if (!missing)
++      return shader;
++   struct kk_msc_recipe *recipe = shader->msc.recipe;
++   if (!recipe) {
++      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
++      return NULL;
++   }
++   simple_mtx_lock(&recipe->lock);
++   if (!recipe->upgraded[0]) {
++      struct vk_shader *out[2] = {0};
++      struct kk_shader *compiled[2] = {0};
++      const struct vk_graphics_pipeline_state *state =
++         recipe->has_state ? &recipe->state : NULL;
++      const char *reason = "MSC lean upgrade failed";
++      bool ok = true;
++      for (unsigned i = 0; i < recipe->count; i++) {
++         struct vk_shader_compile_info info = recipe->infos[i];
++         struct blob_reader nir_blob;
++         blob_reader_init(&nir_blob, recipe->nir_data[i], recipe->nir_size[i]);
++         info.nir = nir_deserialize(NULL, recipe->nir_options[i], &nir_blob);
++         if (!info.nir || nir_blob.overrun) {
++            ralloc_free(info.nir);
++            reason = "MSC retained NIR decode failed";
++            ok = false;
++            break;
++         }
++         ok = msc_compile_stage(dev, &info, state, &dev->vk.alloc,
++                                &out[i], &reason, KK_MSC_EMULATE_ALL);
++         ralloc_free(info.nir);
++         if (!ok)
++            break;
++         compiled[i] = container_of(out[i], struct kk_shader, vk);
++      }
++      if (ok && shader->info.stage == MESA_SHADER_VERTEX)
++         ok = kk_msc_graphics_pipeline(dev, compiled, recipe->count, state, &reason);
++      if (ok) {
++         for (unsigned i = 0; i < recipe->count; i++)
++            recipe->upgraded[i] = compiled[i];
++         fprintf(stderr, "LIMEN_KK_MSC lean-upgrade stage=%u missing=0x%x complete=1\n",
++                 shader->info.stage, missing);
++      } else {
++         for (unsigned i = 0; i < recipe->count; i++)
++            if (out[i])
++               out[i]->ops->destroy(&dev->vk, out[i], &dev->vk.alloc);
++         fprintf(stderr, "LIMEN_KK_MSC lean-upgrade-failed reason=%s\n", reason);
++         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
++      }
++   }
++   struct kk_shader *result = recipe->upgraded[0];
++   simple_mtx_unlock(&recipe->lock);
++   return result;
++}
++
+ 
+ void
+ kk_msc_bind_dispatch(struct kk_cmd_buffer *cmd, struct kk_shader *shader, uint64_t groups)
+ {
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+-   msc_check_stale(dev, shader);
+    struct kk_descriptor_state *desc = &cmd->state.cs.descriptors;
+    if (!msc_push_tables(cmd, desc)) return;
+    uint64_t dynamic = msc_dynamic_table(cmd, shader, desc);
+@@ -2410,7 +2502,12 @@
+                   uint32_t draw_id, int32_t first_vertex, uint32_t first_instance)
+ {
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+-   msc_check_stale(dev, shader);
++   struct kk_shader *original = shader;
++   shader = kk_msc_shader_for_record(cmd, shader);
++   if (!shader)
++      return;
++   if (shader != original)
++      mtl_render_set_pipeline_state(cmd->metal.render, shader->pipeline.gfx.render);
+    const float *blend = cmd->vk.dynamic_graphics_state.cb.blend_constants;
+    [(id<MTL4RenderCommandEncoder>)cmd->metal.render setBlendColorRed:blend[0]
+       green:blend[1] blue:blend[2] alpha:blend[3]];
+--- a/src/kosmickrisp/vulkan/kk_msc_worker.h
++++ b/src/kosmickrisp/vulkan/kk_msc_worker.h
+@@ -221,7 +221,8 @@
+ msc_compile_isolated(struct kk_device *dev, struct vk_shader_compile_info *info,
+                       const struct vk_graphics_pipeline_state *state,
+                       const VkAllocationCallbacks *alloc, struct vk_shader **out,
+-                      const char **reason, const uint8_t key[32], uint32_t *rejection)
++                      const char **reason, const uint8_t key[32], uint32_t *rejection,
++                       uint32_t emulation)
+ {
+    *rejection = 0;
+    int64_t deadline = msc_worker_deadline();
+@@ -234,7 +235,7 @@
+    blob_init(&request);
+    blob_write_uint32(&request, 3);
+    blob_write_uint32(&request, msc_worker_fault_requested());
+-   blob_write_uint32(&request, msc_compile_request_features(dev));
++   blob_write_uint32(&request, msc_compile_request_features(dev, emulation));
+    blob_write_uint32(&request, info->stage);
+    blob_write_uint32(&request, state != NULL);
+    blob_write_uint32(&request, state && state->ms ? state->ms->rasterization_samples : 1);
+--- a/src/kosmickrisp/vulkan/kk_msc_dump.h
++++ b/src/kosmickrisp/vulkan/kk_msc_dump.h
+@@ -5,7 +5,7 @@
+ 
+ static NSString *
+ msc_dump_begin(struct kk_device *dev, const struct vk_shader_compile_info *info,
+-               const struct vk_graphics_pipeline_state *state)
++               const struct vk_graphics_pipeline_state *state, uint32_t emulation)
+ {
+    const char *directory = getenv("LIMEN_KK_MSC_DUMP_DIR");
+    if (!directory || directory[0] != '/') return nil;
+@@ -16,7 +16,7 @@
+    }
+    uint8_t key[32];
+    if (!dev->msc || !msc_cache_key(dev->msc->cache, info, state,
+-                                   msc_effective_emulation(dev), key)) {
++                                   emulation, key)) {
+       struct blob blob;
+       blob_init(&blob);
+       nir_serialize(&blob, info->nir, true);
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_msc_lean.h
+@@ -0,0 +1,122 @@
++/* SPDX-License-Identifier: MIT */
++
++struct kk_msc_recipe {
++   int refs;
++   simple_mtx_t lock;
++   uint32_t count;
++   struct vk_shader_compile_info infos[2];
++   void *nir_data[2];
++   size_t nir_size[2];
++   const nir_shader_compiler_options *nir_options[2];
++   struct vk_pipeline_robustness_state robustness[2];
++   bool has_state;
++   struct vk_graphics_pipeline_state state;
++   void *state_memory;
++   struct kk_shader *upgraded[2];
++};
++
++static void
++msc_recipe_unref(struct kk_device *dev, struct kk_msc_recipe *recipe)
++{
++   if (!recipe || !p_atomic_dec_zero(&recipe->refs))
++      return;
++   for (unsigned i = 0; i < recipe->count; i++) {
++      for (unsigned s = 0; s < recipe->infos[i].set_layout_count; s++)
++         if (recipe->infos[i].set_layouts[s])
++            vk_descriptor_set_layout_unref(&dev->vk, recipe->infos[i].set_layouts[s]);
++      if (recipe->upgraded[i])
++         recipe->upgraded[i]->vk.ops->destroy(&dev->vk, &recipe->upgraded[i]->vk,
++                                             &dev->vk.alloc);
++   }
++   vk_free(&dev->vk.alloc, recipe->state_memory);
++   simple_mtx_destroy(&recipe->lock);
++   ralloc_free(recipe);
++}
++
++static struct kk_msc_recipe *
++msc_recipe_create(struct kk_device *dev, uint32_t count,
++                   const struct vk_shader_compile_info *infos,
++                   const struct vk_graphics_pipeline_state *state,
++                   struct kk_msc_recipe *const *sources)
++{
++   struct kk_msc_recipe *recipe = rzalloc(NULL, struct kk_msc_recipe);
++   if (!recipe)
++      return NULL;
++   recipe->refs = 1;
++   simple_mtx_init(&recipe->lock, mtx_plain);
++   if (state) {
++      recipe->has_state = true;
++      if (vk_graphics_pipeline_state_copy(&dev->vk, &recipe->state, state,
++            &dev->vk.alloc, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT,
++            &recipe->state_memory) != VK_SUCCESS)
++         goto fail;
++   }
++   for (unsigned i = 0; i < count; i++) {
++      struct vk_shader_compile_info *dst = &recipe->infos[i];
++      *dst = infos[i];
++      dst->set_layout_count = 0;
++      recipe->count = i + 1;
++      dst->nir = NULL;
++      struct blob nir_blob;
++      blob_init(&nir_blob);
++      if (sources) {
++         recipe->nir_options[i] = sources[i]->nir_options[0];
++         blob_write_bytes(&nir_blob, sources[i]->nir_data[0], sources[i]->nir_size[0]);
++      } else {
++         recipe->nir_options[i] = infos[i].nir->options;
++         nir_serialize(&nir_blob, infos[i].nir, false);
++      }
++      if (!nir_blob.out_of_memory) {
++         recipe->nir_size[i] = nir_blob.size;
++         recipe->nir_data[i] = ralloc_size(recipe, nir_blob.size);
++         if (recipe->nir_data[i])
++            memcpy(recipe->nir_data[i], nir_blob.data, nir_blob.size);
++      }
++      blob_finish(&nir_blob);
++      if (!recipe->nir_data[i])
++         goto fail;
++      if (infos[i].robustness) {
++         recipe->robustness[i] = *infos[i].robustness;
++         dst->robustness = &recipe->robustness[i];
++      }
++      if (infos[i].set_layout_count) {
++         struct vk_descriptor_set_layout **layouts =
++            rzalloc_array(recipe, struct vk_descriptor_set_layout *,
++                          infos[i].set_layout_count);
++         if (!layouts)
++            goto fail;
++         dst->set_layouts = layouts;
++         for (unsigned s = 0; s < infos[i].set_layout_count; s++)
++            if (infos[i].set_layouts[s])
++               layouts[s] = vk_descriptor_set_layout_ref(infos[i].set_layouts[s]);
++         dst->set_layout_count = infos[i].set_layout_count;
++      }
++      if (infos[i].push_constant_range_count) {
++         VkPushConstantRange *ranges =
++            ralloc_array(recipe, VkPushConstantRange, infos[i].push_constant_range_count);
++         if (!ranges)
++            goto fail;
++         memcpy(ranges, infos[i].push_constant_ranges,
++                sizeof(*ranges) * infos[i].push_constant_range_count);
++         dst->push_constant_ranges = ranges;
++      }
++   }
++   return recipe;
++fail:
++   msc_recipe_unref(dev, recipe);
++   return NULL;
++}
++
++void
++kk_msc_shader_ref(struct kk_shader *shader)
++{
++   if (shader->msc.recipe)
++      p_atomic_inc(&shader->msc.recipe->refs);
++}
++
++void
++kk_msc_shader_finish(struct kk_device *dev, struct kk_shader *shader)
++{
++   msc_recipe_unref(dev, shader->msc.recipe);
++   shader->msc.recipe = NULL;
++}
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1032,8 +1032,10 @@
+    struct kk_device *dev = container_of(vk_dev, struct kk_device, vk);
+ 
+    struct kk_pipeline_handles *pipe = &shader->pipeline;
+-   if (shader->uses_msc)
++   if (shader->uses_msc) {
++      kk_msc_shader_finish(dev, shader);
+       mtl_release(shader->msc.library);
++   }
+ 
+    if (shader->gpl && p_atomic_dec_zero(&shader->gpl->refs)) {
+       for (unsigned i = 0; i < ARRAY_SIZE(shader->gpl->tables); i++) {
+--- a/src/kosmickrisp/vulkan/kk_shader_gpl.h
++++ b/src/kosmickrisp/vulkan/kk_shader_gpl.h
+@@ -507,6 +507,7 @@
+    dst->uses_msc = src->uses_msc;
+    if (src->uses_msc) {
+       dst->msc = src->msc;
++      kk_msc_shader_ref(dst);
+       mtl_retain(dst->msc.library);
+    }
+    dst->pipeline = src->pipeline;
+--- a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
+@@ -31,13 +31,16 @@
+       kk_upload_descriptor_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+ 
+    struct kk_shader *shader = cmd->state.shaders[MESA_SHADER_COMPUTE];
+-   if (shader->uses_msc)
++   if (shader->uses_msc) {
++      shader = kk_msc_shader_for_record(cmd, shader);
++      if (!shader)
++         return;
+       kk_msc_bind_dispatch(cmd, shader, groups);
+-   else if (desc->root.addr)
++   } else if (desc->root.addr)
+       kk_cmd_bind_root_to_argument_table(cmd, desc->root.addr);
+ 
+    mtl_compute_set_pipeline_state(
+-      encoder, cmd->state.shaders[MESA_SHADER_COMPUTE]->pipeline.cs);
++      encoder, shader->pipeline.cs);
+ }
+ 
+ static void

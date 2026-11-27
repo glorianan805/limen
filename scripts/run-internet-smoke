@@ -1,0 +1,56 @@
+#!/bin/sh
+# Validate rootless libslirp NAT end to end: DNS, TCP, TLS and an HTTPS download
+# performed by the guest itself. No display, no sudo, no TAP device.
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+kernel="$project_dir/build/boot/linux-6.18.52-4k/Image"
+initrd="$project_dir/build/boot/alpine-3.24.2/initramfs-limen"
+source_disk="$project_dir/build/guest/runtime-dev.ext4"
+binary="$project_dir/target/release/limen-vmm"
+log_dir="$project_dir/build/results/internet-smoke"
+
+for artifact in "$kernel" "$initrd" "$source_disk" "$binary"; do
+    test -s "$artifact" || {
+        printf '%s\n' "missing prepared artifact: $artifact" >&2
+        printf '%s\n' 'run scripts/prepare-proton-validation --build-runtime first' >&2
+        exit 1
+    }
+done
+
+codesign --force --sign - --entitlements "$project_dir/config/limen-vmm.entitlements" "$binary" >/dev/null
+
+rm -rf "$log_dir"
+mkdir -p "$log_dir"
+disk="$log_dir/runtime.ext4"
+cp -c "$source_disk" "$disk" 2>/dev/null || cp "$source_disk" "$disk"
+
+DYLD_LIBRARY_PATH="$project_dir/build/runtime/angle/lib:$project_dir/build/runtime/epoxy-angle/lib:$project_dir/build/runtime/moltenvk:$project_dir/build/upstream/virglrenderer/build-limen/src:/opt/homebrew/opt/libslirp/lib:/opt/homebrew/opt/glib/lib:/opt/homebrew/opt/gettext/lib:/opt/homebrew/lib" \
+python3 "$project_dir/tools/run_bounded.py" \
+    --timeout 180 \
+    --log "$log_dir/run.log" \
+    --stderr-log "$log_dir/host.log" \
+    -- "$binary" hvf-boot \
+        --kernel "$kernel" \
+        --initrd "$initrd" \
+        --disk "$disk" \
+        --internet \
+        --cpus 2 --memory-mib 2048 \
+        --command-line 'console=ttyAMA0 loglevel=3 root=/dev/vda rootfstype=ext4 rw init=/sbin/limen-runtime-init arm64.nosve arm64.nosme limen.internet=1 limen.internet_smoke=1' \
+        --success-marker LIMEN_RUNTIME_COMPLETE \
+        --wait-for-poweroff
+
+for marker in \
+    '^LIMEN_INTERNET_READY:' \
+    '^LIMEN_DNS_OK:' \
+    '^LIMEN_HTTPS_STATUS:200' \
+    '^LIMEN_DOWNLOAD_OK:' \
+    '^LIMEN_INTERNET_HTTPS_OK' \
+    '^LIMEN_RUNTIME_COMPLETE'; do
+    grep -q "$marker" "$log_dir/run.log" || {
+        printf '%s\n' "libslirp NAT smoke is missing $marker" >&2
+        exit 1
+    }
+done
+
+printf '%s\n' 'rootless libslirp NAT smoke passed: DNS + TCP + TLS + HTTPS download'

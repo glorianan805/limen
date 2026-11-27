@@ -1,0 +1,53 @@
+Subject: rgb32 uniform texel buffers
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 plus builder patches through 0032.
+Upstream-reference: https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/39200
+Upstream-reference: https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/38162
+Reference-commit: 4f554dafa8dcd81048916f1382f561ed134db8ec
+
+Generated-by: LLM
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_buffer_view.c b/src/kosmickrisp/vulkan/kk_buffer_view.c
+index 17970c4..220273d 100644
+--- a/src/kosmickrisp/vulkan/kk_buffer_view.c
++++ b/src/kosmickrisp/vulkan/kk_buffer_view.c
+@@ -78,7 +78,10 @@ kk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
+ 
+    struct kk_buffer *buffer =
+       container_of(view->vk.buffer, struct kk_buffer, vk);
+-   if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
++   if ((buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) ||
++       p_format == PIPE_FORMAT_R32G32B32_FLOAT ||
++       p_format == PIPE_FORMAT_R32G32B32_UINT ||
++       p_format == PIPE_FORMAT_R32G32B32_SINT) {
+       view->sparse_address = vk_buffer_address(&buffer->vk, view->vk.offset);
+       *pBufferView = kk_buffer_view_to_handle(view);
+       return VK_SUCCESS;
+diff --git a/src/kosmickrisp/vulkan/kk_format.c b/src/kosmickrisp/vulkan/kk_format.c
+index a13f541..41d5361 100644
+--- a/src/kosmickrisp/vulkan/kk_format.c
++++ b/src/kosmickrisp/vulkan/kk_format.c
+@@ -163,6 +163,9 @@
+ /* TODO_KOSMICKRISP: This is based on the Apple 7 GPU family, dynamically add
+  * newly supported capabilities on newer gens. */
+ static const struct kk_va_format kk_vf_formats[] = {
++   [PIPE_FORMAT_R32G32B32_FLOAT] = {.bit_widths = 96, MTL_FMT_TB_R},
++   [PIPE_FORMAT_R32G32B32_UINT] = {.bit_widths = 96, MTL_FMT_TB_R},
++   [PIPE_FORMAT_R32G32B32_SINT] = {.bit_widths = 96, MTL_FMT_TB_R},
+    // 8-bit formats
+    MTL_FMT_NATIVE(R8_UNORM, MTL_FMT_ALL_NO_ATOMIC(8), MTL_FMT_TB_ALL),
+    /* Hardware has issues with border color opaque black, and since it's not
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index c84cd90..68009c0 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -328,8 +328,7 @@ kk_make_feature_key(const struct vk_features *feats)
+       key |= KK_FEAT_NULL_DESCRIPTOR;
+    if (feats->minLod)
+       key |= KK_FEAT_IMAGE_VIEW_MIN_LOD;
+-   if (feats->sparseBinding)
+-      key |= KK_FEAT_SPARSE_TEXEL_BUFFERS;
++   key |= KK_FEAT_SPARSE_TEXEL_BUFFERS;
+    return key;
+ }
+ 

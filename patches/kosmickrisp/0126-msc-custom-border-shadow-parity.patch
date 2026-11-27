@@ -1,0 +1,38 @@
+Subject: [PATCH] kk: compile custom-border depth comparisons through MSC
+
+KosmicKrisp's common custom-border lowering skips shadow samples, so the MSL
+path samples them with the descriptor's clamp-to-1 hardware sampler. The MSC
+path uses the same hardware sampler, but preflight rejected every runtime
+shadow sample once customBorderColors was enabled, sending the shader to a
+slower MSL compile with the same result.
+
+Accept them. Correct custom depth-border lowering remains open for both paths.
+
+The 2026-10-22 corpus replays rejected 30 Warframe/DXVK, 38 Warframe/vkd3d,
+36 CarSim, 43 Dota 2 and 6 Real Car Drift Racing pipelines only for this
+reason.
+
+
+
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -1266,11 +1266,12 @@
+             if (instr->type == nir_instr_type_tex) {
+                nir_tex_instr *tex = nir_instr_as_tex(instr);
+                if (nir_tex_instr_need_sampler(tex) && !msc_sampler_is_native(info, tex)) {
+-                  if (features->customBorderColors && tex->is_shadow &&
+-                      !nir_tex_instr_is_query(tex)) {
+-                     *reason = "custom border depth comparison is not lowered";
+-                     return false;
+-                  }
++                  /* Depth comparison with a custom border is not lowered on
++                   * either path: kk_nir_lower_custom_border() skips shadow
++                   * samples, so MSL and MSC both use the descriptor's
++                   * clamp-to-1 hardware sampler. Rejecting here only moved
++                   * the shader to MSL with identical results.
++                   */
+                   if (software_reduction) {
+                      *reason = "runtime sampler reduction may require MSL";
+                      return false;

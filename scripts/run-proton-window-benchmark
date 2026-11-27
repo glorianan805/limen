@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+# Real presented benchmark: KMS/Xorg/DRI3 + patched Proton-bundled DXVK.
+exec python3 "$project_dir/tools/run_proton_validation.py" --mode window --window-benchmark "$@"

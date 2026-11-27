@@ -1,0 +1,116 @@
+Generated-by: LLM
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -2768,6 +2768,8 @@
+    }
+ 
+    def->num_components = code_comp;
++   if (!always_resident)
++      nir_instr_as_intrinsic(nir_def_instr(code))->num_components = code_comp;
+    if (instr->type == nir_instr_type_tex) {
+       nir_tex_instr *tex = nir_instr_as_tex(instr);
+       tex->is_sparse = false;
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+@@ -690,6 +690,7 @@
+       nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+    nir_builder_instr_insert(b, &copy->instr);
+    copy->op = op;
++   copy->component = 0;
+    set_tex_src(copy, nir_tex_src_texture_handle, texture);
+    if (sampler)
+       set_tex_src(copy, nir_tex_src_sampler_handle, sampler);
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -174,7 +174,7 @@
+    id<MTLDevice> metal = (id<MTLDevice>)dev->mtl_handle;
+    struct blob b;
+    blob_init(&b);
+-   const char abi[] = "limen-msc-cache-v5-sm66-val18-root32-runtime256-metal3-bounds-minlod-bias-naninf-pullv2-bdav1-coherentv1";
++   const char abi[] = "limen-msc-cache-v6-sm66-val18-root32-runtime256-metal3-bounds-minlod-bias-naninf-pullv2-bdav1-coherentv1-sparsestatusv1";
+    blob_write_bytes(&b, abi, sizeof(abi));
+    blob_write_bytes(&b, pdev->vk.properties.pipelineCacheUUID, VK_UUID_SIZE);
+    blob_write_bytes(&b, pdev->vk.properties.deviceUUID, VK_UUID_SIZE);
+@@ -913,6 +913,55 @@
+    return true;
+ }
+ 
++static nir_def *
++msc_sparse_result(nir_instr *instr)
++{
++   if (instr->type == nir_instr_type_tex) {
++      nir_tex_instr *tex = nir_instr_as_tex(instr);
++      return tex->is_sparse ? &tex->def : NULL;
++   }
++   if (instr->type != nir_instr_type_intrinsic)
++      return NULL;
++   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++   switch (intr->intrinsic) {
++   case nir_intrinsic_image_sparse_load:
++   case nir_intrinsic_image_deref_sparse_load:
++   case nir_intrinsic_bindless_image_sparse_load:
++      return &intr->def;
++   default:
++      return NULL;
++   }
++}
++
++static bool
++msc_lower_unused_sparse_status(nir_builder *b, nir_instr *instr, void *data)
++{
++   nir_def *def = msc_sparse_result(instr);
++   if (!def || (nir_def_components_read(def) & BITFIELD_BIT(def->num_components - 1)))
++      return false;
++   def->num_components--;
++   if (instr->type == nir_instr_type_tex) {
++      nir_instr_as_tex(instr)->is_sparse = false;
++   } else {
++      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      intr->num_components--;
++      switch (intr->intrinsic) {
++      case nir_intrinsic_image_sparse_load:
++         intr->intrinsic = nir_intrinsic_image_load;
++         break;
++      case nir_intrinsic_image_deref_sparse_load:
++         intr->intrinsic = nir_intrinsic_image_deref_load;
++         break;
++      case nir_intrinsic_bindless_image_sparse_load:
++         intr->intrinsic = nir_intrinsic_bindless_image_load;
++         break;
++      default:
++         UNREACHABLE("sparse image load");
++      }
++   }
++   return true;
++}
++
+ bool
+ kk_msc_preflight_resources(struct kk_device *dev, const struct vk_shader_compile_info *info,
+                           const char **reason)
+@@ -923,6 +972,12 @@
+    nir_foreach_function_impl(impl, info->nir) {
+       nir_foreach_block(block, impl) {
+          nir_foreach_instr(instr, block) {
++            nir_def *sparse = msc_sparse_result(instr);
++            if (sparse && (nir_def_components_read(sparse) &
++                           BITFIELD_BIT(sparse->num_components - 1))) {
++               *reason = "native sparse residency status unsupported by converter";
++               return false;
++            }
+             if (instr->type == nir_instr_type_tex) {
+                nir_tex_instr *tex = nir_instr_as_tex(instr);
+                bool buffer = tex->sampler_dim == GLSL_SAMPLER_DIM_BUF;
+@@ -1036,6 +1091,8 @@
+    nir_shader_compiler_options opts;
+    dxil_get_nir_compiler_options(&opts, SHADER_MODEL_6_6, 16 | 32 | 64, 16 | 32 | 64);
+    nir->options = &opts;
++   NIR_PASS(_, nir, nir_shader_instructions_pass, msc_lower_unused_sparse_status,
++            nir_metadata_all, NULL);
+    KKMSCCache *cache = dev->msc->cache;
+    uint8_t dxil_key[32];
+    if (key) {

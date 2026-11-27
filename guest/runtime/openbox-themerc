@@ -1,0 +1,62 @@
+!! Limen: a flat Openbox theme for the interactive gaming shell.
+
+menu.items.bg: flat solid
+menu.items.bg.color: #171a21
+menu.items.text.color: #d7dce5
+menu.items.justify: left
+menu.items.disabled.text.color: #697180
+
+menu.title.bg: flat solid
+menu.title.bg.color: #20242d
+menu.title.text.color: #f4f7fb
+menu.title.text.justify: left
+
+menu.items.active.bg: flat solid
+menu.items.active.bg.color: #2c7da0
+menu.items.active.text.color: #ffffff
+
+window.active.title.bg: flat solid
+window.active.title.bg.color: #20242d
+window.inactive.title.bg: flat solid
+window.inactive.title.bg.color: #171a21
+
+window.label.text.justify: left
+window.active.label.bg: parentrelative
+!! Keep the window title available to apps and task switching without
+!! repeating it on every decoration. The label still fills space so the
+!! window controls remain grouped at the right edge.
+window.active.label.text.color: #20242d
+window.inactive.label.bg: parentrelative
+window.inactive.label.text.color: #171a21
+
+window.*.button.*.bg: parentrelative
+window.*.button.*.hover.bg: flat solid
+window.*.button.*.hover.bg.color: #343b49
+window.*.button.*.pressed.bg: flat solid
+window.*.button.*.pressed.bg.color: #111318
+window.active.button.*.image.color: #d7dce5
+window.active.button.close.hover.image.color: #ff6b6b
+window.active.button.disabled.image.color: #626b79
+window.inactive.button.*.image.color: #798291
+window.inactive.button.disabled.image.color: #454c57
+
+window.active.border.color: #303744
+window.inactive.border.color: #252a34
+window.active.client.color: #303744
+window.inactive.client.color: #252a34
+border.width: 1
+padding.width: 7
+padding.height: 5
+window.handle.width: 0
+window.client.padding.width: 0
+window.client.padding.height: 0
+menu.overlap: 0
+
+osd.bg: flat solid
+osd.bg.color: #20242d
+osd.label.bg: parentrelative
+osd.label.text.color: #f4f7fb
+osd.hilight.bg: flat solid
+osd.hilight.bg.color: #38bdf8
+osd.unhilight.bg: flat solid
+osd.unhilight.bg.color: #3a414e

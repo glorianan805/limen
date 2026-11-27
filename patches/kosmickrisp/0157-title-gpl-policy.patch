@@ -1,0 +1,61 @@
+Subject: [PATCH] kk: advertise experimental GPL only for an opted-in title
+
+Keep the existing explicit diagnostic override. The product policy is a
+small data file refreshed by per-title Settings. Match the actual Vulkan
+application name so enabling Warframe does not change another title's route.
+
+Upstream checked 2026-10-26: Mesa and DXVK heads in the Part 11 report.
+DXVK configuration enables GPL but cannot advertise KK extensions itself.
+Local product integration only; no upstream submission.
+Assisted-by: LLM
+---
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -29,6 +29,7 @@
+ #include "vk_device.h"
+ #include "vk_drm_syncobj.h"
+ #include "vk_shader_module.h"
++#include <stdio.h>
+ 
+ static uint32_t
+ kk_get_vk_version()
+@@ -42,10 +43,26 @@
+ }
+ 
+ static bool
+-kk_gpl_enabled(void)
++kk_gpl_enabled(const struct kk_instance *instance)
+ {
+    const char *value = getenv("LIMEN_KK_GPL");
+-   return value && strcmp(value, "1") == 0;
++   if (value)
++      return strcmp(value, "1") == 0;
++   const char *app = instance->vk.app_info.app_name;
++   if (!app || strcmp(app, "Warframe.x64.exe"))
++      return false;
++   const char *path = getenv("LIMEN_KK_GPL_POLICY_FILE");
++   if (!path)
++      return false;
++   FILE *file = fopen(path, "r");
++   if (!file)
++      return false;
++   char name[256], mode[16], extra;
++   int count = fscanf(file, "%255s %15s %c", name, mode, &extra);
++   fclose(file);
++   bool enabled = count == 2 && !strcmp(name, app) && !strcmp(mode, "on");
++   fprintf(stderr, "LIMEN_KK_GPL_POLICY:application=%s enabled=%u source=title\n", app, enabled);
++   return enabled;
+ }
+ 
+ static void
+@@ -193,8 +210,8 @@
+       .EXT_external_memory_host = true,
+       .EXT_metal_objects = true,
+       .EXT_hdr_metadata = true,
+-      .EXT_graphics_pipeline_library = kk_gpl_enabled(),
+-      .KHR_pipeline_library = kk_gpl_enabled(),
++      .EXT_graphics_pipeline_library = kk_gpl_enabled(instance),
++      .KHR_pipeline_library = kk_gpl_enabled(instance),
+       .EXT_image_2d_view_of_3d = true,
+       .EXT_image_view_min_lod = true,
+       .EXT_load_store_op_none = true,

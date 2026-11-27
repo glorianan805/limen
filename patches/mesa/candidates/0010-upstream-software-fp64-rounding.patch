@@ -1,0 +1,29 @@
+Exact software fp64 rounding fixes from Mesa !44334 (open, discussion read
+2026-10-10; no maintainer objection/review yet). Opt-in guest candidate only.
+6bbcf07d2bc09a1a149adf0ec22b3606224b759b: correct halfway-even mask.
+3045392f42735149783f29bea990160b28edce74: round subnormal results.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/44334
+https://gitlab.freedesktop.org/mesa/mesa/-/issues/16273
+Implementation copied exactly, no AI additions to Mesa shader code.
+Assisted-by: LLM
+
+--- a/src/compiler/glsl/float64.glsl
++++ b/src/compiler/glsl/float64.glsl
+@@ -532,7 +532,7 @@
+          zFrac0, zFrac1, zFrac2, -zExp, zFrac0, zFrac1, zFrac2);
+       zExp = 0;
+       if (roundNearestEven) {
+-         increment = zFrac2 < 0u;
++         increment = int(zFrac2) < 0;
+       } else {
+          if (zSign != 0u) {
+             increment = (FLOAT_ROUNDING_MODE == FLOAT_ROUND_DOWN) &&
+@@ -546,7 +546,7 @@
+ 
+    if (increment) {
+       __add64(zFrac0, zFrac1, 0u, 1u, zFrac0, zFrac1);
+-      zFrac1 &= ~((zFrac2 + uint(zFrac2 == 0u)) & uint(roundNearestEven));
++      zFrac1 &= ~(uint((zFrac2 + zFrac2) == 0u) & uint(roundNearestEven));
+    } else {
+       zExp = mix(zExp, 0, (zFrac0 | zFrac1) == 0u);
+    }

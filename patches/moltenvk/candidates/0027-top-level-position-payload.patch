@@ -1,0 +1,50 @@
+Experimental top-level Position payload transfer, matching captured Zink shaders.
+Upstream checked 2026-10-06: Khronos SPIRV-Cross aa217aeb6c9f0ace7a0ab233b28807edf45eb165.
+https://github.com/KhronosGroup/SPIRV-Cross/pull/2654 remains open; its
+geometry/XFB completeness objections remain. No merged replacement found.
+Apply after candidate 0026. Include a standalone Position output in the
+object payload and copy array-valued geometry builtins; keep scalar
+PrimitiveId as an argument. Native fixture geometry_position_flat.asm.*.
+Use with candidate 0028's cache-schema change; do not reuse a 0026 cache
+after changing this compiler. Opt-in, not qualified. Assisted-by: LLM
+
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -2043,9 +2043,11 @@
+ 		uint32_t member_index = 0;
+ 		for (auto &member : out_var_type.member_types)
+ 		{
+-			if (!has_member_decoration(out_var_type.self, member_index, DecorationBuiltIn) &&
++			if ((!per_vertex_type_id && has_member_decoration(out_var_type.self, member_index, DecorationBuiltIn) &&
++			     get_member_decoration(out_var_type.self, member_index, DecorationBuiltIn) == BuiltInPosition) ||
++			    (!has_member_decoration(out_var_type.self, member_index, DecorationBuiltIn) &&
+ 			    (outputs_by_location.empty() || outputs_by_location.count({ get_member_location(out_var_type.self, member_index),
+-			                                                      get_member_decoration(out_var_type.self, member_index, DecorationComponent) })))
++			                                                      get_member_decoration(out_var_type.self, member_index, DecorationComponent) }))))
+ 			{
+ 				emit_struct_member(out_var_type, member, member_index);
+ 			}
+@@ -2344,9 +2346,11 @@
+ 		member_index = 0;
+ 		for (auto &member : out_var_type.member_types)
+ 		{
+-			if (!has_member_decoration(out_var_type.self, member_index, DecorationBuiltIn) &&
++			if ((!per_vertex_type_id && has_member_decoration(out_var_type.self, member_index, DecorationBuiltIn) &&
++			     get_member_decoration(out_var_type.self, member_index, DecorationBuiltIn) == BuiltInPosition) ||
++			    (!has_member_decoration(out_var_type.self, member_index, DecorationBuiltIn) &&
+ 			    (outputs_by_location.empty() || outputs_by_location.count({ get_member_location(out_var_type.self, member_index),
+-			                                                      get_member_decoration(out_var_type.self, member_index, DecorationComponent) })))
++			                                                      get_member_decoration(out_var_type.self, member_index, DecorationComponent) }))))
+ 				statement("payload.vertices[i].in.", to_member_name(out_var_type, member_index), " = out.", to_member_name(out_var_type, member_index), ";");
+ 			member_index++;
+ 		}
+@@ -2462,7 +2466,8 @@
+ 				return;
+ 
+ 			// Scalar builtins are function arguments, not per-vertex payload arrays.
+-			if (is_builtin_variable(var) && get_variable_data_type(var).basetype != SPIRType::Struct)
++			if (is_builtin_variable(var) && get_variable_data_type(var).basetype != SPIRType::Struct &&
++			    get_variable_data_type(var).array.empty())
+ 				return;
+ 			statement("if (i < sizeof(", name, ") / sizeof(", name, "[0]))");
+ 			statement("\t", name, "[i] = out.", name, ";");

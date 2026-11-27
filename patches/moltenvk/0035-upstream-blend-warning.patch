@@ -1,0 +1,19 @@
+Backport: MoltenVK f92b64c3a5084c6cfa78f581e0b863b40d2d16fa (2026-08-25).
+Upstream: https://github.com/KhronosGroup/MoltenVK/commit/f92b64c3a5084c6cfa78f581e0b863b40d2d16fa
+Checked: 2026-10-16. Only warn when blending was requested.
+No serialized state changes; retain Limen archive marker 4c4d0002.
+Assisted-by: LLM
+
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -1938,7 +1938,7 @@ static void setEmulatedReversedDepthViewportConfig(SPIRVToMSLConversionConfigura
+ 					plDesc.logicOperationMVK = mvkMTLLogicOperationFromVkLogicOp(pCreateInfo->pColorBlendState->logicOp);
+ 				}
+ #endif
+-            } else if (mtlPixFmt && !supportsBlend) {
++            } else if (mtlPixFmt && !supportsBlend && pCA->blendEnable) {
+                 reportWarning(VK_ERROR_FEATURE_NOT_PRESENT, "Blending is enabled for attachment with format %s, which does not support it.", getPixelFormats()->getName(attachFmt));
+             }
+         }
+

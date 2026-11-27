@@ -1,0 +1,131 @@
+Subject: [PATCH] neptune: size nullable OM binding arrays by encoded elements
+
+Backport only four sizeof expressions from upstream commit
+ a633d70be63518f2f3f44ade161dd4db20e268ba (checked 2026-10-20):
+https://github.com/osy/virtio-win-mesa/commit/a633d70be63518f2f3f44ade161dd4db20e268ba
+
+The encoder writes zero handles for a NULL binding array. D3D11 KEEP
+sentinels may supply UINT_MAX with NULL arrays; counting those elements
+requests 32 GiB and wraps the uint32 command size below the encoded bytes.
+Match the existing encoder. No wire-version, header or host change.
+
+The wider upstream commit migrates to wire version 2; this backport does
+not. Full method context is retained for the extracted encoder regression.
+
+Assisted-by: LLM
+
+--- a/src/virtio/neptune/neptune-protocol/npt_protocol_guest_id3d11devicecontext.h
++++ b/src/virtio/neptune/neptune-protocol/npt_protocol_guest_id3d11devicecontext.h
+@@ -3350,108 +3350,108 @@
+                                                  npt_object_id object_id,
+                                                  UINT NumViews,
+                                                  ID3D11RenderTargetView ** ppRenderTargetViews,
+                                                  ID3D11DepthStencilView * pDepthStencilView)
+ {
+     struct npt_ring_submit_command submit;
+     npt_submit_ID3D11DeviceContext_OMSetRenderTargets(ring, 0, object_id, NumViews, ppRenderTargetViews, pDepthStencilView, &submit);
+ }
+ 
+ static inline void
+ npt_call_ID3D11DeviceContext_OMSetRenderTargets(struct npt_ring *ring,
+                                                 npt_object_id object_id,
+                                                 UINT NumViews,
+                                                 ID3D11RenderTargetView ** ppRenderTargetViews,
+                                                 ID3D11DepthStencilView * pDepthStencilView)
+ {
+     struct npt_ring_submit_command submit;
+     npt_submit_ID3D11DeviceContext_OMSetRenderTargets(ring, NPT_CMD_FLAG_REPLY, object_id, NumViews, ppRenderTargetViews, pDepthStencilView, &submit);
+     struct npt_cs_decoder *dec = npt_ring_get_command_reply(ring, &submit);
+     if (dec) {
+         npt_ring_free_command_reply(ring, &submit);
+     }
+ }
+ 
+ /*
+  * ID3D11DeviceContext::OMSetRenderTargetsAndUnorderedAccessViews
+  */
+ 
+ struct npt_command_ID3D11DeviceContext_OMSetRenderTargetsAndUnorderedAccessViews {
+     void *_self;
+     UINT NumRTVs;
+     ID3D11RenderTargetView ** ppRenderTargetViews;
+     ID3D11DepthStencilView * pDepthStencilView;
+     UINT UAVStartSlot;
+     UINT NumUAVs;
+     ID3D11UnorderedAccessView ** ppUnorderedAccessViews;
+     const UINT * pUAVInitialCounts;
+ };
+ 
+ static inline size_t
+ npt_sizeof_ID3D11DeviceContext_OMSetRenderTargetsAndUnorderedAccessViews(const UINT NumRTVs,ID3D11RenderTargetView ** ppRenderTargetViews,const ID3D11DepthStencilView * pDepthStencilView,const UINT UAVStartSlot,const UINT NumUAVs,ID3D11UnorderedAccessView ** ppUnorderedAccessViews,const UINT * pUAVInitialCounts)
+ {
+     /* Command sizing walks caller-supplied input data, so the active
+      * discriminator picks the union arm -- max_mode=0. */
+     const int max_mode = 0;
+     (void)max_mode;  /* unused when the command has no struct/union inputs */
+     size_t cmd_size = sizeof(struct npt_command_header);
+     cmd_size += npt_sizeof_UINT(&NumRTVs, max_mode);
+-    cmd_size += npt_sizeof_array_count(NumRTVs);
+-    cmd_size += sizeof(uint64_t) * NumRTVs;
++    cmd_size += npt_sizeof_array_count((ppRenderTargetViews ? NumRTVs : 0));
++    cmd_size += sizeof(uint64_t) * (ppRenderTargetViews ? NumRTVs : 0);
+     cmd_size += sizeof(uint64_t);
+     cmd_size += npt_sizeof_UINT(&UAVStartSlot, max_mode);
+     cmd_size += npt_sizeof_UINT(&NumUAVs, max_mode);
+-    cmd_size += npt_sizeof_array_count(NumUAVs);
+-    cmd_size += sizeof(uint64_t) * NumUAVs;
++    cmd_size += npt_sizeof_array_count((ppUnorderedAccessViews ? NumUAVs : 0));
++    cmd_size += sizeof(uint64_t) * (ppUnorderedAccessViews ? NumUAVs : 0);
+     cmd_size += npt_sizeof_array_count(pUAVInitialCounts ? NumUAVs : 0);
+     if (pUAVInitialCounts)
+         cmd_size += npt_sizeof_UINT_array(pUAVInitialCounts, NumUAVs);
+     return cmd_size;
+ }
+ 
+ static inline void
+ npt_encode_ID3D11DeviceContext_OMSetRenderTargetsAndUnorderedAccessViews(struct npt_cs_encoder *enc,
+                                                                          uint32_t cmd_flags,
+                                                                          npt_object_id object_id,
+                                                                          UINT NumRTVs,
+                                                                          ID3D11RenderTargetView ** ppRenderTargetViews,
+                                                                          ID3D11DepthStencilView * pDepthStencilView,
+                                                                          UINT UAVStartSlot,
+                                                                          UINT NumUAVs,
+                                                                          ID3D11UnorderedAccessView ** ppUnorderedAccessViews,
+                                                                          const UINT * pUAVInitialCounts)
+ {
+     const uint32_t _cmd_size = (uint32_t)npt_sizeof_ID3D11DeviceContext_OMSetRenderTargetsAndUnorderedAccessViews(NumRTVs,ppRenderTargetViews,pDepthStencilView,UAVStartSlot,NumUAVs,ppUnorderedAccessViews,pUAVInitialCounts);
+     struct npt_command_header _hdr = {
+         .cmd_type = NPT_CMD_TYPE(255, NPT_IFACE_ID_ID3D11DeviceContext,
+                                  NPT_METHOD_ID3D11DeviceContext_OMSetRenderTargetsAndUnorderedAccessViews),
+         .cmd_flags = cmd_flags,
+         .object_id = object_id,
+         .cmd_size = _cmd_size,
+     };
+     npt_cs_encoder_write(enc, sizeof(_hdr), &_hdr, sizeof(_hdr));
+     npt_encode_UINT(enc, &NumRTVs);
+     if (ppRenderTargetViews) {
+         npt_encode_array_count(enc, NumRTVs);
+         for (uint32_t _i = 0; _i < (uint32_t)NumRTVs; _i++)
+             npt_encode_com_handle(enc, npt_object_get_id(ppRenderTargetViews[_i]));
+     } else {
+         npt_encode_array_count(enc, 0);
+     }
+     npt_encode_com_handle(enc, npt_object_get_id(pDepthStencilView));
+     npt_encode_UINT(enc, &UAVStartSlot);
+     npt_encode_UINT(enc, &NumUAVs);
+     if (ppUnorderedAccessViews) {
+         npt_encode_array_count(enc, NumUAVs);
+         for (uint32_t _i = 0; _i < (uint32_t)NumUAVs; _i++)
+             npt_encode_com_handle(enc, npt_object_get_id(ppUnorderedAccessViews[_i]));
+     } else {
+         npt_encode_array_count(enc, 0);
+     }
+     if (pUAVInitialCounts) {
+         npt_encode_array_count(enc, NumUAVs);
+         npt_encode_UINT_array(enc, pUAVInitialCounts, NumUAVs);
+     } else {
+         npt_encode_array_count(enc, 0);
+     }
+ }
+ 

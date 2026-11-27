@@ -1,0 +1,103 @@
+Bind real buffers under 64 KiB with robustBufferAccess2 instead of a lost temporary copy.
+
+From fxgl/steamac 6ef3992, Apache-2.0, author line "steamac <steamac@localhost>":
+https://github.com/fxgl/steamac/blob/6ef3992d869e41291bb2841bef2e71ae318d2a02/host/moltenvk/patches/moltenvk/0030-Bind-small-buffers-themselves-with-robustBufferAcces.patch (2026-10-05)
+Original authorship is unverified; preserve the upstream source attribution.
+Rebased onto Limen UTM ef1c5461 + SPIRV-Cross 939b40b3 + patches 0000-0038.
+UTM's robustness2 path replaced buffers bound without argument buffers (push descriptors,
+discrete sets) by a CPU copy made at encode time: shader writes were lost and GPU-written data
+was not seen (private buffers read zero). Null descriptors keep the zeroed temporary buffer.
+Repros: steamac texel_buffer.c push-descriptor case (output untouched before at aligned and
+unaligned offsets) and queries.c result copies (5 failures before, 0 after).
+utmapp/MoltenVK geometry-shaders 0790efd5 still has the copy. Upstream checked 2026-10-18: KhronosGroup/MoltenVK 5189f8de, KhronosGroup/SPIRV-Cross 300681bb,
+utmapp/MoltenVK geometry-shaders 0790efd5, utmapp/SPIRV-Cross geometry-shaders 939b40b3.
+Assisted-by: LLM
+
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+index f671fde..3af6871 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+@@ -540,7 +540,6 @@ static void executeBindOp(id<MTLCommandEncoder> encoder,
+                           const char* src, uint32_t count, size_t stride,
+                           uint32_t target, const uint32_t* dynOffsets,
+                           MVKResourceUsageStages useResourceStage,
+-						  bool needsRobustBufferAccess2,
+                           MVKStageResourceBits& exists,
+                           MVKStageResourceBindings& bindings,
+                           const MVKResourceBinder& RESTRICT binder) {
+@@ -583,20 +582,13 @@ static void executeBindOp(id<MTLCommandEncoder> encoder,
+ 					}
+ 				} else {
+ 					id<MTLBuffer> mtlBuffer = static_cast<id<MTLBuffer>>(resource);
+-					bool isNull = !mtlBuffer && mvkEncoder.getEnabledRobustness2Features().nullDescriptor;
+-					bool isUndersized = mtlBuffer && needsRobustBufferAccess2 && (mtlBuffer.length < 64 * 1024);
+-
+-					if (isNull || isUndersized) {
++					// Null descriptors read zeros from a zeroed temporary buffer (writes are discarded with it). Real
++					// buffers are always bound themselves, also small ones with robustBufferAccess2: the shader checks
++					// the bounds, and a copy loses the shader's writes and data written on the GPU before the draw.
++					if (!mtlBuffer && mvkEncoder.getEnabledRobustness2Features().nullDescriptor) {
+ 						constexpr uint32_t kSafeBufferSize = 64 * 1024;
+ 						auto* tempBuff = mvkEncoder.getTempMTLBuffer(kSafeBufferSize);
+-						uint8_t* dst = (uint8_t*)tempBuff->getContents();
+-						if (isUndersized && mtlBuffer.storageMode != MTLStorageModePrivate && offset < mtlBuffer.length) {
+-							NSUInteger availableSize = mtlBuffer.length - offset;
+-							memcpy(dst, (uint8_t*)mtlBuffer.contents + offset, availableSize);
+-							memset(dst + availableSize, 0, kSafeBufferSize - availableSize);
+-						} else {
+-							memset(dst, 0, kSafeBufferSize);
+-						}
++						memset(tempBuff->getContents(), 0, kSafeBufferSize);
+ 						mtlBuffer = tempBuff->_mtlBuffer;
+ 						offset = tempBuff->_offset;
+ 					}
+@@ -664,7 +656,6 @@ static void executeBindOps(id<MTLCommandEncoder> encoder,
+                            const MVKImplicitBufferData& implicitBufferData,
+                            MVKArrayRef<const MVKDescriptorBindOperation> ops,
+                            MVKResourceUsageStages useResourceStage,
+-						   bool needsRobustBufferAccess2,
+                            MVKStageResourceBits& exists,
+                            MVKStageResourceBindings& bindings,
+                            const MVKResourceBinder& RESTRICT binder) {
+@@ -691,7 +682,7 @@ static void executeBindOps(id<MTLCommandEncoder> encoder,
+ 		switch (op.opcode) {
+ #define CASE(x) case MVKDescriptorBindOperationCode::x: \
+ 				executeBindOp<MVKDescriptorBindOperationCode::x>( \
+-					encoder, mvkEncoder, src, count, stride, target, dynOffs, useResourceStage, needsRobustBufferAccess2, exists, bindings, binder); \
++					encoder, mvkEncoder, src, count, stride, target, dynOffs, useResourceStage, exists, bindings, binder); \
+ 				break;
+ 			CASE(BindBytes)
+ 			CASE(BindBuffer)
+@@ -769,7 +760,7 @@ static void bindMetalResources(id<MTLCommandEncoder> encoder,
+ 		bindBuffer(encoder, set->gpuBufferObject, set->gpuBufferOffset, idx, exists, bindings, binder);
+ 	}
+ 
+-	executeBindOps(encoder, mvkEncoder, common, implicitBufferData, resources.bindScript.ops.contents(), useResourceStage, resources.needsRobustBufferAccess2, exists, bindings, binder);
++	executeBindOps(encoder, mvkEncoder, common, implicitBufferData, resources.bindScript.ops.contents(), useResourceStage, exists, bindings, binder);
+ 
+ 	MVKMetalSharedCommandEncoderState& mtlShared = mvkEncoder.getState().mtlShared();
+ 	if (resources.usesPhysicalStorageBufferAddresses && !isCompatible(mtlShared._gpuAddressableResourceStages, useResourceStage)) {
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
+index 6329175..441b4ac 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
+@@ -234,7 +234,6 @@ struct MVKPipelineStageResourceInfo {
+ 	MVKPipelineBindScript bindScript;
+ 	MVKImplicitBufferBindings implicitBuffers;
+ 	bool usesPhysicalStorageBufferAddresses;
+-	bool needsRobustBufferAccess2;
+ 	MVKStageResourceBits resources;
+ };
+ 
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index 9ace163..576409e 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -447,7 +447,6 @@ MVKPipeline::~MVKPipeline() {
+ /** Populate a MVKStageResourceBits based on the resources used by the given shader info. */
+ static void populateResourceUsage(MVKPipelineStageResourceInfo& dst, SPIRVToMSLConversionConfiguration& src, SPIRVToMSLConversionResultInfo& results, spv::ExecutionModel stage) {
+ 	dst.usesPhysicalStorageBufferAddresses = results.usesPhysicalStorageBufferAddressesCapability;
+-	dst.needsRobustBufferAccess2 = src.options.mslOptions.robust_buffer_access2;
+ 	dst.implicitBuffers.needed |= MVKImplicitBufferList(MVKImplicitBuffer::Output,        results.needsOutputBuffer);
+ 	dst.implicitBuffers.needed |= MVKImplicitBufferList(MVKImplicitBuffer::PatchOutput,   results.needsPatchOutputBuffer);
+ 	dst.implicitBuffers.needed |= MVKImplicitBufferList(MVKImplicitBuffer::BufferSize,    results.needsBufferSizeBuffer);

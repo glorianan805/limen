@@ -1,0 +1,259 @@
+From: Limen local patches
+Subject: [LOCAL, UNQUALIFIED] rebase telemetry, frame tracing and process metadata
+
+Only for labwc 6ab9d3fe464b31eed25fe2126d6b0dfb6cd0bff4 / wlroots 0.20.1.
+Rebases labwc-app-frames.patch, labwc-frame-trace.patch and
+labwc-toplevel-process.patch; keeps production 0.9.8 patches unchanged.
+Upstream checked 2026-10-19: https://github.com/labwc/labwc/pull/2968
+Server/view/output references changed to upstream's global server.
+Sandbox metadata stays excluded by upstream's protocol allowlist.
+No upstream submission; labwc forbids AI-generated contributions.
+Assisted-by: LLM
+
+--- a/include/view.h
++++ b/include/view.h
+@@ -135,6 +135,7 @@
+ };
+ 
+ struct view {
++	uint64_t limen_buffer_commits;
+ 	enum view_type type;
+ 	const struct view_impl *impl;
+ 	struct wl_list link;
+--- a/include/labwc.h
++++ b/include/labwc.h
+@@ -233,6 +233,7 @@
+ 	 * Note that active_view is synced with foreign-toplevel clients.
+ 	 */
+ 	struct view *active_view;
++	uint64_t limen_focus_generation;
+ 
+ 	struct ssd_button *hovered_button;
+ 
+--- a/include/foreign-toplevel/foreign.h
++++ b/include/foreign-toplevel/foreign.h
+@@ -1,10 +1,17 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ #ifndef LABWC_FOREIGN_TOPLEVEL_H
+ #define LABWC_FOREIGN_TOPLEVEL_H
++#include <stdbool.h>
+ 
+ struct view;
+ struct foreign_toplevel;
++struct wl_resource;
++struct server;
+ 
++void limen_toplevel_process_init(struct server *server);
++bool foreign_toplevel_has_resource(struct foreign_toplevel *toplevel,
++	struct wl_resource *resource);
++
+ struct foreign_toplevel *foreign_toplevel_create(struct view *view);
+ void foreign_toplevel_set_parent(struct foreign_toplevel *toplevel,
+ 	struct foreign_toplevel *parent);
+--- a/src/xdg.c
++++ b/src/xdg.c
+@@ -215,6 +215,10 @@
+ 	struct wlr_xdg_surface *xdg_surface = xdg_surface_from_view(view);
+ 	struct wlr_xdg_toplevel *toplevel = xdg_toplevel_from_view(view);
+ 	assert(view->surface);
++	if ((view->surface->current.committed & WLR_SURFACE_STATE_BUFFER) &&
++	    view->surface->buffer) {
++		++view->limen_buffer_commits;
++	}
+ 
+ 	if (xdg_surface->initial_commit) {
+ 		uint32_t serial =
+--- a/src/xwayland.c
++++ b/src/xwayland.c
+@@ -3,6 +3,7 @@
+ #include "xwayland.h"
+ #include <assert.h>
+ #include <stdlib.h>
++#include <time.h>
+ #include <wlr/types/wlr_compositor.h>
+ #include <wlr/types/wlr_output_layout.h>
+ #include <wlr/types/wlr_scene.h>
+@@ -290,10 +291,26 @@
+ 	struct view *view = wl_container_of(listener, view, commit);
+ 	assert(data && data == view->surface);
+ 
++	if ((view->surface->current.committed & WLR_SURFACE_STATE_BUFFER) &&
++	    view->surface->buffer) {
++		++view->limen_buffer_commits;
++	}
+ 	/* Must receive commit signal before accessing surface->current* */
+ 	struct wlr_surface_state *state = &view->surface->current;
+ 	struct wlr_box *current = &view->current;
+ 
++	if (getenv("LIMEN_FRAME_TRACE")) {
++		struct timespec now;
++		clock_gettime(CLOCK_MONOTONIC, &now);
++		wlr_log(WLR_DEBUG,
++			"LIMEN_SURFACE_TRACE:%ld.%09ld:window=%u:buffer=%d:callbacks=%d:size=%dx%d:fullscreen=%d",
++			(long)now.tv_sec, now.tv_nsec,
++			xwayland_surface_from_view(view)->window_id,
++			!!(state->committed & WLR_SURFACE_STATE_BUFFER),
++			wl_list_length(&state->frame_callback_list),
++			state->width, state->height, view->fullscreen);
++	}
++
+ 	/*
+ 	 * If there is a pending move/resize, wait until the surface
+ 	 * size changes to update geometry. The hope is to update both
+--- a/src/output.c
++++ b/src/output.c
+@@ -14,6 +14,7 @@
+ #include <strings.h>
+ #include <wlr/backend/wayland.h>
+ #include <wlr/config.h>
++#include <wlr/types/wlr_compositor.h>
+ #include <wlr/types/wlr_cursor.h>
+ #include <wlr/types/wlr_ext_workspace_v1.h>
+ #include <wlr/types/wlr_gamma_control_v1.h>
+@@ -53,6 +54,24 @@
+ #if WLR_HAS_SESSION
+ 	#include <wlr/backend/session.h>
+ #endif
++
++static void
++limen_trace_frame(struct output *output, const char *stage)
++{
++	if (!getenv("LIMEN_FRAME_TRACE")) {
++		return;
++	}
++	struct timespec now;
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	struct view *view = server.active_view;
++	int callbacks = view && view->surface
++		? wl_list_length(&view->surface->current.frame_callback_list) : 0;
++	wlr_log(WLR_DEBUG,
++		"LIMEN_FRAME_TRACE:%ld.%09ld:%s:output=%s:pending=%d:needs=%d:callbacks=%d",
++		(long)now.tv_sec, now.tv_nsec, stage, output->wlr_output->name,
++		output->wlr_output->frame_pending, output->wlr_output->needs_frame,
++		callbacks);
++}
+ 
+ static uint32_t output_formats_8bit[] = {
+ 	/* 32 bpp RGB with 8 bit component width */
+@@ -256,6 +275,7 @@
+ 	 * frame - which is typically at 60 Hz.
+ 	 */
+ 	struct output *output = wl_container_of(listener, output, frame);
++	limen_trace_frame(output, "begin");
+ 	if (!output_is_usable(output)) {
+ 		return;
+ 	}
+@@ -275,10 +295,12 @@
+ 	pending->tearing_page_flip = output_get_tearing_allowance(output);
+ 
+ 	lab_wlr_scene_output_commit(scene_output, pending);
++	limen_trace_frame(output, "commit-return");
+ 
+ 	struct timespec now = { 0 };
+ 	clock_gettime(CLOCK_MONOTONIC, &now);
+ 	wlr_scene_output_send_frame_done(output->scene_output, &now);
++	limen_trace_frame(output, "frame-done-return");
+ }
+ 
+ static void
+--- a/src/seat.c
++++ b/src/seat.c
+@@ -676,6 +676,7 @@
+ 	}
+ 
+ 	if (view != server.active_view) {
++		++server.limen_focus_generation;
+ 		if (server.active_view) {
+ 			view_set_activated(server.active_view, false);
+ 		}
+--- a/src/server.c
++++ b/src/server.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ #define _POSIX_C_SOURCE 200809L
+ #include "config.h"
++#include "foreign-toplevel/foreign.h"
+ #include <assert.h>
+ #include <signal.h>
+ #include <string.h>
+@@ -791,6 +792,7 @@
+ 
+ 	server.foreign_toplevel_manager =
+ 		wlr_foreign_toplevel_manager_v1_create(server.wl_display);
++	limen_toplevel_process_init(&server);
+ 
+ 	server.foreign_toplevel_list =
+ 		wlr_ext_foreign_toplevel_list_v1_create(
+@@ -844,9 +846,12 @@
+ 	wl_event_loop_add_idle(server.wl_event_loop, nag_show_callback, NULL);
+ }
+ 
++#include "limen-labwc-telemetry.h"
++
+ void
+ server_start(void)
+ {
++	limen_telemetry_start(&server);
+ 	/* Add a Unix socket to the Wayland display. */
+ 	const char *socket = wl_display_add_socket_auto(server.wl_display);
+ 	if (!socket) {
+--- a/src/foreign-toplevel/foreign.c
++++ b/src/foreign-toplevel/foreign.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ #include "foreign-toplevel/foreign.h"
+ #include <assert.h>
++#include <wlr/types/wlr_foreign_toplevel_management_v1.h>
+ #include "common/mem.h"
+ #include "foreign-toplevel/ext-foreign.h"
+ #include "foreign-toplevel/wlr-foreign.h"
+@@ -14,6 +15,22 @@
+ 	/* TODO: add struct xdg_x11_mapped_toplevel at some point */
+ };
+ 
++bool
++foreign_toplevel_has_resource(struct foreign_toplevel *toplevel,
++		struct wl_resource *selected)
++{
++	if (!toplevel || !toplevel->wlr_toplevel.handle) {
++		return false;
++	}
++	struct wl_resource *resource;
++	wl_resource_for_each(resource, &toplevel->wlr_toplevel.handle->resources) {
++		if (resource == selected) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ struct foreign_toplevel *
+ foreign_toplevel_create(struct view *view)
+ {
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -1,4 +1,5 @@
+ labwc_sources = files(
++  'limen-toplevel-process.c',
+   'action.c',
+   'buffer.c',
+   'debug.c',
+--- a/protocols/meson.build
++++ b/protocols/meson.build
+@@ -14,6 +14,7 @@
+ )
+ 
+ server_protocols = [
++	'limen-toplevel-process-v1.xml',
+ 	'wlr-layer-shell-unstable-v1.xml',
+ 	'wlr-output-power-management-unstable-v1.xml',
+ ]
+--- a/t/accel.c
++++ b/t/accel.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ #include <setjmp.h>
++#include <stdarg.h>
+ #include <stddef.h>
+ #include <stdio.h>
+ #include <cmocka.h>

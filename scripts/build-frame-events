@@ -1,0 +1,25 @@
+#!/bin/sh
+# Task-owned PE32 DXVK load; never rewrites a runtime or shared smoke binary.
+set -eu
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+output="$project_dir/build/results/background-refresh/workload"
+sdk=registry.gitlab.steamos.cloud/proton/steamrt4/sdk/arm64-llvm@sha256:99db33ac7a587feb12e91150787b5e7ca5380d5506ae019574b44d3c7b611f7a
+mkdir -p "$output"
+docker run --rm --platform linux/arm64 --cpus 2 --memory 1g \
+    --env SOURCE_DATE_EPOCH=1788504814 \
+    --volume "$project_dir/guest/d3d11-window:/source:ro" --volume "$output:/out" \
+    "$sdk" i686-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror \
+    -static -o /out/frame-events.exe /source/frame-events.c \
+    -ld3d11 -ldxgi -ld3dcompiler -lgdi32 -lole32 -luuid
+docker run --rm --platform linux/arm64 --cpus 2 --memory 1g \
+    --env SOURCE_DATE_EPOCH=1788504814 \
+    --volume "$project_dir/guest/d3d11-window:/source:ro" --volume "$output:/out" \
+    "$sdk" i686-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror \
+    -static -o /out/frame-events-d3d9.exe /source/frame-events-d3d9.c \
+    -ld3d9 -ld3dcompiler -lgdi32 -lole32 -luuid
+{
+    printf 'sdk=%s\n' "$sdk"
+    shasum -a 256 "$project_dir/guest/d3d11-window"/frame-events*.c "$output"/frame-events*.exe
+    file "$output"/frame-events*.exe
+} > "$output/build.lock"
+cat "$output/build.lock"

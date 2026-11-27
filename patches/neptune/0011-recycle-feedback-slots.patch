@@ -1,0 +1,363 @@
+Subject: neptune: adopt upstream feedback-slot reuse, keep fence recycling
+
+Upstream: https://github.com/osy/virtio-win-mesa/commit/49796cd821f269532e9970fc80f1fef8a4980e7f
+Checked 2026-10-22. Backport the upstream bounded, per-device free list and
+unregister sequence API onto pin 9af316b3d869 without changing the wire ABI.
+Replace the prior local shmem-pool allocator; keep Limen's D3D11/D3D12 fence
+recycling and query lifecycle counters on top of the upstream implementation.
+
+Assisted-by: LLM
+
+diff --git a/src/virtio/neptune/npt_device.c b/src/virtio/neptune/npt_device.c
+--- a/src/virtio/neptune/npt_device.c
++++ b/src/virtio/neptune/npt_device.c
+@@ -22,6 +22,15 @@
+ #if defined(__WINE__)
+ #include "nptunix/npt_unixlib.h"
+ #endif
++
++/* A query feedback slot waiting for reuse (dev->feedback_free). */
++struct npt_feedback_free_slot {
++   struct list_head head;
++   struct npt_renderer_shmem *shmem;
++   uint32_t offset;
++   uint32_t slot_size;
++   uint32_t free_seqno;
++};
+ 
+ static inline uint32_t
+ npt_wrapper_cache_hash(uint64_t host_id)
+@@ -333,6 +342,9 @@
+    mtx_init(&dev->feedback_pool_init_mutex, mtx_plain);
+    atomic_store_explicit(&dev->feedback_pool_inited, false,
+                          memory_order_relaxed);
++   mtx_init(&dev->feedback_free_mutex, mtx_plain);
++   list_inithead(&dev->feedback_free);
++   dev->feedback_free_count = 0;
+ 
+    npt_event_init(dev);
+ 
+@@ -398,6 +410,13 @@
+    npt_event_fini(dev);
+    npt_shmem_pool_fini(dev->renderer, &dev->data_pool);
+    npt_shmem_pool_fini(dev->renderer, &dev->map_pool);
++   list_for_each_entry_safe(struct npt_feedback_free_slot, f,
++                            &dev->feedback_free, head) {
++      npt_renderer_shmem_unref(dev->renderer, f->shmem);
++      free(f);
++   }
++   list_inithead(&dev->feedback_free);
++   mtx_destroy(&dev->feedback_free_mutex);
+    if (atomic_load_explicit(&dev->feedback_pool_inited,
+                             memory_order_acquire)) {
+       npt_shmem_pool_fini(dev->renderer, &dev->feedback_pool);
+@@ -534,6 +553,67 @@
+                                size, out_offset, NULL);
+ }
+ 
++/* Bounds the shmem refs the free list can pin; past it a released slot is
++ * dropped instead of kept. */
++#define NPT_FEEDBACK_FREE_MAX 4096u
++
++void
++npt_device_free_feedback_slot(struct npt_device *dev,
++                              struct npt_renderer_shmem *shmem,
++                              uint32_t offset, uint32_t slot_size,
++                              uint32_t free_seqno)
++{
++   if (!dev || !shmem)
++      return;
++   slot_size = (slot_size + NPT_FEEDBACK_SLOT_ALIGN - 1u) &
++               ~(NPT_FEEDBACK_SLOT_ALIGN - 1u);
++   struct npt_feedback_free_slot *f = NULL;
++   if (!atomic_load_explicit(&dev->shutting_down, memory_order_acquire))
++      f = malloc(sizeof(*f));
++   if (!f) {
++      npt_renderer_shmem_unref(dev->renderer, shmem);
++      return;
++   }
++   f->shmem = shmem;
++   f->offset = offset;
++   f->slot_size = slot_size;
++   f->free_seqno = free_seqno;
++   mtx_lock(&dev->feedback_free_mutex);
++   if (dev->feedback_free_count >= NPT_FEEDBACK_FREE_MAX) {
++      mtx_unlock(&dev->feedback_free_mutex);
++      npt_renderer_shmem_unref(dev->renderer, shmem);
++      free(f);
++      return;
++   }
++   list_addtail(&f->head, &dev->feedback_free);
++   dev->feedback_free_count++;
++   mtx_unlock(&dev->feedback_free_mutex);
++}
++
++/* Oldest free slot of this size whose unregister the host has run, or
++ * NULL.  Every slot on the list was freed through dev->ring, whose
++ * seqnos only grow, so the oldest entry of a size is the first one that
++ * can be ready. */
++static struct npt_feedback_free_slot *
++npt_device_take_free_feedback_slot(struct npt_device *dev, uint32_t slot_size)
++{
++   struct npt_feedback_free_slot *found = NULL;
++   mtx_lock(&dev->feedback_free_mutex);
++   list_for_each_entry(struct npt_feedback_free_slot, f,
++                       &dev->feedback_free, head) {
++      if (f->slot_size != slot_size)
++         continue;
++      if (npt_ring_seqno_passed(dev->ring, f->free_seqno)) {
++         list_del(&f->head);
++         dev->feedback_free_count--;
++         found = f;
++      }
++      break;
++   }
++   mtx_unlock(&dev->feedback_free_mutex);
++   return found;
++}
++
+ struct npt_renderer_shmem *
+ npt_device_alloc_feedback_slot(struct npt_device *dev,
+                                uint32_t slot_size,
+@@ -544,6 +624,22 @@
+       return NULL;
+    slot_size = (slot_size + NPT_FEEDBACK_SLOT_ALIGN - 1u) &
+                ~(NPT_FEEDBACK_SLOT_ALIGN - 1u);
++
++   struct npt_feedback_free_slot *reuse =
++      npt_device_take_free_feedback_slot(dev, slot_size);
++   if (reuse) {
++      struct npt_renderer_shmem *shmem = reuse->shmem;
++      const uint32_t off = reuse->offset;
++      free(reuse);
++      /* The host already knows this shmem; zero the slot like a fresh
++       * allocation so no state of the previous query is visible. */
++      memset((uint8_t *)shmem->mmap_ptr + off, 0, slot_size);
++      if (out_offset)
++         *out_offset = off;
++      if (out_fresh)
++         *out_fresh = false;
++      return shmem;
++   }
+ 
+    if (!atomic_load_explicit(&dev->feedback_pool_inited,
+                              memory_order_acquire)) {
+diff --git a/src/virtio/neptune/npt_device.h b/src/virtio/neptune/npt_device.h
+--- a/src/virtio/neptune/npt_device.h
++++ b/src/virtio/neptune/npt_device.h
+@@ -58,6 +58,16 @@
+    mtx_t feedback_pool_init_mutex;
+    _Atomic bool feedback_pool_inited;
+    struct npt_shmem_pool feedback_pool;
++   /* Query feedback slots given back by released queries, oldest first
++    * (struct npt_feedback_free_slot).  The pool only bump-allocates, so
++    * a title that creates queries as it renders would otherwise consume a
++    * fresh pool shmem every 128 queries: a blob create and map, later an
++    * unmap, each a host round trip and a KVM memslot change.  A slot is
++    * reused only once the host has run its query's unregister (dev->ring
++    * head past free_seqno): from then on the host never writes it. */
++   mtx_t feedback_free_mutex;
++   struct list_head feedback_free;
++   uint32_t feedback_free_count;
+ 
+    _Atomic uint64_t next_ring_id;
+ 
+@@ -146,6 +156,18 @@
+                                bool *out_fresh);
+ 
+ /*
++ * Give a query's feedback slot back for reuse, transferring the caller's
++ * shmem ref.  free_seqno is the dev->ring position returned by the
++ * query's unregister; the slot is not handed out again before the host
++ * head passes it.
++ */
++void
++npt_device_free_feedback_slot(struct npt_device *dev,
++                              struct npt_renderer_shmem *shmem,
++                              uint32_t offset, uint32_t slot_size,
++                              uint32_t free_seqno);
++
++/*
+  * Ring for handwritten paths that touch DC state (Map/Unmap, fence
+  * arming, CreateBuffer initial data, ...): the shared DC/SC ring if
+  * lazily created, else primary.  Falls back to primary on the first
+diff --git a/src/virtio/neptune/npt_dispatch.c b/src/virtio/neptune/npt_dispatch.c
+--- a/src/virtio/neptune/npt_dispatch.c
++++ b/src/virtio/neptune/npt_dispatch.c
+@@ -629,7 +629,8 @@
+ }
+ 
+ bool
+-npt_dispatch_feedback_unregister_query(struct npt_ring *ring, uint64_t query_id)
++npt_dispatch_feedback_unregister_query(struct npt_ring *ring, uint64_t query_id,
++                                       uint32_t *out_seqno)
+ {
+    struct npt_cmd_unregister_query_feedback cmd;
+    memset(&cmd, 0, sizeof(cmd));
+@@ -638,7 +639,7 @@
+                              NPT_TRANSPORT_FEEDBACK_UNREGISTER_QUERY);
+    cmd.header.cmd_size = sizeof(cmd);
+    cmd.header.object_id = query_id;
+-   return npt_ring_submit_raw(ring, &cmd, sizeof(cmd));
++   return npt_ring_submit_raw_seqno(ring, &cmd, sizeof(cmd), out_seqno);
+ }
+ 
+ bool
+diff --git a/src/virtio/neptune/npt_dispatch.h b/src/virtio/neptune/npt_dispatch.h
+--- a/src/virtio/neptune/npt_dispatch.h
++++ b/src/virtio/neptune/npt_dispatch.h
+@@ -212,8 +212,12 @@
+                                           uint32_t fb_offset,
+                                           uint32_t query_data_size);
+ 
++/* *out_seqno (may be NULL): the ring position the host head must pass
++ * for the unregister to have run (after it the host never writes the
++ * query's feedback slot again). */
+ bool npt_dispatch_feedback_unregister_query(struct npt_ring *ring,
+-                                            uint64_t query_id);
++                                            uint64_t query_id,
++                                            uint32_t *out_seqno);
+ 
+ bool npt_dispatch_feedback_register_fence(struct npt_ring *ring,
+                                           uint64_t fence_id,
+diff --git a/src/virtio/neptune/npt_overrides_d3d11_fence.c b/src/virtio/neptune/npt_overrides_d3d11_fence.c
+--- a/src/virtio/neptune/npt_overrides_d3d11_fence.c
++++ b/src/virtio/neptune/npt_overrides_d3d11_fence.c
+@@ -62,11 +62,18 @@
+ npt_d3d11_fence_aux_destroy(void *aux_raw)
+ {
+    struct npt_d3d11_fence_aux *aux = aux_raw;
+-   /* Host-side unregister piggybacks on COM_RELEASE; no separate
+-    * UNREGISTER_FENCE_FEEDBACK opcode needed. */
+    if (aux->base.fb_shmem && aux->base.com && aux->base.com->base.device) {
+-      npt_renderer_shmem_unref(aux->base.com->base.device->renderer,
+-                               aux->base.fb_shmem);
++      struct npt_device *dev = aux->base.com->base.device;
++      uint32_t seqno = 0;
++      /* The host unregister operation is type-independent. Recycle only
++       * after its consumed sequence, just like upstream query feedback. */
++      if (aux->base.registered &&
++          npt_dispatch_feedback_unregister_query(dev->ring,
++             aux->base.com->base.id, &seqno))
++         npt_device_free_feedback_slot(dev, aux->base.fb_shmem,
++            aux->base.fb_offset, NPT_FENCE_FEEDBACK_SLOT_SIZE, seqno);
++      else
++         npt_renderer_shmem_unref(dev->renderer, aux->base.fb_shmem);
+    }
+    free(aux);
+ }
+diff --git a/src/virtio/neptune/npt_overrides_d3d11_query.c b/src/virtio/neptune/npt_overrides_d3d11_query.c
+--- a/src/virtio/neptune/npt_overrides_d3d11_query.c
++++ b/src/virtio/neptune/npt_overrides_d3d11_query.c
+@@ -12,6 +12,22 @@
+ #include "npt_dispatch.h"
+ #include "npt_overrides.h"
+ #include "npt_ring.h"
++#include "npt_env.h"
++#include <inttypes.h>
++
++static _Atomic uint64_t feedback_queries_created;
++static _Atomic uint64_t feedback_queries_destroyed;
++
++static void
++query_feedback_stats(bool created)
++{
++   uint64_t count = atomic_fetch_add_explicit(created ? &feedback_queries_created :
++      &feedback_queries_destroyed, 1, memory_order_relaxed) + 1;
++   if (NPT_DEBUG(PROFILE) && (count == 1 || (count & 4095) == 0))
++      npt_log("feedback-query: created=%" PRIu64 " destroyed=%" PRIu64,
++         atomic_load_explicit(&feedback_queries_created, memory_order_relaxed),
++         atomic_load_explicit(&feedback_queries_destroyed, memory_order_relaxed));
++}
+ 
+ #include "neptune-protocol/npt_protocol_client_id3d11asynchronous.h"
+ #include "neptune-protocol/npt_protocol_client_id3d11counter.h"
+@@ -76,7 +92,19 @@
+    struct npt_d3d11_query_aux *aux = aux_raw;
+    if (aux->base.registered && aux->base.com && aux->base.com->base.device) {
+       struct npt_device *dev = aux->base.com->base.device;
+-      npt_dispatch_feedback_unregister_query(dev->ring, aux->base.com->base.id);
++      query_feedback_stats(false);
++      uint32_t seqno = 0;
++      if (npt_dispatch_feedback_unregister_query(dev->ring,
++                                                 aux->base.com->base.id,
++                                                 &seqno) &&
++          aux->base.fb_shmem) {
++         /* The slot goes back for reuse once the host has run the
++          * unregister; the free list takes over the shmem ref. */
++         npt_device_free_feedback_slot(dev, aux->base.fb_shmem,
++                                       aux->base.fb_offset,
++                                       NPT_QUERY_FEEDBACK_SLOT_SIZE, seqno);
++         aux->base.fb_shmem = NULL;
++      }
+    }
+    if (aux->base.fb_shmem && aux->base.com && aux->base.com->base.device) {
+       npt_renderer_shmem_unref(aux->base.com->base.device->renderer,
+@@ -140,8 +168,10 @@
+       npt_ring_force_roundtrip(dev->ring);
+ 
+    if (npt_dispatch_feedback_register_query(dev->ring, com->base.id,
+-                                            shmem->res_id, fb_offset, data_size))
++                                            shmem->res_id, fb_offset, data_size)) {
+       aux->base.registered = true;
++      query_feedback_stats(true);
++   }
+ }
+ 
+ static HRESULT NPT_STDMETHODCALLTYPE
+diff --git a/src/virtio/neptune/npt_overrides_d3d12_fence.c b/src/virtio/neptune/npt_overrides_d3d12_fence.c
+--- a/src/virtio/neptune/npt_overrides_d3d12_fence.c
++++ b/src/virtio/neptune/npt_overrides_d3d12_fence.c
+@@ -121,10 +121,18 @@
+ npt_d3d12_fence_aux_destroy(void *aux_raw)
+ {
+    struct npt_d3d12_fence_aux *aux = aux_raw;
+-   /* Host-side unregister piggybacks on COM_RELEASE. */
+    if (aux->base.fb_shmem && aux->base.com && aux->base.com->base.device) {
+-      npt_renderer_shmem_unref(aux->base.com->base.device->renderer,
+-                               aux->base.fb_shmem);
++      struct npt_device *dev = aux->base.com->base.device;
++      uint32_t seqno = 0;
++      /* The host unregister operation is type-independent. Recycle only
++       * after its consumed sequence, just like upstream query feedback. */
++      if (aux->base.registered &&
++          npt_dispatch_feedback_unregister_query(dev->ring,
++             aux->base.com->base.id, &seqno))
++         npt_device_free_feedback_slot(dev, aux->base.fb_shmem,
++            aux->base.fb_offset, NPT_FENCE_FEEDBACK_SLOT_SIZE, seqno);
++      else
++         npt_renderer_shmem_unref(dev->renderer, aux->base.fb_shmem);
+    }
+    free(aux);
+ }
+diff --git a/src/virtio/neptune/npt_ring.c b/src/virtio/neptune/npt_ring.c
+--- a/src/virtio/neptune/npt_ring.c
++++ b/src/virtio/neptune/npt_ring.c
+@@ -924,6 +924,12 @@
+    return (int32_t)(npt_ring_load_head(ring) - seqno) >= 0;
+ }
+ 
++bool
++npt_ring_seqno_passed(const struct npt_ring *ring, uint32_t seqno)
++{
++   return npt_ring_seqno_status(ring, seqno);
++}
++
+ uint32_t
+ npt_ring_wait_seqno(struct npt_ring *ring, uint32_t seqno)
+ {
+diff --git a/src/virtio/neptune/npt_ring.h b/src/virtio/neptune/npt_ring.h
+--- a/src/virtio/neptune/npt_ring.h
++++ b/src/virtio/neptune/npt_ring.h
+@@ -382,6 +382,11 @@
+ uint32_t
+ npt_ring_wait_seqno(struct npt_ring *ring, uint32_t seqno);
+ 
++/* Non-blocking twin of npt_ring_wait_seqno: true once head is past
++ * seqno (the host has run everything submitted before it). */
++bool
++npt_ring_seqno_passed(const struct npt_ring *ring, uint32_t seqno);
++
+ /* The seqno `head` must reach for everything published on this ring so
+  * far to have been decoded.  Reads the shared tail, so it is safe to use
+  * as a peer edge target: every byte below it is already visible to the

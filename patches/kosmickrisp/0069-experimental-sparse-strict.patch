@@ -1,0 +1,50 @@
+Limen qualification guard for steamac's strict sparse residency advertisement.
+Origin: From fxgl/steamac 6ef3992d869e41291bb2841bef2e71ae318d2a02
+host/kosmickrisp/patches/0028-kk-sparse-binding-and-residency-with-Metal-4-placeme.patch, Apache-2.0/MIT.
+Mesa main d1e369d8a63eb82ba277e4e25d35982ce2760204 checked 2026-10-18.
+MIT source file licences retained. Local only.
+
+M5 fails sparse_resources.buffer.ssbo.read_write.sparse_residency_non_resident_strict:
+a volatile load after a store into an unbacked page returns the stored value.
+A read-only probe and the VKD3D tiled gate do not catch it. Do not advertise
+residencyNonResidentStrict by default. The known-failing candidate is available
+only via MESA_KK_EXPERIMENTAL=sparse_non_resident_strict for diagnosis.
+Color image residency and aliasing remain enabled independently; default
+VKD3D tiled resources tier 2 / FL 12_0 qualification remains blocked.
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_debug.h b/src/kosmickrisp/vulkan/kk_debug.h
+--- a/src/kosmickrisp/vulkan/kk_debug.h
++++ b/src/kosmickrisp/vulkan/kk_debug.h
+@@ -21,4 +21,5 @@ extern enum kk_debug kk_mesa_debug_flags;
+ enum kk_experimental {
++   KK_EXPERIMENTAL_SPARSE_NON_RESIDENT_STRICT = 1ull << 3,
+    /* Advertise custom border features */
+    KK_EXPERIMENTAL_CUSTOM_BORDER = 1ull << 0,
+    /* Using allowGPUOptimizedContents on M5 for this format causes
+diff --git a/src/kosmickrisp/vulkan/kk_debug.c b/src/kosmickrisp/vulkan/kk_debug.c
+--- a/src/kosmickrisp/vulkan/kk_debug.c
++++ b/src/kosmickrisp/vulkan/kk_debug.c
+@@ -20,4 +20,5 @@ const struct debug_named_value experimental_flags[] = {
+    {"all", UINT64_MAX},
++   {"sparse_non_resident_strict", KK_EXPERIMENTAL_SPARSE_NON_RESIDENT_STRICT},
+    {"custom_border", KK_EXPERIMENTAL_CUSTOM_BORDER},
+    {"m5_optimize_e5b9g9r9", KK_EXPERIMENTAL_M5_OPTIMIZE_E5B9G9R9},
+    {NULL, 0},
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -698,8 +698,8 @@ kk_get_device_properties(
+       /* Vulkan 1.0 sparse properties */
+-      /* Unmapped tiles read zero (alpha one without alpha, as for a zeroed
+-       * image), writes to them are dropped; 64 KiB tiles have Vulkan's
+-       * standard 2D shapes. The Vulkan mip tail starts at the first level
+-       * smaller than a tile (kk_image_sparse_init). */
+-      .sparseResidencyNonResidentStrict = pdev->info.placement_sparse,
++      /* Strict reads after writes into unbacked buffer pages fail on M5.
++       * Keep the claimed behavior experimental; color image residency is
++       * otherwise independent of this property. */
++      .sparseResidencyNonResidentStrict = pdev->info.placement_sparse &&
++         KK_EXPERIMENTAL(SPARSE_NON_RESIDENT_STRICT),
+       .sparseResidencyAlignedMipSize = false,
+       .sparseResidencyStandard2DBlockShape = pdev->info.placement_sparse,

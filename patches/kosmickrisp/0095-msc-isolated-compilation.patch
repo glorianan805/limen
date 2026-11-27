@@ -1,0 +1,463 @@
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -27,6 +27,13 @@
+ #include <dlfcn.h>
+ #include <pthread.h>
+ #include <sys/stat.h>
++#include <spawn.h>
++#include <sys/wait.h>
++#include <unistd.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <errno.h>
++#include <signal.h>
+ #include <metal_irconverter/metal_irconverter.h>
+ 
+ #define MSC_SLOTS (1024 * 1024)
+@@ -311,6 +318,9 @@
+ }
+ 
+ #include "kk_msc_dump.h"
++#include "kk_msc_push.h"
++
++static _Thread_local struct blob *msc_worker_result;
+ 
+ static void
+ msc_cache_kind_key(const uint8_t key[32], uint32_t kind, uint8_t result[32])
+@@ -1062,8 +1072,8 @@
+ {
+    *reason = msc_load_reason;
+    if (!dev->msc) return false;
+-   if (!kk_msc_preflight_resources(dev, info, reason)) return false;
+-   if (!kk_msc_preflight_sample_shading(dev, info, state, reason)) return false;
++   if (!msc_worker_result && !kk_msc_preflight_resources(dev, info, reason)) return false;
++   if (!msc_worker_result && !kk_msc_preflight_sample_shading(dev, info, state, reason)) return false;
+    *reason = "reserved descriptor space collision";
+    if (info->set_layout_count > 30) return false;
+    uint32_t dynamic_count = 0;
+@@ -1151,6 +1161,31 @@
+       var->data.binding = 1;
+       var->data.how_declared = nir_var_hidden;
+    }
++   *reason = "invalid or missing push constant layout";
++   const char *test_push = getenv("LIMEN_KK_MSC_WORKER_TEST_PUSH_RANGE");
++   if (msc_worker_result && test_push) {
++      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
++               nir_address_format_32bit_offset);
++      unsigned count = 0;
++      nir_foreach_function_impl(impl, nir) {
++         nir_foreach_block(block, impl) {
++            nir_foreach_instr(instr, block) {
++               if (instr->type != nir_instr_type_intrinsic) continue;
++               nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
++               if (load->intrinsic != nir_intrinsic_load_push_constant) continue;
++               nir_intrinsic_set_range(load, 0);
++               count++;
++            }
++         }
++      }
++      fprintf(stderr, "LIMEN_KK_MSC test_zero_push_ranges=%u\n", count);
++   }
++   bool repair_push = true;
++#ifndef NDEBUG
++   if (msc_worker_result && test_push && !strcmp(test_push, "unsafe-zero"))
++      repair_push = false;
++#endif
++   if (repair_push && !msc_prepare_push_constants(nir, info)) goto done;
+    dxil_spirv_nir_passes(nir, &conf, &metadata);
+    if (info->stage == MESA_SHADER_FRAGMENT &&
+        (nir->info.fs.uses_sample_shading || nir->info.fs.uses_sample_qualifier) &&
+@@ -1322,8 +1357,8 @@
+    if (!binary || !p_IRObjectGetMetalLibBinary(converted, stage, binary)) goto done;
+    memcpy(abi.entry, entry, sizeof(abi.entry));
+    dispatch_data_t air = p_IRMetalLibGetBytecodeData(binary);
+-   ok = msc_finish_stage(dev, info, state, alloc, &abi, air, key, out, reason);
+-   if (ok && key) {
++   ok = msc_worker_result || msc_finish_stage(dev, info, state, alloc, &abi, air, key, out, reason);
++   if (ok && (key || msc_worker_result)) {
+       const void *bytes = NULL;
+       size_t size = 0;
+       dispatch_data_t mapped = dispatch_data_create_map(air, &bytes, &size);
+@@ -1339,7 +1374,19 @@
+          for (unsigned i = 0; i < abi.resource_count; i++)
+             record.resources[i] = (struct kk_msc_cache_resource){abi.resources[i].space,
+                abi.resources[i].slot, abi.resources[i].offset, abi.resources[i].size};
+-         msc_cache_write(cache, key, &record);
++         if (msc_worker_result) {
++            size_t encoded_size;
++            uint8_t zero_key[32] = {0};
++            void *encoded = kk_msc_cache_encode(&record, zero_key, &encoded_size);
++            if (encoded) {
++               blob_write_bytes(msc_worker_result, encoded, encoded_size);
++               free(encoded);
++            } else {
++               ok = false;
++            }
++         } else {
++            msc_cache_write(cache, key, &record);
++         }
+       }
+       if (mapped) dispatch_release(mapped);
+    }
+@@ -1365,6 +1412,8 @@
+    return ok;
+ }
+ 
++
++#include "kk_msc_worker.h"
+ 
+ static bool
+ msc_compile_stage(struct kk_device *dev, struct vk_shader_compile_info *info,
+@@ -1405,8 +1454,8 @@
+          }
+          msc_cache_log("air", "miss", key);
+       }
+-      ok = msc_compile_stage_uncached(dev, info, state, alloc, out, reason,
+-                                      keyed ? key : NULL, &rejection, false);
++      ok = msc_compile_isolated(dev, info, state, alloc, out, reason,
++                                keyed ? key : NULL, &rejection);
+       if (!ok && keyed && rejection) {
+          struct kk_msc_cache_record record = {
+             .kind = KK_MSC_CACHE_NEGATIVE, .stage = info->stage, .rejection = rejection,
+diff --git a/src/kosmickrisp/vulkan/kk_msc_worker.h b/src/kosmickrisp/vulkan/kk_msc_worker.h
+new file mode 100644
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_msc_worker.h
+@@ -0,0 +1,290 @@
++#ifndef KK_MSC_WORKER_H
++#define KK_MSC_WORKER_H
++
++struct msc_worker {
++   pid_t pid;
++   int input, output;
++};
++
++static bool msc_worker_process;
++
++static bool
++msc_worker_io(int fd, void *data, size_t size, bool writing)
++{
++   while (size) {
++      struct pollfd p = {.fd = fd, .events = writing ? POLLOUT : POLLIN};
++      int ready;
++      do { ready = poll(&p, 1, msc_worker_process ? -1 : 120000); } while (ready < 0 && errno == EINTR);
++      if (ready <= 0) return false;
++      ssize_t bytes = writing ? write(fd, data, size) : read(fd, data, size);
++      if (bytes < 0 && errno == EINTR) continue;
++      if (bytes <= 0) return false;
++      data = (char *)data + bytes;
++      size -= bytes;
++   }
++   return true;
++}
++
++static bool
++msc_worker_send(int fd, const void *data, size_t size)
++{
++   if (size > 2 * KK_MSC_CACHE_MAX_PAYLOAD) return false;
++   uint32_t bytes = size;
++   return msc_worker_io(fd, &bytes, sizeof(bytes), true) &&
++          msc_worker_io(fd, (void *)data, bytes, true);
++}
++
++static void *
++msc_worker_receive(int fd, uint32_t *bytes)
++{
++   if (!msc_worker_io(fd, bytes, sizeof(*bytes), false) ||
++       *bytes > 2 * KK_MSC_CACHE_MAX_PAYLOAD) return NULL;
++   void *data = malloc(MAX2(*bytes, 1));
++   if (!data) return NULL;
++   if (!msc_worker_io(fd, data, *bytes, false)) { free(data); return NULL; }
++   return data;
++}
++
++static void
++msc_worker_destroy(void *value)
++{
++   struct msc_worker *w = value;
++   if (!w) return;
++   close(w->input);
++   close(w->output);
++   int status;
++   if (waitpid(w->pid, &status, WNOHANG) == 0) {
++      kill(w->pid, SIGTERM);
++      while (waitpid(w->pid, &status, 0) < 0 && errno == EINTR) {}
++   }
++   free(w);
++}
++
++static pthread_key_t msc_worker_key;
++static pthread_once_t msc_worker_once = PTHREAD_ONCE_INIT;
++
++static void
++msc_worker_make_key(void)
++{
++   pthread_key_create(&msc_worker_key, msc_worker_destroy);
++}
++
++static struct msc_worker *
++msc_worker_get(void)
++{
++   pthread_once(&msc_worker_once, msc_worker_make_key);
++   struct msc_worker *w = pthread_getspecific(msc_worker_key);
++   if (w) return w;
++   Dl_info image;
++   if (!dladdr((void *)kk_msc_compile_stage, &image) || !image.dli_fname) return NULL;
++   NSString *driver = [@(image.dli_fname) stringByResolvingSymlinksInPath];
++   NSString *helper = [[driver.stringByDeletingLastPathComponent stringByDeletingLastPathComponent]
++      stringByAppendingPathComponent:@"bin/limen-msc-compile-worker"];
++   int input[2], output[2];
++   if (pipe(input)) return NULL;
++   if (pipe(output)) { close(input[0]); close(input[1]); return NULL; }
++   for (unsigned i = 0; i < 2; i++) {
++      fcntl(input[i], F_SETFD, FD_CLOEXEC);
++      fcntl(output[i], F_SETFD, FD_CLOEXEC);
++   }
++   fcntl(input[1], F_SETNOSIGPIPE, 1);
++   posix_spawn_file_actions_t actions;
++   posix_spawn_file_actions_init(&actions);
++   for (int fd = 0; fd < 3; fd++)
++      if (fcntl(fd, F_GETFD) >= 0) posix_spawn_file_actions_addinherit_np(&actions, fd);
++   int child_input = fcntl(input[0], F_DUPFD_CLOEXEC, 5);
++   int child_output = fcntl(output[1], F_DUPFD_CLOEXEC, 5);
++   if (child_input < 0 || child_output < 0) {
++      if (child_input >= 0) close(child_input);
++      if (child_output >= 0) close(child_output);
++      for (unsigned i = 0; i < 2; i++) { close(input[i]); close(output[i]); }
++      posix_spawn_file_actions_destroy(&actions);
++      return NULL;
++   }
++   posix_spawn_file_actions_adddup2(&actions, child_input, 3);
++   posix_spawn_file_actions_adddup2(&actions, child_output, 4);
++   char *argv[] = {(char *)helper.fileSystemRepresentation, (char *)driver.fileSystemRepresentation, NULL};
++   extern char **environ;
++   posix_spawnattr_t attributes;
++   posix_spawnattr_init(&attributes);
++   posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT);
++   w = calloc(1, sizeof(*w));
++   int error = w ? posix_spawn(&w->pid, argv[0], &actions, &attributes, argv, environ) : ENOMEM;
++   posix_spawnattr_destroy(&attributes);
++   posix_spawn_file_actions_destroy(&actions);
++   close(child_input); close(child_output);
++   close(input[0]); close(output[1]);
++   if (error) { close(input[1]); close(output[0]); free(w); return NULL; }
++   w->input = input[1]; w->output = output[0];
++   if (pthread_setspecific(msc_worker_key, w)) { msc_worker_destroy(w); return NULL; }
++   return w;
++}
++
++static bool
++msc_compile_isolated(struct kk_device *dev, struct vk_shader_compile_info *info,
++                      const struct vk_graphics_pipeline_state *state,
++                      const VkAllocationCallbacks *alloc, struct vk_shader **out,
++                      const char **reason, const uint8_t key[32], uint32_t *rejection)
++{
++   struct blob request;
++   blob_init(&request);
++   blob_write_uint32(&request, 1);
++   blob_write_uint32(&request, info->stage);
++   blob_write_uint32(&request, state != NULL);
++   blob_write_uint32(&request, state && state->ms ? state->ms->rasterization_samples : 1);
++   blob_write_uint32(&request, state && state->ms && state->ms->sample_shading_enable);
++   blob_write_uint32(&request, info->set_layout_count);
++   for (unsigned s = 0; s < info->set_layout_count; s++) {
++      blob_write_uint32(&request, info->set_layouts[s] != NULL);
++      if (!info->set_layouts[s]) continue;
++      const struct kk_descriptor_set_layout *set = vk_to_kk_descriptor_set_layout(info->set_layouts[s]);
++      blob_write_uint32(&request, set->flags);
++      blob_write_uint32(&request, set->vk.dynamic_descriptor_count);
++      blob_write_uint32(&request, set->descriptor_count);
++      blob_write_uint32(&request, set->binding_count);
++      for (unsigned b = 0; b < set->binding_count; b++) {
++         blob_write_uint32(&request, set->binding[b].type);
++         blob_write_uint32(&request, set->binding[b].array_size);
++         blob_write_uint32(&request, set->binding[b].dynamic_buffer_index);
++      }
++   }
++   blob_write_uint32(&request, info->push_constant_range_count);
++   blob_write_bytes(&request, info->push_constant_ranges,
++                    info->push_constant_range_count * sizeof(VkPushConstantRange));
++   nir_serialize(&request, info->nir, false);
++   struct msc_worker *worker = request.out_of_memory ? NULL : msc_worker_get();
++   *reason = "MSC compiler worker unavailable";
++   bool ok = false;
++   void *response = NULL;
++   if (!worker) goto done;
++   fprintf(stderr, "LIMEN_KK_MSC worker_request pid=%d bytes=%zu\n", worker->pid, request.size);
++   uint32_t response_size;
++   *reason = "MSC compiler worker lost or timed out";
++   if (!msc_worker_send(worker->input, request.data, request.size) ||
++       !(response = msc_worker_receive(worker->output, &response_size))) {
++      int status = 0;
++      pid_t dead = waitpid(worker->pid, &status, WNOHANG);
++      if (dead == worker->pid) {
++         fprintf(stderr, "LIMEN_KK_MSC worker_failed pid=%d signal=%d exit=%d\n",
++                 worker->pid, WIFSIGNALED(status) ? WTERMSIG(status) : 0,
++                 WIFEXITED(status) ? WEXITSTATUS(status) : -1);
++      }
++      pthread_setspecific(msc_worker_key, NULL);
++      msc_worker_destroy(worker);
++      goto done;
++   }
++   struct blob_reader reader;
++   blob_reader_init(&reader, response, response_size);
++   *rejection = blob_read_uint32(&reader);
++   const char *failure = blob_read_string(&reader);
++   const char *diagnostic = blob_read_string(&reader);
++   uint32_t size = blob_read_uint32(&reader);
++   const void *encoded = blob_read_bytes(&reader, size);
++   *reason = "invalid MSC compiler worker response";
++   if (reader.overrun || !failure || !diagnostic) goto done;
++   snprintf(msc_dump_diagnostic, sizeof(msc_dump_diagnostic), "%s: %s", failure, diagnostic);
++   if (!size) {
++      *reason = msc_dump_diagnostic;
++      goto done;
++   }
++   struct kk_msc_cache_record record;
++   uint8_t zero_key[32] = {0};
++   if (!kk_msc_cache_decode(encoded, size, zero_key, info->stage, &record)) goto done;
++   ok = msc_finish_cached_stage(dev, info, state, alloc, &record, key, out, reason);
++   if (ok && key) msc_cache_write(dev->msc->cache, key, &record);
++done:
++   free(response);
++   blob_finish(&request);
++   return ok;
++}
++
++__attribute__((visibility("default"))) int
++kk_msc_worker_run(int input, int output)
++{
++   msc_worker_process = true;
++   pthread_once(&msc_once, msc_load);
++   if (!msc_available) return 2;
++   glsl_type_singleton_init_or_ref();
++   for (;;) {
++      uint32_t size;
++      void *request = msc_worker_receive(input, &size);
++      if (!request) return 0;
++      @autoreleasepool {
++         struct blob_reader r;
++         blob_reader_init(&r, request, size);
++         if (blob_read_uint32(&r) != 1) { free(request); return 2; }
++         struct vk_shader_compile_info info = {0};
++         info.stage = blob_read_uint32(&r);
++         bool graphics = blob_read_uint32(&r);
++         struct vk_multisample_state ms = {0};
++         ms.rasterization_samples = blob_read_uint32(&r);
++         ms.sample_shading_enable = blob_read_uint32(&r);
++         struct vk_graphics_pipeline_state state = {.ms = &ms};
++         info.set_layout_count = blob_read_uint32(&r);
++         void *ctx = ralloc_context(NULL);
++         if (!ctx || info.set_layout_count > 30 || info.stage >= MESA_SHADER_STAGES) {
++            ralloc_free(ctx); free(request); return 2;
++         }
++         struct vk_descriptor_set_layout *sets[30] = {0};
++         info.set_layouts = sets;
++         for (unsigned s = 0; s < info.set_layout_count; s++) {
++            if (!blob_read_uint32(&r)) continue;
++            uint32_t flags = blob_read_uint32(&r);
++            uint32_t dynamic_count = blob_read_uint32(&r);
++            uint32_t descriptor_count = blob_read_uint32(&r);
++            uint32_t count = blob_read_uint32(&r);
++            if (count > 65536) { ralloc_free(ctx); free(request); return 2; }
++            struct kk_descriptor_set_layout *set = rzalloc_size(ctx,
++               sizeof(*set) + count * sizeof(set->binding[0]));
++            if (!set) { ralloc_free(ctx); free(request); return 2; }
++            sets[s] = &set->vk;
++            set->flags = flags;
++            set->vk.dynamic_descriptor_count = dynamic_count;
++            set->descriptor_count = descriptor_count;
++            set->binding_count = count;
++            for (unsigned b = 0; b < count; b++) {
++               set->binding[b].type = blob_read_uint32(&r);
++               set->binding[b].array_size = blob_read_uint32(&r);
++               set->binding[b].dynamic_buffer_index = blob_read_uint32(&r);
++            }
++         }
++         info.push_constant_range_count = blob_read_uint32(&r);
++         if (info.push_constant_range_count > MESA_SHADER_STAGES) {
++            ralloc_free(ctx); free(request); return 2;
++         }
++         info.push_constant_ranges = blob_read_bytes(&r,
++            info.push_constant_range_count * sizeof(VkPushConstantRange));
++         nir_shader_compiler_options opts;
++         dxil_get_nir_compiler_options(&opts, SHADER_MODEL_6_6, 16 | 32 | 64, 16 | 32 | 64);
++         if (r.overrun) { ralloc_free(ctx); free(request); return 2; }
++         info.nir = nir_deserialize(ctx, &opts, &r);
++         if (!info.nir || r.overrun) { ralloc_free(ctx); free(request); return 2; }
++         struct kk_msc_device msc = {0};
++         struct kk_device dev = {.msc = &msc};
++         struct blob compiled, response;
++         blob_init(&compiled); blob_init(&response);
++         msc_worker_result = &compiled;
++         msc_dump_diagnostic[0] = 0;
++         const char *reason = "MSC compile failed";
++         uint32_t rejection = 0;
++         struct vk_shader *unused = NULL;
++         const char *inject = getenv("LIMEN_KK_MSC_WORKER_TEST_CRASH");
++         if (inject && !strcmp(inject, "1")) abort();
++         bool ok = msc_compile_stage_uncached(&dev, &info, graphics ? &state : NULL,
++            NULL, &unused, &reason, NULL, &rejection, true);
++         msc_worker_result = NULL;
++         blob_write_uint32(&response, rejection);
++         blob_write_string(&response, ok ? "" : reason);
++         blob_write_string(&response, msc_dump_diagnostic);
++         blob_write_uint32(&response, ok && !compiled.out_of_memory ? compiled.size : 0);
++         if (ok && !compiled.out_of_memory)
++            blob_write_bytes(&response, compiled.data, compiled.size);
++         bool sent = !response.out_of_memory && msc_worker_send(output, response.data, response.size);
++         blob_finish(&response); blob_finish(&compiled);
++         ralloc_free(ctx); free(request);
++         if (!sent) return 2;
++      }
++   }
++}
++
++#endif
+diff --git a/src/kosmickrisp/vulkan/kk_msc_push.h b/src/kosmickrisp/vulkan/kk_msc_push.h
+new file mode 100644
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_msc_push.h
+@@ -0,0 +1,39 @@
++#ifndef KK_MSC_PUSH_H
++#define KK_MSC_PUSH_H
++
++static bool
++msc_prepare_push_constants(nir_shader *nir, const struct vk_shader_compile_info *info)
++{
++   unsigned extent = 0;
++   for (unsigned i = 0; i < info->push_constant_range_count; i++) {
++      const VkPushConstantRange *range = &info->push_constant_ranges[i];
++      if (!(range->stageFlags & mesa_to_vk_shader_stage(info->stage))) continue;
++      if (range->offset > KK_MAX_PUSH_SIZE || range->size > KK_MAX_PUSH_SIZE - range->offset)
++         return false;
++      extent = MAX2(extent, range->offset + range->size);
++   }
++   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
++            nir_address_format_32bit_offset);
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic) continue;
++            nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
++            if (load->intrinsic != nir_intrinsic_load_push_constant) continue;
++            unsigned base = nir_intrinsic_base(load);
++            unsigned bytes = load->def.num_components * load->def.bit_size / 8;
++            if (!extent || base >= extent || bytes > extent - base) return false;
++            if (nir_src_is_const(load->src[0])) {
++               uint64_t offset = nir_src_as_uint(load->src[0]);
++               if (offset > extent - base - bytes) return false;
++            }
++            unsigned range = nir_intrinsic_range(load);
++            if (!range || range > extent - base)
++               nir_intrinsic_set_range(load, extent - base);
++         }
++      }
++   }
++   return true;
++}
++
++#endif

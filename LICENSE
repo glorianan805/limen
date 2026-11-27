@@ -1,0 +1,11 @@
+Limen is licensed under either of these licences, at your option:
+
+- Apache License, Version 2.0 (LICENSE-APACHE)
+- MIT License (LICENSE-MIT)
+
+SPDX-License-Identifier: MIT OR Apache-2.0
+
+This choice covers original Limen code and documentation. Third-party source,
+vendored files, local patches to upstream projects, SDKs, binaries and game
+content retain their original licences and notices. A bundle's third-party
+inventory identifies its separately licensed components.

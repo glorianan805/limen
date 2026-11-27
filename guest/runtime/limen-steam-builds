@@ -1,0 +1,160 @@
+#!/usr/bin/python3
+"""Read only Steam's local platform metadata; never infer Linux from a title ID.
+
+Understands appinfo versions 39–41 (SteamDatabase/SteamAppInfo format).
+Unknown/truncated metadata yields no Linux choice, rather than guessing.
+"""
+import io
+import json
+from pathlib import Path
+import struct
+import sys
+
+
+NATIVE_RUNTIMES = frozenset(('native', 'SteamLinuxRuntime',
+                            'SteamLinuxRuntime_soldier', 'SteamLinuxRuntime_sniper'))
+
+
+def read_apps(data, wanted):
+    stream = io.BytesIO(data)
+
+    def number(fmt='<I'):
+        size = struct.calcsize(fmt)
+        return struct.unpack(fmt, stream.read(size))[0]
+
+    def string():
+        value = bytearray()
+        for _ in range(65536):
+            byte = stream.read(1)
+            if not byte:
+                raise ValueError('truncated app metadata')
+            if byte == b'\0':
+                return value.decode('utf-8')
+            value.extend(byte)
+        raise ValueError('oversized app metadata string')
+
+    magic = number()
+    if magic not in (0x07564427, 0x07564428, 0x07564429):
+        raise ValueError('unknown app metadata')
+    number()  # universe
+    table = None
+    if magic == 0x07564429:
+        offset = number('<Q')
+        saved = stream.tell()
+        if not saved <= offset < len(data):
+            raise ValueError('invalid app metadata string table')
+        stream.seek(offset)
+        count = number()
+        if count > 1_000_000:
+            raise ValueError('oversized app metadata string table')
+        table = [string() for _ in range(count)]
+        stream.seek(saved)
+
+    def object_value(depth=0):
+        if depth > 64:
+            raise ValueError('app metadata nesting')
+        result = {}
+        for _ in range(100000):
+            kind = number('<B')
+            if kind == 8:
+                return result
+            key = table[number()] if table is not None else string()
+            if kind == 0:
+                value = object_value(depth + 1)
+            elif kind == 1:
+                value = string()
+            elif kind in (2, 3, 4, 6):
+                value = number()
+            elif kind in (7, 10):
+                value = number('<Q')
+            else:
+                raise ValueError('unsupported app metadata value')
+            if key in result:
+                raise ValueError('duplicate app metadata key')
+            result[key] = value
+        raise ValueError('oversized app metadata object')
+
+    result = {}
+    for _ in range(100000):
+        appid = number()
+        if appid == 0:
+            return result
+        size = number()
+        end = stream.tell() + size
+        header_size = 60 if magic >= 0x07564428 else 40
+        if not header_size <= size <= 16 * 1024 * 1024 or end > len(data):
+            raise ValueError('invalid app metadata record')
+        if str(appid) in wanted:
+            stream.seek(header_size, 1)
+            record = object_value().get('appinfo', {})
+            if not isinstance(record, dict):
+                raise ValueError('invalid app metadata object')
+            result[str(appid)] = record
+        stream.seek(end)
+    raise ValueError('oversized app metadata file')
+
+
+def has_linux(record):
+    oslist = record.get('common', {}).get('oslist', '')
+    if not isinstance(oslist, str):
+        raise ValueError('invalid platform list')
+    return 'linux' in oslist.split(',')
+
+
+def read_platforms(data, wanted):
+    return {appid: has_linux(record) for appid, record in read_apps(data, wanted).items()}
+
+
+def local_apps(root, wanted):
+    path = root / 'appcache/appinfo.vdf'
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 256 * 1024 * 1024:
+            return {}
+        return read_apps(path.read_bytes(), wanted)
+    except (OSError, ValueError, KeyError, IndexError, struct.error, UnicodeError):
+        return {}
+
+
+def linux_builds(root, wanted):
+    try:
+        return {appid: has_linux(record) for appid, record in local_apps(root, wanted).items()}
+    except (ValueError, AttributeError, TypeError):
+        return {}
+
+
+def native_runtime(root, appid):
+    """Honor the title's Linux container requirement, not Deck's Proton hint.
+
+    Forcing generic `native` overrides TF2's sniper requirement with legacy
+    scout. Only known native containers can replace it; never select Proton
+    or an arbitrary tool/path for the player's Linux choice.
+    """
+    record = local_apps(root, {appid}).get(appid, {})
+    config = record.get('config', {})
+    if not isinstance(config, dict):
+        raise ValueError('invalid native runtime configuration')
+    mappings = config.get('app_mappings', {})
+    if not isinstance(mappings, dict):
+        raise ValueError('invalid native runtime mappings')
+    choices = []
+    for mapping in mappings.values():
+        if not isinstance(mapping, dict) or mapping.get('platform') != 'linux':
+            continue
+        tool = mapping.get('tool')
+        if tool not in NATIVE_RUNTIMES:
+            continue
+        priority = mapping.get('priority', 0)
+        if isinstance(priority, bool) or not str(priority).isdigit():
+            raise ValueError('invalid native runtime priority')
+        choices.append((int(priority), tool))
+    if not choices:
+        return 'native'
+    highest = max(priority for priority, _ in choices)
+    tools = {tool for priority, tool in choices if priority == highest}
+    if len(tools) != 1:
+        raise ValueError('ambiguous native runtime requirement')
+    return tools.pop()
+
+
+if __name__ == '__main__':
+    print(json.dumps(linux_builds(Path(sys.argv[1]), set(sys.argv[2:]))))

@@ -1,0 +1,12 @@
+#version 450
+layout(local_size_x=1) in;
+layout(set=0, binding=0, std430) buffer Input { uint words[2][2]; } input_data;
+layout(set=0, binding=1, std430) buffer Output { uint values[16]; } output_data;
+void main() {
+    uint copy[2][2] = input_data.words;
+    output_data.values[0] = copy[0][0];
+    output_data.values[1] = copy[0][1];
+    output_data.values[2] = copy[1][0];
+    output_data.values[3] = copy[1][1];
+    input_data.words = uint[2][2](uint[2](201u, 202u), uint[2](203u, 204u));
+}

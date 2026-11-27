@@ -1,0 +1,50 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+# shellcheck source=scripts/lib/ensure-pinned-container-image
+. "$project_dir/scripts/lib/ensure-pinned-container-image"
+output_dir="$project_dir/build/runtime/d3d12-smoke"
+sdk_image=registry.gitlab.steamos.cloud/proton/steamrt4/sdk/arm64-llvm@sha256:99db33ac7a587feb12e91150787b5e7ca5380d5506ae019574b44d3c7b611f7a
+source_date_epoch=1788504814
+
+command -v docker >/dev/null 2>&1 || {
+    printf '%s\n' 'missing required command: docker' >&2
+    exit 1
+}
+ensure_pinned_container_image "$sdk_image"
+mkdir -p "$output_dir"
+
+docker run --rm --platform linux/arm64 --cpus 2 --memory 1g \
+    --env SOURCE_DATE_EPOCH="$source_date_epoch" \
+    --volume "$project_dir/guest:/source:ro" \
+    --volume "$output_dir:/out" \
+    "$sdk_image" \
+    x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror \
+        -static -o /out/d3d12-smoke.exe /source/d3d12-smoke/d3d12-smoke.c \
+        -ld3d12 -ldxgi -ldxguid -luser32 -lgdi32 -lole32 -luuid
+
+description=$(file -b "$output_dir/d3d12-smoke.exe")
+case "$description" in
+    *PE32+*x86-64*) ;;
+    *)
+        printf '%s\n' "unexpected D3D12 smoke architecture: $description" >&2
+        exit 1
+        ;;
+esac
+{
+    printf 'workload=d3d12-device-dxgi-present-resource-command-fence-readback\n'
+    printf 'abi=x86_64-pe\n'
+    printf 'sdk=%s\n' "$sdk_image"
+    printf 'source_date_epoch=%s\n' "$source_date_epoch"
+    printf 'source_sha256=%s\n' \
+        "$(shasum -a 256 "$project_dir/guest/d3d12-smoke/d3d12-smoke.c" | awk '{print $1}')"
+    printf 'present_window_sha256=%s\n' \
+        "$(shasum -a 256 "$project_dir/guest/d3d12-smoke/present-window.h" | awk '{print $1}')"
+} > "$output_dir/build.lock"
+(
+    cd "$output_dir"
+    shasum -a 256 d3d12-smoke.exe > artifacts.sha256
+)
+file "$output_dir/d3d12-smoke.exe"
+cat "$output_dir/artifacts.sha256"

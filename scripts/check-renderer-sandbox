@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""Prove the renderer Seatbelt profile allows the renderer's paths and denies the rest.
+
+macOS only. Builds limen-render-sandbox and a probe that stands in for
+virgl_render_server, runs the probe through the launcher in enforce and report
+mode, and fails unless each operation matches the expectation below. It starts
+no VM, renderer or GPU work beyond creating one Metal device.
+"""
+from pathlib import Path
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+root = Path(__file__).resolve().parent.parent
+if sys.platform != 'darwin':
+    sys.exit('check-renderer-sandbox needs macOS Seatbelt')
+
+# enforce: renderer paths and Metal work; unrelated files, writes, sockets,
+# other executables and Mach services do not. report: nothing is denied.
+EXPECTED = {
+    'enforce': {'sandboxed': '1', 'read_allowed': 'ok', 'read_denied': 'denied',
+                'write_allowed': 'ok', 'write_denied': 'denied', 'network': 'denied',
+                'exec_other': 'denied', 'mach_pasteboard': 'denied', 'metal_device': 'ok'},
+    'report': {'sandboxed': '1', 'read_allowed': 'ok', 'read_denied': 'ok',
+               'write_allowed': 'ok', 'write_denied': 'ok', 'network': 'ok',
+               'exec_other': 'ok', 'metal_device': 'ok'},
+}
+
+subprocess.run(['cargo', 'build', '--locked', '-p', 'limen-render-sandbox'], cwd=root, check=True)
+launcher = root / 'target/debug/limen-render-sandbox'
+failures = []
+evidence = {'launcher': {'path': str(launcher),
+                         'sha256': hashlib.sha256(launcher.read_bytes()).hexdigest()},
+            'runs': {}}
+with tempfile.TemporaryDirectory(prefix='limen-render-sandbox-') as tmp:
+    tmp = Path(tmp).resolve()
+    for name in ('server', 'lib', 'cache', 'private'):
+        (tmp / name).mkdir()
+    (tmp / 'lib/allowed.txt').write_text('renderer library stand-in\n')
+    (tmp / 'private/secret.txt').write_text('not for the renderer\n')
+    probe = tmp / 'server/virgl_render_server'
+    subprocess.run(['xcrun', 'clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
+                    str(root / 'tools/tests/renderer_sandbox_probe.c'),
+                    '-framework', 'Metal', '-o', str(probe)], check=True)
+    for mode, expected in EXPECTED.items():
+        env = {'PATH': '/usr/bin:/bin', 'HOME': str(tmp / 'private'),
+               'LIMEN_RENDERER_SANDBOX': mode, 'LIMEN_RENDERER_SANDBOX_SERVER': str(probe),
+               'DYLD_LIBRARY_PATH': str(tmp / 'lib'), 'LIMEN_VKR_CACHE_DIR': str(tmp / 'cache')}
+        result = subprocess.run(
+            [str(launcher), str(tmp / 'lib/allowed.txt'), str(tmp / 'private/secret.txt'),
+             str(tmp / 'cache'), str(tmp / 'private')],
+            env=env, capture_output=True, text=True, timeout=60)
+        observed = {}
+        for line in result.stdout.splitlines():
+            if line.startswith('PROBE '):
+                key, _, value = line[6:].partition('=')
+                observed[key] = value.split()[0]
+        evidence['runs'][mode] = {'status': result.returncode, 'observed': observed,
+                                  'launcher_stderr': [line for line in result.stderr.splitlines()
+                                                      if line.startswith('LIMEN_RENDERER_SANDBOX')]}
+        if result.returncode != 0:
+            failures.append(f'{mode}: exit {result.returncode}: {result.stderr.strip()}')
+        for key, value in expected.items():
+            if observed.get(key) != value:
+                failures.append(f'{mode}: {key} expected {value}, got {observed.get(key)}')
+print(json.dumps(evidence, indent=2, sort_keys=True))
+print('Denials and reports are in the unified log, for example:\n'
+      "  log show --last 5m --style compact --predicate 'sender == \"Sandbox\"'")
+if failures:
+    sys.exit('renderer sandbox check failed:\n  ' + '\n  '.join(failures))
+print('renderer sandbox check passed')

@@ -1,0 +1,1133 @@
+From: Limen contributors
+Subject: [PATCH] neptune: isolate X11 WSI state per DXGI swapchain
+
+Unity and other engines may create a replacement swapchain before releasing
+the previous one. The Wine X11 WSI was process-global, so the second init
+failed and old drain/destruction workers could consume or tear down the new
+swapchain. Thread a stable session id through the renderer bridge and keep an
+independent XCB/DRI3/Present session for every guest swapchain.
+
+---
+
+Assisted-by: LLM
+
+diff --git a/src/virtio/neptune/npt_renderer.h b/src/virtio/neptune/npt_renderer.h
+index df4e6b2a271..cf20aaf6448 100644
+--- a/src/virtio/neptune/npt_renderer.h
++++ b/src/virtio/neptune/npt_renderer.h
+@@ -157,6 +157,7 @@ struct npt_renderer_ops {
+     * __wine_x11_whole_window property).  Init fails if hwnd is 0 or
+     * has no native backing. */
+    bool (*wsi_init)(struct npt_renderer *renderer,
++                    uint64_t session_id,
+                     uint32_t num_images,
+                     const int *fds,
+                     const uint32_t *strides,
+@@ -171,10 +172,12 @@ struct npt_renderer_ops {
+     * presenting.  Unixlib owns the fd and must close it.
+     */
+    void (*wsi_present)(struct npt_renderer *renderer,
++                       uint64_t session_id,
+                        uint32_t image_index,
+                        int wait_fence_fd);
+ 
+-   void (*wsi_destroy)(struct npt_renderer *renderer);
++   void (*wsi_destroy)(struct npt_renderer *renderer,
++                       uint64_t session_id);
+ 
+    /*
+     * Per-image release COUNTS (NOT a bitmask): a fast client can
+@@ -186,6 +189,7 @@ struct npt_renderer_ops {
+     * can unwind onAcquireImage backpressure).
+     */
+    int (*wsi_drain)(struct npt_renderer *renderer,
++                    uint64_t session_id,
+                     uint32_t timeout_ms,
+                     uint32_t out_released_count[NPT_WSI_MAX_IMAGES]);
+ 
+@@ -415,6 +419,7 @@ npt_renderer_release_import_res(struct npt_renderer *renderer,
+ 
+ static inline bool
+ npt_renderer_wsi_init(struct npt_renderer *renderer,
++                      uint64_t session_id,
+                       uint32_t num_images,
+                       const int *fds,
+                       const uint32_t *strides,
+@@ -423,18 +428,21 @@ npt_renderer_wsi_init(struct npt_renderer *renderer,
+                       uint64_t hwnd)
+ {
+    if (renderer->ops.wsi_init)
+-      return renderer->ops.wsi_init(renderer, num_images, fds, strides,
++      return renderer->ops.wsi_init(renderer, session_id,
++                                    num_images, fds, strides,
+                                     virgl_format, width, height, hwnd);
+    return false;
+ }
+ 
+ static inline void
+ npt_renderer_wsi_present(struct npt_renderer *renderer,
++                         uint64_t session_id,
+                          uint32_t image_index,
+                          int wait_fence_fd)
+ {
+    if (renderer->ops.wsi_present) {
+-      renderer->ops.wsi_present(renderer, image_index, wait_fence_fd);
++      renderer->ops.wsi_present(renderer, session_id,
++                                image_index, wait_fence_fd);
+       return;
+    }
+    /* No backend: drop the fence fd so it doesn't leak. */
+@@ -446,14 +454,16 @@ npt_renderer_wsi_present(struct npt_renderer *renderer,
+ }
+ 
+ static inline void
+-npt_renderer_wsi_destroy(struct npt_renderer *renderer)
++npt_renderer_wsi_destroy(struct npt_renderer *renderer,
++                         uint64_t session_id)
+ {
+    if (renderer->ops.wsi_destroy)
+-      renderer->ops.wsi_destroy(renderer);
++      renderer->ops.wsi_destroy(renderer, session_id);
+ }
+ 
+ static inline int
+ npt_renderer_wsi_drain(struct npt_renderer *renderer,
++                       uint64_t session_id,
+                        uint32_t timeout_ms,
+                        uint32_t out_released_count[NPT_WSI_MAX_IMAGES])
+ {
+@@ -462,7 +472,8 @@ npt_renderer_wsi_drain(struct npt_renderer *renderer,
+          out_released_count[i] = 0;
+    }
+    if (renderer->ops.wsi_drain)
+-      return renderer->ops.wsi_drain(renderer, timeout_ms, out_released_count);
++      return renderer->ops.wsi_drain(renderer, session_id,
++                                     timeout_ms, out_released_count);
+    return -1;
+ }
+ 
+diff --git a/src/virtio/neptune/npt_renderer_wine_common.c b/src/virtio/neptune/npt_renderer_wine_common.c
+index c5098370894..2c1ccb1f432 100644
+--- a/src/virtio/neptune/npt_renderer_wine_common.c
++++ b/src/virtio/neptune/npt_renderer_wine_common.c
+@@ -44,7 +44,8 @@ void npt_wine_unixlib_munmap(void *addr, size_t size)
+    npt_wine_unix_call(npt_unix_munmap, &p);
+ }
+ 
+-static int unixlib_wsi_init(uint32_t num_images, const int *fds,
++static int unixlib_wsi_init(uint64_t session_id,
++                             uint32_t num_images, const int *fds,
+                             const uint32_t *strides, uint32_t virgl_format,
+                             uint32_t width, uint32_t height, HWND hwnd)
+ {
+@@ -71,6 +72,7 @@ static int unixlib_wsi_init(uint32_t num_images, const int *fds,
+ 
+    struct npt_unix_wsi_init_params p;
+    memset(&p, 0, sizeof(p));
++   p.session_id = session_id;
+    p.x11_window = x11_window;
+    p.num_images = num_images;
+    for (uint32_t i = 0; i < p.num_images; i++) {
+@@ -84,10 +86,12 @@ static int unixlib_wsi_init(uint32_t num_images, const int *fds,
+    return p.result;
+ }
+ 
+-static void unixlib_wsi_present(uint32_t image_index, int wait_fence_fd)
++static void unixlib_wsi_present(uint64_t session_id,
++                                uint32_t image_index, int wait_fence_fd)
+ {
+    struct npt_unix_wsi_present_params p;
+    memset(&p, 0, sizeof(p));
++   p.session_id = session_id;
+    p.image_index = image_index;
+    p.wait_fence_fd = wait_fence_fd;
+    npt_wine_unix_call(npt_unix_wsi_present, &p);
+@@ -96,16 +100,21 @@ static void unixlib_wsi_present(uint32_t image_index, int wait_fence_fd)
+       npt_wine_unixlib_close(wait_fence_fd);
+ }
+ 
+-static void unixlib_wsi_destroy(void)
++static void unixlib_wsi_destroy(uint64_t session_id)
+ {
+-   npt_wine_unix_call(npt_unix_wsi_destroy, NULL);
++   struct npt_unix_wsi_destroy_params p = {
++      .session_id = session_id,
++      .result = -1,
++   };
++   npt_wine_unix_call(npt_unix_wsi_destroy, &p);
+ }
+ 
+-static int unixlib_wsi_drain(uint32_t timeout_ms,
++static int unixlib_wsi_drain(uint64_t session_id, uint32_t timeout_ms,
+                              uint32_t out_released_count[NPT_WSI_MAX_IMAGES])
+ {
+    struct npt_unix_wsi_drain_params p;
+    memset(&p, 0, sizeof(p));
++   p.session_id = session_id;
+    p.timeout_ms = timeout_ms;
+    npt_wine_unix_call(npt_unix_wsi_drain, &p);
+    if (out_released_count) {
+@@ -116,38 +125,41 @@ static int unixlib_wsi_drain(uint32_t timeout_ms,
+ }
+ 
+ static bool
+-wine_wsi_init(struct npt_renderer *r, uint32_t num_images,
++wine_wsi_init(struct npt_renderer *r, uint64_t session_id,
++              uint32_t num_images,
+               const int *fds, const uint32_t *strides,
+               uint32_t virgl_format, uint32_t width, uint32_t height,
+               uint64_t hwnd)
+ {
+    (void)r;
+-   return unixlib_wsi_init(num_images, fds, strides, virgl_format,
++   return unixlib_wsi_init(session_id, num_images, fds, strides, virgl_format,
+                            width, height, (HWND)(uintptr_t)hwnd) == 0;
+ }
+ 
+ static void
+-wine_wsi_present(struct npt_renderer *r, uint32_t image_index,
++wine_wsi_present(struct npt_renderer *r, uint64_t session_id,
++                 uint32_t image_index,
+                  int wait_fence_fd)
+ {
+    (void)r;
+-   unixlib_wsi_present(image_index, wait_fence_fd);
++   unixlib_wsi_present(session_id, image_index, wait_fence_fd);
+ }
+ 
+ static void
+-wine_wsi_destroy(struct npt_renderer *r)
++wine_wsi_destroy(struct npt_renderer *r, uint64_t session_id)
+ {
+    (void)r;
+-   unixlib_wsi_destroy();
++   unixlib_wsi_destroy(session_id);
+ }
+ 
+ static int
+ wine_wsi_drain(struct npt_renderer *r,
+-               uint32_t timeout_ms,
++                uint64_t session_id,
++                uint32_t timeout_ms,
+                uint32_t out_released_count[NPT_WSI_MAX_IMAGES])
+ {
+    (void)r;
+-   return unixlib_wsi_drain(timeout_ms, out_released_count);
++   return unixlib_wsi_drain(session_id, timeout_ms, out_released_count);
+ }
+ 
+ void npt_wine_install_wsi_ops(struct npt_renderer_ops *ops)
+diff --git a/src/virtio/neptune/npt_swapchain_common.c b/src/virtio/neptune/npt_swapchain_common.c
+index 23ed63475f5..bb7d6036127 100644
+--- a/src/virtio/neptune/npt_swapchain_common.c
++++ b/src/virtio/neptune/npt_swapchain_common.c
+@@ -83,7 +83,8 @@ npt_gsc_drain_thread(LPVOID arg)
+    struct npt_renderer *renderer = c->com->base.device->renderer;
+    while (!atomic_load(&c->drain_exit)) {
+       uint32_t released[NPT_WSI_MAX_IMAGES] = { 0 };
+-      int rc = npt_renderer_wsi_drain(renderer, /*timeout_ms=*/100, released);
++      int rc = npt_renderer_wsi_drain(renderer, c->wsi_session_id,
++                                      /*timeout_ms=*/100, released);
+       if (rc == -1) {
+          Sleep(100);
+          continue;
+@@ -207,7 +208,8 @@ npt_gsc_wsi_thread(LPVOID arg)
+       mtx_unlock(&c->wsi_mutex);
+ 
+       /* Owned by entry now; the backend closes/consumes the fd. */
+-      npt_renderer_wsi_present(renderer, entry.image_index,
++      npt_renderer_wsi_present(renderer, c->wsi_session_id,
++                               entry.image_index,
+                                entry.wait_fence_fd);
+       if (entry.token)
+          npt_event_release_token(dev, entry.token);
+@@ -350,7 +352,8 @@ npt_gsc_wsi_quiesce(struct npt_guest_swapchain_common *c, bool shutting_down)
+    npt_gsc_drain_stop(c, shutting_down);
+    npt_gsc_backpressure_flush(c);
+    if (c->wsi_initialized && !shutting_down)
+-      npt_renderer_wsi_destroy(c->com->base.device->renderer);
++      npt_renderer_wsi_destroy(c->com->base.device->renderer,
++                               c->wsi_session_id);
+    c->wsi_initialized = false;
+    c->wsi_failed = false;
+    for (uint32_t i = 0; i < NPT_SC_PRESENT_IMAGES; i++)
+@@ -403,7 +406,8 @@ npt_gsc_wsi_bringup(struct npt_guest_swapchain_common *c, uint32_t fmt)
+       }
+    }
+ 
+-   if (!npt_renderer_wsi_init(renderer, NPT_SC_PRESENT_IMAGES, fds, strides,
++   if (!npt_renderer_wsi_init(renderer, c->wsi_session_id,
++                              NPT_SC_PRESENT_IMAGES, fds, strides,
+                               npt_shared_texture_virgl_format(fmt),
+                               c->desc.Width, c->desc.Height,
+                               (uint64_t)(uintptr_t)c->hwnd)) {
+@@ -559,6 +563,7 @@ npt_gsc_init(struct npt_guest_swapchain_common *c, struct npt_com_base *com,
+ {
+    c->com = com;
+    c->tag = tag;
++   c->wsi_session_id = npt_gsc_make_token();
+    mtx_init(&c->present_mutex, mtx_plain);
+    mtx_init(&c->output_lock, mtx_plain);
+    mtx_init(&c->wsi_mutex, mtx_plain);
+diff --git a/src/virtio/neptune/npt_swapchain_common.h b/src/virtio/neptune/npt_swapchain_common.h
+index 70bf99a975b..bf0caf2f90f 100644
+--- a/src/virtio/neptune/npt_swapchain_common.h
++++ b/src/virtio/neptune/npt_swapchain_common.h
+@@ -87,6 +87,7 @@ struct npt_guest_swapchain_common {
+     * dmabufs feed the X11 WSI. */
+    bool wsi_initialized;
+    bool wsi_failed;
++   uint64_t wsi_session_id;
+    void *present_tex[NPT_SC_PRESENT_IMAGES];
+    uint64_t present_tex_id[NPT_SC_PRESENT_IMAGES];
+    /* ++ at present, -- per X IDLE_NOTIFY (drain thread). */
+diff --git a/src/virtio/neptune/nptunix/npt_unix_wsi.c b/src/virtio/neptune/nptunix/npt_unix_wsi.c
+index 9f726681dd6..71381e1c3b9 100644
+--- a/src/virtio/neptune/nptunix/npt_unix_wsi.c
++++ b/src/virtio/neptune/nptunix/npt_unix_wsi.c
+@@ -4,22 +4,26 @@
+  *
+  * X11 DRI3/Present WSI for nptunix.so.
+  *
+- * Path 1 (DRI3 >= 1.4 explicit sync): wrap the per-Present sync_file
+- * in a syncobj, xcb_dri3_import_syncobj it into the X server, and
+- * submit via xcb_present_pixmap_synced.  X waits in its present queue
+- * with no host stall.
++ * Each DXGI swapchain owns an independent WSI session.  Games commonly keep
++ * an old fullscreen/menu swapchain alive while creating its windowed/gameplay
++ * replacement; a process-wide singleton lets the old drain worker consume the
++ * new swapchain's release events and lets its destructor tear the new WSI down.
++ * Session ids keep those lifetimes independent.
+  *
+- * Path 2 (older DRI3): drop the fence and submit with
+- * wait_fence=XCB_NONE.  Cold-start tear risk is negligible since
+- * blit-to-dmabuf takes microseconds.
++ * Path 1 (DRI3 >= 1.4 explicit sync): wrap the per-Present sync_file in a
++ * syncobj, import it into the X server, and submit via
++ * xcb_present_pixmap_synced.  X waits in its present queue with no host stall.
+  *
+- * Both paths consume the fence fd and report wait_fence_consumed=1.
++ * Path 2 (older DRI3): poll the sync_file before submitting an ordinary
++ * xcb_present_pixmap.  Both paths consume the fence fd and report
++ * wait_fence_consumed=1.
+  */
+ 
+ #define _GNU_SOURCE
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <poll.h>
++#include <pthread.h>
+ #include <stdbool.h>
+ #include <stdint.h>
+ #include <stdio.h>
+@@ -37,7 +41,10 @@
+ #include "npt_unix_internal.h"
+ #include "npt_unixlib.h"
+ 
+-static struct {
++struct npt_wsi_session {
++   struct npt_wsi_session *next;
++   uint64_t id;
++   uint32_t users;
+    xcb_connection_t *conn;
+    xcb_window_t window;
+    uint32_t width, height;
+@@ -58,50 +65,132 @@ static struct {
+    xcb_present_event_t present_eid;
+    xcb_special_event_t *special_event;
+    bool first_present_retired_logged;
+-} g_wsi;
++};
++
++/* The list lock only protects membership and users.  XCB work runs without it,
++ * so one session's 100 ms drain poll never blocks another swapchain's Present.
++ * Destroy unlinks first, waits for existing users, then frees the session. */
++static pthread_mutex_t g_wsi_sessions_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t g_wsi_sessions_idle = PTHREAD_COND_INITIALIZER;
++static struct npt_wsi_session *g_wsi_sessions;
++
++static struct npt_wsi_session *
++npt_wsi_find_locked(uint64_t id)
++{
++   for (struct npt_wsi_session *s = g_wsi_sessions; s; s = s->next) {
++      if (s->id == id)
++         return s;
++   }
++   return NULL;
++}
++
++static bool
++npt_wsi_publish(struct npt_wsi_session *session)
++{
++   bool published = false;
++   pthread_mutex_lock(&g_wsi_sessions_lock);
++   if (!npt_wsi_find_locked(session->id)) {
++      session->next = g_wsi_sessions;
++      g_wsi_sessions = session;
++      published = true;
++   }
++   pthread_mutex_unlock(&g_wsi_sessions_lock);
++   return published;
++}
++
++static struct npt_wsi_session *
++npt_wsi_acquire(uint64_t id)
++{
++   struct npt_wsi_session *session;
++   pthread_mutex_lock(&g_wsi_sessions_lock);
++   session = npt_wsi_find_locked(id);
++   if (session)
++      session->users++;
++   pthread_mutex_unlock(&g_wsi_sessions_lock);
++   return session;
++}
+ 
+ static void
+-npt_wsi_clear(void)
++npt_wsi_release(struct npt_wsi_session *session)
+ {
+-   if (g_wsi.conn) {
+-      for (uint32_t i = 0; i < g_wsi.num_images; i++) {
+-#ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
+-         if (g_wsi.images[i].acquire_syncobj != XCB_NONE)
+-            xcb_dri3_free_syncobj(g_wsi.conn, g_wsi.images[i].acquire_syncobj);
+-#endif
+-         if (g_wsi.images[i].pixmap)
+-            xcb_free_pixmap(g_wsi.conn, g_wsi.images[i].pixmap);
+-         if (g_wsi.images[i].fd >= 0)
+-            close(g_wsi.images[i].fd);
++   pthread_mutex_lock(&g_wsi_sessions_lock);
++   if (session->users > 0)
++      session->users--;
++   if (!session->users)
++      pthread_cond_broadcast(&g_wsi_sessions_idle);
++   pthread_mutex_unlock(&g_wsi_sessions_lock);
++}
++
++static struct npt_wsi_session *
++npt_wsi_detach(uint64_t id)
++{
++   struct npt_wsi_session *session = NULL;
++   pthread_mutex_lock(&g_wsi_sessions_lock);
++   for (struct npt_wsi_session **link = &g_wsi_sessions; *link;
++        link = &(*link)->next) {
++      if ((*link)->id == id) {
++         session = *link;
++         *link = session->next;
++         session->next = NULL;
++         break;
+       }
+-      if (g_wsi.special_event)
+-         xcb_unregister_for_special_event(g_wsi.conn, g_wsi.special_event);
++   }
++   while (session && session->users)
++      pthread_cond_wait(&g_wsi_sessions_idle, &g_wsi_sessions_lock);
++   pthread_mutex_unlock(&g_wsi_sessions_lock);
++   return session;
++}
++
++static void
++npt_wsi_clear(struct npt_wsi_session *session)
++{
++   if (!session)
++      return;
++
++   if (session->conn) {
++      for (uint32_t i = 0; i < session->num_images; i++) {
+ #ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
+-      if (g_wsi.drm_fd >= 0)
+-         close(g_wsi.drm_fd);
++         if (session->images[i].acquire_syncobj != XCB_NONE)
++            xcb_dri3_free_syncobj(session->conn,
++                                  session->images[i].acquire_syncobj);
+ #endif
+-      xcb_disconnect(g_wsi.conn);
++         if (session->images[i].pixmap)
++            xcb_free_pixmap(session->conn, session->images[i].pixmap);
++      }
++      if (session->special_event)
++         xcb_unregister_for_special_event(session->conn,
++                                           session->special_event);
++      xcb_flush(session->conn);
+    }
+-   memset(&g_wsi, 0, sizeof(g_wsi));
++
+    for (uint32_t i = 0; i < NPT_WSI_MAX_IMAGES; i++) {
+-      g_wsi.images[i].fd = -1;
+-#ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
+-      g_wsi.images[i].acquire_syncobj = XCB_NONE;
+-#endif
++      if (session->images[i].fd >= 0) {
++         close(session->images[i].fd);
++         session->images[i].fd = -1;
++      }
+    }
+ #ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
+-   g_wsi.drm_fd = -1;
++   if (session->drm_fd >= 0) {
++      close(session->drm_fd);
++      session->drm_fd = -1;
++   }
+ #endif
++   if (session->conn) {
++      xcb_disconnect(session->conn);
++      session->conn = NULL;
++   }
+ }
+ 
+ static bool
+-npt_wsi_request_succeeded(const char *operation, xcb_void_cookie_t cookie)
++npt_wsi_request_succeeded(struct npt_wsi_session *session,
++                          const char *operation, xcb_void_cookie_t cookie)
+ {
+-   xcb_generic_error_t *err = xcb_request_check(g_wsi.conn, cookie);
++   xcb_generic_error_t *err = xcb_request_check(session->conn, cookie);
+    if (!err)
+       return true;
+-   fprintf(stderr, "neptune unixlib wsi: %s failed (error %u)\n",
+-           operation, err->error_code);
++   fprintf(stderr,
++           "neptune unixlib wsi: %s failed for session 0x%llx (error %u)\n",
++           operation, (unsigned long long)session->id, err->error_code);
+    free(err);
+    return false;
+ }
+@@ -111,173 +200,221 @@ NTSTATUS npt_do_wsi_init(void *args)
+    struct npt_unix_wsi_init_params *p = args;
+    p->result = -1;
+ 
+-   if (!p->num_images || p->num_images > NPT_WSI_MAX_IMAGES ||
+-       !p->width || !p->height)
++   if (!p->session_id || !p->num_images ||
++       p->num_images > NPT_WSI_MAX_IMAGES || !p->width || !p->height)
+       return STATUS_SUCCESS;
+-   if (g_wsi.conn) {
+-      fprintf(stderr, "neptune unixlib wsi: already initialized\n");
++
++   struct npt_wsi_session *session = calloc(1, sizeof(*session));
++   if (!session) {
++      fprintf(stderr, "neptune unixlib wsi: session allocation failed\n");
+       return STATUS_SUCCESS;
+    }
++   session->id = p->session_id;
++   for (uint32_t i = 0; i < NPT_WSI_MAX_IMAGES; i++) {
++      session->images[i].fd = -1;
++#ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
++      session->images[i].acquire_syncobj = XCB_NONE;
++#endif
++   }
++#ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
++   session->drm_fd = -1;
++#endif
+ 
+-   npt_wsi_clear();
+-   g_wsi.conn = xcb_connect(NULL, NULL);
+-   if (xcb_connection_has_error(g_wsi.conn)) {
+-      fprintf(stderr, "neptune unixlib wsi: failed to connect to X\n");
+-      g_wsi.conn = NULL;
+-      return STATUS_SUCCESS;
++   session->conn = xcb_connect(NULL, NULL);
++   if (!session->conn || xcb_connection_has_error(session->conn)) {
++      fprintf(stderr,
++              "neptune unixlib wsi: failed to connect to X for session 0x%llx\n",
++              (unsigned long long)session->id);
++      goto fail;
+    }
+ 
+    /* DRI3 >= 1.4 unlocks path 1. */
+    xcb_dri3_query_version_reply_t *dri3 = xcb_dri3_query_version_reply(
+-      g_wsi.conn, xcb_dri3_query_version(g_wsi.conn, 1, 4), NULL);
++      session->conn, xcb_dri3_query_version(session->conn, 1, 4), NULL);
+    if (!dri3) {
+-      fprintf(stderr, "neptune unixlib wsi: DRI3 not available\n");
++      fprintf(stderr,
++              "neptune unixlib wsi: DRI3 not available for session 0x%llx\n",
++              (unsigned long long)session->id);
+       goto fail;
+    }
+ #ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
+-   g_wsi.dri3_has_explicit_sync = (dri3->major_version > 1) ||
+-                                  (dri3->major_version == 1 && dri3->minor_version >= 4);
++   session->dri3_has_explicit_sync = (dri3->major_version > 1) ||
++                                     (dri3->major_version == 1 &&
++                                      dri3->minor_version >= 4);
+ #endif
+    free(dri3);
+ 
+ #ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
+    /* Need a render node to make syncobjs from sync_files. */
+-   if (g_wsi.dri3_has_explicit_sync) {
+-      g_wsi.drm_fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+-      if (g_wsi.drm_fd < 0) {
+-         fprintf(stderr, "neptune unixlib wsi: open(/dev/dri/renderD128) failed (%s); "
+-                 "falling back to no-wait-fence path\n", strerror(errno));
+-         g_wsi.dri3_has_explicit_sync = false;
++   if (session->dri3_has_explicit_sync) {
++      session->drm_fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
++      if (session->drm_fd < 0) {
++         fprintf(stderr,
++                 "neptune unixlib wsi: open(/dev/dri/renderD128) failed "
++                 "for session 0x%llx (%s); falling back to the poll path\n",
++                 (unsigned long long)session->id, strerror(errno));
++         session->dri3_has_explicit_sync = false;
+       }
+    }
+ #endif
+ 
+    xcb_present_query_version_reply_t *pres = xcb_present_query_version_reply(
+-      g_wsi.conn, xcb_present_query_version(g_wsi.conn, 1, 2), NULL);
++      session->conn, xcb_present_query_version(session->conn, 1, 2), NULL);
+    if (!pres) {
+-      fprintf(stderr, "neptune unixlib wsi: Present not available\n");
++      fprintf(stderr,
++              "neptune unixlib wsi: Present not available for session 0x%llx\n",
++              (unsigned long long)session->id);
+       goto fail;
+    }
+    free(pres);
+ 
+-   g_wsi.window = p->x11_window;
+-   if (!g_wsi.window) {
+-      fprintf(stderr, "neptune unixlib wsi: no X11 window supplied\n");
++   session->window = p->x11_window;
++   if (!session->window) {
++      fprintf(stderr,
++              "neptune unixlib wsi: no X11 window supplied for session 0x%llx\n",
++              (unsigned long long)session->id);
+       goto fail;
+    }
+-   g_wsi.width = p->width;
+-   g_wsi.height = p->height;
+-   g_wsi.num_images = p->num_images;
++   session->width = p->width;
++   session->height = p->height;
++   session->num_images = p->num_images;
+ 
+    for (uint32_t i = 0; i < p->num_images; i++) {
+       const uint64_t min_stride = (uint64_t)p->width * 4u;
+       const uint64_t pixmap_size = (uint64_t)p->strides[i] * p->height;
+       if (p->fds[i] < 0 || p->strides[i] < min_stride ||
+           !pixmap_size || pixmap_size > UINT32_MAX) {
+-         fprintf(stderr, "neptune unixlib wsi: invalid image %u (fd=%d stride=%u size=%llu)\n",
+-                 i, p->fds[i], p->strides[i],
+-                 (unsigned long long)pixmap_size);
++         fprintf(stderr,
++                 "neptune unixlib wsi: invalid image %u for session 0x%llx "
++                 "(fd=%d stride=%u size=%llu)\n",
++                 i, (unsigned long long)session->id, p->fds[i],
++                 p->strides[i], (unsigned long long)pixmap_size);
+          goto fail;
+       }
+ 
+-      g_wsi.images[i].fd = dup(p->fds[i]);
+-      if (g_wsi.images[i].fd < 0) {
+-         fprintf(stderr, "neptune unixlib wsi: dup image %u failed (%s)\n",
+-                 i, strerror(errno));
++      session->images[i].fd = dup(p->fds[i]);
++      if (session->images[i].fd < 0) {
++         fprintf(stderr,
++                 "neptune unixlib wsi: dup image %u failed for session "
++                 "0x%llx (%s)\n",
++                 i, (unsigned long long)session->id, strerror(errno));
+          goto fail;
+       }
+-      g_wsi.images[i].pixmap = xcb_generate_id(g_wsi.conn);
++      session->images[i].pixmap = xcb_generate_id(session->conn);
+ 
+-      /* PixmapFromBuffer takes ownership of the fd via SCM_RIGHTS, so
+-       * dup again so our stored fd survives for the buffer lifetime. */
+-      int xcb_fd = dup(g_wsi.images[i].fd);
++      /* PixmapFromBuffer takes ownership of the fd via SCM_RIGHTS, so dup
++       * again so our stored fd survives for the buffer lifetime. */
++      int xcb_fd = dup(session->images[i].fd);
+       if (xcb_fd < 0) {
+-         fprintf(stderr, "neptune unixlib wsi: xcb fd dup for image %u failed (%s)\n",
+-                 i, strerror(errno));
++         fprintf(stderr,
++                 "neptune unixlib wsi: xcb fd dup for image %u failed for "
++                 "session 0x%llx (%s)\n",
++                 i, (unsigned long long)session->id, strerror(errno));
+          goto fail;
+       }
+       xcb_void_cookie_t cookie = xcb_dri3_pixmap_from_buffer_checked(
+-         g_wsi.conn, g_wsi.images[i].pixmap, g_wsi.window,
+-         (uint32_t)pixmap_size,
+-         p->width, p->height, p->strides[i],
++         session->conn, session->images[i].pixmap, session->window,
++         (uint32_t)pixmap_size, p->width, p->height, p->strides[i],
+          24, 32, xcb_fd);
+ 
+-      if (!npt_wsi_request_succeeded("DRI3 PixmapFromBuffer", cookie))
++      if (!npt_wsi_request_succeeded(session, "DRI3 PixmapFromBuffer", cookie))
+          goto fail;
+-      fprintf(stderr, "neptune unixlib wsi: pixmap 0x%x for image %u (%ux%u)\n",
+-              g_wsi.images[i].pixmap, i, p->width, p->height);
++      fprintf(stderr,
++              "neptune unixlib wsi: pixmap 0x%x for image %u (%ux%u) "
++              "session=0x%llx\n",
++              session->images[i].pixmap, i, p->width, p->height,
++              (unsigned long long)session->id);
+ 
+ #ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
+-      if (g_wsi.dri3_has_explicit_sync) {
++      if (session->dri3_has_explicit_sync) {
+          /* XID is rebound to a fresh sync_file each Present. */
+-         g_wsi.images[i].acquire_syncobj = xcb_generate_id(g_wsi.conn);
++         session->images[i].acquire_syncobj = xcb_generate_id(session->conn);
+       }
+ #endif
+    }
+ 
+-   g_wsi.present_eid = xcb_generate_id(g_wsi.conn);
++   session->present_eid = xcb_generate_id(session->conn);
+    xcb_void_cookie_t select_cookie = xcb_present_select_input_checked(
+-      g_wsi.conn, g_wsi.present_eid, g_wsi.window,
++      session->conn, session->present_eid, session->window,
+       XCB_PRESENT_EVENT_MASK_COMPLETE_NOTIFY |
+       XCB_PRESENT_EVENT_MASK_IDLE_NOTIFY);
+-   if (!npt_wsi_request_succeeded("Present SelectInput", select_cookie))
++   if (!npt_wsi_request_succeeded(session, "Present SelectInput", select_cookie))
+       goto fail;
+-   g_wsi.special_event = xcb_register_for_special_xge(
+-      g_wsi.conn, &xcb_present_id, g_wsi.present_eid, NULL);
+-   if (!g_wsi.special_event) {
+-      fprintf(stderr, "neptune unixlib wsi: failed to register Present events\n");
++   session->special_event = xcb_register_for_special_xge(
++      session->conn, &xcb_present_id, session->present_eid, NULL);
++   if (!session->special_event) {
++      fprintf(stderr,
++              "neptune unixlib wsi: failed to register Present events for "
++              "session 0x%llx\n",
++              (unsigned long long)session->id);
+       goto fail;
+    }
+-   if (xcb_flush(g_wsi.conn) <= 0 || xcb_connection_has_error(g_wsi.conn)) {
+-      fprintf(stderr, "neptune unixlib wsi: failed to flush WSI initialization\n");
++   if (xcb_flush(session->conn) <= 0 ||
++       xcb_connection_has_error(session->conn)) {
++      fprintf(stderr,
++              "neptune unixlib wsi: failed to flush WSI initialization for "
++              "session 0x%llx\n",
++              (unsigned long long)session->id);
++      goto fail;
++   }
++
++   if (!npt_wsi_publish(session)) {
++      fprintf(stderr,
++              "neptune unixlib wsi: duplicate session id 0x%llx\n",
++              (unsigned long long)session->id);
+       goto fail;
+    }
+ 
+ #ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
+-   const int explicit_sync_log = (int)g_wsi.dri3_has_explicit_sync;
++   const int explicit_sync_log = (int)session->dri3_has_explicit_sync;
+ #else
+    const int explicit_sync_log = 0;
+ #endif
+-   fprintf(stderr, "neptune unixlib wsi: initialized for window 0x%x "
+-                   "(%u images, %ux%u, explicit_sync=%d)\n",
+-           g_wsi.window, p->num_images, p->width, p->height,
+-           explicit_sync_log);
++   fprintf(stderr,
++           "neptune unixlib wsi: initialized for window 0x%x "
++           "(%u images, %ux%u, explicit_sync=%d, session=0x%llx)\n",
++           session->window, p->num_images, p->width, p->height,
++           explicit_sync_log, (unsigned long long)session->id);
+    p->result = 0;
+    return STATUS_SUCCESS;
+ 
+ fail:
+-   npt_wsi_clear();
++   npt_wsi_clear(session);
++   free(session);
+    return STATUS_SUCCESS;
+ }
+ 
+ static int
+-image_index_for_pixmap(xcb_pixmap_t pixmap)
++image_index_for_pixmap(struct npt_wsi_session *session, xcb_pixmap_t pixmap)
+ {
+-   for (uint32_t i = 0; i < g_wsi.num_images; i++) {
+-      if (g_wsi.images[i].pixmap == pixmap)
++   for (uint32_t i = 0; i < session->num_images; i++) {
++      if (session->images[i].pixmap == pixmap)
+          return (int)i;
+    }
+    return -1;
+ }
+ 
+-/* Per-image counts (NOT a bitmask): pending_presents = presents -
+- * releases on the host, and a single decrement can't undo multiple
+- * lost increments. */
++/* Per-image counts (NOT a bitmask): pending_presents = presents - releases on
++ * the host, and a single decrement cannot undo multiple lost increments. */
+ static void
+-drain_idle_notify(uint32_t *out_counts)
++drain_idle_notify(struct npt_wsi_session *session, uint32_t *out_counts)
+ {
+    xcb_generic_event_t *ev;
+-   while ((ev = xcb_poll_for_special_event(g_wsi.conn, g_wsi.special_event))) {
++   while ((ev = xcb_poll_for_special_event(session->conn,
++                                            session->special_event))) {
+       xcb_present_generic_event_t *pe = (xcb_present_generic_event_t *)ev;
+       if (pe->evtype == XCB_PRESENT_EVENT_IDLE_NOTIFY) {
+          xcb_present_idle_notify_event_t *ie =
+             (xcb_present_idle_notify_event_t *)ev;
+-         int idx = image_index_for_pixmap(ie->pixmap);
++         int idx = image_index_for_pixmap(session, ie->pixmap);
+          if (idx >= 0 && (uint32_t)idx < NPT_WSI_MAX_IMAGES) {
+             out_counts[idx]++;
+-            if (!g_wsi.first_present_retired_logged) {
+-               fprintf(stderr, "neptune unixlib wsi: first present retired\n");
+-               g_wsi.first_present_retired_logged = true;
++            if (!session->first_present_retired_logged) {
++               fprintf(stderr,
++                       "neptune unixlib wsi: first present retired "
++                       "session=0x%llx\n",
++                       (unsigned long long)session->id);
++               session->first_present_retired_logged = true;
+             }
+          }
+       }
+@@ -289,30 +426,30 @@ drain_idle_notify(uint32_t *out_counts)
+ /* Caller still owns sync_file_fd; returned fd is consumed by
+  * xcb_dri3_import_syncobj. */
+ static int
+-sync_file_to_syncobj_fd(int sync_file_fd)
++sync_file_to_syncobj_fd(struct npt_wsi_session *session, int sync_file_fd)
+ {
+    uint32_t handle = 0;
+-   if (drmSyncobjCreate(g_wsi.drm_fd, 0, &handle) != 0)
++   if (drmSyncobjCreate(session->drm_fd, 0, &handle) != 0)
+       return -1;
+-   if (drmSyncobjImportSyncFile(g_wsi.drm_fd, handle, sync_file_fd) != 0) {
+-      drmSyncobjDestroy(g_wsi.drm_fd, handle);
++   if (drmSyncobjImportSyncFile(session->drm_fd, handle, sync_file_fd) != 0) {
++      drmSyncobjDestroy(session->drm_fd, handle);
+       return -1;
+    }
+    int syncobj_fd = -1;
+-   if (drmSyncobjHandleToFD(g_wsi.drm_fd, handle, &syncobj_fd) != 0) {
+-      drmSyncobjDestroy(g_wsi.drm_fd, handle);
++   if (drmSyncobjHandleToFD(session->drm_fd, handle, &syncobj_fd) != 0) {
++      drmSyncobjDestroy(session->drm_fd, handle);
+       return -1;
+    }
+    /* Destroy the handle; the exported fd keeps the syncobj alive. */
+-   drmSyncobjDestroy(g_wsi.drm_fd, handle);
++   drmSyncobjDestroy(session->drm_fd, handle);
+    return syncobj_fd;
+ }
+ #endif /* NPT_HAVE_XCB_DRI3_SYNCOBJ */
+ 
+ /*
+- * ASYNC: Mutter doesn't deliver vblanks for composited windows, so
+- *        the default Present mode wedges after a few frames.
+- * COPY:  copy into backing store instead of page-flipping.
++ * ASYNC: Mutter does not deliver vblanks for composited windows, so the
++ * default Present mode wedges after a few frames.
++ * COPY: copy into backing store instead of page-flipping.
+  */
+ static const uint32_t kPresentOptions =
+    XCB_PRESENT_OPTION_ASYNC | XCB_PRESENT_OPTION_COPY;
+@@ -323,81 +460,77 @@ NTSTATUS npt_do_wsi_present(void *args)
+    p->result = -1;
+    p->wait_fence_consumed = 0;
+ 
+-   if (!g_wsi.conn || p->image_index >= g_wsi.num_images)
++   struct npt_wsi_session *session = npt_wsi_acquire(p->session_id);
++   if (!session)
+       return STATUS_SUCCESS;
+ 
+-   xcb_pixmap_t pixmap = g_wsi.images[p->image_index].pixmap;
+-   if (!pixmap) return STATUS_SUCCESS;
++   if (!session->conn || p->image_index >= session->num_images)
++      goto out;
++
++   xcb_pixmap_t pixmap = session->images[p->image_index].pixmap;
++   if (!pixmap)
++      goto out;
+ 
+-   const uint32_t this_serial = ++g_wsi.serial;
++   const uint32_t this_serial = ++session->serial;
+ 
+ #ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
+-   if (g_wsi.dri3_has_explicit_sync &&
+-       g_wsi.images[p->image_index].acquire_syncobj != XCB_NONE) {
++   if (session->dri3_has_explicit_sync &&
++       session->images[p->image_index].acquire_syncobj != XCB_NONE) {
+       xcb_dri3_syncobj_t acquire_xid =
+-         g_wsi.images[p->image_index].acquire_syncobj;
++         session->images[p->image_index].acquire_syncobj;
+ 
+       if (p->wait_fence_fd >= 0) {
+-         int syncobj_fd = sync_file_to_syncobj_fd(p->wait_fence_fd);
+-         /* libdrm doesn't take ownership of imported sync_files. */
++         int syncobj_fd = sync_file_to_syncobj_fd(session, p->wait_fence_fd);
++         /* libdrm does not take ownership of imported sync_files. */
+          close(p->wait_fence_fd);
+          p->wait_fence_consumed = 1;
+          if (syncobj_fd >= 0) {
+             /* import_syncobj rebinds acquire_xid; SCM_RIGHTS the fd. */
+-            xcb_void_cookie_t import_cookie = xcb_dri3_import_syncobj_checked(
+-               g_wsi.conn, acquire_xid, g_wsi.window, syncobj_fd);
+-            if (!npt_wsi_request_succeeded("DRI3 ImportSyncobj", import_cookie))
+-               return STATUS_SUCCESS;
++            xcb_void_cookie_t import_cookie =
++               xcb_dri3_import_syncobj_checked(session->conn, acquire_xid,
++                                               session->window, syncobj_fd);
++            if (!npt_wsi_request_succeeded(session, "DRI3 ImportSyncobj",
++                                           import_cookie))
++               goto out;
+          } else {
+-            fprintf(stderr, "neptune unixlib wsi: sync_file -> syncobj failed for image %u\n",
+-                    p->image_index);
++            fprintf(stderr,
++                    "neptune unixlib wsi: sync_file -> syncobj failed for "
++                    "image %u session=0x%llx\n",
++                    p->image_index, (unsigned long long)session->id);
+             /* Fall through: acquire_xid still has the previous (signaled)
+-             * syncobj, so the X server won't block. */
++             * syncobj, so the X server will not block. */
+          }
+       }
+ 
+-      /* Binary syncobj: acquire_point/release_point=0.  Release
+-       * syncobj is XCB_NONE since IDLE_NOTIFY + IMAGE_RELEASE
+-       * already covers the host-side release path. */
++      /* Binary syncobj: acquire_point/release_point=0.  Release syncobj is
++       * XCB_NONE since IDLE_NOTIFY + IMAGE_RELEASE covers host release. */
+       if (this_serial == 1) {
+-         xcb_void_cookie_t present_cookie = xcb_present_pixmap_synced_checked(
+-            g_wsi.conn, g_wsi.window, pixmap,
+-            this_serial, 0, 0, 0, 0,
+-            XCB_NONE,
+-            acquire_xid, XCB_NONE,
+-            /*acquire_point=*/0, /*release_point=*/0,
+-            kPresentOptions,
+-            0, 0, 0, 0, NULL);
+-         if (!npt_wsi_request_succeeded("PresentPixmapSynced", present_cookie))
+-            return STATUS_SUCCESS;
++         xcb_void_cookie_t present_cookie =
++            xcb_present_pixmap_synced_checked(
++               session->conn, session->window, pixmap, this_serial,
++               0, 0, 0, 0, XCB_NONE, acquire_xid, XCB_NONE,
++               /*acquire_point=*/0, /*release_point=*/0,
++               kPresentOptions, 0, 0, 0, 0, NULL);
++         if (!npt_wsi_request_succeeded(session, "PresentPixmapSynced",
++                                        present_cookie))
++            goto out;
+       } else {
+          xcb_present_pixmap_synced(
+-            g_wsi.conn, g_wsi.window, pixmap,
+-            this_serial, 0, 0, 0, 0,
+-            XCB_NONE,
+-            acquire_xid, XCB_NONE,
++            session->conn, session->window, pixmap, this_serial,
++            0, 0, 0, 0, XCB_NONE, acquire_xid, XCB_NONE,
+             /*acquire_point=*/0, /*release_point=*/0,
+-            kPresentOptions,
+-            0, 0, 0, 0, NULL);
++            kPresentOptions, 0, 0, 0, 0, NULL);
+       }
+-      if (xcb_flush(g_wsi.conn) <= 0 || xcb_connection_has_error(g_wsi.conn))
+-         return STATUS_SUCCESS;
++      if (xcb_flush(session->conn) <= 0 ||
++          xcb_connection_has_error(session->conn))
++         goto out;
+       p->result = 0;
+-      return STATUS_SUCCESS;
++      goto out;
+    }
+ #endif /* NPT_HAVE_XCB_DRI3_SYNCOBJ */
+ 
+-   /* Path 2 (libxcb < 1.16): no DRI3-1.4 syncobj path available, so we
+-    * can't pass the wait fence to xcb_present_pixmap.  Instead, block
+-    * here on the sync_file ourselves: the X server's copy must not
+-    * start until the host GPU has finished writing the dmabuf, and
+-    * cross-VM implicit dmabuf sync doesn't propagate through virtio-gpu
+-    * blob.
+-    *
+-    * 30 s cap: defensive only.  A heavy frame can legitimately take
+-    * tens of ms; releasing the handshake too early causes the X server
+-    * to copy a partially-written dmabuf.  Bounded above by the host's
+-    * own retire-as-device-lost backstop. */
++   /* Older DRI3 cannot carry the wait fence.  Block on the sync_file so the X
++    * server does not copy a partially-written cross-VM dmabuf. */
+    if (p->wait_fence_fd >= 0) {
+       struct pollfd pfd = { .fd = p->wait_fence_fd, .events = POLLIN };
+       int rc;
+@@ -407,32 +540,34 @@ NTSTATUS npt_do_wsi_present(void *args)
+       close(p->wait_fence_fd);
+       p->wait_fence_consumed = 1;
+       if (rc <= 0 || !(pfd.revents & POLLIN)) {
+-         fprintf(stderr, "neptune unixlib wsi: wait fence failed for image %u (rc=%d revents=0x%x)\n",
+-                 p->image_index, rc, pfd.revents);
+-         return STATUS_SUCCESS;
++         fprintf(stderr,
++                 "neptune unixlib wsi: wait fence failed for image %u "
++                 "session=0x%llx (rc=%d revents=0x%x)\n",
++                 p->image_index, (unsigned long long)session->id,
++                 rc, pfd.revents);
++         goto out;
+       }
+    }
+ 
+    if (this_serial == 1) {
+       xcb_void_cookie_t present_cookie = xcb_present_pixmap_checked(
+-         g_wsi.conn, g_wsi.window, pixmap,
+-         this_serial, 0, 0, 0, 0,
+-         XCB_NONE, XCB_NONE, XCB_NONE,
+-         kPresentOptions,
+-         0, 0, 0, 0, NULL);
+-      if (!npt_wsi_request_succeeded("PresentPixmap", present_cookie))
+-         return STATUS_SUCCESS;
++         session->conn, session->window, pixmap, this_serial,
++         0, 0, 0, 0, XCB_NONE, XCB_NONE, XCB_NONE,
++         kPresentOptions, 0, 0, 0, 0, NULL);
++      if (!npt_wsi_request_succeeded(session, "PresentPixmap", present_cookie))
++         goto out;
+    } else {
+-      xcb_present_pixmap(g_wsi.conn, g_wsi.window, pixmap,
+-                         this_serial, 0, 0, 0, 0,
+-                         XCB_NONE, XCB_NONE, XCB_NONE,
+-                         kPresentOptions,
+-                         0, 0, 0, 0, NULL);
++      xcb_present_pixmap(session->conn, session->window, pixmap, this_serial,
++                         0, 0, 0, 0, XCB_NONE, XCB_NONE, XCB_NONE,
++                         kPresentOptions, 0, 0, 0, 0, NULL);
+    }
+-   if (xcb_flush(g_wsi.conn) <= 0 || xcb_connection_has_error(g_wsi.conn))
+-      return STATUS_SUCCESS;
++   if (xcb_flush(session->conn) <= 0 ||
++       xcb_connection_has_error(session->conn))
++      goto out;
+ 
+    p->result = 0;
++out:
++   npt_wsi_release(session);
+    return STATUS_SUCCESS;
+ }
+ 
+@@ -443,40 +578,66 @@ NTSTATUS npt_do_wsi_drain(void *args)
+       p->released_count[i] = 0;
+    p->result = -1;
+ 
+-   if (!g_wsi.conn || !g_wsi.special_event)
++   struct npt_wsi_session *session = npt_wsi_acquire(p->session_id);
++   if (!session)
+       return STATUS_SUCCESS;
+ 
+-   if (xcb_connection_has_error(g_wsi.conn))
+-      return STATUS_SUCCESS;
++   if (!session->conn || !session->special_event ||
++       xcb_connection_has_error(session->conn))
++      goto out;
+ 
+-   /* Steady-state path; poll(2) below covers cold-start. */
+-   drain_idle_notify(p->released_count);
++   /* Steady-state path; poll below covers cold start. */
++   drain_idle_notify(session, p->released_count);
+    bool any = false;
+-   for (uint32_t i = 0; i < NPT_WSI_MAX_IMAGES; i++)
+-      if (p->released_count[i]) { any = true; break; }
++   for (uint32_t i = 0; i < NPT_WSI_MAX_IMAGES; i++) {
++      if (p->released_count[i]) {
++         any = true;
++         break;
++      }
++   }
+    if (any) {
+       p->result = 0;
+-      return STATUS_SUCCESS;
++      goto out;
+    }
+ 
+-   const int conn_fd = xcb_get_file_descriptor(g_wsi.conn);
+-   if (conn_fd < 0) return STATUS_SUCCESS;
++   const int conn_fd = xcb_get_file_descriptor(session->conn);
++   if (conn_fd < 0)
++      goto out;
+ 
+    struct pollfd pfd = { .fd = conn_fd, .events = POLLIN };
+    const int rc = poll(&pfd, 1, (int)p->timeout_ms);
+    if (rc < 0) {
+       if (errno != EINTR && errno != EAGAIN)
+          p->result = -2;
+-      return STATUS_SUCCESS;
++      goto out;
+    }
+-   drain_idle_notify(p->released_count);
++   drain_idle_notify(session, p->released_count);
+    p->result = 0;
++out:
++   npt_wsi_release(session);
+    return STATUS_SUCCESS;
+ }
+ 
+ NTSTATUS npt_do_wsi_destroy(void *args)
+ {
+-   (void)args;
+-   npt_wsi_clear();
++   struct npt_unix_wsi_destroy_params *p = args;
++   if (!p)
++      return STATUS_SUCCESS;
++   p->result = -1;
++   if (!p->session_id)
++      return STATUS_SUCCESS;
++
++   struct npt_wsi_session *session = npt_wsi_detach(p->session_id);
++   if (!session) {
++      /* Idempotent teardown keeps resize and late COM destruction harmless. */
++      p->result = 0;
++      return STATUS_SUCCESS;
++   }
++
++   fprintf(stderr, "neptune unixlib wsi: destroying session 0x%llx\n",
++           (unsigned long long)session->id);
++   npt_wsi_clear(session);
++   free(session);
++   p->result = 0;
+    return STATUS_SUCCESS;
+ }
+diff --git a/src/virtio/neptune/nptunix/npt_unixlib.h b/src/virtio/neptune/nptunix/npt_unixlib.h
+index f66afd78378..27a2ef76fdf 100644
+--- a/src/virtio/neptune/nptunix/npt_unixlib.h
++++ b/src/virtio/neptune/nptunix/npt_unixlib.h
+@@ -62,6 +62,7 @@ struct npt_unix_munmap_params {
+ };
+ 
+ struct npt_unix_wsi_init_params {
++   uint64_t session_id;
+    uint32_t x11_window;
+    uint32_t num_images;
+    int fds[NPT_WSI_MAX_IMAGES];
+@@ -81,6 +82,7 @@ struct npt_unix_wsi_init_params {
+  * Per-image release tracking goes through npt_unix_wsi_drain instead.
+  */
+ struct npt_unix_wsi_present_params {
++   uint64_t session_id;
+    uint32_t image_index;
+    int result;
+    int wait_fence_fd;
+@@ -94,12 +96,19 @@ struct npt_unix_wsi_present_params {
+  * timeout_ms caps the wait so the forwarder can recheck its exit flag.
+  */
+ struct npt_unix_wsi_drain_params {
++   uint64_t session_id;
+    uint32_t timeout_ms;
+    uint32_t released_count[NPT_WSI_MAX_IMAGES];
+    int result;
+    uint32_t pad;
+ };
+ 
++struct npt_unix_wsi_destroy_params {
++   uint64_t session_id;
++   int result;
++   uint32_t pad;
++};
++
+ struct npt_unix_virtgpu_open_params {
+    int result_fd;
+ };

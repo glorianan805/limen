@@ -1,0 +1,120 @@
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKSync.h b/MoltenVK/MoltenVK/GPUObjects/MVKSync.h
+index 9de3b50..f8397fd 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKSync.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKSync.h
+@@ -269,6 +269,8 @@ public:
+ protected:
+ 	id<MTLEvent> _mtlEvent;
+ 	std::atomic<uint64_t> _mtlEventValue;
++	std::atomic<bool> _hasTemporaryImportedSyncFdPayload { false };
++	bool _usesSharedEvent = false;
+ };
+ 
+ 
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKSync.mm b/MoltenVK/MoltenVK/GPUObjects/MVKSync.mm
+index 3402287..0bc7a8b 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKSync.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKSync.mm
+@@ -117,7 +117,9 @@ MVKSemaphoreSingleQueue::~MVKSemaphoreSingleQueue() = default;
+ #pragma mark MVKSemaphoreMTLEvent
+ 
+ void MVKSemaphoreMTLEvent::encodeWait(id<MTLCommandBuffer> mtlCmdBuff, uint64_t) {
+-	if (mtlCmdBuff) { [mtlCmdBuff encodeWaitForEvent: _mtlEvent value: _mtlEventValue++]; }
++	if (!mtlCmdBuff) { return; }
++	if (_hasTemporaryImportedSyncFdPayload.exchange(false, std::memory_order_acq_rel)) { return; }
++	[mtlCmdBuff encodeWaitForEvent: _mtlEvent value: _mtlEventValue++];
+ }
+ 
+ void MVKSemaphoreMTLEvent::encodeSignal(id<MTLCommandBuffer> mtlCmdBuff, uint64_t) {
+@@ -133,7 +135,8 @@ void MVKSemaphoreMTLEvent::encodeDeferredSignal(id<MTLCommandBuffer> mtlCmdBuff,
+ }
+ 
+ VkResult MVKSemaphoreMTLEvent::importFd(VkSemaphoreImportFlags flags, VkExternalSemaphoreHandleTypeFlagBits handleType, int fd) {
+-	if (handleType != VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT || fd != -1) {
++	if (handleType != VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT ||
++		fd != -1 || !(flags & VK_SEMAPHORE_IMPORT_TEMPORARY_BIT)) {
+ 		return reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "importFd(): Only VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT with fd == -1 is supported.");
+ 	}
+ 	/**
+@@ -148,13 +151,12 @@ VkResult MVKSemaphoreMTLEvent::importFd(VkSemaphoreImportFlags flags, VkExternal
+ 	* signaled. The import operation will succeed and the VkSemaphore will have a temporarily
+ 	* imported payload as if a valid file descriptor had been provided.
+ 	*/
+-	uint64_t value = _mtlEventValue.load();
+-	[(id<MTLSharedEvent>)_mtlEvent setSignaledValue:value];
++	_hasTemporaryImportedSyncFdPayload.store(true, std::memory_order_release);
+ 	return VK_SUCCESS;
+ }
+ 
+ VkResult MVKSemaphoreMTLEvent::exportFd(VkExternalSemaphoreHandleTypeFlagBits handleType, int *pFd) {
+-	if (handleType != VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT) {
++	if (handleType != VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT || !_usesSharedEvent) {
+ 		return reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "exportFd(): Only VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT is supported.");
+ 	}
+ 	/**
+@@ -168,7 +170,7 @@ VkResult MVKSemaphoreMTLEvent::exportFd(VkExternalSemaphoreHandleTypeFlagBits ha
+ 	* ... exporting a semaphore payload to a handle with copy transference has the same side
+ 	* effects on the source semaphore’s payload as executing a semaphore wait operation.
+ 	*/
+-	uint64_t value = _mtlEventValue.load();
++	uint64_t value = _mtlEventValue.fetch_add(1, std::memory_order_acq_rel);
+ 	[(id<MTLSharedEvent>)_mtlEvent waitUntilSignaledValue:value timeoutMS:kMVKUndefinedLargeUInt64];
+ 	*pFd = -1;
+ 	return VK_SUCCESS;
+@@ -178,22 +180,35 @@ MVKSemaphoreMTLEvent::MVKSemaphoreMTLEvent(MVKDevice* device,
+ 										   const VkSemaphoreCreateInfo* pCreateInfo,
+ 										   const VkExportMetalObjectCreateInfoEXT* pExportInfo,
+ 										   const VkImportMetalSharedEventInfoEXT* pImportInfo) : MVKSemaphore(device, pCreateInfo) {
+-	// In order of preference, import a MTLSharedEvent,
+-	// create a MTLSharedEvent, or create a MTLEvent.
++	bool exportSyncFd = false;
++	for (auto* next = (const VkBaseInStructure*)pCreateInfo->pNext; next; next = next->pNext) {
++		if (next->sType == VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO) {
++			auto* exportInfo = (const VkExportSemaphoreCreateInfo*)next;
++			exportSyncFd = exportInfo->handleTypes & VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
++			break;
++		}
++	}
++
++	// Match current upstream for ordinary binary semaphores: MTLEvent is enough.
++	// Use MTLSharedEvent only when the semaphore must be host-observable for
++	// explicit shared-event or sync-fd export.
+ 	if (pImportInfo && pImportInfo->mtlSharedEvent) {
+ 		_mtlEvent = [pImportInfo->mtlSharedEvent retain];		// retained
+ 		_mtlEventValue = pImportInfo->mtlSharedEvent.signaledValue + 1;
+-	} else if (pExportInfo && pExportInfo->exportObjectType == VK_EXPORT_METAL_OBJECT_TYPE_METAL_SHARED_EVENT_BIT_EXT) {
++		_usesSharedEvent = true;
++	} else if ((pExportInfo && pExportInfo->exportObjectType == VK_EXPORT_METAL_OBJECT_TYPE_METAL_SHARED_EVENT_BIT_EXT) || exportSyncFd) {
+ 		_mtlEvent = [getMTLDevice() newSharedEvent];	//retained
+-		_mtlEventValue = ((id<MTLSharedEvent>)_mtlEvent).signaledValue + 1;
++		if (_mtlEvent) { _mtlEventValue = ((id<MTLSharedEvent>)_mtlEvent).signaledValue + 1; }
++		_usesSharedEvent = true;
+ 	} else {
+-		// We might use importFd()/exportFd() so we need a MTLSharedEvent
+-		// At creation, we might know about potential exports when
+-		// `VkExportSemaphoreCreateInfo` is present but we have no idea
+-		// if imports might happen.
+-		_mtlEvent = [getMTLDevice() newSharedEvent];			//retained
++		_mtlEvent = [getMTLDevice() newEvent];			// retained
+ 		_mtlEventValue = 1;
+ 	}
++
++	if (!_mtlEvent) {
++		setConfigurationResult(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY,
++										   "vkCreateSemaphore(): Could not allocate a Metal event."));
++	}
+ }
+ 
+ MVKSemaphoreMTLEvent::~MVKSemaphoreMTLEvent() {
+@@ -289,6 +304,11 @@ MVKTimelineSemaphoreMTLEvent::MVKTimelineSemaphoreMTLEvent(MVKDevice* device,
+ 	_mtlEvent = (pImportInfo && pImportInfo->mtlSharedEvent
+ 				 ? [pImportInfo->mtlSharedEvent retain]
+ 				 : [getMTLDevice() newSharedEvent]);	//retained
++	if (!_mtlEvent) {
++		setConfigurationResult(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY,
++										   "vkCreateSemaphore(): Could not allocate a Metal shared event for a timeline semaphore."));
++		return;
++	}
+ 
+ 	if (pTypeCreateInfo) {
+ 		_mtlEvent.signaledValue = pTypeCreateInfo->initialValue;

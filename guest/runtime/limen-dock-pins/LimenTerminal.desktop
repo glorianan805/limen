@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Terminal
+Exec=env -u GTK_THEME /usr/local/bin/limen-terminal
+Icon=utilities-terminal
+NoDisplay=true
+StartupWMClass=LimenTerminal

@@ -1,0 +1,7 @@
+dEQP-VK.geometry.input.basic_primitive.points
+dEQP-VK.geometry.basic.output_10
+dEQP-VK.geometry.layered.1d_array.64_1_4.render_to_default_layer
+dEQP-VK.geometry.instanced.draw_1_instances_1_geometry_invocations
+dEQP-VK.geometry.varying.vertex_no_op_geometry_out_1
+dEQP-VK.geometry.emit.points_emit_0_end_0
+dEQP-VK.geometry.builtin_variable.in_block.point_size

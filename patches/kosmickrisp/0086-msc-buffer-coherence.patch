@@ -1,0 +1,56 @@
+From: Limen local development <local@limen.invalid>
+Subject: [PATCH 0086] dxil: encode MSC buffer coherence in the correct property bit
+
+Local-only correction to 0084, applied after 0085. The raw-buffer
+annotation helper takes (UAV, ROV, globally coherent, counter, kind).
+0084 accidentally supplied coherence to the ROV argument. Correct the
+argument order and restrict the coherent bit to UAV resources, preserving
+the intended memory model instead of disabling coherence.
+
+Bump the MSC stage cache ABI because 0084 could persist the incorrect
+DXIL before the converter call. Both positive and negative stage records
+from v3 must miss; the reproducible patch identity also separates Vulkan
+objects and Metal pipeline archives.
+
+Checked upstream 2026-10-21: Mesa main
+33bec4b8899759b83ecea265f79b63c51f87478e retains the same helper signature;
+the faulty call was introduced solely by local 0084. Owning roadmap and
+open/recent DXIL work were reviewed for 0084. No upstream posting.
+https://gitlab.freedesktop.org/mesa/mesa/-/blob/33bec4b8899759b83ecea265f79b63c51f87478e/src/microsoft/compiler/dxil_module.c
+https://github.com/microsoft/DirectXShaderCompiler/blob/main/include/dxc/DXIL/DxilResourceProperties.h
+https://developer.apple.com/metal/shader-converter/
+
+Six self-authored store/load/atomic diagnostic inputs pass official
+DXIL validation. Before this correction the three false-ROV cases pass
+and all three erroneous ROV cases crash in the public converter call;
+after correction all six pass, including globally coherent UAVs. These
+are creation controls, not GPU execution or memory-ordering evidence.
+
+License: MIT, inherited from Mesa.
+Generated-by: LLM
+Assisted-by: LLM
+---
+diff --git a/src/microsoft/compiler/dxil_module.c b/src/microsoft/compiler/dxil_module.c
+--- a/src/microsoft/compiler/dxil_module.c
++++ b/src/microsoft/compiler/dxil_module.c
+@@ -2199,7 +2199,7 @@
+       dwords[1] = 4096 /* vec4s */ * 4 /* components */ * 4 /* bytes */;
+    } else {
+       dwords[0] = get_basic_srv_uav_res_props_dword(class == DXIL_RESOURCE_CLASS_UAV,
+-                                                    globally_coherent, false, false,
++                                                    false, globally_coherent && class == DXIL_RESOURCE_CLASS_UAV, false,
+                                                     kind);
+       dwords[1] = 0;
+    }
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -173,7 +173,7 @@
+    id<MTLDevice> metal = (id<MTLDevice>)dev->mtl_handle;
+    struct blob b;
+    blob_init(&b);
+-   const char abi[] = "limen-msc-cache-v3-sm66-val18-root32-runtime256-metal3-bounds-minlod-bias-naninf-pullv1-bdav1";
++   const char abi[] = "limen-msc-cache-v4-sm66-val18-root32-runtime256-metal3-bounds-minlod-bias-naninf-pullv1-bdav1-coherentv1";
+    blob_write_bytes(&b, abi, sizeof(abi));
+    blob_write_bytes(&b, pdev->vk.properties.pipelineCacheUUID, VK_UUID_SIZE);
+    blob_write_bytes(&b, pdev->vk.properties.deviceUUID, VK_UUID_SIZE);

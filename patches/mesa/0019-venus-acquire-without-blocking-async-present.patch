@@ -1,0 +1,92 @@
+From: Limen contributors
+Subject: [PATCH] venus: don't hold acquire_mutex across a blocking acquire
+
+vn_AcquireNextImage2KHR held the swapchain acquire_mutex for the whole of
+wsi_common_acquire_next_image2(). The async present thread
+(vn_wsi_present_thread) drops that mutex in vn_wsi_sync_wait() while it
+waits for rendering, then takes it again before handing the image to WSI.
+If the application acquires with an unbounded timeout while the only image
+that can become available is still owned by that present, the two threads
+wait on each other forever.
+
+Wolfenstein II: The New Colossus (Vulkan, X11/Xwayland) hit this before its
+first frame on both host lanes: Renderer in x11_acquire_next_image holding
+acquire_mutex; vn_wsi[0,0] blocked re-taking it after vn_wsi_sync_wait();
+the X11 queue and event threads idle.
+
+Hold the mutex only for non-blocking (timeout 0) attempts and back off
+outside it (50 us doubling to 1 ms). A first version that waited in 2 ms
+slices under the mutex fixed the deadlock but starved the present thread
+when several application threads acquired in turn: Wolfenstein II ran at
+60 fps briefly, then about one frame per second. A not-ready acquire has no
+side effects (the semaphore and fence are untouched), so retrying is valid.
+A caller timeout of 0 still makes a single attempt; a finite timeout is
+honoured and reported as VK_TIMEOUT.
+
+Upstream checked 2026-10-16: Mesa main still holds acquire_mutex across
+the acquire (vn_wsi.c last changed 2026-08-21, 5ecf1f76). !42644 bumps the
+Wayland image count for a related async-present starvation; nothing covers
+this X11 deadlock.
+
+Assisted-by: LLM
+
+--- a/src/virtio/vulkan/vn_wsi.c	2026-10-16 22:28:34
++++ b/src/virtio/vulkan/vn_wsi.c	2026-10-16 23:30:35
+@@ -11,6 +11,7 @@
+ #include "vn_wsi.h"
+ 
+ #include "vk_enum_to_str.h"
++#include "util/os_time.h"
+ #include "wsi_common_entrypoints.h"
+ 
+ #include "vn_device.h"
+@@ -897,11 +898,45 @@
+    struct vn_swapchain *chain =
+       vn_wsi_chain_lookup(dev, pAcquireInfo->swapchain);
+ 
+-   simple_mtx_lock(&chain->acquire_mutex);
+-   result = wsi_common_acquire_next_image2(&dev->physical_device->wsi_device,
+-                                           device, pAcquireInfo, pImageIndex);
+-   simple_mtx_unlock(&chain->acquire_mutex);
++   /* The async present thread drops acquire_mutex while it waits for
++    * rendering, then takes it again to hand the image to WSI. Holding the
++    * mutex while an acquire blocks either deadlocks (the only image that can
++    * become available is the one that present still owns) or starves the
++    * present thread when several application threads acquire in turn. Seen
++    * with Wolfenstein II on X11.
++    *
++    * Hold the mutex only for non-blocking attempts and back off outside it.
++    * A not-ready acquire has no side effects, so retrying it is valid.
++    */
++   const uint64_t timeout = pAcquireInfo->timeout;
++   const uint64_t start = os_time_get_nano();
++   uint64_t backoff_ns = 50000;
++   VkAcquireNextImageInfoKHR try_info = *pAcquireInfo;
++   try_info.timeout = 0;
++   while (true) {
++      simple_mtx_lock(&chain->acquire_mutex);
++      result = wsi_common_acquire_next_image2(
++         &dev->physical_device->wsi_device, device, &try_info, pImageIndex);
++      simple_mtx_unlock(&chain->acquire_mutex);
+ 
++      if (result != VK_TIMEOUT && result != VK_NOT_READY)
++         break;
++      if (timeout == 0)
++         break;
++
++      uint64_t sleep_ns = backoff_ns;
++      if (timeout != UINT64_MAX) {
++         const uint64_t elapsed = os_time_get_nano() - start;
++         if (elapsed >= timeout) {
++            result = VK_TIMEOUT;
++            break;
++         }
++         sleep_ns = MIN2(sleep_ns, timeout - elapsed);
++      }
++      os_time_sleep(sleep_ns / 1000);
++      backoff_ns = MIN2(backoff_ns * 2, 1000000);
++   }
++
+    if (VN_DEBUG(WSI) && result != VK_SUCCESS) {
+       const int idx = result >= VK_SUCCESS ? *pImageIndex : -1;
+       vn_log(dev->instance, "swapchain %p: acquired image %d: %s",

@@ -1,0 +1,82 @@
+Subject: [PATCH] neptune: return NULL for empty OMGetRenderTargets slots
+
+Paired guest/host wire extension: synchronous OMGetRenderTargets reply adds
+a uint32_t output-presence mask (8 RTV slots and one DSV). The caller opts in with command flag bit 30; old clients keep
+their original reply size. The reply tag NUL1 detects an old host and
+clears outputs with an explicit diagnostic. Deploy both components together. Non-NULL
+outputs retain registered proxy IDs; no NULL RTV alias permits invalid clears.
+Upstream checked 2026-10-05: guest 694ea5e21c9b9461c59301727bca889a5e17e972,
+host neptune 111a6d89a466f35dad9ed5fd05623aa9edc1db6d still return
+allocated proxy IDs without NULL feedback. No upstream submission.
+https://github.com/osy/virtio-win-mesa/tree/694ea5e21c9b9461c59301727bca889a5e17e972/src/virtio/neptune
+https://github.com/utmapp/virglrenderer/tree/111a6d89a466f35dad9ed5fd05623aa9edc1db6d/src/neptune
+
+Assisted-by: LLM
+--- a/src/neptune/neptune-protocol/npt_protocol_host_id3d11devicecontext.h
++++ b/src/neptune/neptune-protocol/npt_protocol_host_id3d11devicecontext.h
+@@ -11605,6 +11605,7 @@
+  */
+ 
+ struct npt_command_ID3D11DeviceContext_OMGetRenderTargets {
++    bool _nullable_reply;
+     void *_self;
+     UINT NumViews;
+     ID3D11RenderTargetView ** ppRenderTargetViews;
+@@ -11629,7 +11630,7 @@
+     npt_decode_UINT(dec, &args->NumViews);
+     {
+         const uint64_t _cnt = npt_decode_array_count_unchecked(dec);
+-        args->ppRenderTargetViews = npt_cs_decoder_alloc_temp_array(dec, sizeof(void *), _cnt);
++        args->ppRenderTargetViews = _cnt ? npt_cs_decoder_alloc_temp_array(dec, sizeof(void *), _cnt) : NULL;
+         args->_guest_ids_ppRenderTargetViews = _cnt ? npt_cs_decoder_alloc_temp_array(dec, sizeof(uint64_t), _cnt) : NULL;
+         args->_guest_id_count_ppRenderTargetViews = (uint32_t)_cnt;
+         if (_cnt && (!args->ppRenderTargetViews || !args->_guest_ids_ppRenderTargetViews)) return;
+@@ -11644,6 +11645,10 @@
+         uint64_t _gid;
+         npt_decode_uint64_t(dec, &_gid);
+         args->_guest_id_ppDepthStencilView = _gid;
++        if (!_gid) {
++            args->ppDepthStencilView = NULL;
++            return;
++        }
+         args->ppDepthStencilView = npt_cs_decoder_alloc_temp(dec, sizeof(void *));
+         if (!args->ppDepthStencilView) return;
+         *args->ppDepthStencilView = NULL;
+@@ -11666,11 +11671,19 @@
+     struct npt_reply_header _reply = {
+         .cmd_type = NPT_CMD_TYPE(255, NPT_IFACE_ID_ID3D11DeviceContext,
+                                  NPT_METHOD_ID3D11DeviceContext_OMGetRenderTargets),
+-        .cmd_return = 0,
++        .cmd_return = args->_nullable_reply ? 0x4e554c31 : 0,
+     };
+     npt_cs_encoder_write(enc, sizeof(_reply), &_reply, sizeof(_reply));
+ /* skip args->ppRenderTargetViews (guest-allocated id, registered host-side; not in reply) */
+ /* skip args->ppDepthStencilView (guest-allocated id, registered host-side; not in reply) */
++    if (!args->_nullable_reply) return;
++    /* Paired with the guest nullable-output reply. Never expose a proxy for
++     * an unbound slot. Non-NULL outputs retain their registered guest IDs. */
++    uint32_t present = 0;
++    for (uint32_t i = 0; args->ppRenderTargetViews && i < args->NumViews && i < 8; i++)
++        if (args->ppRenderTargetViews[i]) present |= 1u << i;
++    if (args->ppDepthStencilView && *args->ppDepthStencilView) present |= 1u << 8;
++    npt_encode_uint32_t(enc, &present);
+ }
+ 
+ static inline void
+@@ -11682,6 +11695,7 @@
+     memset(&args, 0, sizeof(args));
+ 
+     npt_decode_ID3D11DeviceContext_OMGetRenderTargets_args_temp(ctx->decoder, &args);
++    args._nullable_reply = (cmd_flags & (1u << 30)) != 0;
+ 
+     if (npt_cs_decoder_get_fatal(ctx->decoder))
+         return;
+@@ -11750,7 +11764,7 @@
+     }
+     if (args.ppDepthStencilView && *args.ppDepthStencilView)
+         npt_cs_handle_register_guest_id(ctx, args._guest_id_ppDepthStencilView, *args.ppDepthStencilView, NPT_OBJECT_TYPE_ID3D11DEPTHSTENCILVIEW);
+-    else if (args.ppDepthStencilView)
++    else if (args.ppDepthStencilView && !args._nullable_reply)
+         npt_cs_handle_register_failed_guest_id(ctx, args._guest_id_ppDepthStencilView);
+ 
+     if (cmd_flags & NPT_CMD_FLAG_REPLY) {

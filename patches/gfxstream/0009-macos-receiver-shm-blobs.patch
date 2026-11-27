@@ -1,0 +1,213 @@
+Gfxstream Darwin receiver SHM blob ownership
+
+Base: google/gfxstream 07ee40efb0e7037a9a9b7fe59071e7c4997e7cbe + local 0006.
+Upstream checked 2026-10-05: PR 168 remains open; Mesa !44884, !44885,
+!44886 address guest modifier/import classification, not this host receiver.
+This accepts validated shared-memory blobs, not Vulkan image imports or
+GPU synchronization. Those remain qualification gates. No feature masking.
+Assisted-by: LLM
+
+diff --git a/common/base/SharedMemory_posix.cpp b/common/base/SharedMemory_posix.cpp
+--- a/common/base/SharedMemory_posix.cpp
++++ b/common/base/SharedMemory_posix.cpp
+@@ -80,12 +80,39 @@
+     return openInternal(oflag, mode);
+ }
+ 
++int SharedMemory::importFd(int fd, size_t alignment) {
++    if (isOpen()) return -EEXIST;
++    if (!mSize || !alignment || (alignment & (alignment - 1)) || mSize % alignment) {
++        return -EINVAL;
++    }
++    struct stat storage;
++    if (fstat(fd, &storage)) return -errno;
++    if (storage.st_size < 0 || static_cast<uint64_t>(storage.st_size) < mSize) return -EINVAL;
++    int ownedFd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
++    if (ownedFd < 0) return -errno;
++    void* address = mmap(nullptr, mSize, PROT_READ | PROT_WRITE, MAP_SHARED, ownedFd, 0);
++    if (address == MAP_FAILED) {
++        int error = errno;
++        ::close(ownedFd);
++        return -error;
++    }
++    if (reinterpret_cast<uintptr_t>(address) % alignment) {
++        munmap(address, mSize);
++        ::close(ownedFd);
++        return -EINVAL;
++    }
++    mFd = ownedFd;
++    mAddr = address;
++    mCreate = false;
++    return 0;
++}
++
+ void SharedMemory::close(bool forceDestroy) {
+     if (mAddr != unmappedMemory()) {
+         munmap(mAddr, mSize);
+         mAddr = unmappedMemory();
+     }
+-    if (mFd) {
++    if (mFd != invalidHandle()) {
+         ::close(mFd);
+         mFd = invalidHandle();
+     }
+diff --git a/common/base/include/gfxstream/memory/SharedMemory.h b/common/base/include/gfxstream/memory/SharedMemory.h
+--- a/common/base/include/gfxstream/memory/SharedMemory.h
++++ b/common/base/include/gfxstream/memory/SharedMemory.h
+@@ -204,6 +204,12 @@
+     // The shared memory object will be mapped.
+     int open(AccessMode access);
+ 
++#ifndef _WIN32
++    // Duplicate and map an existing descriptor without resizing or unlinking it.
++    // The requested extent and alignment must describe the exported allocation.
++    int importFd(int fd, size_t alignment);
++#endif
++
+     bool isOpen() const;
+     void close(bool forceDestroy = false);
+ 
+diff --git a/host/common/external_object_manager.cpp b/host/common/external_object_manager.cpp
+--- a/host/common/external_object_manager.cpp
++++ b/host/common/external_object_manager.cpp
+@@ -49,6 +49,27 @@
+     }
+ 
+     return std::nullopt;
++}
++
++bool ExternalObjectManager::registerImportedBlob(
++    uint32_t ctxId, uint64_t blobId, const std::shared_ptr<BlobDescriptorInfo>& info) {
++    std::lock_guard<std::mutex> lock(mMutex);
++    auto& entry = mImportedBlobs[std::make_pair(ctxId, blobId)];
++    if (!entry.expired()) return false;
++    entry = info;
++    return true;
++}
++
++std::shared_ptr<BlobDescriptorInfo> ExternalObjectManager::getImportedBlob(
++    uint32_t ctxId, uint64_t blobId) {
++    std::lock_guard<std::mutex> lock(mMutex);
++    auto it = mImportedBlobs.find(std::make_pair(ctxId, blobId));
++    return it == mImportedBlobs.end() ? nullptr : it->second.lock();
++}
++
++void ExternalObjectManager::unregisterImportedBlob(uint32_t ctxId, uint64_t blobId) {
++    std::lock_guard<std::mutex> lock(mMutex);
++    mImportedBlobs.erase(std::make_pair(ctxId, blobId));
+ }
+ 
+ void ExternalObjectManager::addBlobDescriptorInfo(uint32_t ctxId, uint64_t blobId,
+diff --git a/host/common/include/gfxstream/host/external_object_manager.h b/host/common/include/gfxstream/host/external_object_manager.h
+--- a/host/common/include/gfxstream/host/external_object_manager.h
++++ b/host/common/include/gfxstream/host/external_object_manager.h
+@@ -17,6 +17,7 @@
+ 
+ #include <atomic>
+ #include <mutex>
++#include <memory>
+ #include <optional>
+ #include <unordered_map>
+ #include <utility>
+@@ -119,6 +120,7 @@
+     BlobDescriptorType descriptorInfo;
+     uint32_t caching;
+     std::optional<VulkanInfo> vulkanInfoOpt;
++    uint64_t importedSize = 0;
+ };
+ 
+ using SyncDescriptorInfo = GenericDescriptorInfo;
+@@ -136,6 +138,11 @@
+                                uint32_t streamHandleType, uint32_t caching,
+                                std::optional<VulkanInfo> vulkanInfoOpt);
+     std::optional<BlobDescriptorInfo> removeBlobDescriptorInfo(uint32_t ctx_id, uint64_t blobId);
++
++    bool registerImportedBlob(uint32_t ctxId, uint64_t blobId,
++                              const std::shared_ptr<BlobDescriptorInfo>& info);
++    std::shared_ptr<BlobDescriptorInfo> getImportedBlob(uint32_t ctxId, uint64_t blobId);
++    void unregisterImportedBlob(uint32_t ctxId, uint64_t blobId);
+ 
+     void addSyncDescriptorInfo(uint32_t ctx_id, uint64_t syncId, ManagedDescriptor descriptor,
+                                uint32_t streamHandleType);
+@@ -157,6 +164,8 @@
+     };
+ 
+     std::mutex mMutex;
++    std::unordered_map<std::pair<uint32_t, uint64_t>, std::weak_ptr<BlobDescriptorInfo>, pair_hash>
++        mImportedBlobs GUARDED_BY(mMutex);
+     std::unordered_map<std::pair<uint32_t, uint64_t>, HostMemInfo, pair_hash> mHostMemInfos
+         GUARDED_BY(mMutex);
+     std::unordered_map<std::pair<uint32_t, uint64_t>, BlobDescriptorInfo, pair_hash>
+diff --git a/host/virtio_gpu_resource.cpp b/host/virtio_gpu_resource.cpp
+--- a/host/virtio_gpu_resource.cpp
++++ b/host/virtio_gpu_resource.cpp
+@@ -15,6 +15,11 @@
+ #include "virtio_gpu_resource.h"
+ 
+ #include <drm/drm_fourcc.h>
++#include <climits>
++#if defined(__APPLE__)
++#include <fcntl.h>
++#include <sys/stat.h>
++#endif
+ 
+ #include "frame_buffer.h"
+ #include "virtio_gpu_format_utils.h"
+@@ -259,6 +264,28 @@
+         ExternalObjectManager::get()->addBlobDescriptorInfo(
+             contextId, createBlobArgs->blob_id, handle->os_handle, handle->handle_type, 0,
+             std::nullopt);
++#elif defined(__APPLE__)
++        // The caller keeps its descriptor. Own a duplicate only after validating the extent.
++        struct stat storage;
++        if (!handle || handle->handle_type != STREAM_HANDLE_TYPE_MEM_SHM ||
++            !createBlobArgs->size || handle->os_handle < 0 ||
++            handle->os_handle > INT_MAX ||
++            fstat(static_cast<int>(handle->os_handle), &storage) || storage.st_size < 0 ||
++            static_cast<uint64_t>(storage.st_size) < createBlobArgs->size) {
++            return std::nullopt;
++        }
++        int fd = fcntl(static_cast<int>(handle->os_handle), F_DUPFD_CLOEXEC, 0);
++        if (fd < 0) return std::nullopt;
++        auto imported = std::make_shared<BlobDescriptorInfo>(BlobDescriptorInfo{
++            .descriptorInfo = {ManagedDescriptor(fd), STREAM_HANDLE_TYPE_MEM_SHM},
++            .caching = MAP_CACHE_WC,
++            .vulkanInfoOpt = std::nullopt,
++            .importedSize = createBlobArgs->size,
++        });
++        if (!ExternalObjectManager::get()->registerImportedBlob(
++                contextId, createBlobArgs->blob_id, imported)) return std::nullopt;
++        resource.mImportedContextId = contextId;
++        resource.mBlobMemory.emplace(std::move(imported));
+ #elif defined(__linux__) || defined(__QNX__)
+         ManagedDescriptor managedHandle(handle->os_handle);
+         ExternalObjectManager::get()->addBlobDescriptorInfo(
+@@ -294,6 +321,10 @@
+ }
+ 
+ int VirtioGpuResource::Destroy() {
++    if (mImportedContextId) {
++        ExternalObjectManager::get()->unregisterImportedBlob(
++            *mImportedContextId, mCreateBlobArgs->blob_id);
++    }
+     if (mResourceType == VirtioGpuResourceType::BUFFER) {
+         FrameBuffer::getFB()->closeBuffer(mId);
+     } else if (mResourceType == VirtioGpuResourceType::COLOR_BUFFER) {
+diff --git a/host/virtio_gpu_resource.h b/host/virtio_gpu_resource.h
+--- a/host/virtio_gpu_resource.h
++++ b/host/virtio_gpu_resource.h
+@@ -138,6 +138,7 @@
+ 
+     // LINT.IfChange(virtio_gpu_resource)
+     VirtioGpuResourceId mId = -1;
++    std::optional<uint32_t> mImportedContextId;
+     VirtioGpuResourceType mResourceType = VirtioGpuResourceType::UNKNOWN;
+     std::optional<struct stream_renderer_resource_create_args> mCreateArgs;
+     std::optional<struct stream_renderer_create_blob> mCreateBlobArgs;
+@@ -165,4 +166,4 @@
+ };
+ 
+ }  // namespace host
+-}  // namespace gfxstream
+\ No newline at end of file
++}  // namespace gfxstream

@@ -1,0 +1,175 @@
+Subject: [PATCH] kk: label first-use waits and audit query scopes
+
+Record reason and command-buffer recording identity at every deferred first
+use. Query scopes and draw-admission counters are an off-by-default diagnostic.
+No draw/query behavior changes. These metrics distinguish held logical DXVK
+queries from driver/transport scheduling, without changing DXVK itself.
+
+Upstream checked 2026-10-26: Mesa main 69e0bf9e5177; no matching KK diagnostic
+in open/recent query MRs. DXVK cbd2206d keeps active logical queries across
+Vulkan render-pass segments; the Part 12 report records sources and links.
+Local MSC integration; no upstream submission.
+Assisted-by: LLM
+---
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -234,6 +234,13 @@
+    }
+ 
+    vk_command_buffer_begin(&cmd->vk, pBeginInfo);
++   static uint64_t recording_id;
++   cmd->msc_recording_id = __atomic_add_fetch(&recording_id, 1, __ATOMIC_RELAXED);
++   cmd->msc_draw_index = 0;
++   memset(cmd->msc_query_attempted, 0, sizeof(cmd->msc_query_attempted));
++   memset(cmd->msc_query_admitted, 0, sizeof(cmd->msc_query_admitted));
++   memset(cmd->msc_query_skipped, 0, sizeof(cmd->msc_query_skipped));
++   cmd->msc_wait_reason = "other-caller";
+    cmd->one_time_submit =
+       (pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) &&
+       !kk_msc_observed_enabled();
+@@ -264,6 +271,7 @@
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+ 
+    end_recording(cmd);
++   kk_msc_query_audit_end(cmd);
+ 
+    return vk_command_buffer_end(&cmd->vk);
+ }
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -335,6 +335,9 @@
+    bool uses_heap;
+    unsigned msc_meta_depth;
+    uint32_t msc_recorded_emulation;
++   uint64_t msc_recording_id, msc_draw_index;
++   uint64_t msc_query_attempted[5], msc_query_admitted[5], msc_query_skipped[5];
++   const char *msc_wait_reason;
+    /* Set at vkBeginCommandBuffer. One-time-submit buffers skip command
+     * enqueueing in the trampolines since they can never be replayed. */
+    bool one_time_submit;
+--- a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
+@@ -72,7 +72,7 @@
+    }
+    struct kk_shader *shader = cmd->state.shaders[MESA_SHADER_COMPUTE];
+    if (shader && shader->future) {
+-      shader = kk_msc_future_resolve(cmd, shader);
++      shader = kk_msc_future_resolve(cmd, shader, cmd->msc_meta_depth ? "meta" : "compute");
+       if (!shader)
+          return false;
+       cmd->state.shaders[MESA_SHADER_COMPUTE] = shader;
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -3068,14 +3068,17 @@
+       return;
+    }
+    /* Begin/EndRendering keep their attachment load/store and clear work. */
+-   if (!kk_msc_draw_ready(cmd, kk_msc_draw_can_skip(cmd)))
++   cmd->msc_draw_index++;
++   bool admitted = kk_msc_draw_ready(cmd, kk_msc_draw_can_skip(cmd));
++   kk_msc_draw_audit(cmd, admitted);
++   if (!admitted)
+       return;
+    bool resolved_future = false;
+    for (unsigned i = 0; i < MESA_SHADER_STAGES; ++i) {
+       struct kk_shader *shader = cmd->state.shaders[i];
+       if (i == MESA_SHADER_COMPUTE || !shader || !shader->future)
+          continue;
+-      shader = kk_msc_future_resolve(cmd, shader);
++      shader = kk_msc_future_resolve(cmd, shader, cmd->msc_wait_reason);
+       if (!shader)
+          return;
+       cmd->state.shaders[i] = shader;
+--- a/src/kosmickrisp/vulkan/kk_msc.h
++++ b/src/kosmickrisp/vulkan/kk_msc.h
+@@ -79,12 +79,15 @@
+                      const VkAllocationCallbacks *alloc, struct vk_shader **out);
+ void kk_msc_future_unref(struct kk_shader *shader);
+ struct kk_shader *kk_msc_future_resolve(struct kk_cmd_buffer *cmd,
+-                                       struct kk_shader *shader);
++                                       struct kk_shader *shader, const char *reason);
+ VkResult kk_msc_future_status(struct kk_shader *shader, bool wait);
+ VkResult kk_msc_future_drain(struct kk_device *dev);
+ VkResult kk_msc_prewarm_drain(struct kk_device *dev);
+ bool kk_msc_draw_can_skip(struct kk_cmd_buffer *cmd);
+ bool kk_msc_draw_ready(struct kk_cmd_buffer *cmd, bool may_skip);
++uint32_t kk_msc_query_mask(struct kk_cmd_buffer *cmd);
++void kk_msc_draw_audit(struct kk_cmd_buffer *cmd, bool admitted);
++void kk_msc_query_audit_end(struct kk_cmd_buffer *cmd);
+ bool kk_msc_strict(void);
+ const unsigned char *kk_msc_identity(void);
+ VkResult kk_msc_device_init(struct kk_device *dev);
+--- a/src/kosmickrisp/vulkan/kk_query_pool.c
++++ b/src/kosmickrisp/vulkan/kk_query_pool.c
+@@ -17,14 +17,35 @@
+ #include "kk_device.h"
+ #include "kk_entrypoints.h"
+ #include "kk_physical_device.h"
++#include "kk_msc.h"
+ #include "kk_query_table.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ 
+ #include "util/log.h"
++#include "util/u_debug.h"
+ #include "util/simple_mtx.h"
+ #include "util/u_atomic.h"
+ #include "vulkan/util/vk_enum_to_str.h"
++#include <stdarg.h>
++#include <unistd.h>
++#include <errno.h>
++
++static void PRINTFLIKE(1, 2) kk_query_audit_log(const char *format, ...);
++
++static void
++kk_query_audit_log(const char *format, ...)
++{
++   char line[512];
++   va_list args;
++   va_start(args, format);
++   int size = vsnprintf(line, sizeof(line), format, args);
++   va_end(args);
++   if (size > 0 && size < (int)sizeof(line)) {
++      ssize_t written;
++      do { written = write(STDERR_FILENO, line, size); } while (written < 0 && errno == EINTR);
++   }
++}
+ 
+ /* Metal allows 32 counter heaps of at most 4096 timestamps per process
+  * (newCounterHeap fails with "there are too many heaps already allocated in
+@@ -358,6 +379,10 @@
+       host_zero_queries(dev, pool, 0, pool->vk.query_count, false);
+ 
+    *pQueryPool = kk_query_pool_to_handle(pool);
++   if (debug_get_bool_option("LIMEN_KK_QUERY_AUDIT", false))
++      kk_query_audit_log("LIMEN_QUERY_POOL:{\"worker\":%u,\"pool\":%llu,\"type\":%u,\"count\":%u,\"statistics\":%u}\n",
++         (unsigned)getpid(), (unsigned long long)(uintptr_t)pool,
++         pCreateInfo->queryType, pCreateInfo->queryCount, pCreateInfo->pipelineStatistics);
+ 
+    return result;
+ }
+@@ -587,6 +612,12 @@
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(kk_query_pool, pool, queryPool);
+    struct kk_graphics_state *gfx = &cmd->state.gfx;
++   if (debug_get_bool_option("LIMEN_KK_QUERY_AUDIT", false))
++      kk_query_audit_log("LIMEN_QUERY_SCOPE:{\"worker\":%u,\"command_buffer\":%llu,\"recording\":%llu,\"action\":\"begin\",\"pool\":%llu,\"query\":%u,\"type\":%u,\"flags\":%u,\"statistics\":%u,\"draw\":%llu}\n",
++         (unsigned)getpid(), (unsigned long long)(uintptr_t)cmd,
++         (unsigned long long)cmd->msc_recording_id, (unsigned long long)(uintptr_t)pool,
++         query, pool->vk.query_type, flags, pool->vk.pipeline_statistics,
++         (unsigned long long)cmd->msc_draw_index);
+ 
+    switch (pool->vk.query_type) {
+    case VK_QUERY_TYPE_OCCLUSION: {
+@@ -626,6 +657,11 @@
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(kk_query_pool, pool, queryPool);
+    struct kk_graphics_state *gfx = &cmd->state.gfx;
++   if (debug_get_bool_option("LIMEN_KK_QUERY_AUDIT", false))
++      kk_query_audit_log("LIMEN_QUERY_SCOPE:{\"worker\":%u,\"command_buffer\":%llu,\"recording\":%llu,\"action\":\"end\",\"pool\":%llu,\"query\":%u,\"type\":%u,\"draw\":%llu}\n",
++         (unsigned)getpid(), (unsigned long long)(uintptr_t)cmd,
++         (unsigned long long)cmd->msc_recording_id, (unsigned long long)(uintptr_t)pool,
++         query, pool->vk.query_type, (unsigned long long)cmd->msc_draw_index);
+ 
+    if (pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION) {
+       assert(index == 0);

@@ -1,0 +1,109 @@
+#!/bin/sh
+# Build libepoxy with EGL dispatch against Limen's pinned ANGLE runtime.
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+. "$project_dir/scripts/lib/public-build-env"
+source_dir="$project_dir/build/upstream/libepoxy-utm"
+build_dir="$project_dir/build/build/libepoxy-angle"
+output_dir="$project_dir/build/runtime/epoxy-angle"
+angle_dir="$project_dir/build/runtime/angle"
+tool_dir="$project_dir/build/tools/meson"
+patch="$project_dir/patches/libepoxy/0001-upstream-47d975d-apple-library-names.patch"
+loader_upstream=47d975d726ece5747333ccd9c96d2d76ac753924
+revision=5014658f79e4d6872a1ad6754da9098ccd9d4fc5
+jobs=${LIMEN_BUILD_JOBS:-2}
+case "$jobs" in ''|*[!0-9]*|0) echo 'LIMEN_BUILD_JOBS must be a positive integer' >&2; exit 2;; esac
+
+"$project_dir/scripts/build-angle-host"
+
+for command in git python3 pkg-config install_name_tool codesign shasum; do
+    command -v "$command" >/dev/null 2>&1 || {
+        printf '%s\n' "missing required command: $command" >&2
+        exit 1
+    }
+done
+
+if test ! -d "$source_dir/.git"; then
+    git clone -q --no-checkout https://github.com/utmapp/libepoxy.git "$source_dir"
+    git -C "$source_dir" fetch --depth 1 origin "$revision"
+    git -C "$source_dir" -c advice.detachedHead=false checkout --detach FETCH_HEAD
+fi
+if git -C "$source_dir" apply --reverse --check "$patch" 2>/dev/null; then
+    git -C "$source_dir" apply --reverse "$patch"
+fi
+test "$(git -C "$source_dir" rev-parse HEAD)" = "$revision" || {
+    echo "unexpected libepoxy revision in $source_dir; refusing to reset it" >&2
+    exit 1
+}
+test -z "$(git -C "$source_dir" status --porcelain --untracked-files=no)" || {
+    echo "modified libepoxy source: $source_dir" >&2
+    exit 1
+}
+git -C "$source_dir" apply --check "$patch"
+git -C "$source_dir" apply "$patch"
+patch_applied=1
+cleanup_patch() {
+    if test "$patch_applied" = 1; then
+        git -C "$source_dir" apply --reverse "$patch" || true
+        patch_applied=0
+    fi
+}
+trap cleanup_patch EXIT HUP INT TERM
+
+if test ! -x "$tool_dir/bin/meson"; then
+    python3 -m venv "$tool_dir"
+fi
+"$tool_dir/bin/pip" install --quiet --require-hashes     --requirement "$project_dir/tools/requirements-venus-build.txt"
+export PATH="$tool_dir/bin:/opt/homebrew/bin:$PATH"
+
+angle_hashes=$(cat "$angle_dir/artifacts.sha256")
+patch_sha256=$(shasum -a 256 "$patch" | awk '{print $1}')
+inputs=$(
+    {
+        printf '%s\n' "$revision" "$patch_sha256" "$angle_hashes"
+        meson --version
+        printf '%s\n' "arm64 EGL no-GLX jobs=$jobs"
+        shasum -a 256 "$0" | awk '{print $1}'
+    } | shasum -a 256 | awk '{print $1}'
+)
+if test -f "$output_dir/build.inputs" &&
+   test "$(cat "$output_dir/build.inputs")" = "$inputs" &&
+   test -f "$output_dir/lib/libepoxy.0.dylib" &&
+   (cd "$output_dir" && shasum -a 256 -c artifacts.sha256 >/dev/null 2>&1); then
+    printf '%s\n' 'pinned ARM64 EGL libepoxy is already built'
+    exit 0
+fi
+
+temp="$project_dir/build/runtime/.epoxy-angle.tmp.$$"
+rm -rf "$temp" "$build_dir"
+angle_include="$angle_dir/include"
+angle_lib="$angle_dir/lib"
+CFLAGS="$CFLAGS -I$angle_include" CPPFLAGS="-I$angle_include" LDFLAGS="-L$angle_lib -Wl,-rpath,$angle_lib" PKG_CONFIG_PATH="$angle_lib/pkgconfig"     meson setup "$build_dir" "$source_dir"         --prefix "$temp" --libdir lib         -Degl=yes -Dglx=no -Dx11=false -Dtests=false
+meson compile -C "$build_dir" -j "$jobs"
+meson install -C "$build_dir"
+
+install_name_tool -id '@rpath/libepoxy.0.dylib' "$temp/lib/libepoxy.0.dylib"
+codesign --force --sign - "$temp/lib/libepoxy.0.dylib" >/dev/null
+# Meson records the temporary prefix in epoxy.pc; normalize it before publish.
+python3 - "$temp/lib/pkgconfig/epoxy.pc" "$temp" "$output_dir" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+path.write_text(path.read_text().replace(sys.argv[2], sys.argv[3]))
+PY
+{
+    printf 'libepoxy_revision=%s\n' "$revision"
+    printf 'loader_patch_sha256=%s\n' "$patch_sha256"
+    printf 'loader_upstream=%s\n' "$loader_upstream"
+    printf 'angle_artifacts:\n%s\n' "$angle_hashes"
+    printf 'architecture=arm64\negl=true\nglx=false\n'
+} > "$temp/build.lock"
+(cd "$temp" && shasum -a 256 lib/libepoxy.0.dylib > artifacts.sha256)
+printf '%s\n' "$inputs" > "$temp/build.inputs"
+
+rm -rf "$output_dir"
+mv "$temp" "$output_dir"
+test "$(PKG_CONFIG_PATH="$output_dir/lib/pkgconfig:$angle_dir/lib/pkgconfig" pkg-config --variable=epoxy_has_egl epoxy)" = 1
+file "$output_dir/lib/libepoxy.0.dylib"
+cat "$output_dir/artifacts.sha256"

@@ -1,0 +1,30 @@
+#!/bin/sh
+# Native compiler regressions only; no VM, window, input or performance test.
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+driver=${1:?usage: check-moltenvk-legacy-msl DRIVER NEW_RESULT_DIR before|after}
+out=${2:?choose a new result directory}
+mode=${3:?choose before or after}
+case "$mode" in before|after) ;; *) exit 2;; esac
+test ! -e "$out"
+mkdir -p "$out"
+cp "$driver/build.lock" "$out/build.lock"
+shasum -a 256 "$driver/compiler/libSPIRVCross.a" > "$out/compiler.sha256"
+xcrun clang++ -arch arm64 -std=c++17 -Wall -Wextra -Werror -DSPIRV_CROSS_NAMESPACE_OVERRIDE=MVK_spirv_cross \
+    -I"$driver/compiler/include" "$root/tools/tests/msl_legacy_robust.cpp" \
+    "$driver/compiler/libSPIRVCross.a" -o "$out/translate"
+test "$(lipo -archs "$out/translate")" = arm64
+for shader in msl_robust_clip_distance.vert msl_robust_struct_array.comp; do
+    glslangValidator -V "$root/tools/tests/$shader" -o "$out/$shader.spv" > "$out/$shader.glslang.log"
+    "$out/translate" "$out/$shader.spv" "$out/$shader.metal"
+    if xcrun metal -c "$out/$shader.metal" -o "$out/$shader.air" > "$out/$shader.metal.log" 2>&1; then
+        test "$mode" = after
+    else
+        test "$mode" = before
+    fi
+done
+if test "$mode" = before; then
+    rg -q 'undeclared identifier.*BufferSize' "$out/msl_robust_clip_distance.vert.metal.log"
+    rg -q "no matching conversion.*int.*Record" "$out/msl_robust_struct_array.comp.metal.log"
+fi
+printf 'LEGACY_MSL_REGRESSIONS_OK:%s\n' "$mode"

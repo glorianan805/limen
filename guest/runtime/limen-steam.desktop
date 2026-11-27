@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Steam
+Comment=Play and download your Steam games
+Exec=/usr/local/bin/limen-steam
+Icon=/usr/share/icons/Papirus/48x48/apps/steam.svg
+Terminal=false
+Type=Application
+Categories=Game;Network;
+StartupNotify=true
+StartupWMClass=steam

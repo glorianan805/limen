@@ -1,0 +1,119 @@
+Subject: [PATCH] kk: retire idle converter children after 45 seconds
+
+Only idle-list workers expire; acquired requests keep ownership until they
+finish. Join the reaper on last-device release and use demand start unchanged.
+A failed reaper start makes returned children retire immediately.
+
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_msc_worker.h
++++ b/src/kosmickrisp/vulkan/kk_msc_worker.h
+@@ -45,8 +45,65 @@
+    pthread_mutex_t lock;
+    pthread_cond_t available;
+    struct msc_worker *idle[MSC_WORKER_POOL_MAX];
++   int64_t idle_since[MSC_WORKER_POOL_MAX];
+    unsigned idle_count, live, limit, devices;
++   pthread_t reaper;
++   bool reaper_started;
+ } msc_pool = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER };
++
++/* Serialize the last-device join against a concurrent first device. */
++static pthread_mutex_t msc_pool_lifetime_lock = PTHREAD_MUTEX_INITIALIZER;
++
++#ifndef MSC_WORKER_IDLE_NS
++#define MSC_WORKER_IDLE_NS (45ll * 1000000000ll)
++#endif
++
++static void *
++msc_worker_reap_idle(void *unused)
++{
++   (void)unused;
++   pthread_mutex_lock(&msc_pool.lock);
++   while (msc_pool.devices) {
++      struct msc_worker *retired[MSC_WORKER_POOL_MAX];
++      unsigned count = 0;
++      int64_t now = msc_worker_now(), left = MSC_WORKER_IDLE_NS;
++      for (unsigned i = 0; i < msc_pool.idle_count;) {
++         int64_t remaining = MSC_WORKER_IDLE_NS - (now - msc_pool.idle_since[i]);
++         if (remaining > 0) {
++            if (remaining < left) left = remaining;
++            ++i;
++            continue;
++         }
++         retired[count++] = msc_pool.idle[i];
++         unsigned last = --msc_pool.idle_count;
++         msc_pool.idle[i] = msc_pool.idle[last];
++         msc_pool.idle_since[i] = msc_pool.idle_since[last];
++         --msc_pool.live;
++      }
++      if (count) {
++         /* Only workers returned to the idle list can be removed. An acquired
++          * worker (including one compiling longer than the timeout) is never
++          * touched. New requests use the existing demand-start handshake. */
++         pthread_cond_broadcast(&msc_pool.available);
++         pthread_mutex_unlock(&msc_pool.lock);
++         for (unsigned i = 0; i < count; ++i) {
++            fprintf(stderr, "LIMEN_KK_MSC worker_idle_retired pid=%d idle_seconds=45\n",
++                    retired[i]->pid);
++            msc_worker_destroy(retired[i]);
++         }
++         pthread_mutex_lock(&msc_pool.lock);
++         continue;
++      }
++      if (!msc_pool.idle_count) {
++         pthread_cond_wait(&msc_pool.available, &msc_pool.lock);
++      } else {
++         struct timespec interval = { left / 1000000000ll, left % 1000000000ll };
++         pthread_cond_timedwait_relative_np(&msc_pool.available, &msc_pool.lock, &interval);
++      }
++   }
++   pthread_mutex_unlock(&msc_pool.lock);
++   return NULL;
++}
+ 
+ static bool msc_compile_background;
+ static pthread_once_t msc_compile_background_once = PTHREAD_ONCE_INIT;
+@@ -238,7 +295,9 @@
+ msc_worker_put(struct msc_worker *w, bool retire)
+ {
+    pthread_mutex_lock(&msc_pool.lock);
+-   if (!retire && msc_pool.devices && msc_pool.idle_count < MSC_WORKER_POOL_MAX) {
++   if (!retire && msc_pool.devices && msc_pool.reaper_started &&
++       msc_pool.idle_count < MSC_WORKER_POOL_MAX) {
++      msc_pool.idle_since[msc_pool.idle_count] = msc_worker_now();
+       msc_pool.idle[msc_pool.idle_count++] = w;
+       w = NULL;
+    } else {
+@@ -256,18 +315,30 @@
+ {
+    struct msc_worker *retired[MSC_WORKER_POOL_MAX];
+    unsigned count = 0;
++   bool join = false;
++   pthread_mutex_lock(&msc_pool_lifetime_lock);
+    pthread_mutex_lock(&msc_pool.lock);
+    if (hold) {
+-      msc_pool.devices++;
++      if (!msc_pool.devices++) {
++         msc_pool.reaper_started = !pthread_create(&msc_pool.reaper, NULL,
++                                                   msc_worker_reap_idle, NULL);
++      }
+    } else if (msc_pool.devices && !--msc_pool.devices) {
+       count = msc_pool.idle_count;
+       memcpy(retired, msc_pool.idle, count * sizeof(*retired));
+       msc_pool.live -= count;
+       msc_pool.idle_count = 0;
++      join = msc_pool.reaper_started;
++      pthread_cond_broadcast(&msc_pool.available);
+    }
+    pthread_mutex_unlock(&msc_pool.lock);
+    for (unsigned i = 0; i < count; i++)
+       msc_worker_destroy(retired[i]);
++   if (join) {
++      pthread_join(msc_pool.reaper, NULL);
++      msc_pool.reaper_started = false;
++   }
++   pthread_mutex_unlock(&msc_pool_lifetime_lock);
+    return true;
+ }
+ 

@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""Indirect XFB whole-primitive overflow must not change raster pixels."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+root = Path(__file__).resolve().parent.parent
+out = Path(sys.argv[1]).resolve()
+out.mkdir(parents=True, exist_ok=False)
+driver = Path(os.environ["LIMEN_MOLTENVK_RUNTIME_DIR"]).resolve()
+source = Path(os.environ.get("LIMEN_MOLTENVK_SOURCE_DIR", root / "build/upstream/moltenvk-utm"))
+for name, shader in (("vertex", "moltenvk_adjacency_indirect.vert"),
+                     ("geometry", "moltenvk_xfb_raster.geom"),
+                     ("fragment", "moltenvk_texture_view_residency.frag")):
+    subprocess.run(["glslangValidator", "-V", str(root / "tools/tests" / shader),
+                    "-o", str(out / (name + ".spv"))], check=True)
+subprocess.run(["xcrun", "clang", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                "-I" + str(source / "External/Vulkan-Headers/include"),
+                str(root / "tools/tests/moltenvk_texture_view_residency.c"),
+                "-L" + str(driver), "-lMoltenVK", "-Wl,-rpath," + str(driver),
+                "-o", str(out / "probe")], check=True)
+manifest = out / "icd.json"
+manifest.write_text(json.dumps({"file_format_version": "1.0.0", "ICD": {
+    "library_path": str(driver / "libMoltenVK.dylib"), "api_version": "1.4.0"}}))
+results = []
+for ab in (0, 1):
+    reference = None
+    for capacity in (64, 8):
+        name = f"ab{ab}-capacity{capacity}"
+        image = out / (name + ".rgba")
+        env = dict(os.environ, DYLD_LIBRARY_PATH=str(driver), DYLD_PRINT_LIBRARIES="1",
+                   VK_DRIVER_FILES=str(manifest), MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=str(ab),
+                   TEST_XFB_CAPTURE_BYTES=str(capacity), TEST_OUTPUT_IMAGE=str(image))
+        with (out / (name + ".log")).open("w") as log:
+            run = subprocess.run([str(out / "probe"), str(out / "vertex.spv"),
+                str(out / "fragment.spv"), "--geometry-indirect", str(out / "geometry.spv")],
+                env=env, stdout=log, stderr=subprocess.STDOUT, timeout=120)
+        text = Path(log.name).read_text()
+        loaded = [s for s in text.splitlines() if s.startswith("dyld[") and "libMoltenVK.dylib" in s]
+        assert loaded and all(str(driver / "libMoltenVK.dylib") in s for s in loaded), loaded
+        pixels = image.read_bytes() if image.exists() else b""
+        if reference is None:
+            reference = pixels
+        passed = run.returncode == 0 and len(pixels) == 4096 and pixels == reference
+        results.append({"case": name, "exit": run.returncode, "pass": passed,
+                        "image_sha256": hashlib.sha256(pixels).hexdigest()})
+        print(name, "PASS" if passed else "FAIL", flush=True)
+(out / "results.json").write_text(json.dumps(results, indent=2) + "\n")
+raise SystemExit(not all(r["pass"] for r in results))

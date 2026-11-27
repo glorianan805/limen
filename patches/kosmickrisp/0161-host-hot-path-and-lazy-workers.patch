@@ -1,0 +1,305 @@
+Subject: [PATCH] kk: cache hot options, bound stale-submit logs and start workers on demand
+
+Local Limen scheduling and diagnostics repair. Workers retain the readiness
+handshake, priority reservation and last-device teardown. No shader semantics
+or wire version change. Original command encoding remains stale, so only its
+log is suppressed; every stale submit still re-encodes under the feature guard.
+
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -118,17 +118,23 @@
+ static unsigned char msc_hash[CC_SHA256_DIGEST_LENGTH];
+ static const char *msc_load_reason = "converter unavailable";
+ 
++DEBUG_GET_ONCE_OPTION(msc_compiler, "LIMEN_KK_SHADER_COMPILER", "")
++DEBUG_GET_ONCE_OPTION(msc_compare, "LIMEN_KK_MSC_COMPARE", "")
++DEBUG_GET_ONCE_BOOL_OPTION(msc_observed, "LIMEN_KK_MSC_OBSERVED", false)
++DEBUG_GET_ONCE_BOOL_OPTION(msc_query_audit, "LIMEN_KK_QUERY_AUDIT", false)
++DEBUG_GET_ONCE_BOOL_OPTION(msc_prune, "LIMEN_KK_MSC_PRUNE", false)
++
+ bool
+ kk_msc_requested(void)
+ {
+-   const char *value = getenv("LIMEN_KK_SHADER_COMPILER");
++   const char *value = debug_get_option_msc_compiler();
+    return value && strcmp(value, "msc") == 0;
+ }
+ 
+ bool
+ kk_msc_strict(void)
+ {
+-   const char *value = getenv("LIMEN_KK_MSC_COMPARE");
++   const char *value = debug_get_option_msc_compare();
+    return value && strcmp(value, "1") == 0;
+ }
+ 
+@@ -257,7 +263,13 @@
+ bool
+ kk_msc_observed_enabled(void)
+ {
+-   return msc_lean() && debug_get_bool_option("LIMEN_KK_MSC_OBSERVED", false);
++   return msc_lean() && debug_get_option_msc_observed();
++}
++
++bool
++kk_msc_query_audit_enabled(void)
++{
++   return debug_get_option_msc_query_audit();
+ }
+ 
+ uint32_t
+@@ -271,7 +283,7 @@
+ static bool
+ msc_prune(void)
+ {
+-   return debug_get_bool_option("LIMEN_KK_MSC_PRUNE", false);
++   return debug_get_option_msc_prune();
+ }
+ 
+ static uint32_t
+@@ -2604,7 +2616,7 @@
+             if (!ready) {
+                int64_t started = os_time_get_nano();
+                result = kk_future_wait(job,
+-                  debug_get_bool_option("LIMEN_KK_PIPELINE_PROMOTE", true));
++                  debug_get_option_msc_pipeline_promote());
+                msc_future_event(data, "wait", result, os_time_get_nano() - started);
+             }
+             ok = result == VK_SUCCESS;
+--- a/src/kosmickrisp/vulkan/kk_msc.h
++++ b/src/kosmickrisp/vulkan/kk_msc.h
+@@ -68,6 +68,7 @@
+ void kk_msc_note_emulation(struct kk_device *dev, uint32_t bits);
+ void kk_msc_note_object(struct kk_device *dev, uint32_t kind, uint32_t required);
+ bool kk_msc_observed_enabled(void);
++bool kk_msc_query_audit_enabled(void);
+ uint32_t kk_msc_observed_state(struct kk_device *dev);
+ void kk_msc_shader_ref(struct kk_shader *shader);
+ void kk_msc_shader_finish(struct kk_device *dev, struct kk_shader *shader);
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -335,6 +335,7 @@
+    bool uses_heap;
+    unsigned msc_meta_depth;
+    uint32_t msc_recorded_emulation;
++   bool msc_stale_submit_logged;
+    uint64_t msc_recording_id, msc_draw_index;
+    uint64_t msc_query_attempted[5], msc_query_admitted[5], msc_query_skipped[5];
+    const char *msc_wait_reason;
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -204,6 +204,7 @@
+    kk_reset_cmd_buffer_internal(cmd);
+    vk_command_buffer_reset(&cmd->vk);
+    cmd->submitted = false;
++   cmd->msc_stale_submit_logged = false;
+    cmd->one_time_submit = false;
+ }
+ 
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -291,9 +291,11 @@
+       bool stale = observed && cmd_buffer->msc_recorded_emulation != kk_msc_observed_state(dev);
+       if (cmd_buffer->submitted || stale) {
+          if (observed) simple_mtx_unlock(&dev->msc->observed_lock);
+-         if (stale)
++         if (stale && !cmd_buffer->msc_stale_submit_logged) {
++            cmd_buffer->msc_stale_submit_logged = true;
+             fprintf(stderr, "LIMEN_MSC_SUBMIT:worker=%d rerecord=1 recorded=%u current=%u\n",
+                     getpid(), cmd_buffer->msc_recorded_emulation, kk_msc_observed_state(dev));
++         }
+          VkResult result = rerecord_and_commit_cmd_buffer(queue, cmd_buffer);
+          if (result != VK_SUCCESS)
+             return result;
+--- a/src/kosmickrisp/vulkan/kk_query_pool.c
++++ b/src/kosmickrisp/vulkan/kk_query_pool.c
+@@ -379,7 +379,7 @@
+       host_zero_queries(dev, pool, 0, pool->vk.query_count, false);
+ 
+    *pQueryPool = kk_query_pool_to_handle(pool);
+-   if (debug_get_bool_option("LIMEN_KK_QUERY_AUDIT", false))
++   if (kk_msc_query_audit_enabled())
+       kk_query_audit_log("LIMEN_QUERY_POOL:{\"worker\":%u,\"pool\":%llu,\"type\":%u,\"count\":%u,\"statistics\":%u}\n",
+          (unsigned)getpid(), (unsigned long long)(uintptr_t)pool,
+          pCreateInfo->queryType, pCreateInfo->queryCount, pCreateInfo->pipelineStatistics);
+@@ -612,7 +612,7 @@
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(kk_query_pool, pool, queryPool);
+    struct kk_graphics_state *gfx = &cmd->state.gfx;
+-   if (debug_get_bool_option("LIMEN_KK_QUERY_AUDIT", false))
++   if (kk_msc_query_audit_enabled())
+       kk_query_audit_log("LIMEN_QUERY_SCOPE:{\"worker\":%u,\"command_buffer\":%llu,\"recording\":%llu,\"action\":\"begin\",\"pool\":%llu,\"query\":%u,\"type\":%u,\"flags\":%u,\"statistics\":%u,\"draw\":%llu}\n",
+          (unsigned)getpid(), (unsigned long long)(uintptr_t)cmd,
+          (unsigned long long)cmd->msc_recording_id, (unsigned long long)(uintptr_t)pool,
+@@ -657,7 +657,7 @@
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(kk_query_pool, pool, queryPool);
+    struct kk_graphics_state *gfx = &cmd->state.gfx;
+-   if (debug_get_bool_option("LIMEN_KK_QUERY_AUDIT", false))
++   if (kk_msc_query_audit_enabled())
+       kk_query_audit_log("LIMEN_QUERY_SCOPE:{\"worker\":%u,\"command_buffer\":%llu,\"recording\":%llu,\"action\":\"end\",\"pool\":%llu,\"query\":%u,\"type\":%u,\"draw\":%llu}\n",
+          (unsigned)getpid(), (unsigned long long)(uintptr_t)cmd,
+          (unsigned long long)cmd->msc_recording_id, (unsigned long long)(uintptr_t)pool,
+--- a/src/kosmickrisp/vulkan/kk_msc_worker.h
++++ b/src/kosmickrisp/vulkan/kk_msc_worker.h
+@@ -20,13 +20,23 @@
+  * one converter process per host thread: that saturates the host while the
+  * game itself needs the CPU. Requests beyond the limit wait for a worker. */
+ #define MSC_WORKER_POOL_MAX 16
+-/* Opt-in preparation at device creation, before shader jobs can be submitted.
+- * The handshake proves dlopen and converter initialization have completed. */
++/* With preparation enabled, each demand-started worker must finish loading
++ * the driver and converter before it can serve its first request. */
++static bool msc_worker_warm;
++static pthread_once_t msc_worker_warm_once = PTHREAD_ONCE_INIT;
++
++static void
++msc_worker_warm_init(void)
++{
++   const char *value = getenv("LIMEN_KK_MSC_WARM_WORKERS");
++   msc_worker_warm = value && !strcmp(value, "1");
++}
++
+ static bool
+ msc_worker_warm_enabled(void)
+ {
+-   const char *value = getenv("LIMEN_KK_MSC_WARM_WORKERS");
+-   return value && !strcmp(value, "1");
++   pthread_once(&msc_worker_warm_once, msc_worker_warm_init);
++   return msc_worker_warm;
+ }
+ 
+ #define MSC_WORKER_READY 0x4d534352u
+@@ -36,8 +46,24 @@
+    pthread_cond_t available;
+    struct msc_worker *idle[MSC_WORKER_POOL_MAX];
+    unsigned idle_count, live, limit, devices;
+-   bool warming, warm_ready;
+ } msc_pool = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER };
++
++static bool msc_compile_background;
++static pthread_once_t msc_compile_background_once = PTHREAD_ONCE_INIT;
++
++static void
++msc_compile_background_init(void)
++{
++   const char *value = getenv("LIMEN_KK_COMPILE_BACKGROUND");
++   msc_compile_background = value && !strcmp(value, "1");
++}
++
++static bool
++msc_compile_background_enabled(void)
++{
++   pthread_once(&msc_compile_background_once, msc_compile_background_init);
++   return msc_compile_background;
++}
+ 
+ static _Thread_local const unsigned *msc_waiter_urgent;
+ 
+@@ -45,8 +71,7 @@
+ msc_waiter_is_urgent(void)
+ {
+    if (msc_waiter_urgent) return __atomic_load_n(msc_waiter_urgent, __ATOMIC_ACQUIRE);
+-   const char *background = getenv("LIMEN_KK_COMPILE_BACKGROUND");
+-   return !background || strcmp(background, "1");
++   return !msc_compile_background_enabled();
+ }
+ 
+ static void
+@@ -231,17 +256,9 @@
+ {
+    struct msc_worker *retired[MSC_WORKER_POOL_MAX];
+    unsigned count = 0;
+-   bool warm = false;
+    pthread_mutex_lock(&msc_pool.lock);
+    if (hold) {
+-      warm = !msc_pool.devices++ && msc_worker_warm_enabled();
+-      if (warm) {
+-         msc_pool.warming = true;
+-         msc_pool.warm_ready = false;
+-      } else {
+-         while (msc_pool.warming)
+-            pthread_cond_wait(&msc_pool.available, &msc_pool.lock);
+-      }
++      msc_pool.devices++;
+    } else if (msc_pool.devices && !--msc_pool.devices) {
+       count = msc_pool.idle_count;
+       memcpy(retired, msc_pool.idle, count * sizeof(*retired));
+@@ -251,31 +268,7 @@
+    pthread_mutex_unlock(&msc_pool.lock);
+    for (unsigned i = 0; i < count; i++)
+       msc_worker_destroy(retired[i]);
+-   if (warm) {
+-      int64_t started = msc_worker_now();
+-      /* Keep each acquired worker out of the idle list until all are ready;
+-       * otherwise each iteration would reacquire the same worker. */
+-      struct msc_worker *ready[MSC_WORKER_POOL_MAX];
+-      unsigned wanted = msc_worker_pool_limit(), loaded = 0;
+-      for (; loaded < wanted; ++loaded) {
+-         ready[loaded] = msc_worker_get(msc_worker_now() + 5000000000ll);
+-         if (!ready[loaded])
+-            break;
+-      }
+-      for (unsigned i = 0; i < loaded; ++i)
+-         msc_worker_put(ready[i], false);
+-      fprintf(stderr, "LIMEN_KK_MSC worker_pool_ready pid=%d loaded=%u wanted=%u elapsed_ns=%lld\n",
+-              getpid(), loaded, wanted, (long long)(msc_worker_now() - started));
+-      pthread_mutex_lock(&msc_pool.lock);
+-      msc_pool.warm_ready = loaded == wanted;
+-      msc_pool.warming = false;
+-      pthread_cond_broadcast(&msc_pool.available);
+-      pthread_mutex_unlock(&msc_pool.lock);
+-   }
+-   pthread_mutex_lock(&msc_pool.lock);
+-   bool ready = msc_pool.warm_ready;
+-   pthread_mutex_unlock(&msc_pool.lock);
+-   return !hold || !msc_worker_warm_enabled() || ready;
++   return true;
+ }
+ 
+ static uint32_t
+@@ -374,7 +367,7 @@
+    request_sequence = ++worker->sequence;
+    request_urgent = kk_future_current ?
+       kk_future_attach_priority(worker->priority, request_sequence) :
+-      !debug_get_bool_option("LIMEN_KK_COMPILE_BACKGROUND", false);
++      !msc_compile_background_enabled();
+    memcpy((uint8_t *)request.data + priority_offset, &request_sequence, sizeof(request_sequence));
+    memcpy((uint8_t *)request.data + priority_offset + sizeof(request_sequence), &request_urgent, sizeof(request_urgent));
+    fprintf(stderr, "LIMEN_KK_MSC worker_request pid=%d bytes=%zu\n", worker->pid, request.size);
+--- a/src/kosmickrisp/vulkan/kk_msc_worker_transport.h
++++ b/src/kosmickrisp/vulkan/kk_msc_worker_transport.h
+@@ -14,6 +14,7 @@
+ #include <sys/wait.h>
+ #include <time.h>
+ #include <unistd.h>
++#include <pthread.h>
+ 
+ enum msc_worker_fault {
+    MSC_WORKER_FAULT_NONE,
+@@ -34,11 +35,21 @@
+    uint64_t sequence;
+ };
+ 
++static bool msc_compile_qos;
++static pthread_once_t msc_compile_qos_once = PTHREAD_ONCE_INIT;
++
++static void
++msc_compile_qos_init(void)
++{
++   const char *value = getenv("LIMEN_KK_COMPILE_QOS");
++   msc_compile_qos = value && !strcmp(value, "1");
++}
++
+ static inline bool
+ msc_compile_qos_enabled(void)
+ {
+-   const char *value = getenv("LIMEN_KK_COMPILE_QOS");
+-   return value && !strcmp(value, "1");
++   pthread_once(&msc_compile_qos_once, msc_compile_qos_init);
++   return msc_compile_qos;
+ }
+ 
+ static int64_t

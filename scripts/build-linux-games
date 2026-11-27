@@ -1,0 +1,79 @@
+#!/bin/sh
+# Optional dual-ABI FEX graphics provider. Never executes x86 host helpers.
+set -eu
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+cd "$project_dir"
+output=${LIMEN_LINUX_GAMES_OUTPUT:-$project_dir/build/results/linux-games-build}
+mkdir -p "$output"
+output=$(cd "$output" && pwd -P)
+source_root="$output/venus-source"
+if ! test -f "$source_root/runtime/source.inputs"; then
+    LIMEN_VENUS_EXPERIMENTAL_BUILD_ROOT="$source_root" LIMEN_VENUS_PREPARE_ONLY=1 \
+        LIMEN_VENUS_DESKTOP_WSI=1 scripts/build-venus-guest
+fi
+source_dir="$source_root/build/source"
+# Zink fixes are disjoint from the shared Venus source stack.
+for entry in \
+    0005-zink-update-pipeline-on-vertex-elements-change.patch:9276c9bfb9c2cce9966ab7495903ea03fce5fa872e31a819b6778328d9080ea7 \
+    0014-tc-failed-buffer-map.patch:48e7681308057d102ecc9a98485323d4ef394027b3471780934192c505a86d12 \
+    0009-upstream-zink-ordered-read-sync.patch:b5f7cf609ad296273e4c5b50086b12faf0d9282071861dc047623a333bb9c903; do
+    name=${entry%:*}; hash=${entry#*:}
+    test "$(shasum -a 256 "patches/mesa/$name" | cut -d ' ' -f 1)" = "$hash"
+    if ! git -C "$source_dir" apply --reverse --check "$project_dir/patches/mesa/$name" 2>/dev/null; then
+        git -C "$source_dir" apply "$project_dir/patches/mesa/$name"
+    fi
+done
+# Reused build sources must still equal the declared patch stack. Reverse it
+# in a temporary Git index, leaving the developer's indexes/worktrees alone.
+python3 - "$project_dir" "$source_dir" "$source_root/runtime/source.inputs" <<'PY'
+from pathlib import Path
+import hashlib, os, subprocess, sys, tempfile
+project, source, inputs = map(Path, sys.argv[1:])
+patches = []
+for line in inputs.read_text().splitlines():
+    parts = line.split(None, 1)
+    if len(parts) == 2 and '/patches/mesa/' in parts[1]:
+        checksum, name = parts
+        path = Path(name)
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == checksum, path
+        patches.append(path)
+patches += [project / 'patches/mesa' / name for name in (
+    '0005-zink-update-pipeline-on-vertex-elements-change.patch',
+    '0014-tc-failed-buffer-map.patch', '0009-upstream-zink-ordered-read-sync.patch')]
+with tempfile.TemporaryDirectory(prefix='limen-linux-games-index-') as temporary:
+    env = dict(os.environ, GIT_INDEX_FILE=str(Path(temporary) / 'index'))
+    def git(*args, **kwargs):
+        return subprocess.run(['git', '-C', str(source), *args], env=env, check=True, **kwargs)
+    git('read-tree', 'HEAD')
+    files = subprocess.check_output(['git', '-C', str(source), 'ls-files', '--modified', '--others', '--exclude-standard', '-z'])
+    git('add', '--pathspec-from-file=-', '--pathspec-file-nul', input=files)
+    for patch in reversed(patches):
+        git('apply', '--cached', '--reverse', str(patch))
+    git('update-index', '--force-remove', 'src/virtio/vulkan/limen_compilation_policy.h')
+    git('update-index', '--force-remove', 'src/virtio/vulkan/limen_frame_timeline.h')
+    git('diff', '--cached', '--quiet', 'HEAD')
+assert (source / 'src/virtio/vulkan/limen_compilation_policy.h').read_bytes() == (project / 'tools/limen_compilation_policy.h').read_bytes()
+assert (source / 'src/virtio/vulkan/limen_frame_timeline.h').read_bytes() == (project / 'tools/limen_frame_timeline.h').read_bytes()
+PY
+docker build --platform linux/arm64 -t limen-linux-games-builder \
+    -f tools/linux-games-builder.Dockerfile tools
+docker run --rm --platform linux/arm64 \
+    -v "$source_dir:/src:ro" -v "$output:/out" \
+    -v "$project_dir/tools/build_linux_games.py:/builder.py:ro" \
+    -v "$project_dir/tools/linux_games_ldconfig.c:/linux_games_ldconfig.c:ro" \
+    -v "$project_dir/LICENSE-MIT:/limen-license:ro" \
+    limen-linux-games-builder python3 /builder.py
+cp "$source_root/runtime/source.inputs" "$output/source.inputs"
+shasum -a 256 "$0" tools/linux-games-builder.Dockerfile tools/build_linux_games.py tools/linux_games_ldconfig.c \
+    patches/mesa/0005* patches/mesa/0014* patches/mesa/0009* > "$output/builder.inputs"
+python3 - "$output" "${LIMEN_LINUX_GAMES_URL:-}" <<'PY'
+from pathlib import Path
+import json, sys
+output = Path(sys.argv[1])
+data = json.loads((output / 'artifact.json').read_text())
+requirement = {key: data[key] for key in ('schema_version', 'sha256', 'download_bytes', 'installed_bytes')}
+requirement['url'] = sys.argv[2] or (output / 'linux-games.tar.zst').as_uri()
+assert requirement['url'].startswith(('https://', 'file://'))
+(output / 'requirement.json').write_text(json.dumps(requirement, indent=2) + '\n')
+PY
+printf '%s\n' "$output/linux-games.tar.zst"

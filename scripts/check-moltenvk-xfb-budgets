@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Expected driver errors, using the owned ordered-XFB runner's compiled fixture."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+
+p = argparse.ArgumentParser()
+p.add_argument("fixtures", type=Path, help="indirect research output directory")
+p.add_argument("output", type=Path)
+a = p.parse_args()
+fixtures = a.fixtures.resolve()
+out = a.output.resolve()
+out.mkdir(parents=True, exist_ok=False)
+driver = Path(os.environ["LIMEN_MOLTENVK_RUNTIME_DIR"]).resolve()
+manifest = out / "icd.json"
+manifest.write_text(json.dumps({"file_format_version": "1.0.0", "ICD": {
+    "library_path": str(driver / "libMoltenVK.dylib"), "api_version": "1.2.0"}}))
+results = []
+for ab in (0, 1):
+    for name, flags, budget, wording in (
+        ("scratch", ["--geometry-indirect"], "1", "scratch budget exhausted"),
+        ("wide-product", ["--indirect-oversized"], None, "GPU command budget exhausted"),
+    ):
+        env = dict(os.environ, DYLD_PRINT_LIBRARIES="1", DYLD_LIBRARY_PATH=str(driver),
+                   VK_DRIVER_FILES=str(manifest), MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=str(ab),
+                   LIMEN_XFB_ARGUMENT_WRITER=str(fixtures / "argument-writer.spv"))
+        env.pop("LIMEN_MOLTENVK_XFB_SCRATCH_BYTES", None)
+        if budget:
+            env["LIMEN_MOLTENVK_XFB_SCRATCH_BYTES"] = budget
+        command = [str(fixtures / "capture"), str(fixtures / "vertex.spv"),
+                   str(fixtures / "point.spv"), str(fixtures / "count.spv"),
+                   "--draw", "--geometry-only", "--four-buffers", *flags]
+        with (out / f"{name}-ab{ab}.log").open("w") as log:
+            run = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=120)
+        text = Path(log.name).read_text()
+        loaded = [line for line in text.splitlines() if line.startswith("dyld[") and "libMoltenVK.dylib" in line]
+        assert loaded and all(str(driver / "libMoltenVK.dylib") in line for line in loaded), loaded
+        passed = run.returncode == 1 and wording in text and "vkQueueWaitIdle(queue): VkResult -4" in text
+        results.append({"case": name, "argument_buffers": ab, "exit": run.returncode,
+                        "visible_error": wording in text, "pass": passed})
+        print(name, ab, "PASS" if passed else "FAIL", flush=True)
+(out / "results.json").write_text(json.dumps(results, indent=2) + "\n")
+raise SystemExit(not all(r["pass"] for r in results))

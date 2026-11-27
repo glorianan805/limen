@@ -1,0 +1,28 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+boot_dir="$project_dir/build/boot/alpine-3.24.2"
+disk="$project_dir/build/guest/bootstrap-root.ext4"
+command_line='console=ttyAMA0 earlycon=pl011,mmio32,0x0b000000 root=/dev/vda rootfstype=ext4 rw modules=virtio_blk,virtio_console,ext4 init=/usr/local/sbin/limen-direct-root-init limen.control=1'
+
+"$project_dir/scripts/build-bootstrap-guest"
+
+boot_once() {
+    expected_count=$1
+    cpus=$2
+    "$project_dir/scripts/run-vmm" hvf-boot \
+        --kernel "$boot_dir/Image-virt" \
+        --initrd "$boot_dir/initramfs-limen" \
+        --disk "$disk" \
+        --control \
+        --shutdown-after-probe \
+        --cpus "$cpus" \
+        --memory-mib 256 \
+        --success-marker "LIMEN_DIRECT_ROOT_OK:$expected_count" \
+        --command-line "$command_line"
+}
+
+boot_once 1 1
+boot_once 2 2
+boot_once 3 4

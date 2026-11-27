@@ -1,0 +1,295 @@
+Limen local patch: present through DRI3 1.4 explicit sync with timeline points.
+Base: osy/virtio-win-mesa 9af316b3d8690c6f8a3026e4e88bd8035362d0b1 plus
+patches 0001-0006. Upstream checked 2026-10-12: branch `neptune` head
+694ea5e21c9b9461c59301727bca889a5e17e972 still sends acquire/release point 0
+and no release syncobj; open PRs #4 and #5 don't touch the WSI.
+
+The X server rejects PresentPixmapSynced with BadValue when either point is 0
+(present/present_request.c, proc_present_pixmap_synced), so on any DRI3 1.4
+server (Xwayland on Limen's labwc desktop) every DXMT present failed and the
+window stayed black. Xorg on the VirGL desktops reports an older DRI3, which
+took the poll path and worked.
+
+Give each image an acquire and a release timeline syncobj, imported into the
+X server once. A Present transfers its sync_file to the image's next acquire
+point (or signals it when there is no fence) and presents with that point on
+both timelines. Without DRM_CAP_SYNCOBJ_TIMELINE, or if the X server refuses a
+timeline, the session uses the poll path.
+
+Assisted-by: LLM
+No upstream submissions or comments were made.
+
+--- a/src/virtio/neptune/nptunix/npt_unix_wsi.c
++++ b/src/virtio/neptune/nptunix/npt_unix_wsi.c
+@@ -10,9 +10,12 @@
+  * new swapchain's release events and lets its destructor tear the new WSI down.
+  * Session ids keep those lifetimes independent.
+  *
+- * Path 1 (DRI3 >= 1.4 explicit sync): wrap the per-Present sync_file in a
+- * syncobj, import it into the X server, and submit via
+- * xcb_present_pixmap_synced.  X waits in its present queue with no host stall.
++ * Path 1 (DRI3 >= 1.4 explicit sync): each image owns an acquire and a
++ * release timeline syncobj, imported into the X server once.  A Present
++ * transfers its sync_file to the next acquire point and submits
++ * xcb_present_pixmap_synced with that point on both timelines.  X waits in
++ * its present queue with no host stall.  The server rejects point 0 and a
++ * missing release syncobj with BadValue, so binary syncobjs cannot be used.
+  *
+  * Path 2 (older DRI3): poll the sync_file before submitting an ordinary
+  * xcb_present_pixmap.  Both paths consume the fence fd and report
+@@ -53,8 +56,12 @@
+       xcb_pixmap_t pixmap;
+       int fd;
+ #ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
+-      /* Persistent X XID, rebound each Present. */
++      /* X XIDs and local handles of the image's two timelines. */
+       xcb_dri3_syncobj_t acquire_syncobj;
++      xcb_dri3_syncobj_t release_syncobj;
++      uint32_t acquire_handle;
++      uint32_t release_handle;
++      uint64_t point;
+ #endif
+    } images[NPT_WSI_MAX_IMAGES];
+    uint32_t serial;
+@@ -153,6 +160,9 @@
+          if (session->images[i].acquire_syncobj != XCB_NONE)
+             xcb_dri3_free_syncobj(session->conn,
+                                   session->images[i].acquire_syncobj);
++         if (session->images[i].release_syncobj != XCB_NONE)
++            xcb_dri3_free_syncobj(session->conn,
++                                  session->images[i].release_syncobj);
+ #endif
+          if (session->images[i].pixmap)
+             xcb_free_pixmap(session->conn, session->images[i].pixmap);
+@@ -170,6 +180,14 @@
+       }
+    }
+ #ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
++   for (uint32_t i = 0; i < NPT_WSI_MAX_IMAGES; i++) {
++      if (session->drm_fd >= 0 && session->images[i].acquire_handle)
++         drmSyncobjDestroy(session->drm_fd, session->images[i].acquire_handle);
++      if (session->drm_fd >= 0 && session->images[i].release_handle)
++         drmSyncobjDestroy(session->drm_fd, session->images[i].release_handle);
++      session->images[i].acquire_handle = 0;
++      session->images[i].release_handle = 0;
++   }
+    if (session->drm_fd >= 0) {
+       close(session->drm_fd);
+       session->drm_fd = -1;
+@@ -195,6 +213,40 @@
+    return false;
+ }
+ 
++#ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
++/* Create one timeline syncobj and hand it to the X server under a new XID. */
++static bool
++npt_wsi_import_timeline(struct npt_wsi_session *session, uint32_t *handle,
++                        xcb_dri3_syncobj_t *xid)
++{
++   if (drmSyncobjCreate(session->drm_fd, 0, handle) != 0) {
++      *handle = 0;
++      return false;
++   }
++   int fd = -1;
++   if (drmSyncobjHandleToFD(session->drm_fd, *handle, &fd) != 0)
++      return false;
++   *xid = xcb_generate_id(session->conn);
++   /* ImportSyncobj takes ownership of fd via SCM_RIGHTS. */
++   xcb_void_cookie_t cookie =
++      xcb_dri3_import_syncobj_checked(session->conn, *xid, session->window, fd);
++   if (!npt_wsi_request_succeeded(session, "DRI3 ImportSyncobj", cookie)) {
++      *xid = XCB_NONE;
++      return false;
++   }
++   return true;
++}
++
++static bool
++npt_wsi_import_timelines(struct npt_wsi_session *session, uint32_t i)
++{
++   return npt_wsi_import_timeline(session, &session->images[i].acquire_handle,
++                                  &session->images[i].acquire_syncobj) &&
++          npt_wsi_import_timeline(session, &session->images[i].release_handle,
++                                  &session->images[i].release_syncobj);
++}
++#endif
++
+ NTSTATUS npt_do_wsi_init(void *args)
+ {
+    struct npt_unix_wsi_init_params *p = args;
+@@ -214,6 +266,7 @@
+       session->images[i].fd = -1;
+ #ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
+       session->images[i].acquire_syncobj = XCB_NONE;
++      session->images[i].release_syncobj = XCB_NONE;
+ #endif
+    }
+ #ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
+@@ -256,6 +309,18 @@
+          session->dri3_has_explicit_sync = false;
+       }
+    }
++   /* Timeline points need DRM_CAP_SYNCOBJ_TIMELINE on the render node. */
++   if (session->dri3_has_explicit_sync) {
++      uint64_t timeline = 0;
++      if (drmGetCap(session->drm_fd, DRM_CAP_SYNCOBJ_TIMELINE, &timeline) ||
++          !timeline) {
++         fprintf(stderr,
++                 "neptune unixlib wsi: render node has no timeline syncobjs "
++                 "for session 0x%llx; using the poll path\n",
++                 (unsigned long long)session->id);
++         session->dri3_has_explicit_sync = false;
++      }
++   }
+ #endif
+ 
+    xcb_present_query_version_reply_t *pres = xcb_present_query_version_reply(
+@@ -326,9 +391,14 @@
+               (unsigned long long)session->id);
+ 
+ #ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
+-      if (session->dri3_has_explicit_sync) {
+-         /* XID is rebound to a fresh sync_file each Present. */
+-         session->images[i].acquire_syncobj = xcb_generate_id(session->conn);
++      if (session->dri3_has_explicit_sync &&
++          !npt_wsi_import_timelines(session, i)) {
++         /* The poll path still presents correctly, only with a CPU wait. */
++         fprintf(stderr,
++                 "neptune unixlib wsi: timeline import failed for image %u "
++                 "session=0x%llx; using the poll path\n",
++                 i, (unsigned long long)session->id);
++         session->dri3_has_explicit_sync = false;
+       }
+ #endif
+    }
+@@ -423,26 +493,20 @@
+ }
+ 
+ #ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
+-/* Caller still owns sync_file_fd; returned fd is consumed by
+- * xcb_dri3_import_syncobj. */
+-static int
+-sync_file_to_syncobj_fd(struct npt_wsi_session *session, int sync_file_fd)
++/* Move a sync_file's fence to `point` on the image's acquire timeline.
++ * The caller still owns sync_file_fd. */
++static bool
++sync_file_to_timeline_point(struct npt_wsi_session *session, uint32_t timeline,
++                            uint64_t point, int sync_file_fd)
+ {
+-   uint32_t handle = 0;
+-   if (drmSyncobjCreate(session->drm_fd, 0, &handle) != 0)
+-      return -1;
+-   if (drmSyncobjImportSyncFile(session->drm_fd, handle, sync_file_fd) != 0) {
+-      drmSyncobjDestroy(session->drm_fd, handle);
+-      return -1;
+-   }
+-   int syncobj_fd = -1;
+-   if (drmSyncobjHandleToFD(session->drm_fd, handle, &syncobj_fd) != 0) {
+-      drmSyncobjDestroy(session->drm_fd, handle);
+-      return -1;
+-   }
+-   /* Destroy the handle; the exported fd keeps the syncobj alive. */
+-   drmSyncobjDestroy(session->drm_fd, handle);
+-   return syncobj_fd;
++   uint32_t binary = 0;
++   if (drmSyncobjCreate(session->drm_fd, 0, &binary) != 0)
++      return false;
++   bool ok =
++      drmSyncobjImportSyncFile(session->drm_fd, binary, sync_file_fd) == 0 &&
++      drmSyncobjTransfer(session->drm_fd, timeline, point, binary, 0, 0) == 0;
++   drmSyncobjDestroy(session->drm_fd, binary);
++   return ok;
+ }
+ #endif /* NPT_HAVE_XCB_DRI3_SYNCOBJ */
+ 
+@@ -476,40 +540,55 @@
+ #ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
+    if (session->dri3_has_explicit_sync &&
+        session->images[p->image_index].acquire_syncobj != XCB_NONE) {
+-      xcb_dri3_syncobj_t acquire_xid =
+-         session->images[p->image_index].acquire_syncobj;
+-
++      uint32_t acquire = session->images[p->image_index].acquire_handle;
++      uint64_t point = ++session->images[p->image_index].point;
++      bool armed = false;
+       if (p->wait_fence_fd >= 0) {
+-         int syncobj_fd = sync_file_to_syncobj_fd(session, p->wait_fence_fd);
+-         /* libdrm does not take ownership of imported sync_files. */
+-         close(p->wait_fence_fd);
+-         p->wait_fence_consumed = 1;
+-         if (syncobj_fd >= 0) {
+-            /* import_syncobj rebinds acquire_xid; SCM_RIGHTS the fd. */
+-            xcb_void_cookie_t import_cookie =
+-               xcb_dri3_import_syncobj_checked(session->conn, acquire_xid,
+-                                               session->window, syncobj_fd);
+-            if (!npt_wsi_request_succeeded(session, "DRI3 ImportSyncobj",
+-                                           import_cookie))
+-               goto out;
+-         } else {
++         armed = sync_file_to_timeline_point(session, acquire, point,
++                                             p->wait_fence_fd);
++         if (!armed) {
++            /* Wait on the CPU instead, then signal the point ourselves. */
+             fprintf(stderr,
+-                    "neptune unixlib wsi: sync_file -> syncobj failed for "
+-                    "image %u session=0x%llx\n",
++                    "neptune unixlib wsi: sync_file -> timeline failed for "
++                    "image %u session=0x%llx; waiting on the CPU\n",
+                     p->image_index, (unsigned long long)session->id);
+-            /* Fall through: acquire_xid still has the previous (signaled)
+-             * syncobj, so the X server will not block. */
++            struct pollfd pfd = { .fd = p->wait_fence_fd, .events = POLLIN };
++            int rc;
++            do {
++               rc = poll(&pfd, 1, 30000);
++            } while (rc < 0 && errno == EINTR);
++            if (rc <= 0 || !(pfd.revents & POLLIN)) {
++               close(p->wait_fence_fd);
++               p->wait_fence_consumed = 1;
++               goto out;
++            }
+          }
++         /* libdrm does not take ownership of imported sync_files. */
++         close(p->wait_fence_fd);
++         p->wait_fence_consumed = 1;
+       }
++      if (!armed &&
++          drmSyncobjTimelineSignal(session->drm_fd, &acquire, &point, 1) != 0) {
++         fprintf(stderr,
++                 "neptune unixlib wsi: timeline signal failed for image %u "
++                 "session=0x%llx\n",
++                 p->image_index, (unsigned long long)session->id);
++         goto out;
++      }
++      const xcb_dri3_syncobj_t acquire_xid =
++         session->images[p->image_index].acquire_syncobj;
++      const xcb_dri3_syncobj_t release_xid =
++         session->images[p->image_index].release_syncobj;
+ 
+-      /* Binary syncobj: acquire_point/release_point=0.  Release syncobj is
+-       * XCB_NONE since IDLE_NOTIFY + IMAGE_RELEASE covers host release. */
++      /* Separate timelines, same nonzero point: X signals the release point
++       * once it no longer reads the pixmap.  IDLE_NOTIFY still drives host
++       * image release. */
+       if (this_serial == 1) {
+          xcb_void_cookie_t present_cookie =
+             xcb_present_pixmap_synced_checked(
+                session->conn, session->window, pixmap, this_serial,
+-               0, 0, 0, 0, XCB_NONE, acquire_xid, XCB_NONE,
+-               /*acquire_point=*/0, /*release_point=*/0,
++               0, 0, 0, 0, XCB_NONE, acquire_xid, release_xid,
++               point, point,
+                kPresentOptions, 0, 0, 0, 0, NULL);
+          if (!npt_wsi_request_succeeded(session, "PresentPixmapSynced",
+                                         present_cookie))
+@@ -517,8 +596,8 @@
+       } else {
+          xcb_present_pixmap_synced(
+             session->conn, session->window, pixmap, this_serial,
+-            0, 0, 0, 0, XCB_NONE, acquire_xid, XCB_NONE,
+-            /*acquire_point=*/0, /*release_point=*/0,
++            0, 0, 0, 0, XCB_NONE, acquire_xid, release_xid,
++            point, point,
+             kPresentOptions, 0, 0, 0, 0, NULL);
+       }
+       if (xcb_flush(session->conn) <= 0 ||

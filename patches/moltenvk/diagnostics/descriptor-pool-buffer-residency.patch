@@ -1,0 +1,23 @@
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDescriptorSet.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDescriptorSet.mm
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDescriptorSet.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDescriptorSet.mm
+@@ -1996,7 +1996,10 @@ MVKDescriptorPool* MVKDescriptorPool::Create(MVKDevice* device, const VkDescript
+ 		if (hostOnly) {
+ 			ret->_gpuBuffer = { static_cast<char*>(hostOnlyGPUBuffer), gpuSize };
+ 		} else @autoreleasepool {
+ 			ret->_gpuBufferObject = [device->getPhysicalDevice()->getMTLDevice() newBufferWithLength:gpuSize options:MTLResourceStorageModeShared];
++			if (ret->_gpuBufferObject) {
++				device->makeResident(ret->_gpuBufferObject);
++			}
+ 			ret->_gpuBuffer = { static_cast<char*>([ret->_gpuBufferObject contents]), gpuSize };
+ 			if (argBufMode == MVKArgumentBufferMode::Metal3)
+ 				ret->_gpuBufferGPUAddress = ret->_gpuBufferObject.gpuAddress;
+@@ -2008,5 +2011,8 @@ MVKDescriptorPool* MVKDescriptorPool::Create(MVKDevice* device, const VkDescript
+ }
+ 
+ MVKDescriptorPool::~MVKDescriptorPool() {
++	if (_gpuBufferObject) {
++		_device->removeResidency(_gpuBufferObject);
++	}
+ 	[_gpuBufferObject release];
+ }

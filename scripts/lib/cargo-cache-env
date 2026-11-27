@@ -1,0 +1,41 @@
+# Shared Cargo build-cache policy for Limen scripts.
+#
+# Product artifacts belong at the caller's explicit destination. Cargo's
+# incremental/debug/release trees are disposable build cache and can grow by
+# many gigabytes, so keep them out of the source checkout by default.
+: "${project_dir:?source cargo-cache-env after defining project_dir}"
+. "$project_dir/scripts/lib/public-build-env"
+
+if test -z "${CARGO_TARGET_DIR:-}"; then
+    CARGO_TARGET_DIR=${LIMEN_CARGO_TARGET_DIR:-${LIMEN_CARGO_TARGET_DIR:-"${HOME:?HOME is required}/Library/Caches/Limen/cargo-target"}}
+fi
+case "$CARGO_TARGET_DIR" in
+    /*) ;;
+    *) CARGO_TARGET_DIR="$project_dir/$CARGO_TARGET_DIR" ;;
+esac
+export CARGO_TARGET_DIR
+LIMEN_CARGO_TARGET_DIR=$CARGO_TARGET_DIR
+export LIMEN_CARGO_TARGET_DIR
+# LIMEN_CARGO_TARGET_DIR remains an accepted compatibility alias.
+LIMEN_CARGO_TARGET_DIR=$CARGO_TARGET_DIR
+export LIMEN_CARGO_TARGET_DIR
+
+# Encoded flags preserve paths with spaces and apply to host build scripts as
+# well as target crates. The most specific mappings must come last.
+if test "${LIMEN_RUST_PATHS_REMAPPED:-0}" != 1; then
+    limen_flag_separator=$(printf '\037')
+    if test -z "${CARGO_ENCODED_RUSTFLAGS:-}"; then
+        CARGO_ENCODED_RUSTFLAGS=$(python3 -c 'import os,shlex; print(chr(31).join(shlex.split(os.environ.get("RUSTFLAGS", ""))), end="")')
+    fi
+    for limen_map in \
+        "$HOME=/build/home" \
+        "${CARGO_HOME:-$HOME/.cargo}=/build/cargo" \
+        "$project_dir=/build/limen" \
+        "$project_dir/.cache=/build/work" \
+        "$(rustc --print sysroot)=/build/rust"; do
+        CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS:+$CARGO_ENCODED_RUSTFLAGS$limen_flag_separator}--remap-path-prefix=$limen_map"
+    done
+    export CARGO_ENCODED_RUSTFLAGS
+    # Do not export a guard: child recipes may use another checkout/root.
+    LIMEN_RUST_PATHS_REMAPPED=1
+fi

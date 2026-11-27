@@ -1,0 +1,44 @@
+Backport: MoltenVK fb9f6c70d03e9fbd9860d87115d24a6c64ee43cb (2026-06-02), PR 2748.
+Upstream: https://github.com/KhronosGroup/MoltenVK/pull/2748
+Checked: 2026-10-16, main 5189f8de86ec365860f63bf1da736815cfaea5cd.
+Exact upstream implementation, rebased by context onto the UTM fork.
+No serialized state changes; retain Limen archive marker 4c4d0002.
+Assisted-by: LLM
+
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -1934,7 +1934,9 @@ static void addCommonImplicitBuffersToShaderConfig(SPIRVToMSLConversionConfigura
+ 			uint32_t caLoc = _colorAttachmentLocations[caIdx];
+ 			if (caLoc == VK_ATTACHMENT_UNUSED) { continue; }
+ 
+-			MTLPixelFormat mtlPixFmt = getPixelFormats()->getMTLPixelFormat(pRendInfo->pColorAttachmentFormats[caIdx]);
++			VkFormat attachFmt = pRendInfo->pColorAttachmentFormats[caIdx];
++			MTLPixelFormat mtlPixFmt = getPixelFormats()->getMTLPixelFormat(attachFmt);
++			bool supportsBlend = getPixelFormats()->getCapabilities(mtlPixFmt) & kMVKMTLFmtCapsBlend;
+ 			MTLRenderPipelineColorAttachmentDescriptor* colorDesc = plDesc.colorAttachments[caLoc];
+             colorDesc.pixelFormat = mtlPixFmt;
+ 
+@@ -1950,7 +1952,11 @@ static void addCommonImplicitBuffersToShaderConfig(SPIRVToMSLConversionConfigura
+             // Don't set the blend state if we're not using this attachment.
+             // The pixel format will be MTLPixelFormatInvalid in that case, and
+             // Metal asserts if we turn on blending with that pixel format.
+-            if (mtlPixFmt) {
++            // Metal will also assert if we turn on blending for any format that
++            // does not support it. This is UB since we advertise it in feature
++            // bits, but some applications will not bother to check. We can just
++            // skip and log a warning in this case to avoid crashing.
++            if (mtlPixFmt && supportsBlend) {
+                 colorDesc.blendingEnabled = pCA->blendEnable;
+                 colorDesc.rgbBlendOperation = mvkMTLBlendOperationFromVkBlendOp(pCA->colorBlendOp);
+                 colorDesc.sourceRGBBlendFactor = mvkMTLBlendFactorFromVkBlendFactor(pCA->srcColorBlendFactor);
+@@ -1964,6 +1970,8 @@ static void addCommonImplicitBuffersToShaderConfig(SPIRVToMSLConversionConfigura
+ 					plDesc.logicOperationMVK = mvkMTLLogicOperationFromVkLogicOp(pCreateInfo->pColorBlendState->logicOp);
+ 				}
+ #endif
++            } else if (mtlPixFmt && !supportsBlend) {
++                reportWarning(VK_ERROR_FEATURE_NOT_PRESENT, "Blending is enabled for attachment with format %s, which does not support it.", getPixelFormats()->getName(attachFmt));
+             }
+         }
+     }
+

@@ -1,0 +1,76 @@
+From 5e54bfe0bb1696cc2a62258d640259c8b8e9bbd1 Mon Sep 17 00:00:00 2001
+From: Willie Abrams <willie@pobox.com>
+Date: Wed, 4 Nov 2026 13:16:40 -0600
+Subject: [PATCH] vkr: never renice the whole process on macOS
+
+vkr_ring_thread applies the guest thread's nice value from
+VkRingPriorityInfoMESA with setpriority(PRIO_PROCESS, 0, prio). On Linux
+that renices the calling thread. On macOS it renices the whole VMM
+process, and an unprivileged process can never lower its nice value
+again: one nice-19 guest thread (Steam's fossilize_replay shader
+pre-caching) leaves the VM process at nice 19 until it exits, so every
+guest frame is rendered at the lowest priority from then on.
+
+On macOS, lower only the ring thread for a positive guest nice value, with
+pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0); a negative value
+stays at the default class, like a request for a high priority without
+CAP_SYS_NICE on Linux. Linux is unchanged.
+
+Reproduced on macOS 26 with a host-side Venus client driving the render
+server in thread mode: creating a ring with priority 19 moved
+getpriority(PRIO_PROCESS, 0) from 0 to 19 and setpriority back to 0
+failed with EPERM. With this change the process stays at 0 and the
+vkr-ring thread runs at QOS_CLASS_UTILITY.
+
+Based on patch 0007 of steamac (https://github.com/fxgl/steamac).
+
+Co-authored-by: steamac <steamac@local>
+Part-of: <https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1705>
+
+Backport to a2c0dbad: adjust the include context for the pinned renderer.
+---
+diff --git a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
+index dc6b578..b920e3b 100644
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -8,3 +8,7 @@
+ #include <stdio.h>
++#ifdef __APPLE__
++#include <pthread/qos.h>
++#else
+ #include <sys/resource.h>
++#endif
+ #include <time.h>
+@@ -255,13 +259,26 @@ vkr_ring_thread(void *arg)
+    snprintf(thread_name, ARRAY_SIZE(thread_name), "vkr-ring-%d", ctx->ctx_id);
+    u_thread_setname(thread_name);
+-   if (ring->prio_valid && setpriority(PRIO_PROCESS, 0, ring->prio)) {
+-#ifdef DEBUG
+-      /* Currently venus doesn't forward the CAP_SYS_NICE request upon forking, so
+-       * requesting a high priority outside of the normal range would be at the best
+-       * effort. Thus only enable logging on debug build.
++   if (ring->prio_valid) {
++#ifdef __APPLE__
++      /* On macOS setpriority(PRIO_PROCESS, 0, prio) renices the whole process, not
++       * the calling thread, and an unprivileged process can never lower its nice
++       * value again. Lower only this thread's QoS class for a positive guest nice
++       * value instead; a negative one stays at the default class like a request for
++       * a high priority without CAP_SYS_NICE on Linux.
+        */
+-      vkr_log("failed to set ring thread priority to %d (%d)", ring->prio, errno);
++      if (ring->prio > 0)
++         pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
++#else
++      if (setpriority(PRIO_PROCESS, 0, ring->prio)) {
++#ifdef DEBUG
++         /* Currently venus doesn't forward the CAP_SYS_NICE request upon forking, so
++          * requesting a high priority outside of the normal range would be at the best
++          * effort. Thus only enable logging on debug build.
++          */
++         vkr_log("failed to set ring thread priority to %d (%d)", ring->prio, errno);
++#endif
++      }
+ #endif
+    }
+ 
+    uint64_t last_submit = vkr_ring_now();

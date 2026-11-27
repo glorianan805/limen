@@ -1,0 +1,143 @@
+From b448ad053f2ce190a5b6b2d27b30dcbf3d45ec7d Mon Sep 17 00:00:00 2001
+From: Mike Blumenkrantz <michael.blumenkrantz@gmail.com>
+Date: Thu, 8 Oct 2026 16:38:08 -0400
+Subject: [PATCH] zink/sync: plug an extremely tricky hole in reordering logic
+
+in a scenario where a resource has both (unordered read + ordered read)
+on the same batch, the sync code would be unable to determine whether
+reordering was still valid or the src sync to use
+
+tracking a separate flag for this purpose disambiguates the access and
+enables sync to make the right choices
+
+cc: mesa-stable
+
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45035>
+Limen backport onto Mesa 26.2.3; upstream diff unchanged.
+Upstream checked 2026-10-09: https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45035
+Assisted-by: LLM
+
+---
+ src/gallium/drivers/zink/zink_batch.c         |  1 +
+ src/gallium/drivers/zink/zink_kopper.c        |  1 +
+ src/gallium/drivers/zink/zink_resource.h      |  1 +
+ .../drivers/zink/zink_synchronization.cpp     | 21 ++++++++++++++-----
+ src/gallium/drivers/zink/zink_types.h         |  1 +
+ 5 files changed, 20 insertions(+), 5 deletions(-)
+
+diff --git a/src/gallium/drivers/zink/zink_batch.c b/src/gallium/drivers/zink/zink_batch.c
+index c615d47e3e42..1f0ae16ffc13 100644
+--- a/src/gallium/drivers/zink/zink_batch.c
++++ b/src/gallium/drivers/zink/zink_batch.c
+@@ -36,6 +36,7 @@ reset_obj(struct zink_screen *screen, struct zink_batch_state *bs, struct zink_r
+       obj->last_write = 0;
+       obj->access_stage = 0;
+       obj->unordered_access_stage = 0;
++      obj->has_ordered_access = false;
+       obj->copies_need_reset = true;
+       obj->unsync_access = true;
+       if (obj->dt)
+diff --git a/src/gallium/drivers/zink/zink_kopper.c b/src/gallium/drivers/zink/zink_kopper.c
+index 0dc70f506d65..7781c0075b12 100644
+--- a/src/gallium/drivers/zink/zink_kopper.c
++++ b/src/gallium/drivers/zink/zink_kopper.c
+@@ -665,6 +665,7 @@ kopper_acquire(struct zink_screen *screen, struct zink_resource *res, uint64_t t
+    }
+    res->obj->unordered_read = true;
+    res->obj->unordered_write = true;
++   res->obj->has_ordered_access = false;
+    res->obj->access = 0;
+    res->obj->unordered_access = 0;
+    /* this is the stage used by the acquire semaphore */
+diff --git a/src/gallium/drivers/zink/zink_resource.h b/src/gallium/drivers/zink/zink_resource.h
+index e6baa54c2e3f..43495541a460 100644
+--- a/src/gallium/drivers/zink/zink_resource.h
++++ b/src/gallium/drivers/zink/zink_resource.h
+@@ -229,6 +229,7 @@ zink_resource_disable_unordered(struct zink_resource *res, bool disable_write)
+ {
+    res->obj->unordered_read = false;
+    res->obj->ordered_access_is_copied = false;
++   res->obj->has_ordered_access = true;
+    if (disable_write)
+       zink_resource_disable_unordered_write(res);
+ }
+diff --git a/src/gallium/drivers/zink/zink_synchronization.cpp b/src/gallium/drivers/zink/zink_synchronization.cpp
+index 6f266027e6df..d47b05264fb6 100644
+--- a/src/gallium/drivers/zink/zink_synchronization.cpp
++++ b/src/gallium/drivers/zink/zink_synchronization.cpp
+@@ -70,11 +70,15 @@ zink_resource_image_barrier2_init(VkImageMemoryBarrier2 *imb, struct zink_resour
+       0, VK_REMAINING_MIP_LEVELS,
+       0, VK_REMAINING_ARRAY_LAYERS
+    };
++   VkPipelineStageFlags src_stage = res->obj->has_ordered_access ? (res->obj->unordered_access_stage | res->obj->access_stage) :
++                                    res->obj->unordered_access_stage ? res->obj->unordered_access_stage :
++                                                                       res->obj->access_stage;
+    *imb = VkImageMemoryBarrier2 {
+       VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+       NULL,
+-      res->obj->unordered_access_stage ? res->obj->unordered_access_stage : res->obj->access_stage ? res->obj->access_stage : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+-      res->obj->unordered_access ? res->obj->unordered_access : res->obj->access,
++      src_stage ? src_stage : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++      res->obj->has_ordered_access ? (res->obj->unordered_access | res->obj->access) :
++                                     res->obj->unordered_access ? res->obj->unordered_access : res->obj->access,
+       pipeline,
+       flags,
+       res->layout,
+@@ -118,7 +122,8 @@ unordered_res_exec(const struct zink_context *ctx, const struct zink_resource *r
+    if (res->obj->unordered_read && res->obj->unordered_write)
+       return true;
+    /* if testing write access but have any ordered read access, cannot promote */
+-   if (is_write && zink_batch_usage_matches(res->obj->bo->reads.u, ctx->bs) && !res->obj->unordered_read)
++   if (is_write && zink_batch_usage_matches(res->obj->bo->reads.u, ctx->bs) &&
++       (res->obj->has_ordered_access || !res->obj->unordered_read))
+       return false;
+    /* if write access is unordered or nonexistent, always promote */
+    return res->obj->unordered_write || !zink_batch_usage_matches(res->obj->bo->writes.u, ctx->bs);
+@@ -363,6 +368,7 @@ struct update_unordered_access_and_get_cmdbuf<false> {
+          res->obj->unordered_write = true;
+          if (is_write || zink_resource_usage_check_completion_fast(zink_screen(ctx->base.screen), res, ZINK_RESOURCE_ACCESS_RW))
+             res->obj->unordered_read = true;
++         res->obj->has_ordered_access = false;
+       }
+       if (zink_resource_usage_matches(res, ctx->bs) && !ctx->unordered_blitting &&
+           /* if current batch usage exists with ordered non-transfer access, never promote
+@@ -603,6 +609,7 @@ zink_resource_memory_barrier(struct zink_context *ctx, struct zink_resource *res
+       res->obj->unordered_write = true;
+       if (is_write || completed)
+          res->obj->unordered_read = true;
++      res->obj->has_ordered_access = false;
+    }
+    bool unordered_usage_matches = res->obj->unordered_access && usage_matches;
+    bool unordered = unordered_res_exec(ctx, res, is_write);
+@@ -676,10 +683,14 @@ zink_resource_memory_barrier(struct zink_context *ctx, struct zink_resource *res
+          marker = zink_cmd_debug_marker_begin(ctx, cmdbuf, "memory_barrier(%s)", buf);
+       }
+ 
+-      VkPipelineStageFlags stages = unordered_usage_matches ? res->obj->unordered_access_stage : res->obj->access_stage;
++      VkPipelineStageFlags stages = res->obj->has_ordered_access && !unordered ? (res->obj->unordered_access_stage | res->obj->access_stage) :
++                                                                    unordered_usage_matches ? res->obj->unordered_access_stage :
++                                                                                              res->obj->access_stage;
+       if (BARRIER_API == barrier_default && !stages)
+          stages = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+-      VkAccessFlags src_flags = unordered_usage_matches ? res->obj->unordered_access : res->obj->access;
++      VkAccessFlags src_flags = res->obj->has_ordered_access && !unordered ? (res->obj->unordered_access | res->obj->access) :
++                                                               unordered_usage_matches ? res->obj->unordered_access :
++                                                                                         res->obj->access;
+       emit_memory_barrier<BARRIER_API>::for_buffer(ctx, res, pipeline, flags, unordered,usage_matches, stages, src_flags, cmdbuf);
+ 
+       zink_cmd_debug_marker_end(ctx, cmdbuf, marker);
+diff --git a/src/gallium/drivers/zink/zink_types.h b/src/gallium/drivers/zink/zink_types.h
+index 5bcbbc3423cf..bedcb1c764fe 100644
+--- a/src/gallium/drivers/zink/zink_types.h
++++ b/src/gallium/drivers/zink/zink_types.h
+@@ -1206,6 +1206,7 @@ struct zink_resource_object {
+     * in the ordered cmdbuf which can promote barriers to unordered
+     */
+    bool ordered_access_is_copied;
++   bool has_ordered_access;
+    bool unordered_read;
+    bool unordered_write;
+    bool unsync_access;
+-- 
+GitLab
+

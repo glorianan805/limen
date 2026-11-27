@@ -1,0 +1,15 @@
+#version 450
+layout(local_size_x=16,local_size_y=16) in;
+layout(set=0,binding=0) uniform sampler2D input_image;
+layout(set=0,binding=1,std430) writeonly buffer Output { uint result[]; };
+layout(push_constant) uniform Params { uint size; } params;
+void main() {
+    uvec2 p=gl_GlobalInvocationID.xy;
+    uint sum=0;
+    for (uint i=0;i<16;i++) {
+        ivec2 q=ivec2((p+uvec2(i*127u,i*257u))&(params.size-1u));
+        uvec4 c=uvec4(round(texelFetch(input_image,q,0)*255.0));
+        sum+=c.r+3u*c.g+5u*c.b+7u*c.a;
+    }
+    result[p.y*params.size+p.x]=sum;
+}

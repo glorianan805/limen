@@ -1,0 +1,193 @@
+Subject: [PATCH] kk: upstream mip-tail fixes, rebased onto Limen's series
+From: squidbus <1249084-squidbus@users.noreply.gitlab.freedesktop.org>
+    and Aitor Camacho <aitor@lunarg.com>
+
+Tracks-upstream:
+  https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/44825
+  https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45259
+Upstream-commits:
+  1b75efe0014c0d71163a01589bafb510460e7049  kk: Account for mip tail in level
+    size corner padding (merged 2026-10-12)
+  335d5698dca1d1b9d11ef18cf5f523cc0f7f58fb  kk: Fix miptail computation due to
+    behaviour difference in OS versions (merged 2026-10-17)
+Upstream-status: both merged; our KosmicKrisp pin f5cb8ee032ad (2026-09-29)
+  predates them.
+
+Limen: upstream's logic unchanged, context rebased onto the 51-patch local
+  series the builder applies. The pristine upstream diffs apply to the bare
+  pin but not on top of that series: `0066-steamac-base-texture-residency`
+  adds `mtl_texture_get_base()` where upstream adds
+  `mtl_texture_first_mipmap_in_tail()`, in `bridge/mtl_texture.m` and
+  `bridge/stubs/mtl_texture.c`. Both functions are wanted, so the resolution
+  keeps both; that adjacent addition is the only conflict, and the rest of
+  both diffs applied cleanly through a three-way merge.
+
+
+
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/bridge/mtl_texture.h b/src/kosmickrisp/bridge/mtl_texture.h
+index 8501828..9d06547 100644
+--- a/src/kosmickrisp/bridge/mtl_texture.h
++++ b/src/kosmickrisp/bridge/mtl_texture.h
+@@ -14,7 +14,7 @@
+ /* TODO_KOSMICKRISP Move this to bridge. */
+ struct kk_view_layout;
+ 
+-/* Utils*/
++/* Utils */
+ uint64_t mtl_texture_get_gpu_resource_id(mtl_texture *texture);
+ /* The texture a view was made from (parentTexture, recursively), else the
+  * texture itself. Not retained. Metal 4 validation accepts an attachment only
+@@ -22,6 +22,8 @@ uint64_t mtl_texture_get_gpu_resource_id(mtl_texture *texture);
+  * the buffer it was made from do not count. */
+ mtl_texture *mtl_texture_get_base(mtl_texture *texture);
+ 
++uint32_t mtl_texture_first_mipmap_in_tail(mtl_texture *texture);
++
+ /* Texture view creation */
+ mtl_texture *mtl_new_texture_view_with(mtl_texture *texture,
+                                        const struct kk_view_layout *layout);
+diff --git a/src/kosmickrisp/bridge/mtl_texture.m b/src/kosmickrisp/bridge/mtl_texture.m
+index d000860..256e16b 100644
+--- a/src/kosmickrisp/bridge/mtl_texture.m
++++ b/src/kosmickrisp/bridge/mtl_texture.m
+@@ -32,6 +32,15 @@ mtl_texture_get_base(mtl_texture *texture)
+    return tex;
+ }
+ 
++uint32_t
++mtl_texture_first_mipmap_in_tail(mtl_texture *texture)
++{
++   @autoreleasepool {
++      id<MTLTexture> tex = (id<MTLTexture>)texture;
++      return [tex firstMipmapInTail];
++   }
++}
++
+ /* TODO_KOSMICKRISP This should be part of the mapping */
+ static uint32_t
+ mtl_texture_view_type(uint32_t type, uint8_t sample_count)
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_texture.c b/src/kosmickrisp/bridge/stubs/mtl_texture.c
+index 6636261..0b811a0 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_texture.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_texture.c
+@@ -19,6 +19,12 @@ mtl_texture_get_base(mtl_texture *texture)
+    return texture;
+ }
+ 
++uint32_t
++mtl_texture_first_mipmap_in_tail(mtl_texture *texture)
++{
++   return 0u;
++}
++
+ /* Texture view creation */
+ mtl_texture *
+ mtl_new_texture_view_with(mtl_texture *texture,
+diff --git a/src/kosmickrisp/vulkan/kk_image_layout.c b/src/kosmickrisp/vulkan/kk_image_layout.c
+index 1c4b99b..e44b9f5 100644
+--- a/src/kosmickrisp/vulkan/kk_image_layout.c
++++ b/src/kosmickrisp/vulkan/kk_image_layout.c
+@@ -138,9 +138,6 @@ kk_image_layout_calc_linear(const struct kk_device *dev,
+    layout->layer_stride_B = layout->linear_stride_B * layout->height_px;
+    /* Metal only allows for 2D texture with no mipmapping. */
+    layout->size_B = layout->layer_stride_B;
+-   layout->level_offsets_B[0] = 0;
+-   /* We add the end offset so we can easily recover the size of a level */
+-   layout->level_offsets_B[1] = layout->layer_stride_B;
+ }
+ 
+ static void
+@@ -167,11 +164,23 @@ kk_image_layout_calc_tiled(const struct kk_device *dev,
+ 
+    /* Layer stride times number of layers should equal total size. */
+    assert(layout->layer_stride_B * layout->layers == layout->size_B);
++}
+ 
+-   /* Stop here if level offsets are not validated for below calculations */
++static void
++kk_image_layout_calc_offsets(const struct kk_device *dev,
++                             struct kk_image_layout *layout)
++{
++   /* Skip if level offsets are not validated for below calculations */
+    if (!kk_image_layout_level_offsets_defined(layout))
+       return;
+ 
++   if (layout->linear) {
++      /* We only support one level for linear textures */
++      layout->level_offsets_B[0] = 0;
++      layout->level_offsets_B[1] = layout->layer_stride_B;
++      return;
++   }
++
+    struct kk_image_layout calc_layout = *layout;
+    calc_layout.layers = 1;
+    calc_layout.levels = 1;
+@@ -188,6 +197,35 @@ kk_image_layout_calc_tiled(const struct kk_device *dev,
+    /* We also add the end offset so we can easily recover the size of a level */
+    assert(layout->levels < ARRAY_SIZE(layout->level_offsets_B));
+ 
++   /* Calculate which level the small power-of-two miptree begins at. The
++    * power-of-two miptree is used when either the width or the height is
++    * smaller than a single large tile. Same calculation as HoneyKrisp.
++    *
++    * MTLTexture.firstMipmapInTail is only defined for sparse textures.
++    * macOS 26 always returns 0 if the texture is not sparse so it cannot be
++    * used for non-sparse textures. macOS 27 gives us the value we require for
++    * the computations.
++    */
++   enum pipe_format p_format = layout->format.pipe;
++   uint32_t w_el = util_format_get_nblocksx(p_format, layout->width_px);
++   uint32_t h_el = util_format_get_nblocksy(p_format, layout->height_px);
++   uint32_t bw_px = util_format_get_blockwidth(p_format);
++   uint32_t bh_px = util_format_get_blockheight(p_format);
++   uint32_t pot_level = 0;
++   uint32_t pot_w_px = bw_px * w_el;
++   uint32_t pot_h_px = bh_px * h_el;
++   uint32_t max_blocks_w = tile_size_el.x / bw_px;
++   uint32_t max_blocks_h = tile_size_el.y / bh_px;
++   do {
++      uint32_t pot_w_el = util_format_get_nblocksx(p_format, pot_w_px);
++      uint32_t pot_h_el = util_format_get_nblocksy(p_format, pot_h_px);
++      if (pot_w_el < max_blocks_w || pot_h_el < max_blocks_h)
++         break;
++      pot_w_px = u_minify(pot_w_px, 1);
++      pot_h_px = u_minify(pot_h_px, 1);
++      pot_level++;
++   } while (1);
++
+    for (uint8_t level = 0; level < layout->levels; ++level) {
+       calc_layout.width_px = u_minify(layout->width_px, level);
+       calc_layout.height_px = u_minify(layout->height_px, level);
+@@ -199,13 +237,16 @@ kk_image_layout_calc_tiled(const struct kk_device *dev,
+ 
+       /* Based on HoneyKrisp layout calculations. There may be a padding corner
+        * tile, which appears to be excluded by Metal calculations when querying
+-       * for a single mip level. Add its size on if needed. */
+-      uint32_t mip_tiles = (tile_count.x * tile_count.y) >> (level * 2);
+-      bool pad_left = tile_count.x & BITFIELD_MASK(level);
+-      bool pad_bottom = tile_count.y & BITFIELD_MASK(level);
+-      bool pad_corner = pad_left && pad_bottom;
+-      if (mip_tiles != 0 && pad_corner)
+-         level_size += tile_size_B;
++       * for a single mip level. Add its size on if needed. This only applies
++       * to mip levels before the tail. */
++      if (level < pot_level) {
++         uint32_t mip_tiles = (tile_count.x * tile_count.y) >> (level * 2);
++         bool pad_left = tile_count.x & BITFIELD_MASK(level);
++         bool pad_bottom = tile_count.y & BITFIELD_MASK(level);
++         bool pad_corner = pad_left && pad_bottom;
++         if (mip_tiles != 0 && pad_corner)
++            level_size += tile_size_B;
++      }
+ 
+       layout->level_offsets_B[level + 1] =
+          layout->level_offsets_B[level] + level_size;
+@@ -257,4 +298,6 @@ kk_image_layout_init(const struct kk_device *dev, const struct vk_image *image,
+    } else {
+       kk_image_layout_calc_tiled(dev, layout);
+    }
++
++   kk_image_layout_calc_offsets(dev, layout);
+ }

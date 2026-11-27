@@ -1,0 +1,36 @@
+Tracks-upstream: https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1685
+Related-upstream: https://github.com/KhronosGroup/MoltenVK/pull/2834
+Checked: 2026-10-01 UTC. Local KK memory-class adaptation, not an upstream Mesa patch.
+Apply after: 0001-mtlbuffer-import-export.patch.
+Keep optimal-image pointer rejection and the separate device-local memory type.
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_device_memory.c b/src/kosmickrisp/vulkan/kk_device_memory.c
+index 3b3ef69..98ff168 100644
+--- a/src/kosmickrisp/vulkan/kk_device_memory.c
++++ b/src/kosmickrisp/vulkan/kk_device_memory.c
+@@ -85,6 +85,7 @@ kk_GetMemoryHostPointerPropertiesEXT(
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT:
+       pMemoryHostPointerProperties->memoryTypeBits =
++         BITFIELD_BIT(KK_MEMORY_TYPE_DEVICE_LOCAL) |
+          BITFIELD_BIT(KK_MEMORY_TYPE_HOST_VISIBLE);
+       break;
+    default:
+@@ -161,12 +162,14 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
+             goto fail_bo;
+          }
+       } else if (import_host) {
+-         if (pAllocateInfo->memoryTypeIndex != KK_MEMORY_TYPE_HOST_VISIBLE) {
++         if (pAllocateInfo->memoryTypeIndex != KK_MEMORY_TYPE_DEVICE_LOCAL &&
++             pAllocateInfo->memoryTypeIndex != KK_MEMORY_TYPE_HOST_VISIBLE) {
+             result = vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+             goto fail_bo;
+          }
+          /* We can't create a heap from a host pointer. The imported memory will
+-          * only be usable for buffers */
++          * only be usable for buffers and linear images. Optimal images still
++          * require a heap and are rejected by the query and bind paths. */
+          mem->bo->map = mtl_new_buffer_with_bytes_no_copy(
+             dev->mtl_handle, host_info->pHostPointer, mem->vk.size);
+          if (!mem->bo->map) {

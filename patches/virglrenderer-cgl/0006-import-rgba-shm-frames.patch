@@ -1,0 +1,152 @@
+Tracks-upstream: none. ADR 0006 phase 4: let the CGL desktop show RGBA
+shared-memory frames. DXMT (Neptune) exports R8G8B8A8; patch 0005 only
+byte-copies BGRA/BGRX into the BGRA IOSurface and rejected format 67, so a
+DXMT window stayed black on the CGL desktop. Read the frame through an RGBA
+linear texture view of the no-copy buffer and write the IOSurface texture in
+a compute pass; Metal stores each texel in the destination's order. Also
+release the IOSurface and texture when an import fails.
+Checked 2026-10-12; no upstream counterpart (upstream carries no CGL backend).
+Assisted-by: LLM
+
+--- a/src/vrend/vrend_cgl.m
++++ b/src/vrend/vrend_cgl.m
+@@ -5,6 +5,7 @@
+ #include <IOSurface/IOSurface.h>
+ #include <Foundation/Foundation.h>
+ #include <Metal/Metal.h>
++#include <stdbool.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <sys/mman.h>
+@@ -110,7 +111,9 @@
+       texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+       width:width height:height mipmapped:NO];
+    descriptor.storageMode = MTLStorageModeShared;
+-   descriptor.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
++   /* ShaderWrite lets an RGBA shared-memory import convert into it. */
++   descriptor.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
++                      MTLTextureUsageRenderTarget;
+    id<MTLTexture> native = [device newTextureWithDescriptor:descriptor iosurface:backing plane:0];
+    if (!native) { CFRelease(backing); return -1; }
+    *surface = backing;
+@@ -132,16 +135,51 @@
+    id<MTLBuffer> buffer;
+    id<MTLCommandQueue> queue;
+    id<MTLTexture> texture;
++   /* RGBA frames: an RGBA view of the buffer, converted by a compute pass. */
++   id<MTLTexture> source;
+    uint32_t offset, stride, width, height;
+    uint64_t last_refresh_ns;
+ };
+ 
++/* Read the RGBA view and write the BGRA IOSurface texture; Metal stores each
++ * texel in the destination's channel order. */
++static id<MTLComputePipelineState> cgl_rgba_pipeline(id<MTLDevice> device)
++{
++   static id<MTLComputePipelineState> pipeline;
++   if (pipeline)
++      return pipeline;
++   NSString *source =
++      @"#include <metal_stdlib>\n"
++       "using namespace metal;\n"
++       "kernel void rgba_to_bgra(texture2d<float, access::read> src [[texture(0)]],\n"
++       "                         texture2d<float, access::write> dst [[texture(1)]],\n"
++       "                         uint2 gid [[thread_position_in_grid]]) {\n"
++       "   if (gid.x < dst.get_width() && gid.y < dst.get_height())\n"
++       "      dst.write(src.read(gid), gid);\n"
++       "}\n";
++   NSError *error = nil;
++   id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:&error];
++   id<MTLFunction> function = [library newFunctionWithName:@"rgba_to_bgra"];
++   if (function)
++      pipeline = [device newComputePipelineStateWithFunction:function error:&error];
++   [function release];
++   [library release];
++   if (!pipeline)
++      fprintf(stderr, "CGL: RGBA frame conversion unavailable: %s\n",
++              error ? error.localizedDescription.UTF8String : "unknown error");
++   return pipeline;
++}
++
+ int virgl_cgl_import_shm(int fd, uint64_t size, uint32_t offset, uint32_t stride,
+                          unsigned width, unsigned height, unsigned format,
+                          void **surface, void **texture, void **import)
+ {
+-   /* The IOSurface is BGRA; a byte copy keeps only BGRA/BGRX correct. */
+-   if (format != VIRGL_FORMAT_B8G8R8A8_UNORM && format != VIRGL_FORMAT_B8G8R8X8_UNORM) {
++   /* The IOSurface is BGRA. BGRA/BGRX frames are copied as bytes; RGBA/RGBX
++    * frames (DXMT exports R8G8B8A8) go through a compute conversion. */
++   const bool rgba = format == VIRGL_FORMAT_R8G8B8A8_UNORM ||
++                     format == VIRGL_FORMAT_R8G8B8X8_UNORM;
++   if (!rgba && format != VIRGL_FORMAT_B8G8R8A8_UNORM &&
++       format != VIRGL_FORMAT_B8G8R8X8_UNORM) {
+       fprintf(stderr, "CGL: shared-memory frame format %u is not imported\n", format);
+       return -1;
+    }
+@@ -162,17 +200,37 @@
+    id<MTLBuffer> buffer = [target.device newBufferWithBytesNoCopy:mapping length:length
+                            options:MTLResourceStorageModeShared deallocator:nil];
+    id<MTLCommandQueue> queue = [target.device newCommandQueue];
++   id<MTLTexture> view = nil;
++   if (rgba && buffer) {
++      NSUInteger align = [target.device
++         minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatRGBA8Unorm];
++      MTLTextureDescriptor *descriptor = [MTLTextureDescriptor
++         texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
++         width:width height:height mipmapped:NO];
++      descriptor.storageMode = MTLStorageModeShared;
++      descriptor.usage = MTLTextureUsageShaderRead;
++      if (offset % align == 0 && stride % align == 0 && cgl_rgba_pipeline(target.device))
++         view = [buffer newTextureWithDescriptor:descriptor offset:offset bytesPerRow:stride];
++      if (!view)
++         fprintf(stderr, "CGL: RGBA frame (offset %u, stride %u) cannot be converted\n",
++                 offset, stride);
++   }
+    struct cgl_import *state = calloc(1, sizeof(*state));
+-   if (!buffer || !queue || !state) {
++   if (!buffer || !queue || !state || (rgba && !view)) {
++      [view release];
+       [buffer release];
+       [queue release];
+       free(state);
+       munmap(mapping, length);
++      virgl_cgl_release_surface(*surface);
++      [(id<MTLTexture>)*texture release];
++      *surface = NULL;
++      *texture = NULL;
+       return -1;
+    }
+    *state = (struct cgl_import){
+       .mapping = mapping, .length = length, .buffer = buffer, .queue = queue,
+-      .texture = target, .offset = offset, .stride = stride,
++      .texture = target, .source = view, .offset = offset, .stride = stride,
+       .width = width, .height = height,
+    };
+    *import = state;
+@@ -195,6 +253,18 @@
+    state->last_refresh_ns = now_ns;
+    glFlush();
+    id<MTLCommandBuffer> commands = [state->queue commandBuffer];
++   if (state->source) {
++      id<MTLComputeCommandEncoder> convert = [commands computeCommandEncoder];
++      [convert setComputePipelineState:cgl_rgba_pipeline(state->texture.device)];
++      [convert setTexture:state->source atIndex:0];
++      [convert setTexture:state->texture atIndex:1];
++      [convert dispatchThreads:MTLSizeMake(state->width, state->height, 1)
++         threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
++      [convert endEncoding];
++      [commands commit];
++      [commands waitUntilCompleted];
++      return;
++   }
+    id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+    [blit copyFromBuffer:state->buffer sourceOffset:state->offset
+         sourceBytesPerRow:state->stride
+@@ -212,6 +282,7 @@
+    struct cgl_import *state = import;
+    if (!state)
+       return;
++   [state->source release];
+    [state->buffer release];
+    [state->queue release];
+    munmap(state->mapping, state->length);

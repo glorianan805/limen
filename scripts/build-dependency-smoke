@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+. "$project_dir/scripts/lib/ensure-pinned-container-image"
+sdk_image=registry.gitlab.steamos.cloud/proton/steamrt4/sdk/arm64-llvm@sha256:99db33ac7a587feb12e91150787b5e7ca5380d5506ae019574b44d3c7b611f7a
+output=${1:?usage: build-dependency-smoke absolute-output-directory}
+mkdir -p "$output"
+ensure_pinned_container_image "$sdk_image"
+for abi in i686 x86_64; do
+    docker run --rm --platform linux/arm64 --env SOURCE_DATE_EPOCH=1788504814 \
+        --volume "$project_dir/guest:/source:ro" --volume "$output:/out" "$sdk_image" \
+        "$abi-w64-mingw32-gcc" -std=c11 -O2 -Wall -Wextra -Werror -static \
+        /source/dependency-smoke/dependency-smoke.c -o "/out/dependency-probe-$abi.exe"
+    case "$abi" in i686) clr_abi=x86 ;; x86_64) clr_abi=x64 ;; esac
+    docker run --rm --platform linux/arm64 --env SOURCE_DATE_EPOCH=1788504814 \
+        --volume "$project_dir/guest:/source:ro" --volume "$output:/out" "$sdk_image" \
+        "$abi-w64-mingw32-gcc" -std=c11 -O2 -Wall -Wextra -Werror -static \
+        /source/dependency-smoke/clr-host.c -o "/out/clr-host-$clr_abi.exe"
+done

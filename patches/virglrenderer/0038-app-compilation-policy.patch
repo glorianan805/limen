@@ -1,0 +1,38 @@
+Subject: [PATCH] vkr: apply named per-app compilation choices before driver creation
+
+Local Limen data-only control bridge. Apply policy in the isolated context
+process before driver options are cached. Normal launches reuse the warmest
+whole cache for that application identity across scheduling choices. Separate
+cache arms require the explicit measurement policy; prefixes and saves never move.
+MoltenVK uses VK_EXT_layer_settings so its cached global environment cannot
+override the later per-app choice. Other host drivers keep their existing path.
+MoltenVK's documented instance-settings API is used without driver changes.
+Assisted-by: LLM
+
+--- a/src/venus/vkr_instance.c
++++ b/src/venus/vkr_instance.c
+@@ -6,3 +6,4 @@
+ #include "vkr_instance.h"
++#include "limen_host_compilation_policy.h"
+ 
+ #include "venus-protocol/vn_protocol_renderer_instance.h"
+@@ -205,4 +206,19 @@
+    create_info->pApplicationInfo = &app_info;
+ 
++   if (!limen_apply_host_compilation_policy(app_info.pApplicationName ?
++                                        app_info.pApplicationName : "unknown")) {
++      args->ret = VK_ERROR_INITIALIZATION_FAILED;
++      return;
++   }
++
++   struct limen_mvk_compilation_settings mvk_settings;
++   args->ret = limen_prepare_mvk_compilation_settings(
++      ctx->get_proc_addr, vk->EnumerateInstanceExtensionProperties,
++      create_info, ext_names, ARRAY_SIZE(ext_names), &mvk_settings);
++   if (args->ret != VK_SUCCESS) {
++      vkr_log("per-app host compilation settings failed: %d", args->ret);
++      return;
++   }
++
+    struct vkr_instance *instance = vkr_context_alloc_object(
+       ctx, sizeof(*instance), VK_OBJECT_TYPE_INSTANCE, args->pInstance);

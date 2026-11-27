@@ -1,0 +1,139 @@
+#!/bin/sh
+# Boot a disposable copy of the dev runtime disk with two shares (one
+# read-write, one read-only) on the shared-folders virtio-fs device, run
+# guest/share-smoke/share-smoke.sh as PID 1, change the share list while the
+# guest runs, and check the results from the Mac side. No GPU or display.
+#
+# The guest script is written into the disposable disk only; the source disk
+# is never modified. Evidence stays in build/results/shared-folder-smoke-*/.
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+. "$project_dir/scripts/lib/cargo-cache-env"
+kernel="$project_dir/build/boot/linux-6.18.52-4k/Image"
+initrd="$project_dir/build/boot/alpine-3.24.2/initramfs-limen"
+source_disk="$project_dir/build/guest/runtime-dev.ext4"
+debugfs=/opt/homebrew/opt/e2fsprogs/sbin/debugfs
+e2fsck=/opt/homebrew/opt/e2fsprogs/sbin/e2fsck
+result_dir="$project_dir/build/results/shared-folder-smoke-$(date +%Y%m%dT%H%M%S)"
+
+grep -qx 'CONFIG_VIRTIO_FS=y' "$project_dir/build/boot/linux-6.18.52-4k/config" || {
+    printf '%s\n' 'the guest kernel lacks virtio-fs; run scripts/build-linux-4k' >&2
+    exit 1
+}
+for artifact in "$kernel" "$initrd" "$source_disk" "$debugfs" "$e2fsck"; do
+    test -s "$artifact" || { printf '%s\n' "missing $artifact" >&2; exit 1; }
+done
+
+cargo build --locked -p limen-vmm --bin limen-vmm
+binary="$CARGO_TARGET_DIR/debug/limen-vmm"
+codesign --force --sign - --entitlements "$project_dir/config/limen-vmm.entitlements" "$binary" >/dev/null
+
+mkdir -p "$result_dir/rw/tree" "$result_dir/ro" "$result_dir/late"
+printf 'live\n' > "$result_dir/late/hello.txt"
+shares_file="$result_dir/shared-folders.toml"
+printf '[[shared_folders]]\nname = "rw"\npath = "%s"\n\n[[shared_folders]]\nname = "ro"\npath = "%s"\nread_only = true\n' \
+    "$result_dir/rw" "$result_dir/ro" > "$shares_file"
+rw="$result_dir/rw"
+ro="$result_dir/ro"
+head -c 33554432 /dev/urandom > "$rw/input.bin"
+expected_sha=$(shasum -a 256 "$rw/input.bin" | awk '{print $1}')
+printf 'read-only text\n' > "$ro/readme.txt"
+# A game-like tree: many small files across directories.
+i=0
+while test "$i" -lt 40; do
+    mkdir -p "$rw/tree/d$i"
+    j=0
+    while test "$j" -lt 50; do
+        printf '%s %s\n' "$i" "$j" > "$rw/tree/d$i/f$j.dat"
+        j=$((j + 1))
+    done
+    i=$((i + 1))
+done
+
+disk="$result_dir/runtime.ext4"
+cp -c "$source_disk" "$disk"
+cat > "$result_dir/debugfs.cmd" <<EOF
+write $project_dir/guest/share-smoke/share-smoke.sh /usr/sbin/limen-share-smoke
+set_inode_field /usr/sbin/limen-share-smoke mode 0100755
+EOF
+"$debugfs" -w -f "$result_dir/debugfs.cmd" "$disk" > "$result_dir/debugfs.log" 2>&1
+"$e2fsck" -fn "$disk" > "$result_dir/e2fsck-before.log" 2>&1 || {
+    printf '%s\n' "disposable disk failed e2fsck -fn; see $result_dir/e2fsck-before.log" >&2
+    exit 1
+}
+
+# Once the guest reports it is waiting, swap ro for late, the way
+# Limen.app rewrites the list when Settings change.
+(
+    i=0
+    while test "$i" -lt 600 && ! grep -q LIMEN_SHARE_WAITING_FOR_LIVE_CHANGE "$result_dir/guest.log" 2>/dev/null; do
+        sleep 0.2
+        i=$((i + 1))
+    done
+    printf '[[shared_folders]]\nname = "rw"\npath = "%s"\n\n[[shared_folders]]\nname = "late"\npath = "%s"\n' \
+        "$result_dir/rw" "$result_dir/late" > "$shares_file.new"
+    mv "$shares_file.new" "$shares_file"
+) &
+
+python3 "$project_dir/tools/run_bounded.py" \
+    --timeout 180 \
+    --log "$result_dir/guest.log" \
+    --stderr-log "$result_dir/host.log" \
+    -- "$binary" hvf-boot \
+        --kernel "$kernel" \
+        --initrd "$initrd" \
+        --disk "$disk" \
+        --cpus 2 --memory-mib 2048 \
+        --share "rw=$rw" \
+        --share-read-only "ro=$ro" \
+        --shared-folders-file "$shares_file" \
+        --command-line "console=ttyAMA0 loglevel=3 root=/dev/vda rootfstype=ext4 rw init=/usr/sbin/limen-share-smoke" \
+        --success-marker LIMEN_SHARE_SMOKE_DONE \
+    || true
+
+log="$result_dir/guest.log"
+failures=0
+expect() {
+    if grep -q "$1" "$log"; then
+        printf 'ok   %s\n' "$2"
+    else
+        printf 'FAIL %s\n' "$2"
+        failures=$((failures + 1))
+    fi
+}
+host_check() {
+    if eval "$1"; then printf 'ok   %s\n' "$2"; else printf 'FAIL %s\n' "$2"; failures=$((failures + 1)); fi
+}
+expect LIMEN_SHARE_VIRTIOFS_REGISTERED "guest kernel has virtiofs"
+expect 'LIMEN_SHARE_TAG:Shared' "the shared-folders device is visible by tag"
+expect 'LIMEN_SHARE_LIST:ro rw' "both shares are listed in /mnt/mac/Shared"
+expect 'LIMEN_SHARE_LIVE_OK:live' "a share added live appears and a removed one disappears"
+expect "LIMEN_SHARE_INPUT_SHA256:$expected_sha" "guest reads the Mac file byte-for-byte"
+expect 'LIMEN_SHARE_RO_TEXT:read-only text' "guest reads the read-only share"
+expect LIMEN_SHARE_CHECK_OK:ro-create-refused "read-only share refuses new files"
+expect LIMEN_SHARE_CHECK_OK:ro-delete-refused "read-only share refuses deletes"
+expect 'LIMEN_SHARE_TREE_FILES:2000' "guest walks a 2000-file tree"
+expect LIMEN_SHARE_UNMOUNTED "shares unmount cleanly"
+expect LIMEN_SHARE_SMOKE_DONE "guest script finished"
+if grep -q LIMEN_SHARE_CHECK_FAILED "$log"; then
+    grep LIMEN_SHARE_CHECK_FAILED "$log" | sed 's/^/FAIL /'
+    failures=$((failures + 1))
+fi
+host_check 'test "$(head -1 "$rw/out/created.txt")" = "written by the guest"' "Mac sees the guest's new file"
+host_check 'test "$(tail -c 8 "$rw/out/created.txt")" = appended' "Mac sees the guest's append"
+host_check 'test "$(stat -f %Lp "$rw/out/created.txt")" = 600' "chmod reached the Mac file"
+host_check 'test "$(date -r "$(stat -f %m "$rw/out/created.txt")" +%Y)" = 2001 || grep -q appended "$rw/out/created.txt"' "timestamps set (or later append)"
+host_check 'test "$(cat "$rw/out/renamed/b/c/deep.txt")" = nested' "rename then write beneath the renamed directory"
+host_check 'test "$(readlink "$rw/out/link")" = created.txt' "symlink created on the Mac"
+host_check 'test "$(stat -f %l "$rw/out/created.txt")" = 2' "hard link created on the Mac"
+host_check 'test ! -e "$rw/out/deleted.txt"' "delete reached the Mac"
+host_check 'test "$(cat "$rw/out/truncate.txt")" = abc' "truncate reached the Mac"
+host_check 'test "$(stat -f %z "$rw/out/written.bin")" = 67108864' "64 MiB guest write landed"
+host_check 'test ! -e "$ro/new" && test -e "$ro/readme.txt"' "read-only folder unchanged"
+grep -E 'LIMEN_SHARE_(READ|WRITE|WALK)_MS|LIMEN_SHARE_DF' "$log" || true
+"$e2fsck" -fn "$disk" > "$result_dir/e2fsck-after.log" 2>&1 \
+    && printf '%s\n' 'ok   disposable disk clean after the run' \
+    || printf '%s\n' "note: disposable disk not clean after poweroff -f (see e2fsck-after.log)"
+printf '%s\n' "evidence: $result_dir"
+test "$failures" -eq 0

@@ -1,0 +1,48 @@
+schema_version = 1
+id = "example-d3d11"
+
+[game]
+name = "Example D3D11 Game"
+store = "steam"
+app_id = "000000"
+executable = "bin/game.exe"
+branch = "stable"
+
+[runtime]
+bundle = "baseline-2026-09"
+proton = "proton-pinned-example"
+fex = "fex-pinned-example"
+
+[[graphics]]
+backend = "neptune-dxmt"
+status = "testing"
+translator = "dxmt"
+
+[graphics.requirements]
+backend_features = ["d3d11"]
+
+[[graphics]]
+backend = "venus-molten-vk"
+status = "testing"
+translator = "dxvk"
+
+[graphics.requirements]
+minimum_vulkan_api = "1.3"
+vulkan_features = ["timelineSemaphore"]
+vulkan_extensions = ["VK_EXT_robustness2"]
+backend_features = ["hardware-device"]
+
+[graphics.requirements.minimum_vulkan_limits]
+maxPerStageDescriptorSamplers = 16
+
+[launch]
+arguments = ["--example"]
+
+[launch.environment]
+EXAMPLE_SETTING = "1"
+
+[validation]
+scenario = "Repeat the same 90-second traversal from a fixed save"
+duration_seconds = 90
+resolution = "1920x1080"
+settings = "medium, motion blur off"

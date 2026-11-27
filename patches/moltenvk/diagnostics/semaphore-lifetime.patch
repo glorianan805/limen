@@ -1,0 +1,431 @@
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKQueue.h b/MoltenVK/MoltenVK/GPUObjects/MVKQueue.h
+index a69ebb0..e5e2fca 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKQueue.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKQueue.h
+@@ -180,6 +180,7 @@ public:
+ 
+ 	void encodeWait(id<MTLCommandBuffer> mtlCmdBuff);
+ 	void encodeSignal(id<MTLCommandBuffer> mtlCmdBuff);
++	void limenTrace(const char* phase, uint64_t submissionID, id<MTLCommandBuffer> mtlCmdBuff = nil);
+ 	MVKSemaphoreSubmitInfo(const VkSemaphoreSubmitInfo& semaphoreSubmitInfo);
+ 	MVKSemaphoreSubmitInfo(const VkSemaphore semaphore, VkPipelineStageFlags stageMask);
+ 	MVKSemaphoreSubmitInfo(const MVKSemaphoreSubmitInfo& other);
+@@ -274,6 +275,7 @@ protected:
+ 	id<MTLCommandBuffer> _activeMTLCommandBuffer = nil;
+ 	MVKCommandUse _commandUse = kMVKCommandUseNone;
+ 	bool _emulatedWaitDone = false;		//Used to track if we've already waited for emulated semaphores.
++	uint64_t _limenTraceID = 0;
+ };
+ 
+ 
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm b/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
+index 42e5646..d0abe71 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
+@@ -24,9 +24,44 @@
+ #include "MVKFoundation.h"
+ #include "MVKOSExtensions.h"
+ #include "MVKGPUCapture.h"
++#include <cstdio>
++#include <cstdlib>
++#include <limits.h>
++#include <unistd.h>
+ 
+ using namespace std;
+ 
++static atomic<uint64_t> _limenNextQueueSubmissionTraceID { 1 };
++
++static bool mvkLimenSubmissionTraceEnabled() {
++	return true;
++}
++
++static FILE* mvkLimenSubmissionTraceStream() {
++	static FILE* stream = []() -> FILE* {
++		const char* base = getenv("LIMEN_MVK_SEMAPHORE_TRACE_FILE");
++		if (!base || !base[0]) { base = "/tmp/limen-mvk-semaphore-trace"; }
++		char path[PATH_MAX];
++		snprintf(path, sizeof(path), "%s.%d.log", base, getpid());
++		FILE* file = fopen(path, "a");
++		if (!file) { return stderr; }
++		setvbuf(file, nullptr, _IOLBF, 0);
++		return file;
++	}();
++	return stream;
++}
++
++static void mvkLimenTraceSubmission(uint64_t submissionID, const char* phase, id<MTLCommandBuffer> mtlCmdBuff) {
++	if (!mvkLimenSubmissionTraceEnabled()) { return; }
++	FILE* stream = mvkLimenSubmissionTraceStream();
++	fprintf(stream,
++			"LIMEN_MVK_SUBMISSION id=%llu phase=%s cmd=%p\n",
++			(unsigned long long)submissionID,
++			phase,
++			(void*)mtlCmdBuff);
++	fflush(stream);
++}
++
+ 
+ #pragma mark -
+ #pragma mark MVKQueueFamily
+@@ -373,12 +408,16 @@ void MVKSemaphoreSubmitInfo::encodeSignal(id<MTLCommandBuffer> mtlCmdBuff) {
+ 	if (_semaphore) { _semaphore->encodeSignal(mtlCmdBuff, value); }
+ }
+ 
++void MVKSemaphoreSubmitInfo::limenTrace(const char* phase, uint64_t submissionID, id<MTLCommandBuffer> mtlCmdBuff) {
++	if (_semaphore) { _semaphore->limenTrace(phase, value, mtlCmdBuff, submissionID); }
++}
++
+ MVKSemaphoreSubmitInfo::MVKSemaphoreSubmitInfo(const VkSemaphoreSubmitInfo& semaphoreSubmitInfo) :
+ 	_semaphore((MVKSemaphore*)semaphoreSubmitInfo.semaphore),
+ 	value(semaphoreSubmitInfo.value),
+ 	stageMask(semaphoreSubmitInfo.stageMask),
+ 	deviceIndex(semaphoreSubmitInfo.deviceIndex) {
+-		if (_semaphore) { _semaphore->retain(); }
++		if (_semaphore) { _semaphore->retain(); _semaphore->limenTrace("submission-retain", value); }
+ }
+ 
+ MVKSemaphoreSubmitInfo::MVKSemaphoreSubmitInfo(const VkSemaphore semaphore,
+@@ -387,7 +426,7 @@ MVKSemaphoreSubmitInfo::MVKSemaphoreSubmitInfo(const VkSemaphore semaphore,
+ 	value(0),
+ 	stageMask(stageMask),
+ 	deviceIndex(0) {
+-		if (_semaphore) { _semaphore->retain(); }
++		if (_semaphore) { _semaphore->retain(); _semaphore->limenTrace("submission-retain", value); }
+ }
+ 
+ MVKSemaphoreSubmitInfo::MVKSemaphoreSubmitInfo(const MVKSemaphoreSubmitInfo& other) :
+@@ -395,7 +434,7 @@ MVKSemaphoreSubmitInfo::MVKSemaphoreSubmitInfo(const MVKSemaphoreSubmitInfo& oth
+ 	value(other.value),
+ 	stageMask(other.stageMask),
+ 	deviceIndex(other.deviceIndex) {
+-		if (_semaphore) { _semaphore->retain(); }
++		if (_semaphore) { _semaphore->retain(); _semaphore->limenTrace("submission-copy-retain", value); }
+ }
+ 
+ MVKSemaphoreSubmitInfo& MVKSemaphoreSubmitInfo::operator=(const MVKSemaphoreSubmitInfo& other) {
+@@ -411,7 +450,7 @@ MVKSemaphoreSubmitInfo& MVKSemaphoreSubmitInfo::operator=(const MVKSemaphoreSubm
+ }
+ 
+ MVKSemaphoreSubmitInfo::~MVKSemaphoreSubmitInfo() {
+-	if (_semaphore) { _semaphore->release(); }
++	if (_semaphore) { _semaphore->limenTrace("submission-release", value); _semaphore->release(); }
+ }
+ 
+ MVKCommandBufferSubmitInfo::MVKCommandBufferSubmitInfo(const VkCommandBufferSubmitInfo& commandBufferInfo) :
+@@ -466,7 +505,11 @@ VkResult MVKQueueCommandBufferSubmission::execute() {
+ 	_queue->_submissionCaptureScope->beginScope();
+ 
+ 	// If using encoded semaphore waiting, do so now.
+-	for (auto& ws : _waitSemaphores) { ws.encodeWait(getActiveMTLCommandBuffer()); }
++	for (auto& ws : _waitSemaphores) {
++		auto mtlCmdBuff = getActiveMTLCommandBuffer();
++		ws.limenTrace("encode-wait", _limenTraceID, mtlCmdBuff);
++		ws.encodeWait(mtlCmdBuff);
++	}
+ 
+ 	// Wait time from an async vkQueueSubmit() call to starting submit and encoding of the command buffers
+ 	addPerformanceInterval(_queue->getPerformanceStats().queue.waitSubmitCommandBuffers, _creationTime);
+@@ -475,7 +518,11 @@ VkResult MVKQueueCommandBufferSubmission::execute() {
+ 	submitCommandBuffers();
+ 
+ 	// If using encoded semaphore signaling, do so now.
+-	for (auto& ss : _signalSemaphores) { ss.encodeSignal(getActiveMTLCommandBuffer()); }
++	for (auto& ss : _signalSemaphores) {
++		auto mtlCmdBuff = getActiveMTLCommandBuffer();
++		ss.limenTrace("encode-signal", _limenTraceID, mtlCmdBuff);
++		ss.encodeSignal(mtlCmdBuff);
++	}
+ 
+ 	// Commit the last MTLCommandBuffer.
+ 	// Nothing after this because callback might destroy this instance before this function ends.
+@@ -544,9 +591,11 @@ VkResult MVKQueueCommandBufferSubmission::commitActiveMTLCommandBuffer(bool sign
+ 	// may destroy this instance before this function ends.
+ 	id<MTLCommandBuffer> mtlCmdBuff = signalCompletion ? getActiveMTLCommandBuffer() : _activeMTLCommandBuffer;
+ 	_activeMTLCommandBuffer = nil;
++	mvkLimenTraceSubmission(_limenTraceID, "commit", mtlCmdBuff);
+ 
+ 	uint64_t startTime = getPerformanceTimestamp();
+ 	[mtlCmdBuff addCompletedHandler: ^(id<MTLCommandBuffer> mtlCB) {
++		mvkLimenTraceSubmission(_limenTraceID, "complete", mtlCB);
+ 		addPerformanceInterval(getPerformanceStats().queue.mtlCommandBufferExecution, startTime);
+ 		if (signalCompletion) { this->finish(); }	// Must be the last thing the completetion callback does.
+ 	}];
+@@ -575,7 +624,10 @@ void MVKQueueCommandBufferSubmission::finish() {
+ 	_queue->_submissionCaptureScope->endScope();
+ 
+ 	// If using inline semaphore signaling, do so now.
+-	for (auto& ss : _signalSemaphores) { ss.encodeSignal(nil); }
++	for (auto& ss : _signalSemaphores) {
++		ss.limenTrace("completion-signal", _limenTraceID);
++		ss.encodeSignal(nil);
++	}
+ 
+ 	// If a fence exists, signal it.
+ 	if (_fence) { _fence->signal(); }
+@@ -595,6 +647,7 @@ MVKQueueCommandBufferSubmission::MVKQueueCommandBufferSubmission(MVKQueue* queue
+ 					   pSubmit ? pSubmit->pWaitSemaphoreInfos : nullptr),
+ 	_fence((MVKFence*)fence),
+ 	_commandUse(cmdUse) {
++	_limenTraceID = _limenNextQueueSubmissionTraceID.fetch_add(1, memory_order_relaxed);
+ 	
+ 	if (_fence) { _fence->retain(); }
+ 
+@@ -606,6 +659,8 @@ MVKQueueCommandBufferSubmission::MVKQueueCommandBufferSubmission(MVKQueue* queue
+ 			_signalSemaphores.emplace_back(pSubmit->pSignalSemaphoreInfos[i]);
+ 		}
+ 	}
++	for (auto& ws : _waitSemaphores) { ws.limenTrace("capture-wait", _limenTraceID); }
++	for (auto& ss : _signalSemaphores) { ss.limenTrace("capture-signal", _limenTraceID); }
+ }
+ 
+ // On device loss, the fence and signal semaphores may be signalled early, and they might then
+@@ -622,6 +677,7 @@ MVKQueueCommandBufferSubmission::MVKQueueCommandBufferSubmission(MVKQueue* queue
+ 
+ 	_fence((MVKFence*)fence),
+ 	_commandUse(cmdUse) {
++	_limenTraceID = _limenNextQueueSubmissionTraceID.fetch_add(1, memory_order_relaxed);
+ 	
+ 	if (_fence) { _fence->retain(); }
+ 
+@@ -653,11 +709,14 @@ MVKQueueCommandBufferSubmission::MVKQueueCommandBufferSubmission(MVKQueue* queue
+ 			for (uint32_t i = 0; i < ssvCnt; i++) {
+ 				_signalSemaphores[i].value = pTimelineSubmit->pSignalSemaphoreValues[i];
+ 			}
+-        }
++		}
+     }
++	for (auto& ws : _waitSemaphores) { ws.limenTrace("capture-wait", _limenTraceID); }
++	for (auto& ss : _signalSemaphores) { ss.limenTrace("capture-signal", _limenTraceID); }
+ }
+ 
+ MVKQueueCommandBufferSubmission::~MVKQueueCommandBufferSubmission() {
++	mvkLimenTraceSubmission(_limenTraceID, "destroy", nil);
+ 	if (_fence) { _fence->release(); }
+ }
+ 
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKSync.h b/MoltenVK/MoltenVK/GPUObjects/MVKSync.h
+index 9de3b50..a26e187 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKSync.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKSync.h
+@@ -125,6 +125,13 @@ public:
+ 	/** Returns the type of this semaphore. */
+ 	virtual VkSemaphoreType getSemaphoreType() { return VK_SEMAPHORE_TYPE_BINARY; }
+ 
++	/** Limen diagnostic: stable identity and lifetime state for one semaphore. */
++	uint64_t getLimenTraceID() const { return _limenTraceID; }
++	void limenTrace(const char* phase,
++					 uint64_t value = 0,
++					 id<MTLCommandBuffer> mtlCmdBuff = nil,
++					 uint64_t submissionID = 0);
++
+ 	/**
+ 	 * Wait for this semaphore to be signaled.
+ 	 *
+@@ -209,10 +216,13 @@ public:
+ 
+ #pragma mark Construction
+ 
+-    MVKSemaphore(MVKDevice* device, const VkSemaphoreCreateInfo* pCreateInfo) : MVKVulkanAPIDeviceObject(device) {}
++	MVKSemaphore(MVKDevice* device, const VkSemaphoreCreateInfo* pCreateInfo);
+ 
+ protected:
+ 	void propagateDebugName() override {}
++	virtual const char* limenTraceImplementation() const { return "base"; }
++	virtual id<MTLEvent> limenTraceMetalEvent() const { return nil; }
++	uint64_t _limenTraceID = 0;
+ 
+ };
+ 
+@@ -241,6 +251,9 @@ public:
+ 	                        const VkImportMetalSharedEventInfoEXT* pImportInfo);
+ 
+ 	~MVKSemaphoreSingleQueue() override;
++
++protected:
++	const char* limenTraceImplementation() const override { return "single-queue"; }
+ };
+ 
+ 
+@@ -267,6 +280,8 @@ public:
+ 	~MVKSemaphoreMTLEvent() override;
+ 
+ protected:
++	const char* limenTraceImplementation() const override { return "binary-mtl-event"; }
++	id<MTLEvent> limenTraceMetalEvent() const override { return _mtlEvent; }
+ 	id<MTLEvent> _mtlEvent;
+ 	std::atomic<uint64_t> _mtlEventValue;
+ };
+@@ -289,8 +304,10 @@ public:
+ 						 const VkSemaphoreCreateInfo* pCreateInfo,
+ 						 const VkExportMetalObjectCreateInfoEXT* pExportInfo,
+ 						 const VkImportMetalSharedEventInfoEXT* pImportInfo);
++	~MVKSemaphoreEmulated() override;
+ 
+ protected:
++	const char* limenTraceImplementation() const override { return "emulated"; }
+ 	MVKSemaphoreImpl _blocker;
+ 	id<MTLEvent> _mtlEvent;
+ 	std::atomic<uint64_t> _mtlEventValue;
+@@ -359,6 +376,8 @@ public:
+ 	~MVKTimelineSemaphoreMTLEvent() override;
+ 
+ protected:
++	const char* limenTraceImplementation() const override { return "timeline-mtl-shared-event"; }
++	id<MTLEvent> limenTraceMetalEvent() const override { return _mtlEvent; }
+ 	id<MTLSharedEvent> _mtlEvent = nil;
+ 	std::mutex _lock;
+ 	std::unordered_set<MVKFenceSitter*> _sitters;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKSync.mm b/MoltenVK/MoltenVK/GPUObjects/MVKSync.mm
+index 3402287..ed25a68 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKSync.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKSync.mm
+@@ -19,9 +19,58 @@
+ #include "MVKSync.h"
+ #include "MVKFoundation.h"
+ #include "MVKInstance.h"
++#include <cstdio>
++#include <cstdlib>
++#include <limits.h>
++#include <unistd.h>
+ 
+ using namespace std;
+ 
++static atomic<uint64_t> _limenNextSemaphoreTraceID { 1 };
++
++static bool mvkLimenSemaphoreTraceEnabled() {
++	return true;
++}
++
++static FILE* mvkLimenSemaphoreTraceStream() {
++	static FILE* stream = []() -> FILE* {
++		const char* base = getenv("LIMEN_MVK_SEMAPHORE_TRACE_FILE");
++		if (!base || !base[0]) { base = "/tmp/limen-mvk-semaphore-trace"; }
++		char path[PATH_MAX];
++		snprintf(path, sizeof(path), "%s.%d.log", base, getpid());
++		FILE* file = fopen(path, "a");
++		if (!file) { return stderr; }
++		setvbuf(file, nullptr, _IOLBF, 0);
++		return file;
++	}();
++	return stream;
++}
++
++MVKSemaphore::MVKSemaphore(MVKDevice* device, const VkSemaphoreCreateInfo* pCreateInfo) :
++	MVKVulkanAPIDeviceObject(device),
++	_limenTraceID(_limenNextSemaphoreTraceID.fetch_add(1, memory_order_relaxed)) {}
++
++void MVKSemaphore::limenTrace(const char* phase,
++								 uint64_t value,
++								 id<MTLCommandBuffer> mtlCmdBuff,
++								 uint64_t submissionID) {
++	if (!mvkLimenSemaphoreTraceEnabled()) { return; }
++	const char* semaphoreType = getSemaphoreType() == VK_SEMAPHORE_TYPE_TIMELINE ? "timeline" : "binary";
++	FILE* stream = mvkLimenSemaphoreTraceStream();
++	fprintf(stream,
++			"LIMEN_MVK_SEMAPHORE id=%llu phase=%s type=%s impl=%s event=%p value=%llu cmd=%p submit=%llu refs=%u\n",
++			(unsigned long long)_limenTraceID,
++			phase,
++			semaphoreType,
++			limenTraceImplementation(),
++			(void*)limenTraceMetalEvent(),
++			(unsigned long long)value,
++			(void*)mtlCmdBuff,
++			(unsigned long long)submissionID,
++			_refCount.load(memory_order_relaxed));
++	fflush(stream);
++}
++
+ 
+ #pragma mark -
+ #pragma mark MVKSemaphoreImpl
+@@ -108,9 +157,12 @@ MVKSemaphoreSingleQueue::MVKSemaphoreSingleQueue(MVKDevice* device,
+ 	if ((pImportInfo && pImportInfo->mtlSharedEvent) || (pExportInfo && pExportInfo->exportObjectType == VK_EXPORT_METAL_OBJECT_TYPE_METAL_SHARED_EVENT_BIT_EXT)) {
+ 		setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED, "vkCreateEvent(): MTLSharedEvent is not available with VkSemaphores that use implicit synchronization."));
+ 	}
++	limenTrace("create");
+ }
+ 
+-MVKSemaphoreSingleQueue::~MVKSemaphoreSingleQueue() = default;
++MVKSemaphoreSingleQueue::~MVKSemaphoreSingleQueue() {
++	limenTrace("metal-event-release");
++}
+ 
+ 
+ #pragma mark -
+@@ -133,6 +185,7 @@ void MVKSemaphoreMTLEvent::encodeDeferredSignal(id<MTLCommandBuffer> mtlCmdBuff,
+ }
+ 
+ VkResult MVKSemaphoreMTLEvent::importFd(VkSemaphoreImportFlags flags, VkExternalSemaphoreHandleTypeFlagBits handleType, int fd) {
++	limenTrace("import-fd", (uint64_t)(int64_t)fd);
+ 	if (handleType != VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT || fd != -1) {
+ 		return reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "importFd(): Only VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT with fd == -1 is supported.");
+ 	}
+@@ -154,6 +207,7 @@ VkResult MVKSemaphoreMTLEvent::importFd(VkSemaphoreImportFlags flags, VkExternal
+ }
+ 
+ VkResult MVKSemaphoreMTLEvent::exportFd(VkExternalSemaphoreHandleTypeFlagBits handleType, int *pFd) {
++	limenTrace("export-fd");
+ 	if (handleType != VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT) {
+ 		return reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE, "exportFd(): Only VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT is supported.");
+ 	}
+@@ -183,9 +237,11 @@ MVKSemaphoreMTLEvent::MVKSemaphoreMTLEvent(MVKDevice* device,
+ 	if (pImportInfo && pImportInfo->mtlSharedEvent) {
+ 		_mtlEvent = [pImportInfo->mtlSharedEvent retain];		// retained
+ 		_mtlEventValue = pImportInfo->mtlSharedEvent.signaledValue + 1;
++		limenTrace("create-imported-metal-shared-event", _mtlEventValue.load());
+ 	} else if (pExportInfo && pExportInfo->exportObjectType == VK_EXPORT_METAL_OBJECT_TYPE_METAL_SHARED_EVENT_BIT_EXT) {
+ 		_mtlEvent = [getMTLDevice() newSharedEvent];	//retained
+ 		_mtlEventValue = ((id<MTLSharedEvent>)_mtlEvent).signaledValue + 1;
++		limenTrace("create-export-metal-shared-event", _mtlEventValue.load());
+ 	} else {
+ 		// We might use importFd()/exportFd() so we need a MTLSharedEvent
+ 		// At creation, we might know about potential exports when
+@@ -193,10 +249,12 @@ MVKSemaphoreMTLEvent::MVKSemaphoreMTLEvent(MVKDevice* device,
+ 		// if imports might happen.
+ 		_mtlEvent = [getMTLDevice() newSharedEvent];			//retained
+ 		_mtlEventValue = 1;
++		limenTrace("create-default-shared-event", _mtlEventValue.load());
+ 	}
+ }
+ 
+ MVKSemaphoreMTLEvent::~MVKSemaphoreMTLEvent() {
++	limenTrace("metal-event-release", _mtlEventValue.load());
+     [_mtlEvent release];
+ }
+ 
+@@ -234,6 +292,11 @@ MVKSemaphoreEmulated::MVKSemaphoreEmulated(MVKDevice* device,
+ 	if ((pImportInfo && pImportInfo->mtlSharedEvent) || (pExportInfo && pExportInfo->exportObjectType == VK_EXPORT_METAL_OBJECT_TYPE_METAL_SHARED_EVENT_BIT_EXT)) {
+ 		setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED, "vkCreateEvent(): MTLSharedEvent is not available with VkSemaphores that use CPU emulation."));
+ 	}
++	limenTrace("create");
++}
++
++MVKSemaphoreEmulated::~MVKSemaphoreEmulated() {
++	limenTrace("metal-event-release");
+ }
+ 
+ 
+@@ -293,9 +356,11 @@ MVKTimelineSemaphoreMTLEvent::MVKTimelineSemaphoreMTLEvent(MVKDevice* device,
+ 	if (pTypeCreateInfo) {
+ 		_mtlEvent.signaledValue = pTypeCreateInfo->initialValue;
+ 	}
++	limenTrace("create-timeline-shared-event", pTypeCreateInfo ? pTypeCreateInfo->initialValue : 0);
+ }
+ 
+ MVKTimelineSemaphoreMTLEvent::~MVKTimelineSemaphoreMTLEvent() {
++	limenTrace("metal-event-release", _mtlEvent ? _mtlEvent.signaledValue : 0);
+     [_mtlEvent release];
+ }
+ 
+diff --git a/MoltenVK/MoltenVK/Vulkan/vulkan.mm b/MoltenVK/MoltenVK/Vulkan/vulkan.mm
+index 198b847..7ab3587 100644
+--- a/MoltenVK/MoltenVK/Vulkan/vulkan.mm
++++ b/MoltenVK/MoltenVK/Vulkan/vulkan.mm
+@@ -755,6 +755,7 @@ MVK_PUBLIC_VULKAN_SYMBOL void vkDestroySemaphore(
+ 
+ 	MVKTraceVulkanCallStart();
+ 	MVKDevice* mvkDev = MVKDevice::getMVKDevice(device);
++	if (semaphore) { ((MVKSemaphore*)semaphore)->limenTrace("vkDestroySemaphore"); }
+ 	mvkDev->destroySemaphore((MVKSemaphore*)semaphore, pAllocator);
+ 	MVKTraceVulkanCallEnd();
+ }

@@ -1,0 +1,40 @@
+From: Limen contributors
+Subject: [PATCH] kk: private test build file-triggered GPU capture
+
+Built only with LIMEN_KK_TEST_GPU_TRIGGER. No shader changes.
+Assisted-by: LLM
+---
+diff --git a/src/kosmickrisp/bridge/mtl_command_buffer.m b/src/kosmickrisp/bridge/mtl_command_buffer.m
+index 2b342a0..6dfa6a4 100644
+--- a/src/kosmickrisp/bridge/mtl_command_buffer.m
++++ b/src/kosmickrisp/bridge/mtl_command_buffer.m
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "mtl_command_buffer.h"
++#include "limen_gpu_trigger.h"
+ 
+ #include <Metal/MTL4BufferRange.h>
+ #include <Metal/MTL4CommandAllocator.h>
+@@ -26,6 +27,7 @@ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
+ {
+    @autoreleasepool {
+       id<MTL4CommandBuffer> cmd_buf = (id<MTL4CommandBuffer>)command_buffer;
++      limen_gpu_trigger_begin(cmd_buf.device);
+       id<MTL4CommandAllocator> alloc = (id<MTL4CommandAllocator>)allocator;
+       [cmd_buf beginCommandBufferWithAllocator:alloc];
+    }
+diff --git a/src/kosmickrisp/bridge/mtl_device.m b/src/kosmickrisp/bridge/mtl_device.m
+index 86a4b60..4926e77 100644
+--- a/src/kosmickrisp/bridge/mtl_device.m
++++ b/src/kosmickrisp/bridge/mtl_device.m
+@@ -19,6 +19,9 @@
+ mtl_device *
+ mtl_device_create()
+ {
++#ifdef LIMEN_KK_TEST_GPU_TRIGGER
++   setenv("MTL_CAPTURE_ENABLED", "1", 1);
++#endif
+    mtl_device *device = nil;
+ 
+    @autoreleasepool {

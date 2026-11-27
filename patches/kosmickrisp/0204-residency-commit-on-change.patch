@@ -1,0 +1,137 @@
+From: Limen local development
+Subject: [PATCH] kk: commit the residency set only when it changed
+
+Private local patch, not for publication. Applies after 0203.
+
+Every queue submit committed the device residency set and requested
+residency, whether or not an allocation had been added or removed since the
+last submit. On the submit thread that was about 1 ms per frame in
+Outskirts (five submits a frame), and the recording thread spun behind it.
+
+The set counts additions and removals under its mutex; a submit commits and
+requests residency only if the count is non-zero or nothing was requested
+yet. The set stays attached to the queue. LIMEN_KK_RESIDENCY_LAZY=0
+restores a commit on every submit. LIMEN_KK_RESIDENCY_STATS=1 prints
+submits, commits and changes every 512 submits.
+
+Measured 2026-11-22, M5 Max, Outskirts uncapped: 3,336 commits in 13,312
+submits. Frame rate is unchanged where the GPU is the limit; see 0203 for
+the combined figure.
+
+Upstream checked 2026-11-22: Mesa main (ccce8028) commits on every submit;
+no open merge request changes it.
+
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index e78316f..b24692a 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -32,6 +32,9 @@
+ #include "vulkan/wsi/wsi_common.h"
+ #include "vk_pipeline_cache.h"
+ 
++#include "util/u_debug.h"
++
++#include <stdio.h>
+ #include <time.h>
+ 
+ struct kk_mtl_compiler {
+@@ -540,6 +543,7 @@ kk_device_add_heap_to_residency_set(struct kk_device *dev, mtl_heap *heap)
+ {
+    simple_mtx_lock(&dev->residency_set.mutex);
+    mtl_residency_set_add_allocation(dev->residency_set.handle, heap);
++   dev->residency_set.changes++;
+    simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+ 
+@@ -548,6 +552,7 @@ kk_device_remove_heap_from_residency_set(struct kk_device *dev, mtl_heap *heap)
+ {
+    simple_mtx_lock(&dev->residency_set.mutex);
+    mtl_residency_set_remove_allocation(dev->residency_set.handle, heap);
++   dev->residency_set.changes++;
+    simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+ 
+@@ -557,6 +562,7 @@ kk_device_add_allocation_to_residency_set(struct kk_device *dev,
+ {
+    simple_mtx_lock(&dev->residency_set.mutex);
+    mtl_residency_set_add_allocation(dev->residency_set.handle, allocation);
++   dev->residency_set.changes++;
+    simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+ 
+@@ -566,6 +572,7 @@ kk_device_remove_allocation_from_residency_set(struct kk_device *dev,
+ {
+    simple_mtx_lock(&dev->residency_set.mutex);
+    mtl_residency_set_remove_allocation(dev->residency_set.handle, allocation);
++   dev->residency_set.changes++;
+    simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+ 
+@@ -588,9 +595,29 @@ kk_device_remove_texture_from_residency_set(struct kk_device *dev,
+ void
+ kk_device_make_resources_resident(struct kk_device *dev)
+ {
++   static int lazy = -1, stats = -1;
+    simple_mtx_lock(&dev->residency_set.mutex);
+-   mtl_residency_set_commit(dev->residency_set.handle);
+-   mtl_residency_set_request_residency(dev->residency_set.handle);
++   if (lazy < 0) {
++      lazy = debug_get_bool_option("LIMEN_KK_RESIDENCY_LAZY", true);
++      stats = debug_get_bool_option("LIMEN_KK_RESIDENCY_STATS", false);
++   }
++   const uint32_t changes = dev->residency_set.changes;
++   dev->residency_set.changes = 0;
++   if (changes || !lazy || !dev->residency_set.requested) {
++      mtl_residency_set_commit(dev->residency_set.handle);
++      mtl_residency_set_request_residency(dev->residency_set.handle);
++      dev->residency_set.requested = true;
++      dev->residency_set.stat_commits++;
++   }
++   if (stats) {
++      dev->residency_set.stat_changes += changes;
++      if (++dev->residency_set.stat_submits % 512 == 0)
++         fprintf(stderr,
++                 "LIMEN_KK_RESIDENCY_STATS submits=%u commits=%u changes=%u lazy=%d\n",
++                 dev->residency_set.stat_submits,
++                 dev->residency_set.stat_commits,
++                 dev->residency_set.stat_changes, lazy);
++   }
+    simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index d3318fb..6aa7f4d 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -31,6 +31,9 @@ struct vk_pipeline_cache;
+ struct kk_residency_set {
+    simple_mtx_t mutex;
+    mtl_residency_set *handle;
++   uint32_t changes;
++   bool requested;
++   uint32_t stat_submits, stat_commits, stat_changes;
+ };
+ 
+ struct mtl_sampler_packed {
+diff --git a/src/kosmickrisp/vulkan/kk_image_view.c b/src/kosmickrisp/vulkan/kk_image_view.c
+index d94ebe0..810afe6 100644
+--- a/src/kosmickrisp/vulkan/kk_image_view.c
++++ b/src/kosmickrisp/vulkan/kk_image_view.c
+@@ -216,6 +216,7 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
+             mtl_residency_set_add_allocation(
+                dev->residency_set.handle,
+                view->planes[view_plane].mtl_handle_sampled);
++            dev->residency_set.changes++;
+             simple_mtx_unlock(&dev->residency_set.mutex);
+          }
+       }
+@@ -299,6 +300,7 @@ kk_image_view_finish(struct kk_device *dev, struct kk_image_view *view)
+             mtl_residency_set_remove_allocation(
+                dev->residency_set.handle,
+                view->planes[plane].mtl_handle_sampled);
++            dev->residency_set.changes++;
+             simple_mtx_unlock(&dev->residency_set.mutex);
+          }
+          mtl_release(view->planes[plane].mtl_handle_sampled);

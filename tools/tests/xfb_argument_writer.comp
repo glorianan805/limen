@@ -1,0 +1,26 @@
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, std430) buffer Arguments { uint words[]; } arguments;
+layout(push_constant) uniform Configuration { uint indexed; uint counted; uint large; } config;
+void main() {
+    for (uint i = 0; i < 36; ++i) arguments.words[i] = 0;
+    // Byte offset 16, stride 32: empty draw, real draw, then excluded draw.
+    arguments.words[12] = config.large == 4 ? 4097 : config.large == 3 ? uint(-1) : config.large == 2 ? 1025 : config.large != 0 ? 128 : 3;
+    if (config.large == 5) arguments.words[12] = 65537;
+    if (config.large >= 6) arguments.words[12] = 2097153;
+    if (config.large == 7 || config.large == 9) {
+        arguments.words[4] = 3; arguments.words[5] = 1;
+        arguments.words[6] = 5; arguments.words[7] = 3;
+    }
+    arguments.words[13] = config.large == 3 ? uint(-1) : 1;
+    arguments.words[14] = config.indexed != 0 ? 2 : 5;
+    arguments.words[15] = config.indexed != 0 ? uint(-2) : 3;
+    if (config.indexed != 0) arguments.words[16] = 3;
+    if (config.large == 9) {
+        arguments.words[20] = 3; arguments.words[21] = 1;
+        arguments.words[22] = 5; arguments.words[23] = 3;
+    }
+    if (config.counted != 0)
+        for (uint i = 0; i < 8; ++i) arguments.words[20 + i] = arguments.words[12 + i];
+    arguments.words[32] = config.counted == 2 ? 0xffffffffu : 2;
+}

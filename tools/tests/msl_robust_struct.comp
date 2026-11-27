@@ -1,0 +1,13 @@
+#version 450
+layout(local_size_x=1) in;
+struct Record { uint a; uint b; uint c; uint d; };
+layout(set=0, binding=0, std430) buffer Input { Record record; } input_data;
+layout(set=0, binding=1, std430) buffer Output { uint values[16]; } output_data;
+void main() {
+    Record copy = input_data.record;
+    output_data.values[0] = copy.a;
+    output_data.values[1] = copy.b;
+    output_data.values[2] = copy.c;
+    output_data.values[3] = copy.d;
+    input_data.record = Record(201u, 202u, 203u, 204u);
+}

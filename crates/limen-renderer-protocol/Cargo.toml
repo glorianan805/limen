@@ -1,0 +1,16 @@
+[package]
+name = "limen-renderer-protocol"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+limen-ipc-framing = { path = "../limen-ipc-framing" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

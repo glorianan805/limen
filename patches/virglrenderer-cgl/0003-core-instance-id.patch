@@ -1,0 +1,38 @@
+From: Limen local integration
+Subject: [PATCH] Use core GLSL instance ID when available
+
+Apply after 0002-clip-distance-without-cull.patch.
+Upstream checked 2026-10-02 at aafa9bd234a43c31004ec768ce000b21cf7b99ca:
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/blob/aafa9bd234a43c31004ec768ce000b21cf7b99ca/src/vrend/vrend_shader.c
+The shader requirement table still requests ARB_draw_instanced unconditionally.
+MR search draw_instanced found no matching change. Heaven's vertex shaders
+fail on Apple GL 4.1 because that extension is omitted, while the core
+GLSL 1.40 instance-ID builtin is supported. Keep the old extension path for
+older GLSL and GLES. Keep local for human review; no upstream submission.
+
+Assisted-by: LLM
+---
+diff --git a/src/vrend/vrend_shader.c b/src/vrend/vrend_shader.c
+--- a/src/vrend/vrend_shader.c
++++ b/src/vrend/vrend_shader.c
+@@ -2001,6 +2001,11 @@
+             return false;
+          }
+          ctx->shader_req_bits |= svmap->required_ext;
++         /* Instance ID is core in GLSL 1.40, even when the host omits the
++          * older ARB extension string (Apple core GL). */
++         if (!ctx->cfg->use_gles && ctx->cfg->glsl_version >= 140 &&
++             (svmap->required_ext & SHADER_REQ_INSTANCE_ID))
++            require_glsl_ver(ctx, 140);
+          ctx->system_values[i].override_no_wm = svmap->override_no_wm;
+          snprintf(ctx->system_values[i].glsl_name, 64, "%s", name_prefix);
+          if (decl->Semantic.Name == TGSI_SEMANTIC_DRAWID)
+@@ -6430,6 +6435,8 @@
+ 
+       for (uint32_t i = 0; i < ARRAY_SIZE(shader_req_table); i++) {
+          if (shader_req_table[i].key == SHADER_REQ_SAMPLER_RECT && ctx->glsl_ver_required >= 140)
++            continue;
++         if (shader_req_table[i].key == SHADER_REQ_INSTANCE_ID && ctx->glsl_ver_required >= 140)
+             continue;
+ 
+          if (ctx->shader_req_bits & shader_req_table[i].key) {

@@ -1,0 +1,263 @@
+Descriptor-aware robustness2 lowering from candidate 0025, rebased on the current canonical builder.
+Original: patches/moltenvk/candidates/0025-descriptor-array-robustness.patch.
+Base: ef1c5461 + SPIRV-Cross 939b40b3 and canonical patches through 0048.
+The only conflict is 0038's reformatted struct-zero select. Retain that fix
+and remove the single-use pointer-provenance erase as 0025 intended.
+Same deliberately rejected aggregate/multidimensional cases as 0025.
+Upstream checked 2026-10-19: Khronos SPIRV-Cross 300681bb, UTM main 998146d7;
+no matching descriptor-size/stride implementation. UTM PR 1 only fixes struct zero.
+https://github.com/utmapp/SPIRV-Cross/pull/1
+https://github.com/KhronosGroup/SPIRV-Cross/pull/2654
+Local review copy only. Opt-in pending qualification.
+Assisted-by: LLM
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+index 0950e7a..5985c0c 100644
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -10487,49 +10487,6 @@ void CompilerMSL::access_chain_internal_append_index(std::string &expr, uint32_t
+ 	bool index_is_literal = (flags & ACCESS_CHAIN_INDEX_IS_LITERAL_BIT) != 0;
+ 	bool register_expression_read = (flags & ACCESS_CHAIN_SKIP_REGISTER_EXPRESSION_READ_BIT) == 0;
+ 
+-	// Check if we need robust buffer access bounds checking
+-	// Apply to arrays in buffers that we've tracked during preprocessing
+-	if (msl_options.robust_buffer_access2 && type)
+-	{
+-		auto *var = maybe_get_backing_variable(base);
+-		if (var && buffers_requiring_robust_access.count(var->self))
+-		{
+-			// Only apply to runtime-sized array accesses with runtime indices
+-			// Fixed-size arrays have compile-time known bounds and don't need runtime checking
+-			// unless the index is dynamic.
+-			bool is_runtime_array = is_runtime_size_array(*type);
+-			bool is_fixed_array = is_array(*type) && !is_runtime_array;
+-
+-			if (is_runtime_array || (is_fixed_array && !index_is_literal))
+-			{
+-				string count_expr = get_robust_buffer_array_length(*type, var->self);
+-				string idx_expr = to_unpacked_expression(index, register_expression_read);
+-
+-				// Create clamped index: min(idx, max(count - 1, 0))
+-				// For empty buffers (count=0), max ensures we get 0
+-				string clamped_idx = join("min(uint(", idx_expr, "), uint(max(int(", count_expr, ") - 1, 0)))");
+-
+-				// Emit the clamped index
+-				expr += "[";
+-				expr += clamped_idx;
+-				expr += "]";
+-
+-				// Accumulate info for robust zero-select at OpLoad.
+-				// We need to check if ANY index in the chain was OOB.
+-				string check = join("uint(", idx_expr, ") < ", count_expr);
+-				if (pending_robust_access_info.valid)
+-					pending_robust_access_info.bounds_check_condition += " && " + check;
+-				else
+-				{
+-					pending_robust_access_info.bounds_check_condition = check;
+-					pending_robust_access_info.valid = true;
+-				}
+-
+-				return;
+-			}
+-		}
+-	}
+-
+ 	// Fall back to base class implementation
+ 	CompilerGLSL::access_chain_internal_append_index(expr, base, type, flags, access_chain_is_arrayed, index);
+ }
+@@ -10666,6 +10623,8 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 		if (it != robust_access_chains.end())
+ 		{
+ 			auto &info = it->second;
++			if (!get<SPIRType>(result_type).array.empty())
++				SPIRV_CROSS_THROW("Robust aggregate array load is not supported.");
+ 			// Get the expression that was just emitted
+ 			auto *expr = maybe_get<SPIRExpression>(id);
+ 			if (expr)
+@@ -10681,7 +10640,7 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 				    join("(", info.bounds_check_condition, " ? ", expr->expression, " : ", zero_expr, ")");
+ 			}
+ 			// Remove from map to avoid double-processing
+-			robust_access_chains.erase(it);
++
+ 		}
+ 		break;
+ 	}
+@@ -10918,7 +10877,6 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 			pending_robust_buffer_atomic_result_id = id;
+ 			statement("if (", info.bounds_check_condition, ")");
+ 			begin_scope();
+-			robust_access_chains.erase(robust_it);
+ 		}
+ 		emit_atomic_func_op(result_type, id, "atomic_exchange", opcode, mem_sem, mem_sem, false, ptr, val);
+ 		pending_robust_buffer_atomic_result_id = 0;
+@@ -10953,7 +10911,6 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 			pending_robust_buffer_atomic_result_id = id;
+ 			statement("if (", info.bounds_check_condition, ")");
+ 			begin_scope();
+-			robust_access_chains.erase(robust_it);
+ 		}
+ 		emit_atomic_func_op(result_type, id, "atomic_compare_exchange_weak", opcode,
+ 		                    mem_sem_pass, mem_sem_fail, true,
+@@ -10991,7 +10948,6 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 			pending_robust_buffer_atomic_result_id = id;
+ 			statement("if (", info.bounds_check_condition, ")");
+ 			begin_scope();
+-			robust_access_chains.erase(robust_it);
+ 		}
+ 		emit_atomic_func_op(result_type, id, "atomic_load", opcode, mem_sem, mem_sem, false, ptr, 0);
+ 		pending_robust_buffer_atomic_result_id = 0;
+@@ -11023,7 +10979,6 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 			auto &info = robust_it->second;
+ 			statement("if (", info.bounds_check_condition, ")");
+ 			begin_scope();
+-			robust_access_chains.erase(robust_it);
+ 		}
+ 		emit_atomic_func_op(result_type, id, "atomic_store", opcode, mem_sem, mem_sem, false, ptr, val);
+ 		if (robust_atomic)
+@@ -11052,7 +11007,6 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 			/* Emit bounds check: only perform atomic if index < count */                                        \
+ 			statement("if (", info.bounds_check_condition, ")");                                                 \
+ 			begin_scope();                                                                                       \
+-			robust_access_chains.erase(robust_it);                                                               \
+ 		}                                                                                                        \
+ 		emit_atomic_func_op(result_type, id, "atomic_fetch_" #op, opcode,                                        \
+ 		                    mem_sem, mem_sem, false, ptr, val,                                                   \
+@@ -11573,6 +11527,8 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 	{
+ 		// Clear pending robust access info before processing
+ 		pending_robust_access_info.valid = false;
++		if (msl_options.robust_buffer_access2)
++			track_robust_access_chain(ops, instruction.length);
+ 
+ 		if (is_tessellation_shader())
+ 		{
+@@ -11624,7 +11580,6 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 			statement("if (", info.bounds_check_condition, ")");
+ 			begin_scope();
+ 			// Remove from map to avoid double-processing
+-			robust_access_chains.erase(robust_it);
+ 		}
+ 
+ 		if (needs_frag_discard_checks() &&
+@@ -15213,6 +15168,101 @@ string CompilerMSL::get_robust_image_zero_value(const SPIRType &result_type, uin
+ 	}
+ }
+ 
++void CompilerMSL::track_robust_access_chain(const uint32_t *ops, uint32_t length)
++{
++	auto *var = maybe_get_backing_variable(ops[2]);
++	if (!var || (var->storage != StorageClassUniform && var->storage != StorageClassStorageBuffer) ||
++	    !buffers_requiring_robust_access.count(var->self))
++		return;
++
++	RobustAccessInfo info;
++	auto prior = robust_access_chains.find(ops[2]);
++	if (prior != robust_access_chains.end())
++		info = prior->second;
++	else
++		info.buffer_size = to_buffer_size_expression(var->self);
++
++	uint32_t type_id = get_pointee_type_id(expression_type_id(ops[2]));
++	for (uint32_t i = 3; i < length; ++i)
++	{
++		const auto &type = get<SPIRType>(type_id);
++		string index = to_unpacked_expression(ops[i]);
++		uint32_t stride = 0;
++		if (!type.array.empty())
++		{
++			// An array of Block descriptors selects a size-table entry. It is
++			// not an array of bytes inside that buffer. Descriptor validity is
++			// the application's contract, independently of robustness2.
++			if (has_decoration(type.self, DecorationBlock) || has_decoration(type.self, DecorationBufferBlock))
++			{
++				if (type.array.size() != 1)
++					SPIRV_CROSS_THROW("Robust multidimensional buffer descriptors are not supported.");
++				info.buffer_size += join("[uint(", index, ")]");
++				type_id = type.parent_type;
++				continue;
++			}
++			// Array types retain their base type in self. Decorations live on
++			// the actual OpTypeArray/OpTypeRuntimeArray ID traversed here.
++			stride = get_decoration(type_id, DecorationArrayStride);
++			if (!stride)
++				SPIRV_CROSS_THROW("Robust buffer array is missing ArrayStride.");
++			if (!is_runtime_size_array(type))
++				info.index_condition += join(" && uint(", index, ") < ", to_array_size_literal(type), "u");
++			type_id = type.parent_type;
++		}
++		else if (type.basetype == SPIRType::Struct)
++		{
++			uint32_t member = evaluate_constant_u32(ops[i]);
++			info.byte_offset += join(" + ", type_struct_member_offset(type, member), "ul");
++			info.matrix_stride = has_member_decoration(type.self, member, DecorationMatrixStride)
++			                         ? type_struct_member_matrix_stride(type, member) : 0;
++			info.row_major = has_member_decoration(type.self, member, DecorationRowMajor);
++			type_id = type.member_types[member];
++			continue;
++		}
++		else if (type.columns > 1)
++		{
++			if (!info.matrix_stride)
++				SPIRV_CROSS_THROW("Robust matrix is missing MatrixStride.");
++			stride = info.row_major ? type.width / 8 : info.matrix_stride;
++			info.index_condition += join(" && uint(", index, ") < ", type.columns, "u");
++			type_id = type.parent_type;
++		}
++		else if (type.vecsize > 1)
++		{
++			stride = info.row_major && info.matrix_stride ? info.matrix_stride : type.width / 8;
++			info.index_condition += join(" && uint(", index, ") < ", type.vecsize, "u");
++			type_id = type.parent_type;
++		}
++		else
++			SPIRV_CROSS_THROW("Unsupported robust buffer access path.");
++		// Widen before multiplication: a large/negative index must not wrap
++		// into the buffer and pass the final byte-range check.
++		info.byte_offset += join(" + ulong(uint(", index, ")) * ", stride, "ul");
++	}
++
++	const auto &result = get<SPIRType>(type_id);
++	uint64_t extent = uint64_t(result.width / 8) * result.vecsize;
++	if (result.basetype == SPIRType::Struct)
++		extent = get_declared_struct_size(result);
++	else if (result.columns > 1)
++		extent = info.row_major ? uint64_t(result.vecsize - 1) * info.matrix_stride + uint64_t(result.columns) * result.width / 8
++		                        : uint64_t(result.columns - 1) * info.matrix_stride + extent;
++	else if (info.row_major && info.matrix_stride && result.vecsize > 1)
++		extent = uint64_t(result.vecsize - 1) * info.matrix_stride + result.width / 8;
++	// A pointer to an array may be an intermediate SSA access-chain result.
++	// Preserve its descriptor and offset until the next chain selects a leaf.
++	// Actual aggregate loads still require a separate element-wise lowering.
++	if (!result.array.empty())
++		extent = 0;
++	else if (!extent)
++		SPIRV_CROSS_THROW("Unsupported robust aggregate access.");
++	info.bounds_check_condition = join("(", info.index_condition, ") && ((", info.byte_offset, " + ", extent,
++	                                   "ul) <= ulong(", info.buffer_size, "))");
++	info.valid = true;
++	pending_robust_access_info = std::move(info);
++}
++
+ string CompilerMSL::get_robust_buffer_array_length(const SPIRType &type, uint32_t var_id)
+ {
+ 	if (is_runtime_size_array(type))
+diff --git a/External/SPIRV-Cross/spirv_msl.hpp b/External/SPIRV-Cross/spirv_msl.hpp
+index f4ddf0b..ee391c5 100644
+--- a/External/SPIRV-Cross/spirv_msl.hpp
++++ b/External/SPIRV-Cross/spirv_msl.hpp
+@@ -1446,8 +1446,14 @@ protected:
+ 	struct RobustAccessInfo
+ 	{
+ 		std::string bounds_check_condition;
++		std::string buffer_size;
++		std::string byte_offset = "0ul";
++		std::string index_condition = "true";
++		uint32_t matrix_stride = 0;
++		bool row_major = false;
+ 		bool valid = false;
+ 	};
++	void track_robust_access_chain(const uint32_t *ops, uint32_t length);
+ 	std::unordered_map<uint32_t, RobustAccessInfo> robust_access_chains;
+ 
+ 	// Temporary storage for robust access info during access chain building

@@ -1,0 +1,411 @@
+Base: Proton 5b89db940e0e, Wine dc26e61847081a1b5cb0733dc30feba6ee575482.
+
+Subject: ntdll: select a coherent Direct3D DLL directory for each process image.
+Limen follow-up 2026-10-29: keep launch-gate records on the independent
+LimenControl share; optional crash dumps cannot exhaust its quota.
+Assisted-by: LLM
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -3497,6 +3497,8 @@
+ }
+ 
+ 
++#include "limen_d3d_routes.h"
++
+ /***********************************************************************
+  *	load_dll  (internal)
+  *
+@@ -3515,6 +3517,31 @@
+ 
+     TRACE( "looking for %s in %s\n", debugstr_w(libname), debugstr_w(load_path) );
+ 
++    /* Route all five names as a unit, including explicit system32 loads.
++     * A missing route module is an error, never a search in another route. */
++    if (limen_route[0])
++    {
++        const WCHAR *base = libname, *p;
++        WCHAR path[1300];
++        for (p = libname; *p; p++) if (*p == '\\' || *p == '/') base = p + 1;
++        if (limen_graphics_name(base))
++        {
++            wcscpy(path, limen_route);
++            wcscat(path, L"\\");
++            wcscat(path, base);
++            nts = find_dll_file(NULL, path, &nt_name, pwm, &mapping, &image_info, &id,
++                                &redirected, FALSE);
++            system = FALSE;
++            if (nts)
++            {
++                MESSAGE("LIMEN_PROCESS_ROUTE_REJECTED:module=%s:route=%s:status=%lx\n",
++                        debugstr_w(base), debugstr_w(limen_route), nts);
++                goto done;
++            }
++            goto found;
++        }
++    }
++
+     if (system && system_dll_path.Buffer)
+         nts = search_dll_file( system_dll_path.Buffer, libname, &nt_name, pwm, &mapping, &image_info, &id );
+ 
+@@ -3525,6 +3552,7 @@
+         system = FALSE;
+     }
+ 
++found:
+     if (*pwm)  /* found already loaded module */
+     {
+         if ((*pwm)->ldr.LoadCount != -1) (*pwm)->ldr.LoadCount++;
+@@ -4722,6 +4750,7 @@
+         if (needs_elevation())
+             elevate_token();
+         get_env_var( L"WINESYSTEMDLLPATH", 0, &system_dll_path );
++        limen_route_init(wm->ldr.DllBase);
+         if (wm->ldr.Flags & LDR_COR_ILONLY)
+             status = fixup_imports_ilonly( wm, NULL, entry );
+         else
+--- /dev/null
++++ b/dlls/ntdll/limen_d3d_routes.h
+@@ -0,0 +1,343 @@
++/* Limen process-local graphics policy. Included after find_dll_file().
++ * No DLL entrypoints or imports are executed by the classification pass. */
++static WCHAR limen_route[1024];
++static unsigned int limen_apis;
++static WCHAR *limen_seen[2048];
++static unsigned int limen_seen_count;
++
++static void limen_set_env( const WCHAR *name, const WCHAR *value, const char *unix_name,
++                           const char *unix_value )
++{
++    UNICODE_STRING key, data;
++    RtlInitUnicodeString(&key, name);
++    RtlInitUnicodeString(&data, value);
++    if (RtlSetEnvironmentVariable(NULL, &key, &data) || __wine_set_unix_env(unix_name, unix_value))
++        NtTerminateProcess(GetCurrentProcess(), STATUS_NO_MEMORY);
++}
++
++static const WCHAR *limen_choose_route( unsigned int apis, const WCHAR *route10,
++                                      const WCHAR *route11, const WCHAR *route12,
++                                      const WCHAR **reason )
++{
++    *reason = L"d3d11-selection";
++    if (apis & 4) { *reason = L"d3d12-dxgi-rule"; return route12; }
++    if ((apis & 3) == 1) { *reason = L"d3d10-selection"; return route10; }
++    if ((apis & 3) == 3 && wcsstr(route11, L"\\dxmt"))
++    { *reason = L"mixed-apis-d3d11-route-lacks-d3d10"; return route10; }
++    if ((apis & 3) == 3) *reason = L"mixed-apis-d3d11-route-supports-d3d10";
++    else if (!apis) *reason = L"no-static-api-d3d11-default";
++    return route11;
++}
++
++static BOOL limen_graphics_name( const WCHAR *name )
++{
++    return !_wcsicmp( name, L"dxgi.dll" ) || !_wcsicmp( name, L"d3d11.dll" ) ||
++           !_wcsicmp( name, L"d3d10core.dll" ) || !_wcsicmp( name, L"d3d10.dll" ) ||
++           !_wcsicmp( name, L"d3d10_1.dll" );
++}
++
++static void limen_scan_image( void *base, BOOL image, unsigned int depth );
++
++static void limen_scan_name( const char *name, unsigned int depth )
++{
++    WCHAR dll[256];
++    UNICODE_STRING nt_name = {0};
++    SECTION_IMAGE_INFORMATION info;
++    struct file_id id;
++    WINE_MODREF *wm;
++    HANDLE mapping = 0;
++    void *base = NULL;
++    SIZE_T size = 0;
++    BOOL redirected;
++    unsigned int i;
++    NTSTATUS status;
++    OBJECT_ATTRIBUTES attr;
++    IO_STATUS_BLOCK io;
++    HANDLE file;
++
++    if (strlen(name) >= ARRAY_SIZE(dll)) return;
++    for (i = 0; name[i]; i++) dll[i] = (unsigned char)name[i];
++    dll[i] = 0;
++    if (!_wcsicmp(dll, L"d3d10.dll") || !_wcsicmp(dll, L"d3d10_1.dll") ||
++        !_wcsicmp(dll, L"d3d10core.dll") || !_wcsicmp(dll, L"d2d1.dll")) limen_apis |= 1;
++    if (!_wcsicmp(dll, L"d3d11.dll")) limen_apis |= 2;
++    if (!_wcsicmp(dll, L"d3d12.dll") || !_wcsicmp(dll, L"d3d12core.dll")) limen_apis |= 4;
++    if (!_wcsicmp(dll, L"d3d9.dll")) { limen_apis |= 8; return; }
++    if (!_wcsicmp(dll, L"d3d8.dll")) { limen_apis |= 16; return; }
++    /* Translator implementation imports aren't application API requests. */
++    if (limen_graphics_name(dll) || !_wcsicmp(dll, L"d3d12.dll") ||
++        !_wcsicmp(dll, L"d3d12core.dll")) return;
++    if (depth >= 64 || limen_seen_count == ARRAY_SIZE(limen_seen))
++    {
++        MESSAGE("LIMEN_PROCESS_ROUTE_REJECTED:reason=import-closure-limit\n");
++        NtTerminateProcess(GetCurrentProcess(), STATUS_INVALID_IMAGE_FORMAT);
++    }
++    status = find_dll_file(default_load_path, dll, &nt_name, &wm, &mapping, &info, &id, &redirected, FALSE);
++    if (!status && wm && !nt_name.Buffer)
++    {
++        nt_name.Length = wm->ldr.FullDllName.Length;
++        nt_name.MaximumLength = nt_name.Length + sizeof(WCHAR);
++        if (!(nt_name.Buffer = RtlAllocateHeap(GetProcessHeap(), 0, nt_name.MaximumLength)))
++            NtTerminateProcess(GetCurrentProcess(), STATUS_NO_MEMORY);
++        memcpy(nt_name.Buffer, wm->ldr.FullDllName.Buffer, nt_name.Length);
++        nt_name.Buffer[nt_name.Length / sizeof(WCHAR)] = 0;
++    }
++    if (!status && nt_name.Buffer)
++    {
++        for (i = 0; i < limen_seen_count; i++)
++            if (!_wcsicmp(nt_name.Buffer, limen_seen[i])) goto done;
++        if (!(limen_seen[limen_seen_count] = RtlAllocateHeap(GetProcessHeap(), 0,
++                                                          nt_name.Length + sizeof(WCHAR))))
++            NtTerminateProcess(GetCurrentProcess(), STATUS_NO_MEMORY);
++        wcscpy(limen_seen[limen_seen_count++], nt_name.Buffer);
++        if (wm) limen_scan_image(wm->ldr.DllBase, TRUE, depth + 1);
++        else
++        {
++            /* Map file data, never an executable image: Wine's SEC_IMAGE
++             * mapping may select a builtin and initialize its Unix library. */
++            if (mapping) NtClose(mapping);
++            mapping = 0;
++            InitializeObjectAttributes(&attr, &nt_name, OBJ_CASE_INSENSITIVE, NULL, NULL);
++            status = NtOpenFile(&file, GENERIC_READ | SYNCHRONIZE, &attr, &io,
++                                FILE_SHARE_READ | FILE_SHARE_DELETE,
++                                FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE);
++            if (!status)
++            {
++                status = NtCreateSection(&mapping, SECTION_MAP_READ, NULL, NULL,
++                                          PAGE_READONLY, SEC_COMMIT, file);
++                NtClose(file);
++                if (!status) status = NtMapViewOfSection(mapping, GetCurrentProcess(), &base,
++                                      0, 0, NULL, &size, ViewShare, 0, PAGE_READONLY);
++            }
++            if (NT_SUCCESS(status)) limen_scan_image(base, FALSE, depth + 1);
++            if (base) NtUnmapViewOfSection(GetCurrentProcess(), base);
++        }
++    }
++done:
++    if (mapping) NtClose(mapping);
++    RtlFreeUnicodeString(&nt_name);
++}
++
++static const char *limen_import_rva( void *base, BOOL image, DWORD rva )
++{
++    return image ? (char *)base + rva : RtlImageRvaToVa(RtlImageNtHeader(base), base, rva, NULL);
++}
++
++static void limen_scan_image( void *base, BOOL image, unsigned int depth )
++{
++    ULONG size;
++    IMAGE_IMPORT_DESCRIPTOR *imports;
++    IMAGE_DELAYLOAD_DESCRIPTOR *delay;
++    unsigned int i;
++
++    __TRY
++    {
++        imports = RtlImageDirectoryEntryToData(base, image, IMAGE_DIRECTORY_ENTRY_IMPORT, &size);
++        if (imports) for (i = 0; i < size / sizeof(*imports) && imports[i].Name; i++)
++            limen_scan_name(limen_import_rva(base, image, imports[i].Name), depth);
++        delay = RtlImageDirectoryEntryToData(base, image, IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT, &size);
++        if (delay) for (i = 0; i < size / sizeof(*delay) && delay[i].DllNameRVA; i++)
++        {
++            const char *name;
++            DWORD rva = delay[i].DllNameRVA;
++            if (!delay[i].Attributes.RvaBased && !image)
++            {
++                IMAGE_NT_HEADERS32 *nt = (IMAGE_NT_HEADERS32 *)RtlImageNtHeader(base);
++                rva -= nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC ?
++                       nt->OptionalHeader.ImageBase : ((IMAGE_NT_HEADERS64 *)nt)->OptionalHeader.ImageBase;
++            }
++            name = !delay[i].Attributes.RvaBased && image ? (const char *)(ULONG_PTR)rva :
++                   limen_import_rva(base, image, rva);
++            limen_scan_name(name, depth);
++        }
++    }
++    __EXCEPT_PAGE_FAULT
++    {
++        MESSAGE("LIMEN_PROCESS_ROUTE_REJECTED:reason=invalid-import-headers\n");
++        NtTerminateProcess(GetCurrentProcess(), STATUS_INVALID_IMAGE_FORMAT);
++    }
++    __ENDTRY
++}
++
++/* Ask before changing either shared API route for a mixed-API process. No reply means
++ * failure, never consent. Only data crosses the existing mounted shares.
++ * Added 2026-10-24; Wine PR 266 still has no process-route prompt policy. */
++static BOOL limen_route_consent( const WCHAR *alternative, const WCHAR *device, BOOL d3d12,
++                                 const WCHAR *source_profile, BOOL api11, WCHAR *approved )
++{
++    WCHAR token[64], title[96], path[1024], profile[96], requested[96];
++    UNICODE_STRING ntpath;
++    OBJECT_ATTRIBUTES attr;
++    IO_STATUS_BLOCK io;
++    HANDLE file;
++    LARGE_INTEGER delay;
++    char record[512], answer = 0;
++    unsigned int i, tries;
++    int len;
++    if (get_env(api11 ? L"LIMEN_ROUTE_KEEP_D3D11" : L"LIMEN_ROUTE_KEEP_D3D10", profile, sizeof(profile)) && !wcscmp(profile, L"1")) return FALSE;
++    if (!get_env(api11 ? L"LIMEN_API_D3D11_PROFILE" : L"LIMEN_API_D3D10_PROFILE", requested, sizeof(requested))) return FALSE;
++    if (!get_env(L"LIMEN_ROUTE_TITLE_ID", title, sizeof(title)) ||
++        !get_env(L"LIMEN_ROUTE_LAUNCH_TOKEN", token, sizeof(token))) return FALSE;
++    if (wcslen(token) != 24 || wcslen(title) > 80) return FALSE;
++    for (i = 0; token[i]; i++) if (!wcschr(L"0123456789abcdef", token[i])) return FALSE;
++    for (i = 0; title[i]; i++) if (!wcschr(L"0123456789abcdefstmx-", title[i])) return FALSE;
++    /* Each affected API has its own answer; one switch cannot approve two. */
++    token[22] = L'a'; token[23] = api11 ? L'1' : L'0';
++    swprintf(token + 24, 40, L"%08lx", HandleToULong(NtCurrentTeb()->ClientId.UniqueProcess));
++    if (wcsstr(alternative, L"\\dxvk"))
++    {
++        if (!wcscmp(device, L"lavapipe")) wcscpy(profile, L"vulkan-software");
++        else swprintf(profile, ARRAY_SIZE(profile), L"dxvk-%ls", device);
++    }
++    else if (wcsstr(alternative, L"\\wined3d"))
++    {
++        if (d3d12 && (!wcscmp(device, L"kosmickrisp") || !wcscmp(device, L"moltenvk")))
++            swprintf(profile, ARRAY_SIZE(profile), L"wined3d-zink-%ls", device);
++        else if (d3d12 && !wcscmp(device, L"lavapipe"))
++            wcscpy(profile, L"wined3d-llvmpipe");
++        else if (d3d12 || !get_env(source_profile, profile, sizeof(profile))) return FALSE;
++    }
++    else wcscpy(profile, L"unavailable");
++    for (i = 0; profile[i]; i++) if (!wcschr(L"abcdefghijklmnopqrstuvwxyz0123456789-", profile[i])) return FALSE;
++    for (i = 0; requested[i]; i++) if (!wcschr(L"abcdefghijklmnopqrstuvwxyz0123456789-", requested[i])) return FALSE;
++    swprintf(path, ARRAY_SIZE(path), L"Z:\\mnt\\mac\\Shared\\LimenControl\\route-prompts\\%ls.json", token);
++    if (RtlDosPathNameToNtPathName_U_WithStatus(path, &ntpath, NULL, NULL)) return FALSE;
++    InitializeObjectAttributes(&attr, &ntpath, OBJ_CASE_INSENSITIVE, NULL, NULL);
++    /* Serialize only validated ASCII identifiers, never an image path. */
++    {
++        char narrow_title[96], narrow_profile[96], narrow_requested[96];
++        for (i = 0; title[i]; i++) narrow_title[i] = title[i];
++        narrow_title[i] = 0;
++        for (i = 0; profile[i] && i < 95; i++) narrow_profile[i] = profile[i];
++        narrow_profile[i] = 0;
++        for (i = 0; requested[i] && i < 95; i++) narrow_requested[i] = requested[i];
++        narrow_requested[i] = 0;
++        len = snprintf(record, sizeof(record), "{\"title_id\":\"%s\",\"requested\":\"%s\",\"alternative\":\"%s\",\"api\":\"%s\"}", narrow_title, narrow_requested, narrow_profile, api11 ? "d3d11" : "d3d10");
++    }
++    if (NtCreateFile(&file, FILE_WRITE_DATA | SYNCHRONIZE, &attr, &io, NULL, 0,
++                     FILE_SHARE_READ, FILE_OVERWRITE_IF, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0))
++    { RtlFreeUnicodeString(&ntpath); return FALSE; }
++    if (NtWriteFile(file, NULL, NULL, NULL, &io, record, len, NULL, NULL))
++    { NtClose(file); RtlFreeUnicodeString(&ntpath); return FALSE; }
++    NtClose(file);
++    RtlFreeUnicodeString(&ntpath);
++    swprintf(path, ARRAY_SIZE(path), L"Z:\\mnt\\mac\\Shared\\LimenSettings\\route-answer-%ls", token);
++    if (RtlDosPathNameToNtPathName_U_WithStatus(path, &ntpath, NULL, NULL)) return FALSE;
++    InitializeObjectAttributes(&attr, &ntpath, OBJ_CASE_INSENSITIVE, NULL, NULL);
++    delay.QuadPart = -10000000; /* One second, bounded to two minutes. */
++    for (tries = 0; tries < 120; tries++)
++    {
++        if (!NtCreateFile(&file, FILE_READ_DATA | SYNCHRONIZE, &attr, &io, NULL, 0,
++                          FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
++                          FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0))
++        {
++            if (NtReadFile(file, NULL, NULL, NULL, &io, &answer, 1, NULL, NULL)) answer = 0;
++            NtClose(file);
++            break;
++        }
++        NtDelayExecution(FALSE, &delay);
++    }
++    RtlFreeUnicodeString(&ntpath);
++    if (answer == 'S') wcscpy(approved, profile);
++    return answer == 'S';
++}
++
++static void limen_route_init( void *image )
++{
++    WCHAR route10[900], route11[900], route12[900];
++    WCHAR logpath[1024];
++    WCHAR device[32], requested_device[32], approved[96];
++    WCHAR icd[1024];
++    char unix_icd[1024];
++    const WCHAR *chosen, *reason;
++    UNICODE_STRING ntpath;
++    OBJECT_ATTRIBUTES attr;
++    IO_STATUS_BLOCK io;
++    HANDLE log;
++    LARGE_INTEGER end;
++    char record[4096];
++    unsigned int i, api;
++    int len;
++
++    if (!get_env(L"LIMEN_D3D10_ROUTE", route10, sizeof(route10)) ||
++        !get_env(L"LIMEN_D3D11_ROUTE", route11, sizeof(route11)) ||
++        !get_env(L"LIMEN_D3D12_ROUTE", route12, sizeof(route12))) return;
++    limen_scan_image(image, TRUE, 0);
++    for (i = 0; i < limen_seen_count; i++) RtlFreeHeap(GetProcessHeap(), 0, limen_seen[i]);
++    limen_seen_count = 0;
++    chosen = limen_choose_route(limen_apis, route10, route11, route12, &reason);
++    device[0] = 0;
++    if (limen_apis & 31)
++        get_env(!(limen_apis & 7) ? (limen_apis & 8 ? L"LIMEN_D3D9_DEVICE" : L"LIMEN_D3D8_DEVICE") :
++                chosen == route12 ? L"LIMEN_D3D12_DEVICE" : chosen == route10 ?
++                L"LIMEN_D3D10_DEVICE" : L"LIMEN_D3D11_DEVICE", device, sizeof(device));
++    for (api = 2; api; api >>= 1)
++    {
++        const WCHAR *route_key = api == 2 ? L"LIMEN_D3D11_ROUTE" : L"LIMEN_D3D10_ROUTE";
++        const WCHAR *device_key = api == 2 ? L"LIMEN_D3D11_DEVICE" : L"LIMEN_D3D10_DEVICE";
++        const WCHAR *profile_key = api == 2 ? L"LIMEN_API_D3D11_PROFILE" : L"LIMEN_API_D3D10_PROFILE";
++        const WCHAR *source_profile = chosen == route10 ? L"LIMEN_API_D3D10_PROFILE" : L"LIMEN_API_D3D11_PROFILE";
++        const char *unix_route_key = api == 2 ? "LIMEN_D3D11_ROUTE" : "LIMEN_D3D10_ROUTE";
++        const char *unix_device_key = api == 2 ? "LIMEN_D3D11_DEVICE" : "LIMEN_D3D10_DEVICE";
++        const char *unix_profile_key = api == 2 ? "LIMEN_API_D3D11_PROFILE" : "LIMEN_API_D3D10_PROFILE";
++        if (!(limen_apis & api)) continue;
++        requested_device[0] = 0;
++        get_env(device_key, requested_device, sizeof(requested_device));
++        if (!wcscmp(api == 2 ? route11 : route10, chosen) && !wcscmp(requested_device, device)) continue;
++        if (!limen_route_consent(chosen, device, chosen == route12, source_profile, api == 2, approved))
++        {
++            MESSAGE("LIMEN_PROCESS_ROUTE_REJECTED:reason=route-change-not-approved:report-a-problem\n");
++            NtTerminateProcess(GetCurrentProcess(), STATUS_DLL_NOT_FOUND);
++        }
++        /* The answer changes this launch's affected preference too. Children
++         * still classify themselves, but don't ask again for the same swap. */
++        for (i = 0; chosen[i] && i < ARRAY_SIZE(unix_icd) - 1; i++) unix_icd[i] = chosen[i];
++        unix_icd[i] = 0;
++        limen_set_env(route_key, chosen, unix_route_key, unix_icd);
++        for (i = 0; device[i] && i < ARRAY_SIZE(unix_icd) - 1; i++) unix_icd[i] = device[i];
++        unix_icd[i] = 0;
++        limen_set_env(device_key, device, unix_device_key, unix_icd);
++        for (i = 0; approved[i] && i < ARRAY_SIZE(unix_icd) - 1; i++) unix_icd[i] = approved[i];
++        unix_icd[i] = 0;
++        limen_set_env(profile_key, approved, unix_profile_key, unix_icd);
++    }
++    if (!wcscmp(device, L"moltenvk") || !wcscmp(device, L"kosmickrisp"))
++    {
++        limen_set_env(L"VN_LIMEN_HOST_LANE", device, "VN_LIMEN_HOST_LANE",
++                      !wcscmp(device, L"moltenvk") ? "moltenvk" : "kosmickrisp");
++        if (get_env(L"LIMEN_D3D_HARDWARE_ICD", icd, sizeof(icd)))
++        {
++            for (i = 0; icd[i] && i < ARRAY_SIZE(unix_icd) - 1; i++) unix_icd[i] = icd[i];
++            unix_icd[i] = 0;
++            limen_set_env(L"VK_DRIVER_FILES", icd, "VK_DRIVER_FILES", unix_icd);
++        }
++    }
++    else if (!wcscmp(device, L"lavapipe"))
++        limen_set_env(L"VK_DRIVER_FILES", L"/usr/share/vulkan/icd.d/lvp_icd.json",
++                      "VK_DRIVER_FILES", "/usr/share/vulkan/icd.d/lvp_icd.json");
++    wcscpy(limen_route, chosen);
++    wcscat(limen_route, NtCurrentTeb()->WowTebOffset ? L"\\syswow64" : L"\\system32");
++    len = snprintf(record, sizeof(record), "LIMEN_PROCESS_ROUTE:pid=%04lx:image=%s:apis=%s%s%s%s%s:route=%s:device=%s:reason=%s\n",
++                   HandleToULong(NtCurrentTeb()->ClientId.UniqueProcess),
++                   debugstr_w(NtCurrentTeb()->Peb->ProcessParameters->ImagePathName.Buffer),
++                   limen_apis & 1 ? "d3d10," : "", limen_apis & 2 ? "d3d11," : "",
++                   limen_apis & 4 ? "d3d12," : "", limen_apis & 8 ? "d3d9," : "",
++                   limen_apis & 16 ? "d3d8," : "", debugstr_w(limen_route), debugstr_w(device), debugstr_w(reason));
++    MESSAGE("%s", record);
++    if (get_env(L"LIMEN_D3D_ROUTE_LOG", logpath, sizeof(logpath)) &&
++        !RtlDosPathNameToNtPathName_U_WithStatus(logpath, &ntpath, NULL, NULL))
++    {
++        InitializeObjectAttributes(&attr, &ntpath, OBJ_CASE_INSENSITIVE, NULL, NULL);
++        if (!NtCreateFile(&log, FILE_APPEND_DATA | SYNCHRONIZE, &attr, &io, NULL, 0,
++                          FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN_IF,
++                          FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0))
++        {
++            end.QuadPart = -1; /* FILE_WRITE_TO_END_OF_FILE */
++            if (NtWriteFile(log, NULL, NULL, NULL, &io, record, min(len, sizeof(record)-1), &end, NULL))
++                MESSAGE("LIMEN_ROUTE_LOG_FAILED:write\n");
++            NtClose(log);
++        }
++        else MESSAGE("LIMEN_ROUTE_LOG_FAILED:open\n");
++        RtlFreeUnicodeString(&ntpath);
++    }
++}

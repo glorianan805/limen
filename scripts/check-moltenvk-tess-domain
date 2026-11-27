@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Native Metal domain oracle. Geometry success is not XFB qualification.
+
+Exact Metal corner equality is a cross-generator invariance diagnostic, not a
+universal Vulkan tessellator order. Geometry mode checks the cyclic winding
+allowed for XFB without provoking-vertex preservation. Neither mode proves
+patch/stream capture order or driver integration.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+
+p = argparse.ArgumentParser()
+p.add_argument("output", type=Path)
+p.add_argument("--geometry-only", action="store_true",
+               help="Check coordinates/connectivity/winding/coverage; leave exact order unqualified")
+a = p.parse_args()
+root = Path(__file__).resolve().parents[1]
+out = a.output.resolve()
+out.mkdir(parents=True, exist_ok=False)
+sources = [root / "tools/tests" / name for name in
+           ["tess_domain_poly.metal", "tess_domain_adapter.metal", "tess_domain_oracle.mm"]]
+(out / "inputs.json").write_text(json.dumps({str(f.relative_to(root)): hashlib.sha256(f.read_bytes()).hexdigest()
+                                           for f in sources}, indent=2) + "\n")
+(out / "domain.metal").write_text(sources[0].read_text() + sources[1].read_text())
+commands = [
+    ["xcrun", "-sdk", "macosx", "metal", "-std=metal3.1", "-c", str(out / "domain.metal"), "-o", str(out / "domain.air")],
+    ["xcrun", "metallib", str(out / "domain.air"), "-o", str(out / "domain.metallib")],
+    ["xcrun", "clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-fobjc-arc", "-framework", "Foundation",
+     "-framework", "Metal", str(sources[2]), "-o", str(out / "oracle")],
+]
+with (out / "build.log").open("w") as log:
+    for cmd in commands:
+        subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, check=True)
+with (out / "oracle.log").open("w") as log:
+    run = subprocess.run([str(out / "oracle"), str(out / "domain.metallib"),
+                          *(["--geometry-only"] if a.geometry_only else [])],
+                         env=dict(os.environ, DYLD_PRINT_LIBRARIES="1"),
+                         stdout=log, stderr=subprocess.STDOUT, timeout=120)
+text = (out / "oracle.log").read_text()
+rows = []
+for line in text.splitlines():
+    if line.startswith("domain="):
+        fields = dict(re.findall(r"(\w+)=(\S+)", line))
+        fields["exact_corner_order_pass"] = line.endswith(" PASS")
+        rows.append(fields)
+summary = next((line for line in text.splitlines() if line.startswith("RESULT ")), "")
+(out / "results.json").write_text(json.dumps({"geometry_only": a.geometry_only,
+    "exit": run.returncode, "summary": summary, "cases": rows,
+    "capture_supported": False, "whole_stream_order_verified": False,
+    "exact_corner_scope": "cross-generator invariance diagnostic; not a universal Vulkan order",
+    "winding_scope": "cyclic rotation only; provoking-vertex preservation requires exact corners"}, indent=2) + "\n")
+print(summary or "Oracle failed before producing a summary")
+raise SystemExit(run.returncode)

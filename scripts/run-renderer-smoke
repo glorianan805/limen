@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+
+repo_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$repo_dir"
+
+cargo build -p limen-renderer -p limen-vmm -p limen-cli
+target/debug/limen-vmm renderer-smoke \
+  --renderer target/debug/limen-renderer \
+  --verify-crash-isolation
+target/debug/limen host audit \
+  target/debug/limen-vmm \
+  target/debug/limen-renderer

@@ -1,0 +1,78 @@
+#!/bin/sh
+# Offscreen, fresh-process geometry/XFB pipeline-cache round trips. No window,
+# host input or timing. Reload must report vertex and geometry cache hits;
+# recompilation cannot silently turn an incomplete archive into a pass.
+set -eu
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+source_dir=${LIMEN_MOLTENVK_SOURCE_DIR:-"$project_dir/build/upstream/moltenvk-utm"}
+runtime_dir=${LIMEN_MOLTENVK_RUNTIME_DIR:-"$project_dir/build/runtime/moltenvk"}
+output_dir=${LIMEN_MOLTENVK_GEOMETRY_OUTPUT_DIR:-"$project_dir/build/results/moltenvk-pipeline-cache"}
+mkdir -p "$output_dir"
+python3 -c 'import json,sys; print(json.dumps({"file_format_version":"1.0.0","ICD":{"library_path":sys.argv[1],"api_version":"1.4.0","is_portability_driver":True}}))' \
+    "$runtime_dir/libMoltenVK.dylib" > "$output_dir/icd.json"
+export VK_DRIVER_FILES="$output_dir/icd.json"
+export DYLD_LIBRARY_PATH="$runtime_dir"
+export DYLD_PRINT_LIBRARIES=1
+xcrun clang -std=c11 -Wall -Wextra -Werror \
+    -I"$source_dir/External/Vulkan-Headers/include" \
+    "$project_dir/tools/tests/geometry_xfb.c" \
+    -L"$runtime_dir" -lMoltenVK -Wl,-rpath,"$runtime_dir" \
+    -o "$output_dir/cache-roundtrip"
+glslangValidator -V "$project_dir/tools/tests/geometry_xfb.vert" -o "$output_dir/vertex.spv"
+glslangValidator -V "$project_dir/tools/tests/xfb_indirect_count.vert" -o "$output_dir/indirect.spv"
+for mode in point triangle builtin; do
+    case "$mode" in
+        point) shader=geometry_xfb.geom; arguments='--draw --separate-inputs --separate-counters' ;;
+        triangle) shader=geometry_xfb_triangle.geom; arguments='--draw --triangles --counter --capacity' ;;
+        builtin) shader=geometry_xfb_builtin.geom; arguments='--draw --triangles --counter' ;;
+    esac
+    glslangValidator -V "$project_dir/tools/tests/$shader" -o "$output_dir/$mode.spv"
+    for phase in save load; do
+        pmset -g > "$output_dir/$mode-$phase-power.txt"
+        pmset -g batt > "$output_dir/$mode-$phase-power-source.txt"
+        # arguments contains only the fixed literal switches above.
+        "$output_dir/cache-roundtrip" "$output_dir/vertex.spv" \
+            "$output_dir/$mode.spv" "$output_dir/indirect.spv" \
+            $arguments "--cache-$phase=$output_dir/$mode.cache" \
+            > "$output_dir/$mode-$phase.stdout" 2> "$output_dir/$mode-$phase.dyld"
+        if grep -Fq '[MVK-BUILD-ERROR]' "$output_dir/$mode-$phase.stdout" ||
+           grep -Fq '[MVK-BUILD-ERROR]' "$output_dir/$mode-$phase.dyld"; then
+            echo "pipeline-cache archive validation failed: $mode/$phase" >&2
+            exit 1
+        fi
+    done
+done
+python3 - "$output_dir/point.cache" "$output_dir/old-schema.cache" \
+    "${LIMEN_MOLTENVK_CACHE_SCHEMA_TAG:-4c4d0001}" \
+    "${LIMEN_MOLTENVK_PREVIOUS_CACHE_SCHEMA_TAG:-00000000}" <<'PY'
+import pathlib
+import sys
+
+data = bytearray(pathlib.Path(sys.argv[1]).read_bytes())
+# Vulkan's 32-byte header: the UUID starts at 16; its last word is our tag.
+expected_tag = bytes.fromhex(sys.argv[3])
+previous_tag = bytes.fromhex(sys.argv[4])
+if len(expected_tag) != 4 or len(previous_tag) != 4 or expected_tag == previous_tag:
+    raise SystemExit("cache schema tags must name two different four-byte versions")
+if data[28:32] != expected_tag:
+    raise SystemExit("pipeline cache does not contain the qualified schema tag")
+data[28:32] = previous_tag
+pathlib.Path(sys.argv[2]).write_bytes(data)
+PY
+pmset -g > "$output_dir/old-schema-power.txt"
+pmset -g batt > "$output_dir/old-schema-power-source.txt"
+if "$output_dir/cache-roundtrip" "$output_dir/vertex.spv" \
+    "$output_dir/point.spv" "$output_dir/indirect.spv" \
+    --draw --separate-inputs --separate-counters \
+    "--cache-load=$output_dir/old-schema.cache" \
+    > "$output_dir/old-schema.stdout" 2> "$output_dir/old-schema.dyld"; then
+    echo 'pipeline cache incorrectly accepted the previous schema' >&2
+    exit 1
+fi
+grep -Fq 'cache reload recompiled stage 0' "$output_dir/old-schema.dyld"
+if grep -Fq '[MVK-BUILD-ERROR]' "$output_dir/old-schema.stdout" ||
+   grep -Fq '[MVK-BUILD-ERROR]' "$output_dir/old-schema.dyld"; then
+    echo 'old pipeline-cache schema reached archive validation' >&2
+    exit 1
+fi
+printf '%s\n' 'Fresh-process pipeline-cache round trips passed (point, triangle, builtin)'

@@ -1,0 +1,334 @@
+# Persistent free test games for hand and agent validation.
+#
+# Downloads live outside the repository in ~/LimenTestGames/<id>/, one
+# directory per entry holding the downloaded files unchanged (archives and
+# installers). `python3 tools/test_games.py download` fetches them, `record`
+# writes their sizes and SHA-256 to config/test-games.lock.json (after that,
+# different bytes are a different build and must not be compared with
+# earlier results), and `extract` unpacks them into <id>/game/.
+#
+# The store is shared with the guest (virtio-fs), so games run in place from
+# /mnt/mac/LimenTestGames/<id>/game/ and are never copied into a disk.
+# Each [[game.run]] names an executable relative to <id>/game/; the game
+# starts in that executable's directory, so relative args resolve from there.
+#
+# `claims` are what the sources say. `verified` lists what was checked against
+# the binaries themselves (`tools/test_games.py inspect <dir>` prints each
+# executable's real machine type), so a claim is never treated as fact until
+# it moves there.
+#
+# Sources checked 2026-10-01: PCGamingWiki infobox fields for API and
+# executable bitness; official download pages for URLs and terms.
+
+schema_version = 1
+
+[[game]]
+id = "spelunky-classic"
+name = "Spelunky Classic 1.1"
+page = "https://spelunkyworld.com/original.html"
+terms = "freeware from the developer"
+classes = ["d3d8", "x86"]
+claims = "GameMaker 8 engine; PCGamingWiki: Direct3D 8, 32-bit executable"
+select_api = "none (always Direct3D 8)"
+scenario = "first level: move, jump, whip, collect; window resize"
+verified = ["Spelunky.exe is x86 (32-bit) PE"]
+
+[[game.download]]
+file = "spelunky_1_1.zip"
+url = "http://www.derekyu.com/games/spelunky_1_1.zip"
+
+[[game.run]]
+label = "Direct3D 8, 32-bit"
+exe = "Spelunky.exe"
+args = []
+
+[[game]]
+id = "trackmania-nations-forever"
+name = "TrackMania Nations Forever"
+page = "https://www.trackmania.com"
+terms = "free game from Nadeo/Ubisoft; installer; offline solo races work"
+classes = ["d3d9", "x86", "installer"]
+claims = "GameBox engine; PCGamingWiki: Direct3D 9.0c, 32-bit only"
+select_api = "none (Direct3D 9)"
+scenario = "Solo > Race > first track A01; full lap; replay; quit"
+verified = ["app/TmForever.exe is x86 (32-bit) PE; the setup is a 7-Zip wrapper around an Inno Setup installer"]
+
+[[game.download]]
+file = "tmnationsforever_setup.exe"
+url = "http://files.trackmaniaforever.com/tmnationsforever_setup.exe"
+
+[[game.run]]
+label = "Direct3D 9, 32-bit"
+exe = "app/TmForever.exe"
+args = []
+
+[[game]]
+id = "directx-sdk-june-2010"
+name = "Microsoft DirectX SDK (June 2010) samples"
+page = "https://www.microsoft.com/en-us/download/details.aspx?id=6812"
+terms = "Microsoft SDK license; samples only, not a game"
+classes = ["d3d9", "d3d10", "d3d11", "x86", "x64"]
+claims = "The only free source found for Direct3D 10 workloads"
+select_api = "pick the sample: Direct3D 9, 10 or 11 folders"
+scenario = "Direct3D 10 sample (e.g. ParticlesGS, Instancing10): renders, camera input, resize"
+verified = ["prebuilt samples present: 234 executables, Direct3D10/Bin and Direct3D11/Bin in x86 and x64", "Direct3D10 ParticlesGS.exe: x86 and x64 PE"]
+
+[[game.download]]
+file = "DXSDK_Jun10.exe"
+url = "https://download.microsoft.com/download/A/E/7/AE743F1F-632B-4809-87A9-AA1BB3458E31/DXSDK_Jun10.exe"
+
+[[game.run]]
+label = "Direct3D 10, 32-bit"
+exe = "DXSDK/Samples/C++/Direct3D10/Bin/x86/ParticlesGS.exe"
+args = []
+
+[[game.run]]
+label = "Direct3D 10, 64-bit"
+exe = "DXSDK/Samples/C++/Direct3D10/Bin/x64/ParticlesGS.exe"
+args = []
+
+[[game.run]]
+label = "Direct3D 11, 32-bit"
+exe = "DXSDK/Samples/C++/Direct3D11/Bin/x86/SubD11.exe"
+args = []
+
+[[game.run]]
+label = "Direct3D 9, 32-bit"
+exe = "DXSDK/Samples/C++/Direct3D/Bin/x86/HDRCubeMap.exe"
+args = []
+
+[[game]]
+id = "unigine-heaven-4"
+name = "Unigine Heaven 4.0 (Basic)"
+page = "https://benchmark.unigine.com/heaven"
+terms = "Basic edition free for personal use"
+classes = ["d3d9", "d3d11", "opengl-4", "x86", "installer", "benchmark"]
+claims = "DirectX 9, DirectX 11, OpenGL 4.0"
+select_api = "launcher: API = DirectX 9 / DirectX 11 / OpenGL"
+scenario = "built-in Benchmark run at a fixed preset; compare APIs on the same scene"
+verified = ["32-bit only: Heaven.exe, browser_x86.exe and Unigine_x86.dll are x86; no 64-bit engine in the installer"]
+
+[[game.download]]
+file = "Unigine_Heaven-4.0.exe"
+url = "https://assets.unigine.com/d/Unigine_Heaven-4.0.exe"
+
+[[game.run]]
+label = "launcher (choose DirectX 9, DirectX 11 or OpenGL), 32-bit"
+exe = "app/bin/browser_x86.exe"
+args = ["-config", "../data/launcher/launcher.xml"]
+
+[[game]]
+id = "unigine-superposition"
+name = "Unigine Superposition 1.1 (Basic)"
+page = "https://benchmark.unigine.com/superposition"
+terms = "Basic edition free for personal use"
+classes = ["d3d11", "opengl-4", "x64", "installer", "benchmark"]
+claims = "DirectX 11 and OpenGL 4.5; 64-bit Windows required"
+select_api = "launcher: API = DirectX / OpenGL"
+scenario = "1080p Medium benchmark; Game mode walk-around for input"
+verified = ["app/bin/superposition.exe and launcher.exe are x64 PE"]
+
+[[game.download]]
+file = "Unigine_Superposition-1.1.exe"
+url = "https://assets.unigine.com/d/Unigine_Superposition-1.1.exe"
+
+[[game.run]]
+label = "launcher (choose DirectX or OpenGL), 64-bit"
+exe = "app/bin/launcher.exe"
+args = []
+
+[[game]]
+id = "outskirts-godot"
+name = "Outskirts - Godot Environment Demo"
+page = "https://jedenjenda23.itch.io/outskirts-godot-environment-demo"
+terms = "free on itch.io; Windows build is upload 12857776"
+classes = ["vulkan", "d3d12", "opengl-3", "x64"]
+claims = "Godot 4: Vulkan by default; Direct3D 12 reported working"
+select_api = "game args: --rendering-driver vulkan | d3d12 | opengl3 (opengl3 also needs --rendering-method gl_compatibility)"
+scenario = "walk the same path for 2 minutes under each driver"
+verified = ["windows/OutskirtsEnvironment.exe is x64 PE"]
+
+[[game.download]]
+file = "OutskirtsEnvironment_windows.rar"
+url = "itch:jedenjenda23/outskirts-godot-environment-demo/12857776"
+
+[[game.run]]
+label = "Vulkan"
+exe = "windows/OutskirtsEnvironment.exe"
+args = ["--rendering-driver", "vulkan"]
+
+[[game.run]]
+label = "Direct3D 12"
+exe = "windows/OutskirtsEnvironment.exe"
+args = ["--rendering-driver", "d3d12"]
+
+[[game.run]]
+label = "OpenGL 3.3"
+exe = "windows/OutskirtsEnvironment.exe"
+args = ["--rendering-driver", "opengl3", "--rendering-method", "gl_compatibility"]
+
+[[game]]
+id = "uzdoom-freedoom"
+name = "UZDoom 5.0.3 + Freedoom 0.13.0"
+page = "https://github.com/UZDoom/UZDoom"
+terms = "GPL engine; BSD-licensed Freedoom data"
+classes = ["vulkan", "opengl-3", "x64"]
+claims = "renderer selectable between OpenGL and Vulkan"
+select_api = "game args: +vid_preferbackend 0 (OpenGL) or 1 (Vulkan)"
+scenario = "Freedoom Phase 1 MAP01: play through; compare backends"
+verified = ["uzdoom.exe is x64 PE"]
+
+[[game.download]]
+file = "Windows-UZDoom-Release-x86_64.zip"
+url = "https://github.com/UZDoom/UZDoom/releases/download/5.0.3/Windows-UZDoom-Release-x86_64.zip"
+
+[[game.download]]
+file = "freedoom-0.13.0.zip"
+url = "https://github.com/freedoom/freedoom/releases/download/v0.13.0/freedoom-0.13.0.zip"
+
+[[game.run]]
+label = "Vulkan"
+exe = "uzdoom.exe"
+args = ["-iwad", "freedoom-0.13.0/freedoom1.wad", "+vid_preferbackend", "1"]
+
+[[game.run]]
+label = "OpenGL"
+exe = "uzdoom.exe"
+args = ["-iwad", "freedoom-0.13.0/freedoom1.wad", "+vid_preferbackend", "0"]
+
+[[game]]
+id = "vkquake-librequake"
+name = "vkQuake 1.36.0 + LibreQuake v0.09-beta"
+page = "https://github.com/Novum/vkQuake"
+terms = "GPL engine; BSD-licensed LibreQuake data"
+classes = ["vulkan", "x64"]
+claims = "native Vulkan Quake engine"
+select_api = "none (Vulkan); pair with an OpenGL Quake engine on the same data"
+scenario = "start map, timedemo if available, play 5 minutes"
+verified = ["vkQuake.exe is x64 PE"]
+
+[[game.download]]
+file = "vkQuake-1.36.0_windows_x64.zip"
+url = "https://github.com/Novum/vkQuake/releases/download/1.36.0/vkQuake-1.36.0_windows_x64.zip"
+
+[[game.download]]
+file = "LibreQuake-v0.09-beta-full.zip"
+url = "https://github.com/lavenderdotpet/LibreQuake/releases/download/v0.09-beta/full.zip"
+
+[[game.run]]
+label = "Vulkan, 64-bit"
+exe = "vkQuake.exe"
+args = ["-basedir", "full"]
+
+[[game]]
+id = "quakespasm-librequake"
+name = "QuakeSpasm 0.96.3 (32- and 64-bit) + LibreQuake v0.09-beta"
+page = "https://quakespasm.sourceforge.net/download.htm"
+terms = "GPL engine; BSD-licensed LibreQuake data"
+classes = ["opengl-legacy", "x86", "x64"]
+claims = "classic OpenGL Quake engine, both process widths; same data as vkQuake"
+select_api = "none (OpenGL); compare with vkQuake (Vulkan) and between its 32- and 64-bit builds"
+scenario = "same map and timedemo as vkQuake"
+verified = ["quakespasm-0.96.3_windows/quakespasm.exe is x86 and quakespasm-0.96.3_win64/quakespasm.exe is x64 PE"]
+
+[[game.download]]
+file = "quakespasm-0.96.3_win64.zip"
+url = "https://downloads.sourceforge.net/project/quakespasm/Windows/quakespasm-0.96.3_win64.zip"
+
+[[game.download]]
+file = "quakespasm-0.96.3_windows.zip"
+url = "https://downloads.sourceforge.net/project/quakespasm/Windows/quakespasm-0.96.3_windows.zip"
+
+[[game.download]]
+file = "LibreQuake-v0.09-beta-full.zip"
+url = "https://github.com/lavenderdotpet/LibreQuake/releases/download/v0.09-beta/full.zip"
+
+[[game.run]]
+label = "OpenGL, 32-bit"
+exe = "quakespasm-0.96.3_windows/quakespasm.exe"
+args = ["-basedir", "../full"]
+
+[[game.run]]
+label = "OpenGL, 64-bit"
+exe = "quakespasm-0.96.3_win64/quakespasm.exe"
+args = ["-basedir", "../full"]
+
+[[game]]
+id = "supertuxkart-1.5"
+name = "SuperTuxKart 1.5"
+page = "https://github.com/supertuxkart/stk-code/releases/tag/1.5"
+terms = "GPL-3.0 game; CC-licensed art"
+classes = ["opengl-3", "vulkan", "d3d9", "x64", "racing"]
+claims = "1.5 (2025-10-20): OpenGL default; Vulkan renderer; DirectX 9 on Windows; 'directx12' is Vulkan on Mesa Dozen over D3D12, but the Windows zip ships no dzn_icd.json, so under Wine it is plain Vulkan"
+select_api = "game args: --render-driver=opengl | vulkan | directx9 | directx12 (src/graphics/irr_driver.cpp at tag 1.5)"
+scenario = "single race, same track and kart, 3 laps; compare renderers"
+verified = ["stk-code/build-x86_64/bin/supertuxkart.exe is x64 PE; build-aarch64 is a native ARM64 PE (no FEX); i686 and armv7 builds also ship"]
+
+[[game.download]]
+file = "SuperTuxKart-1.5-win.zip"
+url = "https://github.com/supertuxkart/stk-code/releases/download/1.5/SuperTuxKart-1.5-win.zip"
+
+[[game.run]]
+label = "OpenGL"
+exe = "SuperTuxKart-1.5-win/stk-code/build-x86_64/bin/supertuxkart.exe"
+args = ["--render-driver=opengl"]
+
+[[game.run]]
+label = "Vulkan"
+exe = "SuperTuxKart-1.5-win/stk-code/build-x86_64/bin/supertuxkart.exe"
+args = ["--render-driver=vulkan"]
+
+[[game.run]]
+label = "Direct3D 9"
+exe = "SuperTuxKart-1.5-win/stk-code/build-x86_64/bin/supertuxkart.exe"
+args = ["--render-driver=directx9"]
+
+[[game.run]]
+label = "Vulkan, native ARM64"
+exe = "SuperTuxKart-1.5-win/stk-code/build-aarch64/bin/supertuxkart.exe"
+args = ["--render-driver=vulkan"]
+
+[[game]]
+id = "stuntrally-3.3"
+name = "Stunt Rally 3.3"
+page = "https://github.com/stuntrally/stuntrally3/releases/tag/3.3"
+terms = "GPL-3.0 game; mixed free-licensed data"
+classes = ["opengl-3", "d3d11", "vulkan", "x64", "racing", "installer"]
+claims = "Ogre-Next renderer; 3.1 RC1 notes say only OpenGL 3+ worked, DX11 and Vulkan failed; 3.3 renderer state unconfirmed"
+select_api = "game arg cfg opens Ogre's render-system dialog (saved to ogre.cfg); the shipped plugins.cfg loads GL3Plus and Vulkan and comments out Direct3D11"
+scenario = "single race on one track, 2 laps; then the same with the other render system"
+verified = ["app/bin/Release/StuntRally3.exe is x64 PE", "Inno Setup 6.3 installer inside the zip: needs innoextract newer than 1.9 (INNOEXTRACT)"]
+
+[[game.download]]
+file = "StuntRally-3.3-windows.zip"
+url = "https://downloads.sourceforge.net/project/stuntrally/3.3/StuntRally-3.3-windows.zip"
+
+[[game.run]]
+label = "choose renderer"
+exe = "app/bin/Release/StuntRally3.exe"
+args = ["cfg"]
+
+[[game.run]]
+label = "play"
+exe = "app/bin/Release/StuntRally3.exe"
+args = []
+
+[[game]]
+id = "unigine-valley"
+name = "Unigine Valley 1.0 (Basic)"
+page = "https://benchmark.unigine.com/valley"
+terms = "Basic edition free for personal use"
+classes = ["d3d9", "d3d11", "opengl-4", "x86", "installer", "benchmark"]
+claims = "DirectX 9, DirectX 11, OpenGL 4.0"
+select_api = "launcher: API = DirectX 9 / DirectX 11 / OpenGL"
+scenario = "built-in Benchmark run at a fixed preset; compare APIs on the same scene"
+verified = ["32-bit only: app/bin/Valley.exe and browser_x86.exe are x86"]
+
+[[game.download]]
+file = "Unigine_Valley-1.0.exe"
+url = "https://assets.unigine.com/d/Unigine_Valley-1.0.exe"
+
+[[game.run]]
+label = "launcher (choose DirectX 9, DirectX 11 or OpenGL), 32-bit"
+exe = "app/bin/browser_x86.exe"
+args = ["-config", "../data/launcher/launcher.xml"]

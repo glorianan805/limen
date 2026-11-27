@@ -1,0 +1,119 @@
+Subject: [PATCH] neptune: preserve typed NULL default state aliases
+
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e,
+after Limen patches 0001-0015. Upstream checked 2026-10-05: Neptune head
+111a6d89a466f35dad9ed5fd05623aa9edc1db6d has no typed NULL aliases;
+registration rejects NULL pointers. Our pin records these getter outputs
+as failed objects. No matching open issue found. No upstream submission.
+https://github.com/utmapp/virglrenderer/blob/111a6d89a466f35dad9ed5fd05623aa9edc1db6d/src/neptune/npt_context.c
+https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-omsetblendstate
+
+Successful OMGetBlendState/OMGetDepthStencilState/RSGetState can return NULL
+for a default state. The guest allocates a proxy ID even then. Register a
+typed NULL alias only after these successful getters, so a subsequent setter
+restores the default rather than being dropped and retaining HUD state.
+Unknown IDs, mismatched types and failed Create tombstones still fail lookup.
+Generated protocol headers are checked in at this pin; carry the change here
+until the upstream generator gains a nullable-output representation.
+
+Assisted-by: LLM
+---
+diff --git a/src/neptune/npt_context.c b/src/neptune/npt_context.c
+--- a/src/neptune/npt_context.c
++++ b/src/neptune/npt_context.c
+@@ -131,6 +131,7 @@
+    uint64_t id;
+    npt_object_type type;
+    void *host_ptr;
++   bool default_state;
+ };
+ 
+ /* Bounded by NPT_OBJECT_TYPE_COUNT so a malformed parent table can't
+@@ -384,7 +385,7 @@
+     * rather than have the guest serialise the two rings. */
+    if (!obj && !permissive && npt_ring_current())
+       obj = npt_context_await_object_locked(ctx, id);
+-   const bool failed_create = obj && !obj->host_ptr;
++   const bool failed_create = obj && !obj->host_ptr && !obj->default_state;
+    if (failed_create)
+       obj = NULL;
+    const npt_object_type actual = obj ? obj->type : (npt_object_type)0;
+@@ -531,6 +532,32 @@
+       return;
+    npt_context_register_failed_object(npt_context_from_dispatch(dispatch),
+                                       guest_id);
++}
++
++/* State getters can legitimately return NULL for the D3D11 default. The
++ * guest still allocates a proxy ID; preserve that ID as a typed NULL alias,
++ * rather than treating a later setter as a failed Create. */
++void
++npt_cs_handle_register_default_state(struct npt_dispatch_context *dispatch,
++                                      uint64_t guest_id,
++                                      npt_object_type type)
++{
++   if (!guest_id)
++      return;
++   struct npt_context *ctx = npt_context_from_dispatch(dispatch);
++   mtx_lock(&ctx->object_mutex);
++   if (!_mesa_hash_table_search(ctx->object_table, &guest_id)) {
++      struct npt_object *e = calloc(1, sizeof(*e));
++      if (e) {
++         e->id = guest_id;
++         e->type = type;
++         e->default_state = true;
++         _mesa_hash_table_insert(ctx->object_table, &e->id, e);
++         if (ctx->object_waiters)
++            cnd_broadcast(&ctx->object_cond);
++      }
++   }
++   mtx_unlock(&ctx->object_mutex);
+ }
+ 
+ /* ---------------------------------------------------------------------- */
+diff --git a/src/neptune/npt_cs.h b/src/neptune/npt_cs.h
+--- a/src/neptune/npt_cs.h
++++ b/src/neptune/npt_cs.h
+@@ -436,6 +436,12 @@
+ npt_cs_handle_register_failed_guest_id(struct npt_dispatch_context *ctx,
+                                        uint64_t guest_id);
+ 
++/* A successful state getter returned the D3D11 default (NULL). */
++void
++npt_cs_handle_register_default_state(struct npt_dispatch_context *ctx,
++                                      uint64_t guest_id,
++                                      npt_object_type type);
++
+ /* Win32 handles are opaque on the wire: identity pass-through.  Identity
+  * preserves the KMT-vs-NT high-bit dispatch host D3D libraries use to
+  * route OpenSharedResource. */
+diff --git a/src/neptune/neptune-protocol/npt_protocol_host_id3d11devicecontext.h b/src/neptune/neptune-protocol/npt_protocol_host_id3d11devicecontext.h
+--- a/src/neptune/neptune-protocol/npt_protocol_host_id3d11devicecontext.h
++++ b/src/neptune/neptune-protocol/npt_protocol_host_id3d11devicecontext.h
+@@ -12102,7 +12102,7 @@
+     if (args.ppBlendState && *args.ppBlendState)
+         npt_cs_handle_register_guest_id(ctx, args._guest_id_ppBlendState, *args.ppBlendState, NPT_OBJECT_TYPE_ID3D11BLENDSTATE);
+     else if (args.ppBlendState)
+-        npt_cs_handle_register_failed_guest_id(ctx, args._guest_id_ppBlendState);
++        npt_cs_handle_register_default_state(ctx, args._guest_id_ppBlendState, NPT_OBJECT_TYPE_ID3D11BLENDSTATE);
+ 
+     if (cmd_flags & NPT_CMD_FLAG_REPLY) {
+         if (!npt_cs_decoder_get_fatal(ctx->decoder)) {
+@@ -12244,7 +12244,7 @@
+     if (args.ppDepthStencilState && *args.ppDepthStencilState)
+         npt_cs_handle_register_guest_id(ctx, args._guest_id_ppDepthStencilState, *args.ppDepthStencilState, NPT_OBJECT_TYPE_ID3D11DEPTHSTENCILSTATE);
+     else if (args.ppDepthStencilState)
+-        npt_cs_handle_register_failed_guest_id(ctx, args._guest_id_ppDepthStencilState);
++        npt_cs_handle_register_default_state(ctx, args._guest_id_ppDepthStencilState, NPT_OBJECT_TYPE_ID3D11DEPTHSTENCILSTATE);
+ 
+     if (cmd_flags & NPT_CMD_FLAG_REPLY) {
+         if (!npt_cs_decoder_get_fatal(ctx->decoder)) {
+@@ -12524,7 +12524,7 @@
+     if (args.ppRasterizerState && *args.ppRasterizerState)
+         npt_cs_handle_register_guest_id(ctx, args._guest_id_ppRasterizerState, *args.ppRasterizerState, NPT_OBJECT_TYPE_ID3D11RASTERIZERSTATE);
+     else if (args.ppRasterizerState)
+-        npt_cs_handle_register_failed_guest_id(ctx, args._guest_id_ppRasterizerState);
++        npt_cs_handle_register_default_state(ctx, args._guest_id_ppRasterizerState, NPT_OBJECT_TYPE_ID3D11RASTERIZERSTATE);
+ 
+     if (cmd_flags & NPT_CMD_FLAG_REPLY) {
+         if (!npt_cs_decoder_get_fatal(ctx->decoder)) {

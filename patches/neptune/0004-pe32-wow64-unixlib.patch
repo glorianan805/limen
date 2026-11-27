@@ -1,0 +1,979 @@
+Subject: pe32 wow64 unixlib
+
+
+
+Assisted-by: LLM
+
+diff --git a/src/virtio/neptune/nptunix/meson.build b/src/virtio/neptune/nptunix/meson.build
+index 8d5a8ae22af..acf62f321bb 100644
+--- a/src/virtio/neptune/nptunix/meson.build
++++ b/src/virtio/neptune/nptunix/meson.build
+@@ -80,8 +80,8 @@ endif
+ 
+ libnptunix = shared_library(
+   'nptunix',
+-  files('npt_unix.c', 'npt_unix_wsi.c', 'npt_unix_virtgpu.c',
+-        'npt_display_drm.c'),
++  files('npt_unix.c', 'npt_unix_wow64.c', 'npt_unix_wsi.c',
++        'npt_unix_virtgpu.c', 'npt_display_drm.c'),
+   name_prefix : '',
+   native : true,
+   include_directories : inc_include,
+diff --git a/src/virtio/neptune/nptunix/npt_unix.c b/src/virtio/neptune/nptunix/npt_unix.c
+index eb06f181b6f..ff77b07eb49 100644
+--- a/src/virtio/neptune/nptunix/npt_unix.c
++++ b/src/virtio/neptune/nptunix/npt_unix.c
+@@ -25,7 +25,7 @@
+ #include "npt_unix_internal.h"
+ #include "npt_unixlib.h"
+ 
+-static NTSTATUS npt_do_connect(void *args)
++NTSTATUS npt_do_connect(void *args)
+ {
+    struct npt_unix_connect_params *p = args;
+    int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+@@ -44,35 +44,35 @@ static NTSTATUS npt_do_connect(void *args)
+    return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS npt_do_read(void *args)
++NTSTATUS npt_do_read(void *args)
+ {
+    struct npt_unix_rw_params *p = args;
+    p->result = read(p->fd, p->buf, p->size);
+    return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS npt_do_write(void *args)
++NTSTATUS npt_do_write(void *args)
+ {
+    struct npt_unix_rw_params *p = args;
+    p->result = write(p->fd, p->buf, p->size);
+    return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS npt_do_close(void *args)
++NTSTATUS npt_do_close(void *args)
+ {
+    struct npt_unix_close_params *p = args;
+    close(p->fd);
+    return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS npt_do_dup(void *args)
++NTSTATUS npt_do_dup(void *args)
+ {
+    struct npt_unix_dup_params *p = args;
+    p->result = (p->fd >= 0) ? dup(p->fd) : -1;
+    return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS npt_do_wait_fd(void *args)
++NTSTATUS npt_do_wait_fd(void *args)
+ {
+    struct npt_unix_wait_fd_params *p = args;
+    struct pollfd pfd = { .fd = p->fd, .events = POLLIN, .revents = 0 };
+@@ -82,7 +82,7 @@ static NTSTATUS npt_do_wait_fd(void *args)
+    return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS npt_do_receive_fd(void *args)
++NTSTATUS npt_do_receive_fd(void *args)
+ {
+    struct npt_unix_receive_fd_params *p = args;
+    char cmsg_buf[CMSG_SPACE(sizeof(int))];
+@@ -101,7 +101,7 @@ static NTSTATUS npt_do_receive_fd(void *args)
+    return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS npt_do_mmap(void *args)
++NTSTATUS npt_do_mmap(void *args)
+ {
+    struct npt_unix_mmap_params *p = args;
+    void *r = mmap(NULL, p->size, PROT_READ | PROT_WRITE, MAP_SHARED, p->fd, 0);
+@@ -109,14 +109,14 @@ static NTSTATUS npt_do_mmap(void *args)
+    return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS npt_do_munmap(void *args)
++NTSTATUS npt_do_munmap(void *args)
+ {
+    struct npt_unix_munmap_params *p = args;
+    munmap(p->addr, p->size);
+    return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS npt_do_enumerate_outputs(void *args)
++NTSTATUS npt_do_enumerate_outputs(void *args)
+ {
+    struct npt_unix_enumerate_outputs_params *p = args;
+    bool expose_all_modes = p->expose_all_modes != 0;
+@@ -138,7 +138,7 @@ static void *g_singleton_device;
+ static uint32_t g_singleton_use_count;
+ static int g_singleton_creating;
+ 
+-static NTSTATUS npt_do_singleton_acquire(void *args)
++NTSTATUS npt_do_singleton_acquire(void *args)
+ {
+    struct npt_unix_singleton_acquire_params *p = args;
+    pthread_mutex_lock(&g_singleton_lock);
+@@ -157,7 +157,7 @@ static NTSTATUS npt_do_singleton_acquire(void *args)
+    return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS npt_do_singleton_publish(void *args)
++NTSTATUS npt_do_singleton_publish(void *args)
+ {
+    struct npt_unix_singleton_publish_params *p = args;
+    pthread_mutex_lock(&g_singleton_lock);
+@@ -171,7 +171,7 @@ static NTSTATUS npt_do_singleton_publish(void *args)
+    return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS npt_do_singleton_release(void *args)
++NTSTATUS npt_do_singleton_release(void *args)
+ {
+    struct npt_unix_singleton_release_params *p = args;
+    p->device_out = NULL;
+@@ -191,7 +191,7 @@ static NTSTATUS npt_do_singleton_release(void *args)
+ static pthread_mutex_t g_obj_id_lock = PTHREAD_MUTEX_INITIALIZER;
+ static uint64_t g_obj_id_next = 1;  /* 0 is reserved for "no object" */
+ 
+-static NTSTATUS npt_do_alloc_obj_id(void *args)
++NTSTATUS npt_do_alloc_obj_id(void *args)
+ {
+    struct npt_unix_alloc_obj_id_params *p = args;
+    pthread_mutex_lock(&g_obj_id_lock);
+diff --git a/src/virtio/neptune/nptunix/npt_unix_wow64.c b/src/virtio/neptune/nptunix/npt_unix_wow64.c
+new file mode 100644
+index 00000000000..eafabc21657
+--- /dev/null
++++ b/src/virtio/neptune/nptunix/npt_unix_wow64.c
+@@ -0,0 +1,578 @@
++/*
++ * Copyright 2026 Turing Software LLC
++ * SPDX-License-Identifier: MIT
++ *
++ * WoW64 call marshalling for PE32 Neptune clients.  Wine passes PE32 argument
++ * blocks verbatim to this AArch64 unixlib; never cast one of those blocks to
++ * its native counterpart.
++ */
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++
++#include "npt_unix_internal.h"
++#include "npt_unixlib.h"
++#include "npt_unix_wow64.h"
++
++#define STATUS_INVALID_PARAMETER ((NTSTATUS)0xc000000dU)
++
++/* Native entry points are the same implementations used by the normal table. */
++extern NTSTATUS npt_do_connect(void *);
++extern NTSTATUS npt_do_read(void *);
++extern NTSTATUS npt_do_write(void *);
++extern NTSTATUS npt_do_close(void *);
++extern NTSTATUS npt_do_receive_fd(void *);
++extern NTSTATUS npt_do_mmap(void *);
++extern NTSTATUS npt_do_munmap(void *);
++extern NTSTATUS npt_do_wait_fd(void *);
++extern NTSTATUS npt_do_wsi_init(void *);
++extern NTSTATUS npt_do_wsi_present(void *);
++extern NTSTATUS npt_do_wsi_destroy(void *);
++extern NTSTATUS npt_do_wsi_drain(void *);
++extern NTSTATUS npt_do_virtgpu_open(void *);
++extern NTSTATUS npt_do_virtgpu_getparam(void *);
++extern NTSTATUS npt_do_virtgpu_get_caps(void *);
++extern NTSTATUS npt_do_virtgpu_context_init(void *);
++extern NTSTATUS npt_do_virtgpu_create_blob(void *);
++extern NTSTATUS npt_do_virtgpu_map(void *);
++extern NTSTATUS npt_do_virtgpu_execbuffer(void *);
++extern NTSTATUS npt_do_virtgpu_gem_close(void *);
++extern NTSTATUS npt_do_virtgpu_prime_handle_to_fd(void *);
++extern NTSTATUS npt_do_enumerate_outputs(void *);
++extern NTSTATUS npt_do_dup(void *);
++extern NTSTATUS npt_do_singleton_acquire(void *);
++extern NTSTATUS npt_do_singleton_publish(void *);
++extern NTSTATUS npt_do_singleton_release(void *);
++extern NTSTATUS npt_do_alloc_obj_id(void *);
++
++static void *
++npt_ptr32_to_native(PTR32 value)
++{
++   return (void *)(uintptr_t)value;
++}
++
++static NTSTATUS
++npt_native_ptr_to_ptr32(PTR32 *dst, const void *ptr)
++{
++   uintptr_t value = (uintptr_t)ptr;
++   if (value > UINT32_MAX) {
++      *dst = 0;
++      return STATUS_INVALID_PARAMETER;
++   }
++   *dst = (PTR32)value;
++   return STATUS_SUCCESS;
++}
++
++static void
++npt_cleanup_high_mapping(void *addr, uint64_t size)
++{
++   if (!addr)
++      return;
++   struct npt_unix_munmap_params p = { .addr = addr, .size = size };
++   (void)npt_do_munmap(&p);
++}
++
++static NTSTATUS
++wow64_npt_do_connect(void *args)
++{
++   struct npt_unix_connect_params32 *p32 = args;
++   struct npt_unix_connect_params p = {
++      .path = npt_ptr32_to_native(p32->path),
++      .result_fd = p32->result_fd,
++   };
++   NTSTATUS status = npt_do_connect(&p);
++   if (status)
++      return status;
++   p32->result_fd = p.result_fd;
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++wow64_npt_do_read(void *args)
++{
++   struct npt_unix_rw_params32 *p32 = args;
++   struct npt_unix_rw_params p = {
++      .fd = p32->fd,
++      .buf = npt_ptr32_to_native(p32->buf),
++      .size = p32->size,
++      .result = p32->result,
++   };
++   NTSTATUS status = npt_do_read(&p);
++   if (status)
++      return status;
++   p32->result = p.result;
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++wow64_npt_do_write(void *args)
++{
++   struct npt_unix_rw_params32 *p32 = args;
++   struct npt_unix_rw_params p = {
++      .fd = p32->fd,
++      .buf = npt_ptr32_to_native(p32->buf),
++      .size = p32->size,
++      .result = p32->result,
++   };
++   NTSTATUS status = npt_do_write(&p);
++   if (status)
++      return status;
++   p32->result = p.result;
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++wow64_npt_do_close(void *args)
++{
++   struct npt_unix_close_params32 *p32 = args;
++   struct npt_unix_close_params p = { .fd = p32->fd };
++   return npt_do_close(&p);
++}
++
++static NTSTATUS
++wow64_npt_do_receive_fd(void *args)
++{
++   struct npt_unix_receive_fd_params32 *p32 = args;
++   struct npt_unix_receive_fd_params p = {
++      .sock_fd = p32->sock_fd,
++      .result_fd = p32->result_fd,
++   };
++   NTSTATUS status = npt_do_receive_fd(&p);
++   if (status)
++      return status;
++   p32->result_fd = p.result_fd;
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++wow64_npt_do_mmap(void *args)
++{
++   struct npt_unix_mmap_params32 *p32 = args;
++   struct npt_unix_mmap_params p = {
++      .size = p32->size,
++      .fd = p32->fd,
++      .result_ptr = NULL,
++   };
++   NTSTATUS status = npt_do_mmap(&p);
++   if (status)
++      return status;
++   status = npt_native_ptr_to_ptr32(&p32->result_ptr, p.result_ptr);
++   if (status)
++      npt_cleanup_high_mapping(p.result_ptr, p.size);
++   return status;
++}
++
++static NTSTATUS
++wow64_npt_do_munmap(void *args)
++{
++   struct npt_unix_munmap_params32 *p32 = args;
++   struct npt_unix_munmap_params p = {
++      .addr = npt_ptr32_to_native(p32->addr),
++      .size = p32->size,
++   };
++   return npt_do_munmap(&p);
++}
++
++static NTSTATUS
++wow64_npt_do_wait_fd(void *args)
++{
++   struct npt_unix_wait_fd_params32 *p32 = args;
++   struct npt_unix_wait_fd_params p = {
++      .fd = p32->fd,
++      .timeout_ms = p32->timeout_ms,
++      .result = p32->result,
++   };
++   NTSTATUS status = npt_do_wait_fd(&p);
++   if (status)
++      return status;
++   p32->result = p.result;
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++wow64_npt_do_wsi_init(void *args)
++{
++   struct npt_unix_wsi_init_params32 *p32 = args;
++   struct npt_unix_wsi_init_params p = {
++      .session_id = p32->session_id,
++      .x11_window = p32->x11_window,
++      .num_images = p32->num_images,
++      .virgl_format = p32->virgl_format,
++      .width = p32->width,
++      .height = p32->height,
++      .result = p32->result,
++   };
++   for (uint32_t i = 0; i < NPT_WSI_MAX_IMAGES; i++) {
++      p.fds[i] = p32->fds[i];
++      p.strides[i] = p32->strides[i];
++   }
++   NTSTATUS status = npt_do_wsi_init(&p);
++   if (status)
++      return status;
++   p32->result = p.result;
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++wow64_npt_do_wsi_present(void *args)
++{
++   struct npt_unix_wsi_present_params32 *p32 = args;
++   struct npt_unix_wsi_present_params p = {
++      .session_id = p32->session_id,
++      .image_index = p32->image_index,
++      .result = p32->result,
++      .wait_fence_fd = p32->wait_fence_fd,
++      .wait_fence_consumed = p32->wait_fence_consumed,
++   };
++   NTSTATUS status = npt_do_wsi_present(&p);
++   if (status)
++      return status;
++   p32->result = p.result;
++   p32->wait_fence_consumed = p.wait_fence_consumed;
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++wow64_npt_do_wsi_destroy(void *args)
++{
++   struct npt_unix_wsi_destroy_params32 *p32 = args;
++   struct npt_unix_wsi_destroy_params p = {
++      .session_id = p32->session_id,
++      .result = p32->result,
++      .pad = p32->pad,
++   };
++   NTSTATUS status = npt_do_wsi_destroy(&p);
++   if (status)
++      return status;
++   p32->result = p.result;
++   p32->pad = p.pad;
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++wow64_npt_do_wsi_drain(void *args)
++{
++   struct npt_unix_wsi_drain_params32 *p32 = args;
++   struct npt_unix_wsi_drain_params p = {
++      .session_id = p32->session_id,
++      .timeout_ms = p32->timeout_ms,
++      .result = p32->result,
++      .pad = p32->pad,
++   };
++   memcpy(p.released_count, p32->released_count, sizeof(p.released_count));
++   NTSTATUS status = npt_do_wsi_drain(&p);
++   if (status)
++      return status;
++   memcpy(p32->released_count, p.released_count, sizeof(p32->released_count));
++   p32->result = p.result;
++   p32->pad = p.pad;
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++wow64_npt_do_virtgpu_open(void *args)
++{
++   struct npt_unix_virtgpu_open_params32 *p32 = args;
++   struct npt_unix_virtgpu_open_params p = { .result_fd = p32->result_fd };
++   NTSTATUS status = npt_do_virtgpu_open(&p);
++   if (status)
++      return status;
++   p32->result_fd = p.result_fd;
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++wow64_npt_do_virtgpu_getparam(void *args)
++{
++   struct npt_unix_virtgpu_getparam_params32 *p32 = args;
++   struct npt_unix_virtgpu_getparam_params p = {
++      .fd = p32->fd,
++      .param = p32->param,
++      .value = p32->value,
++      .result = p32->result,
++   };
++   NTSTATUS status = npt_do_virtgpu_getparam(&p);
++   if (status)
++      return status;
++   p32->value = p.value;
++   p32->result = p.result;
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++wow64_npt_do_virtgpu_get_caps(void *args)
++{
++   struct npt_unix_virtgpu_get_caps_params32 *p32 = args;
++   struct npt_unix_virtgpu_get_caps_params p = {
++      .fd = p32->fd,
++      .cap_set_id = p32->cap_set_id,
++      .cap_set_ver = p32->cap_set_ver,
++      .capset = npt_ptr32_to_native(p32->capset),
++      .size = p32->size,
++      .result = p32->result,
++   };
++   NTSTATUS status = npt_do_virtgpu_get_caps(&p);
++   if (status)
++      return status;
++   p32->result = p.result;
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++wow64_npt_do_virtgpu_context_init(void *args)
++{
++   struct npt_unix_virtgpu_context_init_params32 *p32 = args;
++   struct npt_unix_virtgpu_context_init_params p = {
++      .fd = p32->fd,
++      .capset_id = p32->capset_id,
++      .result = p32->result,
++   };
++   NTSTATUS status = npt_do_virtgpu_context_init(&p);
++   if (status)
++      return status;
++   p32->result = p.result;
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++wow64_npt_do_virtgpu_create_blob(void *args)
++{
++   struct npt_unix_virtgpu_create_blob_params32 *p32 = args;
++   struct npt_unix_virtgpu_create_blob_params p = {
++      .fd = p32->fd,
++      .blob_mem = p32->blob_mem,
++      .blob_flags = p32->blob_flags,
++      .size = p32->size,
++      .blob_id = p32->blob_id,
++      .bo_handle = p32->bo_handle,
++      .res_handle = p32->res_handle,
++      .result = p32->result,
++   };
++   NTSTATUS status = npt_do_virtgpu_create_blob(&p);
++   if (status)
++      return status;
++   p32->bo_handle = p.bo_handle;
++   p32->res_handle = p.res_handle;
++   p32->result = p.result;
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++wow64_npt_do_virtgpu_map(void *args)
++{
++   struct npt_unix_virtgpu_map_params32 *p32 = args;
++   struct npt_unix_virtgpu_map_params p = {
++      .fd = p32->fd,
++      .gem_handle = p32->gem_handle,
++      .size = p32->size,
++      .result_ptr = NULL,
++   };
++   NTSTATUS status = npt_do_virtgpu_map(&p);
++   if (status)
++      return status;
++   status = npt_native_ptr_to_ptr32(&p32->result_ptr, p.result_ptr);
++   if (status)
++      npt_cleanup_high_mapping(p.result_ptr, p.size);
++   return status;
++}
++
++static NTSTATUS
++wow64_npt_do_virtgpu_execbuffer(void *args)
++{
++   struct npt_unix_virtgpu_execbuffer_params32 *p32 = args;
++   struct npt_unix_virtgpu_execbuffer_params p = {
++      .fd = p32->fd,
++      .flags = p32->flags,
++      .size = p32->size,
++      .command = npt_ptr32_to_native(p32->command),
++      .ring_idx = p32->ring_idx,
++      .fence_fd = p32->fence_fd,
++      .result = p32->result,
++      .wait_for_fence = p32->wait_for_fence,
++   };
++   NTSTATUS status = npt_do_virtgpu_execbuffer(&p);
++   if (status)
++      return status;
++   p32->fence_fd = p.fence_fd;
++   p32->result = p.result;
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++wow64_npt_do_virtgpu_gem_close(void *args)
++{
++   struct npt_unix_virtgpu_gem_close_params32 *p32 = args;
++   struct npt_unix_virtgpu_gem_close_params p = {
++      .fd = p32->fd,
++      .gem_handle = p32->gem_handle,
++   };
++   return npt_do_virtgpu_gem_close(&p);
++}
++
++static NTSTATUS
++wow64_npt_do_virtgpu_prime_handle_to_fd(void *args)
++{
++   struct npt_unix_virtgpu_prime_handle_to_fd_params32 *p32 = args;
++   struct npt_unix_virtgpu_prime_handle_to_fd_params p = {
++      .fd = p32->fd,
++      .gem_handle = p32->gem_handle,
++      .flags = p32->flags,
++      .result_fd = p32->result_fd,
++   };
++   NTSTATUS status = npt_do_virtgpu_prime_handle_to_fd(&p);
++   if (status)
++      return status;
++   p32->result_fd = p.result_fd;
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++wow64_npt_do_enumerate_outputs(void *args)
++{
++   struct npt_unix_enumerate_outputs_params32 *p32 = args;
++   struct npt_unix_enumerate_outputs_params p = {
++      .list = p32->list,
++      .expose_all_modes = p32->expose_all_modes,
++   };
++   NTSTATUS status = npt_do_enumerate_outputs(&p);
++   if (status)
++      return status;
++   p32->list = p.list;
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++wow64_npt_do_dup(void *args)
++{
++   struct npt_unix_dup_params32 *p32 = args;
++   struct npt_unix_dup_params p = {
++      .fd = p32->fd,
++      .result = p32->result,
++   };
++   NTSTATUS status = npt_do_dup(&p);
++   if (status)
++      return status;
++   p32->result = p.result;
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++wow64_npt_do_singleton_acquire(void *args)
++{
++   struct npt_unix_singleton_acquire_params32 *p32 = args;
++   struct npt_unix_singleton_acquire_params p = {
++      .device_out = NULL,
++      .won_creation = p32->won_creation,
++      .pad = p32->pad,
++   };
++   NTSTATUS status = npt_do_singleton_acquire(&p);
++   if (status)
++      return status;
++   status = npt_native_ptr_to_ptr32(&p32->device_out, p.device_out);
++   if (status) {
++      /*
++       * Acquiring an existing singleton increments the native use count.
++       * Undo that increment if the pointer cannot be represented in PE32.
++       */
++      if (!p.won_creation) {
++         struct npt_unix_singleton_release_params undo = {0};
++         (void)npt_do_singleton_release(&undo);
++      }
++      return status;
++   }
++   p32->won_creation = p.won_creation;
++   p32->pad = p.pad;
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++wow64_npt_do_singleton_publish(void *args)
++{
++   struct npt_unix_singleton_publish_params32 *p32 = args;
++   struct npt_unix_singleton_publish_params p = {
++      .device = npt_ptr32_to_native(p32->device),
++      .success = p32->success,
++      .pad = p32->pad,
++   };
++   return npt_do_singleton_publish(&p);
++}
++
++static NTSTATUS
++wow64_npt_do_singleton_release(void *args)
++{
++   struct npt_unix_singleton_release_params32 *p32 = args;
++   struct npt_unix_singleton_release_params p = {
++      .device_out = NULL,
++      .pad0 = p32->pad0,
++      .pad1 = p32->pad1,
++   };
++   NTSTATUS status = npt_do_singleton_release(&p);
++   if (status)
++      return status;
++   status = npt_native_ptr_to_ptr32(&p32->device_out, p.device_out);
++   if (status) {
++      /*
++       * A final release transfers destruction ownership to the caller and
++       * clears the native singleton.  Restore that ownership if PE32 cannot
++       * represent the returned pointer so failure never loses the object.
++       */
++      if (p.device_out) {
++         struct npt_unix_singleton_publish_params undo = {
++            .device = p.device_out,
++            .success = 1,
++         };
++         (void)npt_do_singleton_publish(&undo);
++      }
++      return status;
++   }
++   p32->pad0 = p.pad0;
++   p32->pad1 = p.pad1;
++   return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++wow64_npt_do_alloc_obj_id(void *args)
++{
++   struct npt_unix_alloc_obj_id_params32 *p32 = args;
++   struct npt_unix_alloc_obj_id_params p = { .result_id = p32->result_id };
++   NTSTATUS status = npt_do_alloc_obj_id(&p);
++   if (status)
++      return status;
++   p32->result_id = p.result_id;
++   return STATUS_SUCCESS;
++}
++
++DECLSPEC_EXPORT const unixlib_entry_t __wine_unix_call_wow64_funcs[] = {
++   [npt_unix_connect] = wow64_npt_do_connect,
++   [npt_unix_read] = wow64_npt_do_read,
++   [npt_unix_write] = wow64_npt_do_write,
++   [npt_unix_close] = wow64_npt_do_close,
++   [npt_unix_receive_fd] = wow64_npt_do_receive_fd,
++   [npt_unix_mmap] = wow64_npt_do_mmap,
++   [npt_unix_munmap] = wow64_npt_do_munmap,
++   [npt_unix_wait_fd] = wow64_npt_do_wait_fd,
++   [npt_unix_wsi_init] = wow64_npt_do_wsi_init,
++   [npt_unix_wsi_present] = wow64_npt_do_wsi_present,
++   [npt_unix_wsi_destroy] = wow64_npt_do_wsi_destroy,
++   [npt_unix_wsi_drain] = wow64_npt_do_wsi_drain,
++   [npt_unix_virtgpu_open] = wow64_npt_do_virtgpu_open,
++   [npt_unix_virtgpu_getparam] = wow64_npt_do_virtgpu_getparam,
++   [npt_unix_virtgpu_get_caps] = wow64_npt_do_virtgpu_get_caps,
++   [npt_unix_virtgpu_context_init] = wow64_npt_do_virtgpu_context_init,
++   [npt_unix_virtgpu_create_blob] = wow64_npt_do_virtgpu_create_blob,
++   [npt_unix_virtgpu_map] = wow64_npt_do_virtgpu_map,
++   [npt_unix_virtgpu_execbuffer] = wow64_npt_do_virtgpu_execbuffer,
++   [npt_unix_virtgpu_gem_close] = wow64_npt_do_virtgpu_gem_close,
++   [npt_unix_virtgpu_prime_handle_to_fd] = wow64_npt_do_virtgpu_prime_handle_to_fd,
++   [npt_unix_enumerate_outputs] = wow64_npt_do_enumerate_outputs,
++   [npt_unix_dup] = wow64_npt_do_dup,
++   [npt_unix_singleton_acquire] = wow64_npt_do_singleton_acquire,
++   [npt_unix_singleton_publish] = wow64_npt_do_singleton_publish,
++   [npt_unix_singleton_release] = wow64_npt_do_singleton_release,
++   [npt_unix_alloc_obj_id] = wow64_npt_do_alloc_obj_id,
++};
++
++_Static_assert(sizeof(__wine_unix_call_wow64_funcs) /
++               sizeof(__wine_unix_call_wow64_funcs[0]) == npt_unix_funcs_count,
++               "WoW64 unixlib table must match enum npt_unix_funcs");
+diff --git a/src/virtio/neptune/nptunix/npt_unix_wow64.h b/src/virtio/neptune/nptunix/npt_unix_wow64.h
+new file mode 100644
+index 00000000000..7eeb13cd841
+--- /dev/null
++++ b/src/virtio/neptune/nptunix/npt_unix_wow64.h
+@@ -0,0 +1,243 @@
++/*
++ * Copyright 2026 Turing Software LLC
++ * SPDX-License-Identifier: MIT
++ *
++ * Explicit PE32 layouts for the Wine WoW64 unixlib ABI.  These structures
++ * intentionally do not reuse the native argument structures: pointer width
++ * and the alignment around those pointers differ between i686 PE and the
++ * native AArch64 unixlib.
++ */
++#ifndef NPT_UNIX_WOW64_H
++#define NPT_UNIX_WOW64_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include "npt_unixlib.h"
++
++typedef uint32_t PTR32;
++
++struct npt_unix_connect_params32 {
++   PTR32 path;
++   int32_t result_fd;
++};
++
++struct npt_unix_rw_params32 {
++   int32_t fd;
++   PTR32 buf;
++   uint64_t size;
++   int64_t result;
++};
++
++struct npt_unix_close_params32 {
++   int32_t fd;
++};
++
++struct npt_unix_receive_fd_params32 {
++   int32_t sock_fd;
++   int32_t result_fd;
++};
++
++struct npt_unix_mmap_params32 {
++   uint64_t size;
++   int32_t fd;
++   PTR32 result_ptr;
++};
++
++struct npt_unix_munmap_params32 {
++   PTR32 addr;
++   uint32_t pad;
++   uint64_t size;
++};
++
++struct npt_unix_wait_fd_params32 {
++   int32_t fd;
++   int32_t timeout_ms;
++   int32_t result;
++};
++
++struct npt_unix_wsi_init_params32 {
++   uint64_t session_id;
++   uint32_t x11_window;
++   uint32_t num_images;
++   int32_t fds[NPT_WSI_MAX_IMAGES];
++   uint32_t strides[NPT_WSI_MAX_IMAGES];
++   uint32_t virgl_format;
++   uint32_t width;
++   uint32_t height;
++   int32_t result;
++};
++
++struct npt_unix_wsi_present_params32 {
++   uint64_t session_id;
++   uint32_t image_index;
++   int32_t result;
++   int32_t wait_fence_fd;
++   uint32_t wait_fence_consumed;
++};
++
++struct npt_unix_wsi_destroy_params32 {
++   uint64_t session_id;
++   int32_t result;
++   uint32_t pad;
++};
++
++struct npt_unix_wsi_drain_params32 {
++   uint64_t session_id;
++   uint32_t timeout_ms;
++   uint32_t released_count[NPT_WSI_MAX_IMAGES];
++   int32_t result;
++   uint32_t pad;
++};
++
++struct npt_unix_virtgpu_open_params32 {
++   int32_t result_fd;
++};
++
++struct npt_unix_virtgpu_getparam_params32 {
++   int32_t fd;
++   uint32_t pad;
++   uint64_t param;
++   uint64_t value;
++   int32_t result;
++   uint32_t tail_pad;
++};
++
++struct npt_unix_virtgpu_get_caps_params32 {
++   int32_t fd;
++   uint32_t cap_set_id;
++   uint32_t cap_set_ver;
++   PTR32 capset;
++   uint32_t size;
++   int32_t result;
++};
++
++struct npt_unix_virtgpu_context_init_params32 {
++   int32_t fd;
++   uint32_t capset_id;
++   int32_t result;
++};
++
++struct npt_unix_virtgpu_create_blob_params32 {
++   int32_t fd;
++   uint32_t blob_mem;
++   uint32_t blob_flags;
++   uint32_t pad;
++   uint64_t size;
++   uint64_t blob_id;
++   uint32_t bo_handle;
++   uint32_t res_handle;
++   int32_t result;
++   uint32_t tail_pad;
++};
++
++struct npt_unix_virtgpu_map_params32 {
++   int32_t fd;
++   uint32_t gem_handle;
++   uint64_t size;
++   PTR32 result_ptr;
++   uint32_t tail_pad;
++};
++
++struct npt_unix_virtgpu_execbuffer_params32 {
++   int32_t fd;
++   uint32_t flags;
++   uint32_t size;
++   PTR32 command;
++   uint32_t ring_idx;
++   int32_t fence_fd;
++   int32_t result;
++   uint32_t wait_for_fence;
++};
++
++struct npt_unix_virtgpu_gem_close_params32 {
++   int32_t fd;
++   uint32_t gem_handle;
++};
++
++struct npt_unix_virtgpu_prime_handle_to_fd_params32 {
++   int32_t fd;
++   uint32_t gem_handle;
++   uint32_t flags;
++   int32_t result_fd;
++};
++
++struct npt_unix_enumerate_outputs_params32 {
++   struct npt_output_list list;
++   uint32_t expose_all_modes;
++};
++
++struct npt_unix_dup_params32 {
++   int32_t fd;
++   int32_t result;
++};
++
++struct npt_unix_singleton_acquire_params32 {
++   PTR32 device_out;
++   uint32_t won_creation;
++   uint32_t pad;
++};
++
++struct npt_unix_singleton_publish_params32 {
++   PTR32 device;
++   uint32_t success;
++   uint32_t pad;
++};
++
++struct npt_unix_singleton_release_params32 {
++   PTR32 device_out;
++   uint32_t pad0;
++   uint32_t pad1;
++};
++
++struct npt_unix_alloc_obj_id_params32 {
++   uint64_t result_id;
++};
++
++/*
++ * These are the layouts emitted by the pinned i686-w64-mingw32 clang
++ * toolchain.  Assert them in the native AArch64 build so any accidental
++ * packing/alignment drift fails at compile time.
++ */
++#define NPT_ASSERT_LAYOUT(type, size, align) \
++   _Static_assert(sizeof(struct type) == (size), #type " size"); \
++   _Static_assert(_Alignof(struct type) == (align), #type " alignment")
++
++NPT_ASSERT_LAYOUT(npt_unix_connect_params32, 8, 4);
++NPT_ASSERT_LAYOUT(npt_unix_rw_params32, 24, 8);
++NPT_ASSERT_LAYOUT(npt_unix_close_params32, 4, 4);
++NPT_ASSERT_LAYOUT(npt_unix_receive_fd_params32, 8, 4);
++NPT_ASSERT_LAYOUT(npt_unix_mmap_params32, 16, 8);
++NPT_ASSERT_LAYOUT(npt_unix_munmap_params32, 16, 8);
++NPT_ASSERT_LAYOUT(npt_unix_wait_fd_params32, 12, 4);
++NPT_ASSERT_LAYOUT(npt_unix_wsi_init_params32, 64, 8);
++NPT_ASSERT_LAYOUT(npt_unix_wsi_present_params32, 24, 8);
++NPT_ASSERT_LAYOUT(npt_unix_wsi_destroy_params32, 16, 8);
++NPT_ASSERT_LAYOUT(npt_unix_wsi_drain_params32, 40, 8);
++NPT_ASSERT_LAYOUT(npt_unix_virtgpu_open_params32, 4, 4);
++NPT_ASSERT_LAYOUT(npt_unix_virtgpu_getparam_params32, 32, 8);
++NPT_ASSERT_LAYOUT(npt_unix_virtgpu_get_caps_params32, 24, 4);
++NPT_ASSERT_LAYOUT(npt_unix_virtgpu_context_init_params32, 12, 4);
++NPT_ASSERT_LAYOUT(npt_unix_virtgpu_create_blob_params32, 48, 8);
++NPT_ASSERT_LAYOUT(npt_unix_virtgpu_map_params32, 24, 8);
++NPT_ASSERT_LAYOUT(npt_unix_virtgpu_execbuffer_params32, 32, 4);
++NPT_ASSERT_LAYOUT(npt_unix_virtgpu_gem_close_params32, 8, 4);
++NPT_ASSERT_LAYOUT(npt_unix_virtgpu_prime_handle_to_fd_params32, 16, 4);
++NPT_ASSERT_LAYOUT(npt_unix_enumerate_outputs_params32, 25004, 4);
++NPT_ASSERT_LAYOUT(npt_unix_dup_params32, 8, 4);
++NPT_ASSERT_LAYOUT(npt_unix_singleton_acquire_params32, 12, 4);
++NPT_ASSERT_LAYOUT(npt_unix_singleton_publish_params32, 12, 4);
++NPT_ASSERT_LAYOUT(npt_unix_singleton_release_params32, 12, 4);
++NPT_ASSERT_LAYOUT(npt_unix_alloc_obj_id_params32, 8, 8);
++
++_Static_assert(sizeof(PTR32) == 4, "PTR32 must be four bytes");
++_Static_assert(offsetof(struct npt_unix_rw_params32, buf) == 4, "rw32.buf offset");
++_Static_assert(offsetof(struct npt_unix_mmap_params32, result_ptr) == 12, "mmap32.result_ptr offset");
++_Static_assert(offsetof(struct npt_unix_munmap_params32, size) == 8, "munmap32.size offset");
++_Static_assert(offsetof(struct npt_unix_virtgpu_get_caps_params32, capset) == 12, "get_caps32.capset offset");
++_Static_assert(offsetof(struct npt_unix_virtgpu_map_params32, result_ptr) == 16, "map32.result_ptr offset");
++_Static_assert(offsetof(struct npt_unix_virtgpu_execbuffer_params32, command) == 12, "execbuffer32.command offset");
++
++#undef NPT_ASSERT_LAYOUT
++
++#endif /* NPT_UNIX_WOW64_H */

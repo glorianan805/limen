@@ -1,0 +1,18 @@
+Subject: fill mode nonsolid advertisement
+
+
+
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index b3f3077c..937fa0d4 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -233,6 +233,7 @@ kk_get_device_features(
+       .drawIndirectFirstInstance = true,
+       .dualSrcBlend = true,
+       .fragmentStoresAndAtomics = true,
++      .fillModeNonSolid = true,
+       .fullDrawIndexUint32 = true,
+       .imageCubeArray = true,
+       .independentBlend = true,

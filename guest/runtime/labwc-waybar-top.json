@@ -1,0 +1,37 @@
+{
+  "name": "limen-top",
+  "layer": "bottom",
+  "position": "top",
+  "height": 24,
+  "exclusive": true,
+  "modules-left": ["custom/menu", "wlr/taskbar"],
+  "wlr/taskbar": {
+    "icon-size": 14,
+    "icon-theme": "Papirus",
+    "app_ids-mapping": {
+      "LimenTerminal": "limen-terminal",
+      "steam": "limen-steam",
+      "steamwebhelper": "limen-steam",
+      "chromium-browser": "limen-browser",
+      "pcmanfm-qt": "limen-files",
+      "limen-quick-settings": "limen-settings"
+    }
+  },
+  "modules-center": ["clock"],
+  "modules-right": ["custom/controls"],
+  "custom/menu": {
+    "format": "Apps",
+    "on-click": "/usr/local/bin/limen-apps"
+  },
+  "custom/controls": {
+    "exec": "LC_ALL=C /usr/bin/pactl subscribe | /usr/local/bin/limen-volume watch-panel",
+    "format": "{}",
+    "restart-interval": 2,
+    "exec-on-event": false,
+    "on-click": "/usr/local/bin/limen-quick-settings",
+    "on-scroll-up": "/usr/local/bin/limen-status volume-up",
+    "on-scroll-down": "/usr/local/bin/limen-status volume-down",
+    "tooltip-format": "Quick Settings · Scroll to change volume"
+  },
+  "clock": { "format": "{:%a %d %b  ·  %H:%M}" }
+}

@@ -1,0 +1,20 @@
+Subject: [LOCAL ONLY] FEX 2610: raise the code buffer cap to 512 MB
+
+Imported unchanged from tarikbc/ageofempires-android
+patches/fex/0013-larger-code-buffer.patch at d7749d907c394d200ec376f423cb41086712b59a (MIT License,
+Copyright (c) 2026 Tarik Caramanico). Written for FEX 7d3090f; its author
+checked it against FEX-2610 (14c92681f). Applied after Limen 0002/0003.
+Upstream: not proposed (tuning constant)
+Not authored by Limen; do not submit upstream from this file.
+
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -16,7 +16,7 @@
+ namespace FEXCore::CPU {
+ static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 16;
+ // We don't want to move above 128MB atm because that means we will have to encode longer jumps
+-static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 128;
++static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 512;
+ 
+ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
+   : AllocatedSize(Size) {

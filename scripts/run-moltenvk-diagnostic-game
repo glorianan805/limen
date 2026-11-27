@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Run the normal game harness with one explicit diagnostic MoltenVK dylib."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+import sys
+import time
+
+
+ROOT = Path(__file__).resolve().parents[1]
+TOOLS = ROOT / "tools"
+sys.path.insert(0, str(TOOLS))
+
+import run_proton_game as game  # noqa: E402
+
+
+def main() -> int:
+    library = Path(
+        os.environ.get(
+            "LIMEN_MOLTENVK_DIAGNOSTIC_LIBRARY",
+            ROOT / "build/runtime/moltenvk-semaphore-debug/libMoltenVK.dylib",
+        )
+    ).expanduser().resolve()
+    if not library.is_file():
+        raise SystemExit(f"diagnostic MoltenVK does not exist: {library}")
+
+    original = game.configure_host_vulkan_environment
+    semaphore_trace_base = Path(
+        os.environ.get(
+            "LIMEN_MOLTENVK_DIAGNOSTIC_TRACE",
+            ROOT
+            / "build/results"
+            / f"moltenvk-semaphore-trace-{os.getpid()}-{time.time_ns()}",
+        )
+    ).expanduser().resolve()
+    resource_trace_base = Path(
+        os.environ.get(
+            "LIMEN_MOLTENVK_RESOURCE_TRACE",
+            ROOT
+            / "build/results"
+            / f"moltenvk-resource-trace-{os.getpid()}-{time.time_ns()}",
+        )
+    ).expanduser().resolve()
+    semaphore_trace_base.parent.mkdir(parents=True, exist_ok=True)
+    resource_trace_base.parent.mkdir(parents=True, exist_ok=True)
+
+    def configure(environment: dict[str, str], root: Path, name: str):
+        lane = original(environment, root, name)
+        if name != "moltenvk":
+            raise RuntimeError(
+                "run-moltenvk-diagnostic-game requires the MoltenVK host lane"
+            )
+        environment["VIRGL_VULKAN_LIBRARY"] = str(library)
+        # MoltenVK's dylibs share the same install name. If the production
+        # MoltenVK directory remains earlier in DYLD_LIBRARY_PATH, dyld can
+        # satisfy the worker's explicit diagnostic open with the already-loaded
+        # production image. Remove that ambiguity for diagnostic runs only.
+        production_dir = str((root / lane.library).resolve().parent)
+        entries = [
+            entry
+            for entry in environment.get("DYLD_LIBRARY_PATH", "").split(os.pathsep)
+            if entry and Path(entry).resolve() != Path(production_dir)
+        ]
+        environment["DYLD_LIBRARY_PATH"] = os.pathsep.join(
+            [str(library.parent), *entries]
+        )
+        environment["LIMEN_MVK_SEMAPHORE_TRACE"] = "1"
+        environment["LIMEN_MVK_SEMAPHORE_TRACE_FILE"] = str(semaphore_trace_base)
+        environment["LIMEN_MVK_RESOURCE_TRACE"] = "1"
+        environment["LIMEN_MVK_RESOURCE_TRACE_FILE"] = str(resource_trace_base)
+        return lane
+
+    game.configure_host_vulkan_environment = configure
+    digest = hashlib.sha256(library.read_bytes()).hexdigest()
+    print(f"LIMEN_MOLTENVK_DIAGNOSTIC_LIBRARY:{library}", flush=True)
+    print(f"LIMEN_MOLTENVK_DIAGNOSTIC_SHA256:{digest}", flush=True)
+    print(
+        f"LIMEN_MOLTENVK_DIAGNOSTIC_TRACE:{semaphore_trace_base}.*.log",
+        flush=True,
+    )
+    print(
+        f"LIMEN_MOLTENVK_RESOURCE_TRACE:{resource_trace_base}.*.log",
+        flush=True,
+    )
+    return game.main()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

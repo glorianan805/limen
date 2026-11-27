@@ -1,0 +1,65 @@
+#!/bin/sh
+# Native, hidden-window CTS correctness only. Run from CTS's resource directory
+# so Amber cases aren't accidentally reported as driver failures.
+set -eu
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+runtime_dir=${LIMEN_MOLTENVK_RUNTIME_DIR:-"$project_dir/build/runtime/moltenvk"}
+output_dir=${LIMEN_MOLTENVK_ADJACENCY_OUTPUT_DIR:-"$project_dir/build/results/moltenvk-adjacency-native"}
+cts_dir="$project_dir/build/runtime/vulkan-cts-1.4.6.2"
+resource_dir="$project_dir/build/upstream/vk-gl-cts-1.4.6.2-build/external/vulkancts/modules/vulkan"
+loader_dir="$project_dir/build/runtime/kosmickrisp/loader/lib"
+mkdir -p "$output_dir"
+runtime_dir=$(CDPATH="" cd -- "$runtime_dir" && pwd)
+output_dir=$(CDPATH="" cd -- "$output_dir" && pwd)
+test -f "$resource_dir/vulkan/amber/pipeline/input_assembly/primitive_restart/restart_disabled_line_list_with_adjacency_uint16.amber"
+python3 -c 'import json,sys; print(json.dumps({"file_format_version":"1.0.0","ICD":{"library_path":sys.argv[1],"api_version":"1.4.0","is_portability_driver":True}}))' \
+    "$runtime_dir/libMoltenVK.dylib" > "$output_dir/icd.json"
+export VK_DRIVER_FILES="$output_dir/icd.json"
+export DYLD_LIBRARY_PATH="$runtime_dir:$loader_dir"
+export DYLD_PRINT_LIBRARIES=1
+pmset -g > "$output_dir/power.txt"
+pmset -g batt > "$output_dir/power-source.txt"
+shasum -a 256 "$runtime_dir/libMoltenVK.dylib" "$cts_dir/bin/deqp-vk" \
+    "$project_dir/patches/moltenvk/candidates/0023-adjacency-index-conversion.patch" \
+    "$project_dir/patches/moltenvk/candidates/0024-geometry-restart-flags.patch" > "$output_dir/components.sha256"
+cp "$runtime_dir/build.lock" "$output_dir/build.lock"
+status=0
+for group in input-assembly depth-clip depth-clamp geometry-input; do
+    case "$group" in
+        input-assembly) selector='dEQP-VK.pipeline.monolithic.input_assembly.*adjacency*' ;;
+        depth-clip) selector='dEQP-VK.clipping.clip_volume.depth_clip.*' ;;
+        depth-clamp) selector='dEQP-VK.clipping.clip_volume.depth_clamp.*' ;;
+        geometry-input) selector='dEQP-VK.geometry.input.*' ;;
+    esac
+    (cd "$resource_dir" && "$cts_dir/bin/deqp-vk" --deqp-visibility=hidden \
+        "--deqp-case=$selector" "--deqp-log-filename=$output_dir/$group.qpa") \
+        > "$output_dir/$group.stdout" 2> "$output_dir/$group.dyld" || status=1
+done
+unset DYLD_PRINT_LIBRARIES
+glslangValidator -V --target-env vulkan1.3 "$project_dir/tools/tests/moltenvk_adjacency_indirect.vert" -o "$output_dir/indirect.vert.spv" > "$output_dir/indirect-build.log"
+glslangValidator -V --target-env vulkan1.3 "$project_dir/tools/tests/moltenvk_texture_view_residency.frag" -o "$output_dir/indirect.frag.spv" >> "$output_dir/indirect-build.log"
+xcrun clang -std=c11 -Wall -Wextra -Werror \
+    -I"$project_dir/build/upstream/moltenvk-utm/External/Vulkan-Headers/include" \
+    "$project_dir/tools/tests/moltenvk_texture_view_residency.c" \
+    -L"$runtime_dir" -lMoltenVK -Wl,-rpath,"$runtime_dir" \
+    -o "$output_dir/adjacency-indirect" >> "$output_dir/indirect-build.log" 2>&1
+for mode in indirect indirect-restart indirect-negative-base indirect-multi-draw; do
+    DYLD_PRINT_LIBRARIES=1 "$output_dir/adjacency-indirect" \
+        "$output_dir/indirect.vert.spv" "$output_dir/indirect.frag.spv" "--adjacency-$mode" \
+        > "$output_dir/$mode.stdout" 2> "$output_dir/$mode.dyld" || status=1
+done
+python3 - "$project_dir" "$output_dir" <<'PY'
+import json
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(sys.argv[1]) / 'tools'))
+from cts_results import summarize_qpa
+directory = Path(sys.argv[2])
+results = {path.stem: summarize_qpa(path.read_text()) for path in sorted(directory.glob('*.qpa'))}
+(directory / 'results.json').write_text(json.dumps(results, indent=2) + '\n')
+for name, result in results.items():
+    print(name, result['counts'], 'complete=' + str(result['complete']))
+if len(results) != 4 or not all(value['complete'] and value['cases'] for value in results.values()):
+    raise SystemExit('CTS results are missing or interrupted')
+PY
+exit "$status"

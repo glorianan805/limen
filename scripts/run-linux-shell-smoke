@@ -1,0 +1,224 @@
+#!/bin/sh
+# Validate the player-facing Linux desktop. Accelerated runs require VirGL/glamor
+# and ANGLE/IOSurface conversion; CPU diagnostic runs require 2D presentation
+# with no accidental accelerated scanout.
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+. "$project_dir/scripts/lib/cargo-cache-env"
+desktop_backend=${LIMEN_LINUX_SHELL_DESKTOP:-x11}
+case "$desktop_backend" in
+    x11|labwc) ;;
+    *) printf '%s\n' 'LIMEN_LINUX_SHELL_DESKTOP must be x11 or labwc' >&2; exit 2 ;;
+esac
+desktop_scale=${LIMEN_LINUX_SHELL_SCALE:-1}
+case "$desktop_scale" in
+    1|2) ;;
+    *) printf '%s\n' 'LIMEN_LINUX_SHELL_SCALE must be 1 or 2' >&2; exit 2 ;;
+esac
+graphics_profile=${1:-}
+case "$graphics_profile" in
+    opengl-virgl|opengl-software|wined3d-llvmpipe) ;;
+    *)
+        printf '%s\n' "usage: $0 <opengl-virgl|opengl-software|wined3d-llvmpipe> (explicit choice required)" >&2
+        exit 2
+        ;;
+esac
+display_width=${LIMEN_LINUX_SHELL_DISPLAY_WIDTH:-1280}
+desktop_profile=$graphics_profile
+if test "$desktop_profile" = wined3d-llvmpipe; then
+    desktop_profile=opengl-software
+fi
+display_height=${LIMEN_LINUX_SHELL_DISPLAY_HEIGHT:-720}
+case "$display_width:$display_height" in
+    *[!0-9:]*|:*|*:)
+        printf '%s\n' 'LIMEN_LINUX_SHELL_DISPLAY_WIDTH and _HEIGHT must be decimal pixels' >&2
+        exit 2
+        ;;
+esac
+test "$display_width" -ge 320 && test "$display_width" -le 7680 || {
+    printf '%s\n' 'LIMEN_LINUX_SHELL_DISPLAY_WIDTH must be 320 through 7680' >&2
+    exit 2
+}
+test "$display_height" -ge 240 && test "$display_height" -le 4320 || {
+    printf '%s\n' 'LIMEN_LINUX_SHELL_DISPLAY_HEIGHT must be 240 through 4320' >&2
+    exit 2
+}
+kernel="$project_dir/build/boot/linux-6.18.52-4k/Image"
+initrd="$project_dir/build/boot/alpine-3.24.2/initramfs-limen"
+# Deliberately the player disk: this smoke test exists to prove the desktop
+# people actually get still boots. Running it on the dev disk would validate
+# an image no user ever sees.
+source_disk=${LIMEN_LINUX_SHELL_SOURCE_DISK:-"$project_dir/build/guest/runtime-root.ext4"}
+binary="$CARGO_TARGET_DIR/release/limen-vmm"
+renderer_dir="$project_dir/build/upstream/virglrenderer/build-limen"
+server="$renderer_dir/server/virgl_render_server"
+lib_dir="$renderer_dir/src"
+# Keep each run's disposable disk, logs and captures separate.  A caller may
+# select a fresh evidence directory, but it must remain under the project
+# results root so this harness can never clean an arbitrary path.
+if test "$desktop_backend" = x11; then
+    default_log_dir="$project_dir/build/results/linux-shell-smoke-$graphics_profile"
+else
+    default_log_dir="$project_dir/build/results/linux-shell-smoke-labwc-$graphics_profile"
+fi
+log_dir=${LIMEN_LINUX_SHELL_RESULT_DIR:-"$default_log_dir"}
+case "$log_dir" in
+    "$project_dir"/build/results/*) ;;
+    *)
+        printf '%s\n' "LIMEN_LINUX_SHELL_RESULT_DIR must be below $project_dir/build/results" >&2
+        exit 2
+        ;;
+esac
+
+for artifact in \
+    "$kernel" \
+    "$initrd" \
+    "$source_disk" \
+    "$binary" \
+    "$server" \
+    "$project_dir/build/runtime/moltenvk/libMoltenVK.dylib" \
+    "$project_dir/build/runtime/epoxy-angle/lib/libepoxy.0.dylib" \
+    "$project_dir/build/runtime/angle/lib/libEGL.dylib" \
+    "$project_dir/build/runtime/angle/lib/libGLESv2.dylib"; do
+    test -s "$artifact" || {
+        printf '%s\n' "missing prepared artifact: $artifact" >&2
+        printf '%s\n' 'run scripts/prepare-proton-validation --build-runtime first' >&2
+        exit 1
+    }
+done
+
+codesign --force --sign - --entitlements "$project_dir/config/limen-vmm.entitlements" "$binary" >/dev/null
+
+rm -rf "$log_dir"
+mkdir -p "$log_dir"
+disk="$log_dir/runtime.ext4"
+cp -c "$source_disk" "$disk" 2>/dev/null || cp "$source_disk" "$disk"
+if test "$desktop_backend" = x11; then
+    export LIMEN_PRESENTATION_EXPECT_RGB=20,23,29
+else
+    unset LIMEN_PRESENTATION_EXPECT_RGB
+fi
+
+LIMEN_PRESENTATION_TRACE=1 \
+LIMEN_PRESENTATION_CAPTURE_DIR="$log_dir/frames" \
+VIRGL_VULKAN_LIBRARY="$project_dir/build/runtime/moltenvk/libMoltenVK.dylib" \
+RENDER_SERVER_EXEC_PATH="$server" \
+DYLD_LIBRARY_PATH="$project_dir/build/runtime/angle/lib:$project_dir/build/runtime/epoxy-angle/lib:$project_dir/build/runtime/moltenvk:$lib_dir:/opt/homebrew/opt/libslirp/lib:/opt/homebrew/opt/glib/lib:/opt/homebrew/opt/gettext/lib:/opt/homebrew/lib" \
+    python3 "$project_dir/tools/run_bounded.py" \
+        --timeout 180 \
+        --log "$log_dir/run.log" \
+        --stderr-log "$log_dir/host.log" \
+        -- "$binary" hvf-boot \
+            --kernel "$kernel" \
+            --initrd "$initrd" \
+            --disk "$disk" \
+            --gpu --graphics --display --input --internet \
+            --display-width "$display_width" --display-height "$display_height" \
+            --cpus 4 --memory-mib 4096 \
+            --command-line "console=ttyAMA0 loglevel=3 root=/dev/vda rootfstype=ext4 rw init=/sbin/limen-runtime-init arm64.nosve arm64.nosme limen.linux_shell=1 limen.linux_shell_test=1 limen.desktop=$desktop_backend limen.desktop_scale=$desktop_scale limen.internet=1 limen.desktop_profile=$desktop_profile" \
+            --success-marker LIMEN_RUNTIME_COMPLETE \
+            --wait-for-poweroff
+
+# UART serial lines carry CRLF. Preserve the raw log as evidence and normalize
+# only the assertion copy so an exact display-mode check is meaningful.
+normalized_run_log="$log_dir/run-normalized.log"
+tr -d '\r' < "$log_dir/run.log" > "$normalized_run_log"
+if test "$desktop_backend" = labwc; then
+    desktop_markers='^LIMEN_LINUX_WAYLAND_OUTPUT_OK|^LIMEN_LINUX_FOOT_STARTED'
+else
+    desktop_markers="^LIMEN_LINUX_DISPLAY_MODE:${display_width}x${display_height}$|^LIMEN_LINUX_XTERM_OK|^LIMEN_LINUX_THEME_OK"
+fi
+for marker in '^LIMEN_DBUS_SYSTEM_OK' '^LIMEN_INTERNET_READY:' \
+    '^LIMEN_LINUX_SHELL_READY' '^LIMEN_RUNTIME_COMPLETE'; do
+    grep -q "$marker" "$normalized_run_log" || {
+        printf '%s\n' "interactive Linux smoke is missing $marker" >&2
+        exit 1
+    }
+done
+printf '%s\n' "$desktop_markers" | tr '|' '\n' | while IFS= read -r marker; do
+    grep -q "$marker" "$normalized_run_log" || {
+        printf '%s\n' "interactive Linux smoke is missing $marker" >&2
+        exit 1
+    }
+done
+
+case "$graphics_profile" in
+    opengl-virgl)
+        grep -q 'virtio-gpu selected classic 3D scanout' "$log_dir/host.log" || {
+            printf '%s\n' 'the desktop never reached the accelerated VirGL scanout path' >&2
+            exit 1
+        }
+        grep -q 'path=virgl-angle-iosurface' "$log_dir/host.log" || {
+            printf '%s\n' 'no frame was presented through the ANGLE/IOSurface conversion' >&2
+            exit 1
+        }
+        if test "$desktop_backend" = x11; then
+            grep -q 'virtio-gpu cursor overlay enabled:' "$log_dir/host.log" || {
+                printf '%s\n' 'Xorg did not use the virtio-gpu cursor overlay' >&2
+                exit 1
+            }
+        fi
+        if grep -q 'virtio-gpu could not .* cursor' "$log_dir/host.log"; then
+            printf '%s\n' 'virtio-gpu cursor presentation failed' >&2
+            exit 1
+        fi
+        frames=$(grep -c 'path=virgl-angle-iosurface' "$log_dir/host.log")
+        ;;
+    opengl-software|wined3d-llvmpipe)
+        if grep -q 'virtio-gpu selected classic 3D scanout\|path=virgl-angle-iosurface' "$log_dir/host.log"; then
+            printf '%s\n' 'software desktop unexpectedly used the accelerated VirGL path' >&2
+            exit 1
+        fi
+        grep -q '^LIMEN_GRAPHICS_XORG_CONFIG:/etc/limen/xorg/software.conf' "$log_dir/run.log" || {
+            printf '%s\n' 'software desktop did not select the software Xorg profile' >&2
+            exit 1
+        }
+        frames=$(grep -c 'presentation completed: path=2d' "$log_dir/host.log" || true)
+        test "$frames" -gt 0 || {
+            printf '%s\n' 'software desktop never presented a 2D frame' >&2
+            exit 1
+        }
+        if test "$graphics_profile" = wined3d-llvmpipe; then
+            grep -q '^LIMEN_DESKTOP_READY:.*software-no-compositor' "$log_dir/run.log" || {
+                printf '%s\n' 'WineD3D/LLVMpipe desktop unexpectedly started a compositor' >&2
+                exit 1
+            }
+        fi
+        ;;
+esac
+if grep -q 'gpu command end: command=0x104.*success=false' "$log_dir/host.log"; then
+    printf '%s\n' 'accelerated Xorg emitted a failed RESOURCE_FLUSH' >&2
+    exit 1
+fi
+
+case "$graphics_profile" in
+    opengl-virgl)
+        capture=$(grep -c '^presentation captured:' "$log_dir/host.log" || true)
+        test "$capture" -gt 0 || {
+            printf '%s\n' 'no converted scanout frame was captured for inspection' >&2
+            exit 1
+        }
+        # An empty root window legitimately presents as one flat colour, so require
+        # that at least one converted frame carries real desktop content.
+        if ! grep '^presentation captured:' "$log_dir/host.log" \
+            | grep -qv 'distinct_colors=1$'; then
+            printf '%s\n' 'every converted scanout frame was a single flat colour' >&2
+            exit 1
+        fi
+        if test "$desktop_backend" = x11; then
+            grep -q 'presentation expected colour matched:.*rgb=20,23,29' "$log_dir/host.log" || {
+                printf '%s\n' 'the mapped terminal background never reached accelerated presentation' >&2
+                exit 1
+            }
+        fi
+        printf '%s Linux session smoke passed: %s accelerated frames, %s captured to %s\n' \
+            "$graphics_profile" "$frames" "$capture" "$log_dir/frames"
+        ;;
+    opengl-software|wined3d-llvmpipe)
+        # A virtio capability query is not renderer use. The invariant here is
+        # 2D presentation only: no classic-3D scanout and no ANGLE conversion.
+        printf '%s Linux session smoke passed: %s 2D frames, no VirGL scanout\n' \
+            "$graphics_profile" "$frames"
+        ;;
+esac

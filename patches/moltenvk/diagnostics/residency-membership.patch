@@ -1,0 +1,76 @@
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+index 6e4535b..34a271c 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+@@ -24,6 +24,7 @@
+ #include "MVKPipeline.h"
+ #include "MVKQueryPool.h"
+ #include "mvk_datatypes.hpp"
++#include <cstdio>
+ 
+ using namespace std;
+ 
+@@ -641,8 +642,21 @@ static void executeBindOp(id<MTLCommandEncoder> encoder,
+ 				break;
+ 
+ 			case MVKDescriptorBindOperationCode::UseResource:
+-				if (resource)
+-					mvkEncoder.getState().mtlShared()._useResource.add(resource, useResourceStage, target);
++				if (resource) {
++					if (dev->hasResidencySet()) {
++						id<MTLAllocation> allocation = static_cast<id<MTLAllocation>>(resource);
++						if (!dev->residencySetContains(allocation)) {
++							fprintf(stderr,
++									"LIMEN_MVK_RESIDENCY_MISS resource=%p class=%s stage=%u write=%u\n",
++									(void*)resource,
++									NSStringFromClass([resource class]).UTF8String,
++									(unsigned)useResourceStage,
++									(unsigned)target);
++						}
++					} else {
++						mvkEncoder.getState().mtlShared()._useResource.add(resource, useResourceStage, target);
++					}
++				}
+ 				break;
+ 
+ 			case MVKDescriptorBindOperationCode::UseBufferWithLiveCheck:
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
+index 6d96014..fb820e9 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
+@@ -1004,6 +1004,17 @@ public:
+ #endif
+ 	}
+ 
++	bool residencySetContains(id<MTLAllocation> allocation) {
++#if MVK_XCODE_16
++		if (!_residencySet || !allocation) { return true; }
++		@synchronized(_residencySet) {
++			return [_residencySet containsAllocation:allocation];
++		}
++#else
++		return true;
++#endif
++	}
++
+ #pragma mark Construction
+ 
+ 	/** Constructs an instance on the specified physical device. */
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index fbead64..8c62dd1 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -322,9 +322,10 @@ void MVKPipelineLayout::populateBindOperations(MVKPipelineBindScript& script, co
+ 						script.ops.push_back({ bindSamp, set, mslBinding.resourceBinding.msl_sampler, descIdx, nonTexOffset });
+ 				}
+ 			}
+-		} else if (!_device->hasResidencySet()) {
+-			MVKDescriptorBindOperationCode useTex = partiallyBound ? MVKDescriptorBindOperationCode::UseTextureWithLiveCheck : MVKDescriptorBindOperationCode::UseResource;
+-			MVKDescriptorBindOperationCode useBuf = partiallyBound ? MVKDescriptorBindOperationCode::UseBufferWithLiveCheck  : MVKDescriptorBindOperationCode::UseResource;
++		} else {
++			bool residencyDiagnostic = _device->hasResidencySet();
++			MVKDescriptorBindOperationCode useTex = residencyDiagnostic ? MVKDescriptorBindOperationCode::UseResource : (partiallyBound ? MVKDescriptorBindOperationCode::UseTextureWithLiveCheck : MVKDescriptorBindOperationCode::UseResource);
++			MVKDescriptorBindOperationCode useBuf = residencyDiagnostic ? MVKDescriptorBindOperationCode::UseResource : (partiallyBound ? MVKDescriptorBindOperationCode::UseBufferWithLiveCheck  : MVKDescriptorBindOperationCode::UseResource);
+ 			MVKDescriptorGPULayout gpuLayout = desc.gpuLayout;
+ 			uint32_t target = isWriteable(desc.descriptorType);
+ 			for (uint32_t i = 0, n = descriptorTextureCount(gpuLayout); i < n; i++) {

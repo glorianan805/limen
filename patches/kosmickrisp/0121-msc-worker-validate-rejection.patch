@@ -1,0 +1,93 @@
+Assisted-by: LLM
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc_worker.h b/src/kosmickrisp/vulkan/kk_msc_worker.h
+--- a/src/kosmickrisp/vulkan/kk_msc_worker.h
++++ b/src/kosmickrisp/vulkan/kk_msc_worker.h
+@@ -93,7 +93,7 @@
+    const char *fault = getenv("LIMEN_KK_MSC_WORKER_TEST_FAULT");
+    if (!fault) return MSC_WORKER_FAULT_NONE;
+    const char *names[] = {"", "abort", "timeout", "bad-frame", "bad-cache",
+-      "bad-air", "bad-dxil", "nir-error", "converter-error"};
++      "bad-air", "bad-dxil", "nir-error", "converter-error", "bad-rejection"};
+    for (unsigned i = 1; i < ARRAY_SIZE(names); i++)
+       if (!strcmp(fault, names[i])) return i;
+    return MSC_WORKER_FAULT_NONE;
+@@ -118,6 +118,7 @@
+                       const VkAllocationCallbacks *alloc, struct vk_shader **out,
+                       const char **reason, const uint8_t key[32], uint32_t *rejection)
+ {
++   *rejection = 0;
+    int64_t deadline = msc_worker_deadline();
+    struct blob request;
+    blob_init(&request);
+@@ -167,18 +168,19 @@
+    }
+    struct blob_reader reader;
+    blob_reader_init(&reader, response, response_size);
+-   *rejection = blob_read_uint32(&reader);
++   uint32_t worker_rejection = blob_read_uint32(&reader);
+    const char *failure = blob_read_string(&reader);
+    const char *diagnostic = blob_read_string(&reader);
+    uint32_t size = blob_read_uint32(&reader);
+    const void *encoded = blob_read_bytes(&reader, size);
+    *reason = "invalid MSC compiler worker response";
+    if (reader.overrun || reader.current != reader.end || !failure || !diagnostic ||
+-       *rejection > KK_MSC_CACHE_REJECT_FP64 ||
+-       (!size && !*failure) || (size && (*failure || *rejection))) goto done;
++       worker_rejection > KK_MSC_CACHE_REJECT_FP64 ||
++       (!size && !*failure) || (size && (*failure || worker_rejection))) goto done;
+    snprintf(msc_dump_diagnostic, sizeof(msc_dump_diagnostic), "%s%s%s",
+             failure, *failure && *diagnostic ? ": " : "", diagnostic);
+    if (!size) {
++      *rejection = worker_rejection;
+       *reason = msc_dump_diagnostic;
+       goto done;
+    }
+@@ -213,7 +215,7 @@
+          blob_reader_init(&r, request, size);
+          if (blob_read_uint32(&r) != 2) { free(request); return 2; }
+          msc_worker_test_fault = blob_read_uint32(&r);
+-         if (msc_worker_test_fault > MSC_WORKER_FAULT_CONVERTER_ERROR) {
++         if (msc_worker_test_fault > MSC_WORKER_FAULT_BAD_REJECTION) {
+             free(request); return 2;
+          }
+          struct vk_shader_compile_info info = {0};
+@@ -286,8 +288,9 @@
+             ralloc_free(ctx); free(request);
+             continue;
+          }
+-         bool ok = msc_compile_stage_uncached(&dev, &info, graphics ? &state : NULL,
+-            NULL, &unused, &reason, NULL, &rejection, true);
++         bool bad_rejection = msc_worker_test_fault == MSC_WORKER_FAULT_BAD_REJECTION;
++         bool ok = !bad_rejection && msc_compile_stage_uncached(&dev, &info,
++            graphics ? &state : NULL, NULL, &unused, &reason, NULL, &rejection, true);
+          msc_worker_result = NULL;
+          if (ok && (compiled.out_of_memory || !compiled.size)) {
+             reason = "MSC worker AIR serialization failed";
+@@ -295,12 +298,13 @@
+          }
+          if (ok && msc_worker_test_fault == MSC_WORKER_FAULT_BAD_CACHE)
+             ((uint8_t *)compiled.data)[0] ^= 0xff;
+-         blob_write_uint32(&response, rejection);
++         blob_write_uint32(&response, bad_rejection ? KK_MSC_CACHE_REJECT_FP64 : rejection);
+          blob_write_string(&response, ok ? "" : reason);
+          blob_write_string(&response, msc_dump_diagnostic);
+          blob_write_uint32(&response, ok && !compiled.out_of_memory ? compiled.size : 0);
+          if (ok && !compiled.out_of_memory)
+             blob_write_bytes(&response, compiled.data, compiled.size);
++         if (bad_rejection) blob_write_uint32(&response, UINT32_MAX);
+          bool sent = !response.out_of_memory && msc_worker_send(output, response.data, response.size, 0);
+          blob_finish(&response); blob_finish(&compiled);
+          ralloc_free(ctx); free(request);
+diff --git a/src/kosmickrisp/vulkan/kk_msc_worker_transport.h b/src/kosmickrisp/vulkan/kk_msc_worker_transport.h
+--- a/src/kosmickrisp/vulkan/kk_msc_worker_transport.h
++++ b/src/kosmickrisp/vulkan/kk_msc_worker_transport.h
+@@ -24,6 +24,7 @@
+    MSC_WORKER_FAULT_BAD_DXIL,
+    MSC_WORKER_FAULT_NIR_ERROR,
+    MSC_WORKER_FAULT_CONVERTER_ERROR,
++   MSC_WORKER_FAULT_BAD_REJECTION,
+ };
+ 
+ struct msc_worker {

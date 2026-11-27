@@ -1,0 +1,97 @@
+Subject: [LOCAL] earlyoom 1.9.0: PSI relief and comm-only diagnostics
+ 
+Upstream: https://github.com/rfjakob/earlyoom/releases/tag/v1.9.0
+Checked 2026-10-14: release has no PSI trigger; fill_informative_fields
+reads cmdline before kill. That read can block behind FEX's mmap lock.
+Enable only via LIMEN_EARLYOOM_PSI=1 / LIMEN_EARLYOOM_NO_CMDLINE=1.
+LIMEN_EARLYOOM_SAFE_DESKTOP=1 also exempts native desktop/Steam executables.
+Limen policy lives in the separately hashed limen-pressure.h.
+License: MIT (same as earlyoom). Assisted-by: LLM
+ 
+--- a/main.c
++++ b/main.c
+@@ -20,6 +20,7 @@
+ #include "kill.h"
+ #include "meminfo.h"
+ #include "msg.h"
++#include "limen-pressure.h"
+ 
+ /* Don't fail compilation if the user has an old glibc that
+  * does not define MCL_ONFAULT. The kernel may still be recent
+@@ -497,6 +498,9 @@
+  */
+-static int lowmem_sig(const poll_loop_args_t* args, const meminfo_t* m)
++static int lowmem_sig(const poll_loop_args_t* args, const meminfo_t* m, bool consume)
+ {
++    int pressure_sig = limen_pressure_read_signal(m->MemAvailablePercent, consume);
++    if (pressure_sig)
++        return pressure_sig;
+     if (m->MemAvailablePercent <= args->mem_kill_percent && m->SwapFreePercent <= args->swap_kill_percent)
+         return SIGKILL;
+     else if (m->MemAvailablePercent <= args->mem_term_percent && m->SwapFreePercent <= args->swap_term_percent)
+@@ -514,7 +518,7 @@
+     while (1) {
+         meminfo_t m = parse_meminfo();
+-        int sig = lowmem_sig(args, &m);
++        int sig = lowmem_sig(args, &m, true);
+         if (sig == SIGKILL) {
+             print_mem_stats(warn, m);
+             warn("low memory! at or below SIGKILL limits: mem " PRIPCT ", swap " PRIPCT "\n",
+                 args->mem_kill_percent, args->swap_kill_percent);
+@@ -535,7 +539,8 @@
+             m = parse_meminfo();
+-            if (lowmem_sig(args, &m) == 0) {
++            if (lowmem_sig(args, &m, false) == 0) {
+                 warn("memory situation has recovered while selecting victim\n");
+             } else {
+                 kill_process(args, sig, &victim);
++                limen_pressure_reset();
+             }
+         } else if (args->report_interval_ms && report_countdown_ms <= 0) {
+--- a/kill.c
++++ b/kill.c
+@@ -20,6 +20,7 @@
+ #include "kill.h"
+ #include "meminfo.h"
+ #include "msg.h"
++#include "limen-pressure.h"
+ 
+ // Processes matching "--prefer REGEX" get OOM_SCORE_PREFER added to their oom_score
+ #define OOM_SCORE_PREFER 300
+@@ -314,7 +315,8 @@
+             meminfo_t m = parse_meminfo();
+             print_mem_stats(debug, m);
+-            if (m.MemAvailablePercent <= args->mem_kill_percent && m.SwapFreePercent <= args->swap_kill_percent) {
++            if (limen_pressure_read_signal(m.MemAvailablePercent, true) == SIGKILL ||
++                (m.MemAvailablePercent <= args->mem_kill_percent && m.SwapFreePercent <= args->swap_kill_percent)) {
+                 sig = SIGKILL;
+                 warn("escalating to SIGKILL after %.3f seconds\n", secs);
+                 res = kill_release(pid, pidfd, sig);
+                 if (res != 0) {
+@@ -358,6 +360,8 @@
+         // Let's not kill init or kthreadd.
+         return false;
+     }
++    if (limen_desktop_exe_exempt(procdir_path, cur->pid))
++        return false;
+ 
+     // Ignore processes owned by root user?
+     if (args->ignore_root_user) {
+@@ -489,7 +493,8 @@
+             debug("%s: pid %d: error reading process name: %s\n", __func__, cur->pid, strerror(-res));
+         }
+     }
+-    if (strlen(cur->cmdline) == 0) {
++    if (strlen(cur->cmdline) == 0 &&
++        !(getenv("LIMEN_EARLYOOM_NO_CMDLINE") && strcmp(getenv("LIMEN_EARLYOOM_NO_CMDLINE"), "1") == 0)) {
+         int res = get_cmdline(cur->pid, cur->cmdline, sizeof(cur->cmdline));
+         if (res < 0) {
+             debug("%s: pid %d: error reading process cmdline: %s\n", __func__, cur->pid, strerror(-res));
+@@ -638,6 +643,7 @@
+     }
+ 
++    limen_pressure_reset();
+     int res = kill_wait(args, victim->pid, sig);
+     int saved_errno = errno;
+ 
+     // Send the GUI notification AFTER killing a process. This makes it more likely

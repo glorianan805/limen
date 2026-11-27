@@ -1,0 +1,1022 @@
+From: steamac <steamac@local>
+Subject: kk: schedule unroll work before render passes (opt-in Limen rebase)
+
+Origin: From fxgl/steamac 6ef3992d869e41291bb2841bef2e71ae318d2a02, Apache-2.0/MIT:
+host/kosmickrisp/patches/0041-kk-unroll-direct-non-indexed-draws-on-the-CPU-name-wha.patch
+host/kosmickrisp/patches/0043-kk-unroll-direct-draws-into-indices-of-their-own-com.patch
+host/kosmickrisp/patches/0044-kk-run-unroll-kernels-before-the-render-pass-instead.patch
+host/kosmickrisp/patches/0046-kk-a-Metal-command-buffer-of-its-own-only-for-render.patch
+
+Mesa files retain MIT. Original steamac authorship retained; AI status unknown.
+Rebased on Limen f5cb8ee032adabef599ae892ec4e42d796b84da9 + 0050-0067.
+Only scheduling and CPU/private-heap unroll changes are carried; optional
+command-buffer diagnostic instrumentation is omitted. Preserve Limen's
+statistics and generated-GS handling. Bound CPU index sums before allocation;
+large direct-unroll heaps use the existing GPU heap instead of overflowing.
+Opt-in builder candidate until correctness and quiet performance gates pass.
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index da558c21..41d3ec7d 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -38,6 +38,17 @@ kk_descriptor_state_fini(struct kk_cmd_buffer *cmd,
+    }
+ }
+ 
++static void
++kk_cmd_release_cmd_bufs(struct kk_cmd_buffer *cmd)
++{
++   struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
++   util_dynarray_foreach(&cmd->metal.cmd_bufs, mtl_command_buffer *, cmd_buf) {
++      if (*cmd_buf != cmd->metal.cmd_buf)
++         kk_cmd_pool_return_cmd_buf(pool, *cmd_buf);
++   }
++   util_dynarray_clear(&cmd->metal.cmd_bufs);
++}
++
+ static void
+ kk_cmd_release_resources(struct kk_cmd_buffer *cmd)
+ {
+@@ -67,6 +78,7 @@ kk_cmd_release_resources(struct kk_cmd_buffer *cmd)
+    util_dynarray_clear(&cmd->ts_resolves);
+    util_dynarray_clear(&cmd->ts_stage_map);
+    kk_cmd_release_timestamps(cmd);
++   kk_cmd_release_cmd_bufs(cmd);
+ }
+ 
+ /* Ends Metal command buffer recording and returns allocator to pool for reuse */
+@@ -78,8 +90,13 @@ end_recording(struct kk_cmd_buffer *cmd)
+ 
+    cs_end(cmd);
+    mtl_end_command_buffer(cmd->metal.cmd_buf);
+-   kk_cmd_pool_return_allocator(kk_cmd_buffer_pool(cmd), cmd->metal.allocator);
++   struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
++   kk_cmd_pool_return_allocator(pool, cmd->metal.allocator);
+    cmd->metal.allocator = NULL;
++   if (cmd->metal.pre_gfx.allocator) {
++      kk_cmd_pool_return_allocator(pool, cmd->metal.pre_gfx.allocator);
++      cmd->metal.pre_gfx.allocator = NULL;
++   }
+ }
+ 
+ static void
+@@ -94,6 +111,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+ 
+    /* Ensure closed command buffer for safe returns to pool */
+    end_recording(cmd);
++   kk_cmd_release_cmd_bufs(cmd);
+    if (cmd->metal.cmd_buf)
+       kk_cmd_pool_return_cmd_buf(pool, cmd->metal.cmd_buf);
+    cmd->metal.cmd_buf = NULL;
+@@ -109,6 +127,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+    util_dynarray_fini(&cmd->ts_resolves);
+    util_dynarray_fini(&cmd->ts_stage_map);
+    util_dynarray_fini(&cmd->ts_chunks);
++   util_dynarray_fini(&cmd->metal.cmd_bufs);
+ 
+    vk_free(&pool->vk.alloc, cmd);
+ }
+@@ -141,6 +160,7 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
+    cmd->ts_resolves = UTIL_DYNARRAY_INIT;
+    cmd->ts_stage_map = UTIL_DYNARRAY_INIT;
+    cmd->ts_chunks = UTIL_DYNARRAY_INIT;
++   cmd->metal.cmd_bufs = UTIL_DYNARRAY_INIT;
+    cmd->post_render_writes = UTIL_DYNARRAY_INIT;
+    cmd->post_render_adds = UTIL_DYNARRAY_INIT;
+ 
+@@ -236,6 +256,9 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+       if (cmd->metal.allocator == NULL)
+          goto fail_allocator;
+    }
++   kk_cmd_release_cmd_bufs(cmd);
++   util_dynarray_append(&cmd->metal.cmd_bufs, cmd->metal.cmd_buf);
++   cmd->metal.cmd_buf_used = false;
+    mtl_begin_command_buffer(cmd->metal.cmd_buf, cmd->metal.allocator);
+ 
+    return VK_SUCCESS;
+@@ -283,6 +306,65 @@ kk_encoder_wait_for_sparse_binds(struct kk_cmd_buffer *cmd,
+                                      MTL_STAGE_ALL);
+ }
+ 
++/* The Metal command buffer of the pre_gfx pass of a render encoder starting
++ * now (cs_start_render): cmd_buf stays open for it (cmd_buf with an encoder,
++ * the render encoder would follow it) and the render encoder starts the next
++ * one, which takes the other allocator. On failure the render encoder goes on
++ * in cmd_buf, which cmd_buf_used tells. */
++static void
++kk_cmd_next_cmd_buf_after_pre_gfx(struct kk_cmd_buffer *cmd)
++{
++   struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
++   assert(cmd->metal.pre_gfx.cmd_buf == NULL);
++
++   if (cmd->metal.pre_gfx.allocator == NULL)
++      cmd->metal.pre_gfx.allocator = kk_cmd_pool_get_allocator(pool);
++   if (cmd->metal.pre_gfx.allocator == NULL)
++      return;
++   mtl_command_buffer *next = kk_cmd_pool_get_cmd_buf(pool);
++   if (next == NULL)
++      return;
++
++   mtl_command_allocator *allocator = cmd->metal.pre_gfx.allocator;
++   cmd->metal.pre_gfx.allocator = cmd->metal.allocator;
++   cmd->metal.pre_gfx.cmd_buf = cmd->metal.cmd_buf;
++   cmd->metal.allocator = allocator;
++
++   mtl_begin_command_buffer(next, allocator);
++   if (cmd->vk.base.object_name)
++      mtl_command_buffer_set_label(next, cmd->vk.base.object_name);
++   util_dynarray_append(&cmd->metal.cmd_bufs, next);
++   cmd->metal.cmd_buf = next;
++   cmd->metal.cmd_buf_used = false;
++}
++
++/* A Metal command buffer of its own for the pre_gfx pass of the open render
++ * encoder, the first encoder of cmd_buf: committed right before cmd_buf */
++static bool
++kk_cmd_new_pre_gfx_cmd_buf(struct kk_cmd_buffer *cmd)
++{
++   struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
++
++   if (cmd->metal.pre_gfx.allocator == NULL)
++      cmd->metal.pre_gfx.allocator = kk_cmd_pool_get_allocator(pool);
++   if (cmd->metal.pre_gfx.allocator == NULL)
++      return false;
++   mtl_command_buffer *cmd_buf = kk_cmd_pool_get_cmd_buf(pool);
++   if (cmd_buf == NULL)
++      return false;
++
++   mtl_begin_command_buffer(cmd_buf, cmd->metal.pre_gfx.allocator);
++   if (cmd->vk.base.object_name)
++      mtl_command_buffer_set_label(cmd_buf, cmd->vk.base.object_name);
++   util_dynarray_append(&cmd->metal.cmd_bufs, cmd->metal.cmd_buf);
++   mtl_command_buffer **cmd_bufs = util_dynarray_begin(&cmd->metal.cmd_bufs);
++   const unsigned count =
++      util_dynarray_num_elements(&cmd->metal.cmd_bufs, mtl_command_buffer *);
++   cmd_bufs[count - 2u] = cmd_buf;
++   cmd->metal.pre_gfx.cmd_buf = cmd_buf;
++   return true;
++}
++
+ void
+ cs_start_render(struct kk_cmd_buffer *cmd)
+ {
+@@ -293,11 +375,26 @@ cs_start_render(struct kk_cmd_buffer *cmd)
+    /* Ensure no other active encoder, aka compute */
+    cs_end(cmd);
+ 
++   /* A rendering whose draws recorded pre_gfx work (cs_get_pre_gfx) starts
++    * its render encoders that would follow other encoders in a Metal command
++    * buffer of their own, so that the pre_gfx pass can run before them. Only
++    * those: a Metal command buffer costs GPU time of its own (~55 us on an M1
++    * Max; with one per render pass, Steam's web helper's blits took twice as
++    * long). */
++   if (cmd->metal.cmd_buf_used && state->render.pre_gfx)
++      kk_cmd_next_cmd_buf_after_pre_gfx(cmd);
++   cmd->metal.render_first = !cmd->metal.cmd_buf_used;
++   cmd->metal.cmd_buf_used = true;
++
+    cmd->metal.render = mtl_new_render_command_encoder_with_descriptor(
+       cmd->metal.cmd_buf, state->render_pass_descriptor);
+ 
+    kk_encoder_update_debug(cmd, cmd->metal.render);
+    kk_encoder_wait_for_sparse_binds(cmd, cmd->metal.render);
++   if (state->render.first_start) {
++      state->render.first_start = false;
++      kk_render_pass_descriptor_load_attachments(cmd);
++   }
+    /* Starting a new render pass means we already flushed and no barrier is
+     * needed. */
+    state->render.write_available = false;
+@@ -327,9 +424,13 @@ cs_get_render(struct kk_cmd_buffer *cmd)
+    struct kk_graphics_state *gfx = &cmd->state.gfx;
+ 
+    if (gfx->need_to_start_render_pass) {
+-      gfx->render.samples = gfx->pipeline_sample_count;
+-      mtl_render_pass_descriptor_set_default_raster_sample_count(
+-         cmd->state.gfx.render_pass_descriptor, gfx->render.samples);
++      /* Rendering without attachments takes the pipeline's sample count. The
++       * first start of one with attachments keeps theirs. */
++      if (!gfx->render.first_start) {
++         gfx->render.samples = gfx->pipeline_sample_count;
++         mtl_render_pass_descriptor_set_default_raster_sample_count(
++            cmd->state.gfx.render_pass_descriptor, gfx->render.samples);
++      }
+       gfx->need_to_start_render_pass = false;
+       cs_start_render(cmd);
+    }
+@@ -350,6 +451,7 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
+ 
+    if (cmd->metal.compute == NULL) {
+       cmd->metal.compute = mtl_new_compute_command_encoder(cmd->metal.cmd_buf);
++      cmd->metal.cmd_buf_used = true;
+       mtl_compute_set_argument_table(cmd->metal.compute, cmd->argument_table);
+       kk_encoder_update_debug(cmd, cmd->metal.compute);
+       kk_encoder_wait_for_sparse_binds(cmd, cmd->metal.compute);
+@@ -358,6 +460,63 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
+    return cmd->metal.compute;
+ }
+ 
++/* The compute encoder of pre_gfx work (kk_dispatch_precomp, draws only). The
++ * render encoder goes on, where ending it for a compute pass would store its
++ * attachments and load them again after (STEAMAC-G: the unroll kernel of every
++ * indexed draw with a flat varying and the last vertex provoking did, the web
++ * helper's frames ran up to 37 render passes): the work goes into a compute
++ * pass at the end of the Metal command buffer committed right before the
++ * render encoder's, either the one it started after (cs_start_render) or one
++ * of its own when the render encoder is the first of its command buffer. A
++ * render encoder that follows other encoders of its Metal command buffer ends
++ * once instead, its rendering's next render encoder starts a Metal command
++ * buffer. Before the rendering's render encoder (re)starts, the work goes into
++ * cmd_buf ahead of it, and the rendering's next render encoder starts a Metal
++ * command buffer too. */
++mtl_compute_encoder *
++cs_get_pre_gfx(struct kk_cmd_buffer *cmd)
++{
++   struct kk_graphics_state *gfx = &cmd->state.gfx;
++
++   if (gfx->render_pass_descriptor)
++      gfx->render.pre_gfx = true;
++   if (!cmd->metal.render)
++      return cs_get_compute(cmd);
++
++   if (cmd->metal.pre_gfx.compute)
++      return cmd->metal.pre_gfx.compute;
++
++   if (cmd->metal.pre_gfx.cmd_buf == NULL &&
++       (!cmd->metal.render_first || !kk_cmd_new_pre_gfx_cmd_buf(cmd)))
++      return cs_get_compute(cmd);
++
++   mtl_compute_encoder *encoder =
++      mtl_new_compute_command_encoder(cmd->metal.pre_gfx.cmd_buf);
++   mtl_compute_set_argument_table(encoder, cmd->argument_table);
++   kk_encoder_update_debug(cmd, encoder);
++   kk_encoder_wait_for_sparse_binds(cmd, encoder);
++   cmd->metal.pre_gfx.compute = encoder;
++   return encoder;
++}
++
++/* Ends the pre_gfx pass of the render encoder that ended and its Metal command
++ * buffer, committed right before the render encoder's */
++static void
++end_pre_gfx(struct kk_cmd_buffer *cmd)
++{
++   if (cmd->metal.pre_gfx.compute) {
++      mtl_barrier_after_stages(cmd->metal.pre_gfx.compute, MTL_STAGE_ALL,
++                               MTL_STAGE_ALL);
++      mtl_end_encoding(cmd->metal.pre_gfx.compute);
++      mtl_release(cmd->metal.pre_gfx.compute);
++      cmd->metal.pre_gfx.compute = NULL;
++   }
++   if (cmd->metal.pre_gfx.cmd_buf) {
++      mtl_end_command_buffer(cmd->metal.pre_gfx.cmd_buf);
++      cmd->metal.pre_gfx.cmd_buf = NULL;
++   }
++}
++
+ static void
+ end_encoder(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
+ {
+@@ -386,7 +545,7 @@ flush_post_render_writes(struct kk_cmd_buffer *cmd)
+       struct kk_ptr adds = kk_pool_upload(cmd, cmd->post_render_adds.data,
+                                           cmd->post_render_adds.size, 8);
+       if (adds.gpu)
+-         libkk_add_u32_array(cmd, kk_grid_1d(count), true, adds.gpu, count);
++         libkk_add_u32_array(cmd, kk_grid_1d(count), false, adds.gpu, count);
+       util_dynarray_clear(&cmd->post_render_adds);
+    }
+ 
+@@ -398,7 +557,7 @@ flush_post_render_writes(struct kk_cmd_buffer *cmd)
+    struct kk_ptr writes = kk_pool_upload(cmd, cmd->post_render_writes.data,
+                                          cmd->post_render_writes.size, 8);
+    if (writes.gpu)
+-      libkk_write_u32_sequence(cmd, kk_grid_1d(1), true, writes.gpu, count);
++      libkk_write_u32_sequence(cmd, kk_grid_1d(1), false, writes.gpu, count);
+ 
+    util_dynarray_clear(&cmd->post_render_writes);
+ }
+@@ -412,6 +571,10 @@ cs_end(struct kk_cmd_buffer *cmd)
+    if (cmd->metal.render) {
+       end_encoder(cmd, cmd->metal.render);
+       cmd->metal.render = NULL;
++      end_pre_gfx(cmd);
++
++      /* The render encoder's draws are done with the geometry heap */
++      cmd->uses_heap = false;
+ 
+       /* The stage map is only valid for the current render encoder */
+       util_dynarray_clear(&cmd->ts_stage_map);
+@@ -846,7 +1009,8 @@ kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+    struct kk_precompiled_shader *prog = &dev->precompiled_cache.shaders[idx];
+ 
+-   mtl_compute_encoder *encoder = cs_get_compute(cmd);
++   mtl_compute_encoder *encoder =
++      pre_gfx ? cs_get_pre_gfx(cmd) : cs_get_compute(cmd);
+    mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_DISPATCH,
+                                     MTL_STAGE_DISPATCH);
+ 
+@@ -882,7 +1046,7 @@ kk_cmd_write(struct kk_cmd_buffer *cmd, struct libkk_imm_write write)
+    if (cmd->metal.render)
+       util_dynarray_append(&cmd->post_render_writes, write);
+    else
+-      libkk_write_u32(cmd, kk_grid_1d(1), true, write.address, write.value);
++      libkk_write_u32(cmd, kk_grid_1d(1), false, write.address, write.value);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index 179ad2cd..7918de8e 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -155,6 +155,15 @@ struct kk_rendering_state {
+    VkSampleLocationEXT sample_locations[KK_MAX_SAMPLES];
+    bool force_attachment_store;
+    bool rendering_to_whole_framebuffer;
++   /* The rendering has attachments and its first render encoder is yet to
++    * start (cs_start_render): that one takes the attachments' load actions
++    * and sample count. It starts at the first use when it would follow other
++    * encoders of its Metal command buffer (kk_CmdBeginRendering). */
++   bool first_start;
++   /* A draw of the rendering recorded pre_gfx work (cs_get_pre_gfx): its
++    * render encoders that would follow other encoders start a Metal command
++    * buffer (cs_start_render). */
++   bool pre_gfx;
+ };
+ 
+ /* Dirty tracking bits for state not tracked by vk_dynamic_graphics_state or
+@@ -277,9 +286,29 @@ struct kk_cmd_buffer {
+ 
+    struct {
+       mtl_command_allocator *allocator;
++      /* The Metal command buffer being encoded, the last of cmd_bufs */
+       mtl_command_buffer *cmd_buf;
++      /* Metal command buffers of the recording in commit order. Render
++       * encoders of renderings with pre_gfx work start one (cs_start_render),
++       * so that their pre_gfx pass can be committed right before them. */
++      struct util_dynarray cmd_bufs;
++      /* cmd_buf has an encoder */
++      bool cmd_buf_used;
++      /* The open render encoder is the first encoder of cmd_buf */
++      bool render_first;
+       mtl_render_encoder *render;
+       mtl_compute_encoder *compute;
++      /* Compute pass of pre_gfx dispatches recorded while the render encoder
++       * is open (cs_get_pre_gfx), at the end of the Metal command buffer
++       * committed right before the render encoder's: the one the render
++       * encoder started after, or one of its own. Two Metal command buffers
++       * are encoded at once then, each with an allocator of its own:
++       * pre_gfx.cmd_buf with pre_gfx.allocator, cmd_buf with allocator. */
++      struct {
++         mtl_command_allocator *allocator;
++         mtl_command_buffer *cmd_buf;
++         mtl_compute_encoder *compute;
++      } pre_gfx;
+    } metal;
+    /* Pending timestamp resolves (struct kk_ts_resolve), flushed at cs_end. */
+    struct util_dynarray ts_resolves;
+@@ -365,6 +394,7 @@ kk_get_descriptors_state(struct kk_cmd_buffer *cmd,
+ void cs_start_render(struct kk_cmd_buffer *cmd);
+ mtl_render_encoder *cs_get_render(struct kk_cmd_buffer *cmd);
+ mtl_compute_encoder *cs_get_compute(struct kk_cmd_buffer *cmd);
++mtl_compute_encoder *cs_get_pre_gfx(struct kk_cmd_buffer *cmd);
+ void cs_end(struct kk_cmd_buffer *cmd);
+ void kk_cmd_bind_root_to_argument_table(struct kk_cmd_buffer *cmd,
+                                         uint64_t addr);
+@@ -377,11 +407,6 @@ kk_cmd_buffer_dirty_all_gfx(struct kk_cmd_buffer *cmd)
+    cmd->state.dirty_shaders = ~0u;
+    cmd->state.gfx.dirty = ~0u;
+    cmd->state.gfx.descriptors.root_dirty = true;
+-
+-   /* We just flushed out the heap use. If we want to use it again, we'll need
+-    * to queue a free for it again.
+-    */
+-   cmd->uses_heap = false;
+ }
+ 
+ void kk_cmd_release_dynamic_ds_state(struct kk_cmd_buffer *cmd);
+@@ -410,6 +435,10 @@ void kk_cmd_buffer_flush_push_descriptors(struct kk_cmd_buffer *cmd,
+ 
+ void kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store);
+ 
++/* Attachments of the render pass descriptor load (restarted render encoders
++ * of the rendering) */
++void kk_render_pass_descriptor_load_attachments(struct kk_cmd_buffer *cmd);
++
+ bool kk_attachment_do_renderpass_resolve(const struct kk_attachment *attachment,
+                                          bool rendering_to_whole_framebuffer,
+                                          VkImageAspectFlags aspect);
+@@ -473,6 +502,12 @@ kk_grid_is_indirect(struct kk_grid grid)
+    return grid.mode != KK_GRID_DIRECT;
+ }
+ 
++/* pre_gfx: while a render encoder is open, the dispatch goes into its pre_gfx
++ * pass, which runs before it (cs_get_pre_gfx) instead of ending it. Only for
++ * work that reads nothing the render pass's draws may write (index, indirect
++ * and predicate buffers: transfers are not allowed in a render pass, and a
++ * self-dependency cannot order shader writes before index or indirect reads)
++ * and whose results only the render pass's draws read. */
+ void kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
+                          bool pre_gfx, enum libkk_program idx, void *data,
+                          size_t data_size);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index e9be4cbf..a608416c 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -23,6 +23,7 @@
+ #include "kosmickrisp/libkk/kk_tessellator.h"
+ 
+ #include "poly/geometry.h"
++#include "poly/prim.h"
+ #include "poly/tessellator.h"
+ 
+ #include "vulkan/runtime/vk_render_pass.h"
+@@ -249,6 +250,36 @@ kk_set_color_attachments(mtl_render_pass_descriptor *pass_descriptor,
+    }
+ }
+ 
++void
++kk_render_pass_descriptor_load_attachments(struct kk_cmd_buffer *cmd)
++{
++   mtl_render_pass_descriptor *pass_descriptor =
++      cmd->state.gfx.render_pass_descriptor;
++   const struct kk_rendering_state *render = &cmd->state.gfx.render;
++
++   for (uint32_t i = 0; i < render->color_att_count; i++) {
++      const struct kk_image_view *iview = render->color_att[i].iview;
++      if (!iview)
++         continue;
++      mtl_render_pass_attachment_descriptor *attachment_descriptor =
++         mtl_render_pass_descriptor_get_color_attachment(pass_descriptor, i);
++      mtl_render_pass_attachment_descriptor_set_load_action(
++         attachment_descriptor, MTL_LOAD_ACTION_LOAD);
++   }
++   if (render->depth_att.iview) {
++      mtl_render_pass_attachment_descriptor *attachment_descriptor =
++         mtl_render_pass_descriptor_get_depth_attachment(pass_descriptor);
++      mtl_render_pass_attachment_descriptor_set_load_action(
++         attachment_descriptor, MTL_LOAD_ACTION_LOAD);
++   }
++   if (render->stencil_att.iview) {
++      mtl_render_pass_attachment_descriptor *attachment_descriptor =
++         mtl_render_pass_descriptor_get_stencil_attachment(pass_descriptor);
++      mtl_render_pass_attachment_descriptor_set_load_action(
++         attachment_descriptor, MTL_LOAD_ACTION_LOAD);
++   }
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+                      const VkRenderingInfo *pRenderingInfo)
+@@ -441,35 +472,17 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+    // it
+ 
+    /* Rendering with no attachments requires pushing the start of the render
+-    * pass to first pipeline binding to know sample count. */
++    * pass to first pipeline binding to know sample count. One that would
++    * follow other encoders of the Metal command buffer starts at its first
++    * use: work the first draw records before it (pre_gfx: unroll kernels,
++    * draw predicates) runs ahead of it in that command buffer, and the
++    * rendering's render encoder starts a Metal command buffer of its own
++    * after it only then (cs_start_render). */
+    cmd->state.gfx.render_pass_descriptor = pass_descriptor;
+-   if (!no_framebuffer)
+-      cs_start_render(cmd);
+-
+-   /* Store descriptor in case we need to restart the pass at pipeline barrier,
+-    * but force loads */
+-   for (uint32_t i = 0; i < render->color_att_count; i++) {
+-      const struct kk_image_view *iview = render->color_att[i].iview;
+-      if (!iview)
+-         continue;
+-      mtl_render_pass_attachment_descriptor *attachment_descriptor =
+-         mtl_render_pass_descriptor_get_color_attachment(pass_descriptor, i);
+-      mtl_render_pass_attachment_descriptor_set_load_action(
+-         attachment_descriptor, MTL_LOAD_ACTION_LOAD);
+-   }
+-   if (render->depth_att.iview) {
+-      mtl_render_pass_attachment_descriptor *attachment_descriptor =
+-         mtl_render_pass_descriptor_get_depth_attachment(pass_descriptor);
+-      mtl_render_pass_attachment_descriptor_set_load_action(
+-         attachment_descriptor, MTL_LOAD_ACTION_LOAD);
+-   }
+-   if (render->stencil_att.iview) {
+-      mtl_render_pass_attachment_descriptor *attachment_descriptor =
+-         mtl_render_pass_descriptor_get_stencil_attachment(pass_descriptor);
+-      mtl_render_pass_attachment_descriptor_set_load_action(
+-         attachment_descriptor, MTL_LOAD_ACTION_LOAD);
+-   }
+-   cmd->state.gfx.need_to_start_render_pass = no_framebuffer;
++   render->first_start = !no_framebuffer;
++   cmd->state.gfx.need_to_start_render_pass = true;
++   if (!no_framebuffer && !cmd->metal.cmd_buf_used)
++      cs_get_render(cmd);
+ 
+    kk_cmd_buffer_dirty_all_gfx(cmd);
+ 
+@@ -630,6 +643,10 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
+       .pStencilAttachment = &vk_stencil_att,
+    };
+ 
++   /* A rendering whose render encoder never started still loads or clears,
++    * stores and resolves its attachments */
++   if (render->first_start)
++      cs_get_render(cmd);
+    kk_apply_attachment_store_ops(cmd, false);
+ 
+    /* Clean up previous encoder */
+@@ -1175,6 +1192,10 @@ kk_flush_render_pass(struct kk_cmd_buffer *cmd)
+                  render->color_att_count * sizeof(render->color_map[0])) != 0) {
+          assert(cmd->state.gfx.render_pass_descriptor);
+ 
++         /* The first render encoder takes the attachments' load actions */
++         if (render->first_start)
++            cs_get_render(cmd);
++
+          /* Apply the store ops before the new color map is stored. */
+          kk_apply_attachment_store_ops(cmd, true);
+ 
+@@ -1259,13 +1280,17 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
+    }
+ }
+ 
++/* The device heap: GPU allocations whose sizes only the GPU knows
++ * (tessellation, geometry shaders, unrolls of indirect draws) */
++#define KK_HEAP_SIZE_B (128u * 1024u * 1024u)
++
+ static void
+ kk_init_heap(const void *data)
+ {
+    struct kk_cmd_buffer *cmd = (struct kk_cmd_buffer *)data;
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+ 
+-   size_t size = 128 * 1024 * 1024;
++   size_t size = KK_HEAP_SIZE_B;
+    kk_alloc_bo(dev, &dev->vk.base, size, 0, &dev->heap);
+ 
+    struct poly_heap *map = (struct poly_heap *)dev->heap->cpu;
+@@ -1277,28 +1302,25 @@ kk_init_heap(const void *data)
+    };
+ }
+ 
++/* The geometry heap for work recorded with pre_gfx (kk_dispatch_precomp) */
+ static uint64_t
+-kk_heap(struct kk_cmd_buffer *cmd)
++kk_heap(struct kk_cmd_buffer *cmd, bool pre_gfx)
+ {
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+ 
+    util_call_once_data(&dev->heap_init_once, kk_init_heap, cmd);
+ 
+-   /* We need to free all allocations after each command buffer execution */
++   /* Other work ends the render encoder first: its draws are done with what
++    * the heap holds (cs_end), allocations from here on are for the next one.
++    * pre_gfx work allocates for the open one, before it starts. */
++   if (!pre_gfx)
++      cs_get_compute(cmd);
++
++   /* Zeroing the allocated index frees what earlier render encoders used */
+    if (!cmd->uses_heap) {
+       uint64_t addr = dev->heap->gpu;
+-
+-      /* Zeroing the allocated index frees everything. Force compute encoder
+-       * since this path is only taken by tessellation, GS and unroll, which
+-       * already force a compute encoder break */
+-      mtl_compute_encoder *encoder = cs_get_compute(cmd);
+-      kk_cmd_write(cmd, (struct libkk_imm_write){
+-                           addr + offsetof(struct poly_heap, bottom), 0});
+-
+-      /* Ensure heap is set to 0 before we allocate anything. */
+-      mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_DISPATCH,
+-                                       MTL_STAGE_DISPATCH);
+-
++      libkk_write_u32(cmd, kk_grid_1d(1), pre_gfx,
++                      addr + offsetof(struct poly_heap, bottom), 0u);
+       cmd->uses_heap = true;
+    }
+ 
+@@ -1307,10 +1329,10 @@ kk_heap(struct kk_cmd_buffer *cmd)
+ 
+ /* GPU-generated indices are allocated from the heap, past its header */
+ static struct kk_addr_range
+-kk_heap_indices(struct kk_cmd_buffer *cmd)
++kk_heap_indices(struct kk_cmd_buffer *cmd, bool pre_gfx)
+ {
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+-   uint64_t heap = kk_heap(cmd);
++   uint64_t heap = kk_heap(cmd, pre_gfx);
+ 
+    /* TODO_KOSMICKRISP Self-contained until we have rodata at the device. */
+    return (struct kk_addr_range){
+@@ -1564,7 +1586,7 @@ kk_upload_tess_params(struct kk_cmd_buffer *cmd, struct poly_tess_params *out,
+          : POLY_TESS_PARTITIONING_FRACTIONAL_EVEN;
+ 
+    struct poly_tess_params args = {
+-      .heap = kk_heap(cmd),
++      .heap = kk_heap(cmd, false),
+       .tcs_stride_el = tcs->info.tess.tcs_output_stride / 4,
+       .statistic = gfx->pipeline_stat_address[KK_PIPELINE_STAT_DS_INVOCATIONS],
+       .clipping_primitives =
+@@ -1708,7 +1730,7 @@ kk_upload_geometry_params(struct kk_cmd_buffer *cmd,
+       /* The indirect setup kernel writes the draw and allocates from the
+        * heap, including the index buffer */
+       if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED)
+-         gfx->gs.index = kk_heap_indices(cmd);
++         gfx->gs.index = kk_heap_indices(cmd, false);
+    } else {
+       poly_geometry_params_set_draw(&params, mode, shape, max_indices,
+                                     draw->grid.size.x, draw->grid.size.y);
+@@ -2068,13 +2090,14 @@ kk_predicate_draws(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+    return true;
+ }
+ 
+-/* Points the draw at the 32-bit heap indices an unroll kernel wrote */
++/* Points the draw at the 32-bit indices and indexed indirect draws an unroll
++ * wrote */
+ static void
+-kk_set_unrolled_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
+-                     enum mesa_prim prim, uint64_t out_draws)
++kk_set_unrolled_draw(struct kk_draw_command *data, enum mesa_prim prim,
++                     struct kk_addr_range indices, uint64_t out_draws)
+ {
+    data->prim = prim;
+-   data->index_buffer = kk_heap_indices(cmd);
++   data->index_buffer = indices;
+    data->restart_index = UINT32_MAX;
+    data->index_buffer_el_size_B = 4u;
+    data->indirect = true;
+@@ -2085,11 +2108,142 @@ kk_set_unrolled_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
+    data->indirect_command.stride = sizeof(VkDrawIndexedIndirectCommand);
+ }
+ 
++/* Indices of a direct draw without an index buffer the CPU writes: the
++ * unroll kernel needs a compute pass (and a Metal command buffer) before the
++ * render encoder (cs_get_pre_gfx), which here costs more than the draw. */
++#define KK_CPU_UNROLL_MAX_INDICES (1u << 20)
++
++/* Direct draws without an index buffer unroll to indices known at recording,
++ * the same the unroll kernel writes: the decomposed primitives' vertex IDs,
++ * the last vertex rotated first when it is provoking. STEAMAC-G: zink keeps
++ * GL's last provoking vertex, so a flat varying unrolled every such draw, and
++ * the first compositor frame of Steam's web helper ran 12 render passes over
++ * its whole window for 12 rectangles. Returns false to leave the draw to the
++ * kernel. */
++static bool
++kk_unroll_geometry_cpu(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
++{
++   if (data->indirect || data->indexed)
++      return false;
++
++   const enum mesa_prim prim = u_decomposed_prim(data->prim);
++   const uint32_t per_prim = mesa_vertices_per_prim(prim);
++   uint64_t total = 0u;
++   for (uint32_t i = 0u; i < data->draw_count; i++) {
++      total += (uint64_t)u_decomposed_prims_for_vertices(data->prim,
++                                               data->draws[i].vertexCount) *
++               per_prim;
++      if (total > KK_CPU_UNROLL_MAX_INDICES)
++         return false;
++   }
++
++   struct kk_ptr out_draws = kk_pool_alloc(
++      cmd, data->draw_count * sizeof(VkDrawIndexedIndirectCommand), 4u);
++   struct kk_ptr indices =
++      kk_pool_alloc(cmd, MAX2(total, 1u) * sizeof(uint32_t), 4u);
++   if (unlikely(!out_draws.gpu || !indices.gpu))
++      return false;
++
++   VkDrawIndexedIndirectCommand *draws = out_draws.cpu;
++   uint32_t *out = indices.cpu;
++   uint32_t first = 0u;
++   for (uint32_t i = 0u; i < data->draw_count; i++) {
++      const VkDrawIndirectCommand *in = &data->draws[i];
++      const uint32_t prims =
++         u_decomposed_prims_for_vertices(data->prim, in->vertexCount);
++      for (uint32_t p = 0u; p < prims; p++) {
++         for (uint32_t v = 0u; v < per_prim; v++) {
++            const uint32_t x = poly_output_vertex_id_for_topology(
++               data->prim, data->flatshade_first, true, v);
++            out[first + p * per_prim + x] = poly_vertex_id_for_topology(
++               data->prim, data->flatshade_first, p, v, prims);
++         }
++      }
++      draws[i] = (VkDrawIndexedIndirectCommand){
++         .indexCount = prims * per_prim,
++         .instanceCount = in->instanceCount,
++         .firstIndex = first,
++         .vertexOffset = (int32_t)in->firstVertex,
++         .firstInstance = in->firstInstance,
++      };
++      first += prims * per_prim;
++   }
++
++   kk_set_unrolled_draw(data, prim,
++                        (struct kk_addr_range){
++                           .addr = indices.gpu,
++                           .range = MAX2(total, 1u) * sizeof(uint32_t),
++                        },
++                        out_draws.gpu);
++   return true;
++}
++
++/* Upper bound of the indices an unroll of direct draws writes (what
++ * poly_setup_unroll_for_draw allocates for each), UINT64_MAX for indirect
++ * draws: only the GPU knows their counts. */
++static uint64_t
++kk_direct_unroll_size_B(const struct kk_draw_command *data)
++{
++   if (data->indirect)
++      return UINT64_MAX;
++
++   const uint32_t per_prim = mesa_vertices_per_prim(data->prim);
++   uint64_t size_B = 0u;
++   for (uint32_t i = 0u; i < data->draw_count; i++) {
++      const uint32_t count = data->indexed ? data->indexed_draws[i].indexCount
++                                           : data->draws[i].vertexCount;
++      size_B += align64((uint64_t)u_decomposed_prims_for_vertices(
++                           data->prim, count) *
++                           per_prim * sizeof(uint32_t),
++                        16u);
++      if (size_B >= KK_HEAP_SIZE_B)
++         return UINT64_MAX;
++   }
++   return size_B;
++}
++
++/* The heap an unroll allocates its indices from, and their range. Direct
++ * draws get one of their own in command buffer memory, sized for the draws
++ * (direct_size_B, kk_direct_unroll_size_B): no reset, nothing shared with
++ * other command buffers or render encoders, and no device heap for processes
++ * that only unroll direct draws. The device heap is reset to its start for
++ * every render encoder that uses it (kk_heap), which is only safe while the
++ * queue runs every pass after the previous one ended (end_encoder's
++ * barrier). */
++static uint64_t
++kk_unroll_heap(struct kk_cmd_buffer *cmd, uint64_t direct_size_B, bool pre_gfx,
++               struct kk_addr_range *indices)
++{
++   if (direct_size_B < KK_HEAP_SIZE_B) {
++      /* poly_heap_alloc_offs fails an allocation that reaches the size */
++      const uint32_t size_B = direct_size_B + 16u;
++      struct kk_ptr mem = kk_pool_alloc(cmd, size_B, 16u);
++      struct kk_ptr heap = kk_pool_alloc(cmd, sizeof(struct poly_heap), 16u);
++      if (likely(mem.gpu && heap.gpu)) {
++         *(struct poly_heap *)heap.cpu = (struct poly_heap){
++            .base = mem.gpu,
++            .size = size_B,
++         };
++         *indices = (struct kk_addr_range){.addr = mem.gpu, .range = size_B};
++         return heap.gpu;
++      }
++   }
++
++   const uint64_t heap = kk_heap(cmd, pre_gfx);
++   *indices = kk_heap_indices(cmd, pre_gfx);
++   return heap;
++}
++
+ /* Unrolling will always be done through indirect rendering, so if this is
+- * called from non-indirect calls, we will fake it. */
++ * called from non-indirect calls, we will fake it. pre_gfx:
++ * kk_dispatch_precomp, false when a passthrough GS reads the unrolled draw. */
+ static bool
+-kk_unroll_geometry(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
++kk_unroll_geometry(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
++                   uint64_t direct_size_B, bool pre_gfx)
+ {
++   if (kk_unroll_geometry_cpu(cmd, data))
++      return true;
++
+    if (unlikely(!kk_convert_to_indirect_draw(cmd, data)))
+       return false;
+ 
+@@ -2101,9 +2255,10 @@ kk_unroll_geometry(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+    if (unlikely(!out_draws.gpu))
+       return false;
+ 
++   struct kk_addr_range indices;
+    struct libkk_unroll_geometry_args info = {
+       .index_buffer = data->index_buffer.addr,
+-      .heap = kk_heap(cmd),
++      .heap = kk_unroll_heap(cmd, direct_size_B, pre_gfx, &indices),
+       .in_draw = data->indirect_command.addr,
+       .out_draw = out_draws.gpu,
+       .in_draw_stride_el = data->indirect_command.stride / sizeof(uint32_t),
+@@ -2118,19 +2273,21 @@ kk_unroll_geometry(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+       .mode = data->prim,
+    };
+ 
+-   libkk_unroll_geometry_struct(cmd, kk_grid_1d(1024 * data->draw_count), true,
+-                                info);
++   libkk_unroll_geometry_struct(cmd, kk_grid_1d(1024 * data->draw_count),
++                                pre_gfx, info);
+ 
+-   kk_set_unrolled_draw(cmd, data, u_decomposed_prim(data->prim),
++   kk_set_unrolled_draw(data, u_decomposed_prim(data->prim), indices,
+                         out_draws.gpu);
+ 
+    return true;
+ }
+ 
+ /* Metal has no adjacency topologies, so draws without a GS draw the lines or
+- * triangles they rasterize instead. */
++ * triangles they rasterize instead. pre_gfx: kk_dispatch_precomp, false when a
++ * passthrough GS reads the unrolled draw. */
+ static bool
+-kk_unroll_adjacency(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
++kk_unroll_adjacency(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
++                    uint64_t direct_size_B, bool pre_gfx)
+ {
+    if (unlikely(!kk_convert_to_indirect_draw(cmd, data)))
+       return false;
+@@ -2140,9 +2297,10 @@ kk_unroll_adjacency(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+    if (unlikely(!out_draws.gpu))
+       return false;
+ 
++   struct kk_addr_range indices;
+    struct libkk_unroll_adjacency_args info = {
+       .index_buffer = data->index_buffer.addr,
+-      .heap = kk_heap(cmd),
++      .heap = kk_unroll_heap(cmd, direct_size_B, pre_gfx, &indices),
+       .in_draw = data->indirect_command.addr,
+       .out_draw = out_draws.gpu,
+       .in_draw_stride_el = data->indirect_command.stride / sizeof(uint32_t),
+@@ -2154,10 +2312,11 @@ kk_unroll_adjacency(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+       .mode = data->prim,
+    };
+ 
+-   libkk_unroll_adjacency_struct(cmd, kk_grid_1d(1024 * data->draw_count), true,
+-                                 info);
++   libkk_unroll_adjacency_struct(cmd, kk_grid_1d(1024 * data->draw_count),
++                                 pre_gfx, info);
+ 
+-   kk_set_unrolled_draw(cmd, data, u_reduced_prim(data->prim), out_draws.gpu);
++   kk_set_unrolled_draw(data, u_reduced_prim(data->prim), indices,
++                        out_draws.gpu);
+ 
+    return true;
+ }
+@@ -2684,7 +2843,7 @@ kk_launch_polygon_point(struct kk_cmd_buffer *cmd,
+          .draw = draw->grid.addr,
+          .vp = gfx->per_draw_data.vertex_params,
+          .p = gfx->per_draw_data.geometry_params,
+-         .heap = kk_heap(cmd),
++         .heap = kk_heap(cmd, false),
+          .vs_outputs = gfx->per_draw_data.vertex_outputs,
+          .prim = draw->prim,
+          .is_prefix_summing = gsi->prefix_sum,
+@@ -2809,7 +2968,7 @@ kk_launch_tess(struct kk_cmd_buffer *cmd, struct kk_draw_data draw)
+             draw.index.gpu.range / args.in_index_size_B;
+       }
+ 
+-      libkk_tess_setup_indirect_struct(cmd, kk_grid_1d(1), true, args);
++      libkk_tess_setup_indirect_struct(cmd, kk_grid_1d(1), false, args);
+ 
+       uint32_t grid_stride = sizeof(uint32_t) * 3;
+       grid_vs = kk_grid_indirect(gfx->tess.indirect_ptr.gpu + 0u * grid_stride);
+@@ -2850,17 +3009,17 @@ kk_launch_tess(struct kk_cmd_buffer *cmd, struct kk_draw_data draw)
+    }
+ 
+    /* First generate counts, then prefix sum them, and then tessellate. */
+-   libkk_tessellate(cmd, grid_tess, true, info.mode, POLY_TESS_MODE_COUNT,
++   libkk_tessellate(cmd, grid_tess, false, info.mode, POLY_TESS_MODE_COUNT,
+                     state);
+ 
+-   libkk_prefix_sum_tess(cmd, kk_grid_1d(1024u), true, state);
++   libkk_prefix_sum_tess(cmd, kk_grid_1d(1024u), false, state);
+ 
+-   libkk_tessellate(cmd, grid_tess, true, info.mode, POLY_TESS_MODE_WITH_COUNTS,
+-                    state);
++   libkk_tessellate(cmd, grid_tess, false, info.mode,
++                    POLY_TESS_MODE_WITH_COUNTS, state);
+ 
+    draw.grid = kk_grid_indirect(gfx->tess.out_draws_addr);
+ 
+-   draw.index.gpu = kk_heap_indices(cmd);
++   draw.index.gpu = kk_heap_indices(cmd, false);
+    draw.index.el_size_B = 4u;
+    draw.primitive_type = mesa_prim_to_mtl_primitive_type(gfx->tess.prim);
+    return draw;
+@@ -2880,7 +3039,7 @@ kk_draw_without_restart(struct kk_cmd_buffer *cmd,
+ 
+    struct libkk_unroll_restart_args args = {
+       .index_buffer = draw.index.gpu.addr,
+-      .heap = kk_heap(cmd),
++      .heap = kk_heap(cmd, false),
+       .in_draw = draw.grid.addr,
+       .out_draw = out_draw.gpu,
+       .restart_index = data->restart_index,
+@@ -2889,10 +3048,10 @@ kk_draw_without_restart(struct kk_cmd_buffer *cmd,
+       .flatshade_first = data->flatshade_first,
+       .mode = data->prim,
+    };
+-   libkk_unroll_restart_struct(cmd, kk_grid_1d(1024u), true, args);
++   libkk_unroll_restart_struct(cmd, kk_grid_1d(1024u), false, args);
+ 
+    draw.grid = kk_grid_indirect(out_draw.gpu);
+-   draw.index.gpu = kk_heap_indices(cmd);
++   draw.index.gpu = kk_heap_indices(cmd, false);
+    return draw;
+ }
+ 
+@@ -2926,7 +3085,7 @@ kk_launch_gs_prerast(struct kk_cmd_buffer *cmd,
+          .draw = draw.grid.addr,
+          .vp = vertex_params,
+          .p = geometry_params,
+-         .heap = kk_heap(cmd),
++         .heap = kk_heap(cmd, false),
+          .vs_outputs =
+             tes ? tes->info.tess.tes_outputs : vs->info.vs.outputs_written,
+          .prim = mode,
+@@ -2941,7 +3100,7 @@ kk_launch_gs_prerast(struct kk_cmd_buffer *cmd,
+             draw.index.gpu.range / draw.index.el_size_B;
+       }
+ 
+-      libkk_gs_setup_indirect_struct(cmd, kk_grid_1d(1u), true, args);
++      libkk_gs_setup_indirect_struct(cmd, kk_grid_1d(1u), false, args);
+ 
+       grid_vs = kk_grid_indirect_local(
+          vertex_params + offsetof(struct poly_vertex_params, grid));
+@@ -2978,7 +3137,7 @@ kk_launch_gs_prerast(struct kk_cmd_buffer *cmd,
+       }
+ 
+       if (gs->prefix_sum) {
+-         libkk_prefix_sum_geom(cmd, kk_grid_1d(1024u * gs->count_words), true,
++         libkk_prefix_sum_geom(cmd, kk_grid_1d(1024u * gs->count_words), false,
+                                geometry_params);
+          enc = cs_get_compute(cmd);
+       }
+@@ -3065,14 +3224,13 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+ {
+    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+ 
+-   kk_flush_gfx_state(cmd);
+-
+    data->restart = dyn->ia.primitive_restart_enable;
+    data->restart_index = dyn->ia.primitive_restart_index;
+    data->flatshade_first =
+       dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT;
+ 
+    /* Convert to indirect and process predicates. Skip draw if we fail. */
++   uint64_t unroll_size_B = kk_direct_unroll_size_B(data);
+    if (data->predicate_count > 0 && !kk_predicate_draws(cmd, data))
+       return;
+ 
+@@ -3083,11 +3241,15 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+       return;
+ 
+    /* Unroll geometry. Skip draw if we fail. */
+-   if (requires_unroll(cmd, data) && !kk_unroll_geometry(cmd, data))
+-      return;
++   const bool pre_gfx = !geom;
++   if (requires_unroll(cmd, data)) {
++      if (!kk_unroll_geometry(cmd, data, unroll_size_B, pre_gfx))
++         return;
++      unroll_size_B = UINT64_MAX;
++   }
+ 
+    if (!geom && mesa_prim_has_adjacency(data->prim) &&
+-       !kk_unroll_adjacency(cmd, data))
++       !kk_unroll_adjacency(cmd, data, unroll_size_B, pre_gfx))
+       return;
+ 
+    /* Patch lists do not restart, so only a GS fed by the input assembly needs
+@@ -3096,6 +3258,8 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+    if (gs_restart && !kk_convert_to_indirect_draw(cmd, data))
+       return;
+ 
++   kk_flush_gfx_state(cmd);
++
+    for (uint32_t i = 0; i < data->draw_count; i++) {
+       struct kk_draw_data draw_data = build_draw_data(cmd, data, i);
+       struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+diff --git a/src/kosmickrisp/vulkan/kk_query_pool.c b/src/kosmickrisp/vulkan/kk_query_pool.c
+index 0272f473..0f351519 100644
+--- a/src/kosmickrisp/vulkan/kk_query_pool.c
++++ b/src/kosmickrisp/vulkan/kk_query_pool.c
+@@ -541,7 +541,7 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
+           * compute work in the encoder to trigger it.  Rewrite the low half of
+           * the sentinel the report already holds, which leaves the query
+           * unavailable until the resolve lands. */
+-         libkk_write_u32(cmd, kk_grid_1d(1), true,
++         libkk_write_u32(cmd, kk_grid_1d(1), false,
+                          kk_query_report_addr(dev, pool, query),
+                          (uint32_t)LIBKK_QUERY_UNAVAILABLE);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index 84079b82..24c4b47c 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -100,8 +100,10 @@ kk_queue_commit(struct kk_queue *queue, struct kk_cmd_buffer *cmd,
+    mtl_commit_options *options = mtl_new_commit_options();
+    mtl_commit_options_add_feedback_handler(options, callback, user_data);
+ 
+-   mtl_command_queue_commit(queue->mtl_handle, &cmd->metal.cmd_buf, 1u,
+-                            options);
++   mtl_command_queue_commit(
++      queue->mtl_handle, util_dynarray_begin(&cmd->metal.cmd_bufs),
++      util_dynarray_num_elements(&cmd->metal.cmd_bufs, mtl_command_buffer *),
++      options);
+    mtl_release(options);
+ }
+ 

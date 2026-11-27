@@ -1,0 +1,46 @@
+#!/bin/sh
+# Build a diskless native AArch64 ordering probe, using the developer initrd.
+# Boot with hvf-boot --success-marker LIMEN_MEMORY_MODEL_PROBE_DONE
+# --wait-for-poweroff. Set LIMEN_DEBUG_DISABLE_TSO=1 only for the weak control.
+set -eu
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+output=${1:?new output directory under build/results is required}
+iterations=${2:-2000000}
+case "$output" in
+    "$project_dir"/build/results/*) ;;
+    *) printf '%s\n' 'output must be an absolute path under build/results' >&2; exit 1 ;;
+esac
+case "$output" in
+    */../*|*/./*|*/..|*/.) exit 1 ;;
+esac
+case "$iterations" in
+    ''|*[!0-9]*) exit 1 ;;
+esac
+test ! -e "$output" || { printf '%s\n' 'refusing to overwrite existing probe' >&2; exit 1; }
+mkdir -p "$output/init"
+docker run --rm --entrypoint /bin/sh \
+    --volume "$project_dir:/workspace:ro" --volume "$output:/output" \
+    limen-fex-builder:debian-trixie-arm64 -ec '
+    clang-19 -O2 -Wall -Wextra -Werror -static -pthread \
+        /workspace/guest/memory-model-probe/memory-model-probe.c -o /output/probe
+    clang-19 --version > /output/compiler.txt
+    '
+gzip -dc "$project_dir/build/boot/alpine-3.24.2/initramfs-limen" |
+    (cd "$output/init" && cpio -id --quiet)
+cp "$output/probe" "$output/init/probe"
+cat > "$output/init/direct-init" <<EOF
+#!/bin/sh
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sys /sys
+/probe $iterations
+status=\$?
+echo LIMEN_PROBE_EXIT:\$status
+/bin/busybox poweroff -f
+EOF
+chmod 0755 "$output/init/direct-init"
+(cd "$output/init" && find . | cpio -o -H newc --quiet | gzip -n) > "$output/initramfs"
+docker image inspect --format '{{.Id}}' limen-fex-builder:debian-trixie-arm64 > "$output/builder-image.txt"
+shasum -a 256 "$project_dir/guest/memory-model-probe/memory-model-probe.c" \
+    "$project_dir/build/boot/alpine-3.24.2/initramfs-limen" \
+    "$output/probe" "$output/initramfs" > "$output/identities.txt"
+printf '%s\n' "$output/initramfs"

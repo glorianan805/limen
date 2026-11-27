@@ -1,0 +1,135 @@
+#!/usr/bin/python3 -I
+"""Bound a launcher's captured output without restricting the game's files."""
+import fcntl
+import os
+from pathlib import Path
+import selectors
+import stat
+import subprocess
+import sys
+import time
+import signal
+import errno
+
+# Reserve room for limen-open-exe's own short headers and exit notices.
+LOG_BYTES = 16 * 1024 * 1024 - 16 * 1024
+
+
+def append(stream, block, limit):
+    """Keep the opening diagnostics and a rolling tail, including late errors."""
+    marker = b'\nLIMEN_LAUNCHER_LOG_CAPPED: retaining first diagnostics and latest output\n'
+    tail_bytes = min(65536, limit // 4)
+    head_bytes = limit - tail_bytes - len(marker)
+    if head_bytes < 1:
+        raise ValueError('log limit too small')
+    fcntl.flock(stream, fcntl.LOCK_EX)
+    try:
+        size = os.fstat(stream.fileno()).st_size
+        stream.seek(min(size, head_bytes))
+        count = min(len(block), max(0, head_bytes - size))
+        stream.write(block[:count])
+        block = block[count:]
+        if block or size > head_bytes:
+            size = os.fstat(stream.fileno()).st_size
+            stream.seek(max(head_bytes, size - tail_bytes - len(marker)))
+            previous = stream.read().removeprefix(marker)
+            tail = (previous + block)[-tail_bytes:]
+            stream.seek(head_bytes)
+            stream.write(marker + tail)
+            stream.truncate()
+    finally:
+        fcntl.flock(stream, fcntl.LOCK_UN)
+
+
+def start(path, command, limit):
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    output = os.fdopen(descriptor, 'r+b', buffering=0)
+    try:
+        if not stat.S_ISREG(os.fstat(output.fileno()).st_mode):
+            raise ValueError('launcher log must be a regular file')
+        append(output, b'', limit)
+        child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    except BaseException:
+        output.close()
+        raise
+    return output, child
+
+
+def run(path, command, limit=LOG_BYTES, startup_error_argv=None):
+    try:
+        output, child = start(path, command, limit)
+    except (OSError, ValueError) as error:
+        if isinstance(error, OSError) and error.errno in (errno.ENOSPC, errno.EDQUOT, errno.EROFS, errno.EACCES):
+            # No child has started yet. Launch exactly once without a log sink.
+            print(f'LIMEN_LAUNCHER_LOG_SKIPPED:{error}', file=sys.stderr, flush=True)
+            status = subprocess.call(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return status if status >= 0 else 128 - status
+        if startup_error_argv:
+            # No child exists yet, so its normal failure-dialog trap cannot run.
+            # Detach the existing dialog with no inherited output pipes: waiting
+            # for acknowledgement must not hold the failed launcher open.
+            # The exception itself stays on stderr; the dialog stays short.
+            message = 'Try again. If it keeps happening, choose Help → Report a Problem… in Limen.'
+            try:
+                subprocess.Popen([*startup_error_argv, message], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+            except (OSError, ValueError, subprocess.SubprocessError) as notice_error:
+                print(f'LIMEN_LAUNCHER_STARTUP_NOTICE_FAILED:{notice_error}', file=sys.stderr)
+        raise  # Keep the original logger failure and exit status.
+    with output:
+        stopped_at = None
+        previous_handlers = {}
+
+        def forward_signal(signum, _frame):
+            nonlocal stopped_at
+            stopped_at = stopped_at or time.monotonic()
+            try:
+                child.send_signal(signum)
+            except ProcessLookupError:
+                pass
+
+        for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+            previous_handlers[signum] = signal.signal(signum, forward_signal)
+        selector = selectors.DefaultSelector()
+        selector.register(child.stdout, selectors.EVENT_READ)
+        exited_at = None
+        log_failed = False
+        try:
+            while selector.get_map() or child.poll() is None:
+                if stopped_at is not None and time.monotonic() - stopped_at >= 10 and child.poll() is None:
+                    child.kill()
+                if child.poll() is not None:
+                    exited_at = exited_at or time.monotonic()
+                    if time.monotonic() - exited_at > 1:
+                        break  # A surviving Wine helper mustn't hold launch exit open.
+                for key, _ in selector.select(0.1):
+                    block = os.read(key.fd, 65536)
+                    if not block:
+                        selector.unregister(key.fileobj)
+                    elif not log_failed:
+                        try:
+                            append(output, block, limit)
+                        except OSError as error:
+                            print(f'LIMEN_LAUNCHER_LOG_FAILED:{error}', file=sys.stderr, flush=True)
+                            log_failed = True  # Keep draining so the game can finish.
+            status = child.wait()
+            return status if status >= 0 else 128 - status
+        finally:
+            for signum, handler in previous_handlers.items():
+                signal.signal(signum, handler)
+            selector.close()
+            child.stdout.close()
+
+
+if __name__ == '__main__':
+    arguments = sys.argv[1:]
+    startup_error_argv = None
+    if arguments[:1] == ['--startup-error-dialog']:
+        if len(arguments) < 5:
+            raise SystemExit('usage: limen-run-logged --startup-error-dialog EXECUTABLE TITLE LOG COMMAND [ARGUMENTS...]')
+        startup_error_argv = [arguments[1], '--error', arguments[2]]
+        arguments = arguments[3:]
+    if len(arguments) < 2:
+        raise SystemExit('usage: limen-run-logged LOG COMMAND [ARGUMENTS...]')
+    raise SystemExit(run(Path(arguments[0]), arguments[1:], startup_error_argv=startup_error_argv))

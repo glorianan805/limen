@@ -1,0 +1,212 @@
+From: Limen contributors
+Subject: [PATCH] kk: compile Metal pipelines asynchronously, capture archives in the background
+
+Metal serializes synchronous MTL4Compiler requests per process. Renderer
+samples during a cold Shadow of the Tomb Raider DX12 start (about 13,500
+graphics pipelines) show every compile thread in _dispatch_sync_f_slow and
+a synchronous XPC send under newRenderPipelineStateWithDescriptor. Twelve
+threads or twelve compilers did not help. Asynchronous requests did:
+8,130 pipelines finished in the first two minutes against 1,230.
+
+Async requests are unsafe on a compiler that has a pipeline data set
+serializer (macOS 27.0.1 crash in MTLCompilerFunctionRequest). The
+compiler that serves requests now has no serializer and compiles
+asynchronously by default (LIMEN_KK_METAL_ASYNC=0 restores synchronous
+calls and the old single compiler). Archive lookups still come first. A
+second compiler with the serializer re-creates each newly compiled
+pipeline on a utility-QoS serial queue so its binaries reach the next
+archive; Metal's own cache makes that repeat cheap (median 3.8 ms on a
+second launch). Binary functions keep compiling synchronously on the
+capture compiler. Final release drops pending captures before saving.
+
+Pipeline-future threads default to half the cores, up to 12, so a burst
+of new pipelines does not wait minutes in the queue.
+
+Runtime only; generated code and cache keys are unchanged.
+
+Assisted-by: LLM
+---
+diff --git a/src/kosmickrisp/bridge/limen_metal4_cache.h b/src/kosmickrisp/bridge/limen_metal4_cache.h
+index 5e19be0..68ad8ef 100644
+--- a/src/kosmickrisp/bridge/limen_metal4_cache.h
++++ b/src/kosmickrisp/bridge/limen_metal4_cache.h
+@@ -100,14 +100,19 @@ static inline double limen_metal4_clock(void)
+ 
+ static char limen_metal4_tasks_key;
+ 
++static inline BOOL limen_metal4_async_requested(void)
++{
++   const char *mode = getenv("LIMEN_KK_METAL_ASYNC");
++   return !(mode && !strcmp(mode, "0"));
++}
++
+ static inline LimenMetal4Tasks *limen_metal4_tasks(id<MTL4Compiler> compiler)
+ {
+    @synchronized (compiler) {
+       LimenMetal4Tasks *tasks = objc_getAssociatedObject(compiler, &limen_metal4_tasks_key);
+       if (!tasks) {
+          tasks = [[LimenMetal4Tasks new] autorelease];
+-         const char *mode = getenv("LIMEN_KK_METAL_ASYNC");
+-         tasks->asynchronous = mode && !strcmp(mode, "1");
++         tasks->asynchronous = limen_metal4_async_requested();
+          /* macOS 27.0.1: an async task on a compiler with a pipeline data set
+           * serializer crashes Metal's request encoder (MTLHashKey::getHashTools
+           * in MTLCompilerFunctionRequest::serializedRequest). The synchronous
+@@ -311,6 +316,13 @@ static inline void limen_metal4_tag_library(id<MTLLibrary> library, NSString *so
+    NSMutableSet *pendingLibraries;
+    uint64_t sourceRequests, sourceHits, sourceCalls, sourceCoalesced;
+    uint64_t sourceTotalNs, sourceHitNs, sourceMetalNs;
++   /* Metal serializes synchronous compiles per process, and async compiles
++    * are unsafe on a compiler that has a pipeline data set serializer. The
++    * foreground compiler therefore has none; this compiler re-records each
++    * new pipeline into the archive in the background. */
++   id<MTL4Compiler> captureCompiler;
++   dispatch_queue_t captureQueue;
++   BOOL captureCancelled;
+ }
+ - (id)initWithDevice:(id<MTLDevice>)dev descriptor:(MTL4CompilerDescriptor *)desc;
+ - (void)begin;
+@@ -598,7 +610,13 @@ static inline void limen_metal4_source_log(LimenMetal4Cache *cache, NSString *ke
+ {
+    /* Final release cancels the idle wait, joins a running save and then drains
+     * anything still dirty. The serializer is never used with active creates.
++    * Pending background captures are dropped; Metal's own cache still holds
++    * those pipelines, and the next launch records them again.
+     */
++   if (captureQueue) {
++      __atomic_store_n(&captureCancelled, YES, __ATOMIC_RELEASE);
++      dispatch_sync(captureQueue, ^{});
++   }
+    [gate lock];
+    while (finalizing) [gate wait];
+    finalizing = YES;
+@@ -796,6 +814,8 @@ static inline void limen_metal4_source_log(LimenMetal4Cache *cache, NSString *ke
+    [pipelineIndex release]; [unindexedPipelines release]; [pendingFunctions release];
+    [pendingUses release];
+    [sourceLibraries release]; [pendingLibraries release];
++   [captureCompiler release];
++   if (captureQueue) dispatch_release(captureQueue);
+    [super dealloc];
+ }
+ @end
+@@ -959,6 +979,36 @@ static inline void limen_metal4_record_pipeline(LimenMetal4Cache *cache, NSStrin
+    [cache->gate unlock];
+ }
+ 
++/* Re-create a pipeline the foreground compiler just built on the capture
++ * compiler, so its binaries reach the next archive. Metal's own cache makes
++ * the repeat cheap. Counted as a miss only once it is captured. */
++static inline void limen_metal4_capture_later(LimenMetal4Cache *cache, NSString *key,
++   MTL4PipelineDescriptor *desc, MTL4RenderPipelineDynamicLinkingDescriptor *link, BOOL compute)
++{
++   MTL4PipelineDescriptor *copy = [desc copy];
++   [link retain]; [key retain]; [cache retain];
++   dispatch_async(cache->captureQueue, ^{
++      @autoreleasepool {
++         if (!__atomic_load_n(&cache->captureCancelled, __ATOMIC_ACQUIRE)) {
++            [cache begin];
++            id state = nil;
++            if (compute)
++               state = [cache->captureCompiler newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)copy
++                                                                  compilerTaskOptions:nil error:NULL];
++            else if (link)
++               state = [cache->captureCompiler newRenderPipelineStateWithDescriptor:copy dynamicLinkingDescriptor:link
++                                                                 compilerTaskOptions:nil error:NULL];
++            else
++               state = [cache->captureCompiler newRenderPipelineStateWithDescriptor:copy compilerTaskOptions:nil error:NULL];
++            if (state) limen_metal4_record_pipeline(cache, key);
++            [state release];
++            [cache end:state != nil];
++         }
++         [copy release]; [link release]; [key release]; [cache release];
++      }
++   });
++}
++
+ #include "limen_metal4_flexible.h"
+ 
+ static inline id<MTLComputePipelineState>
+@@ -989,8 +1039,10 @@ limen_metal4_compute(id<MTL4Compiler> compiler, MTL4ComputePipelineDescriptor *d
+    if (op.start) op.lookup = limen_metal4_clock();
+    limen_metal4_capture_pipeline(cache, desc);
+    id<MTLComputePipelineState> pipeline = limen_metal4_compute_task(compiler, desc, error);
+-   if (pipeline) limen_metal4_record_pipeline(cache, key);
+-   limen_metal4_end(cache, pipeline != nil, "compute", "miss", op);
++   BOOL later = pipeline && cache && cache->captureCompiler;
++   if (pipeline && !later) limen_metal4_record_pipeline(cache, key);
++   limen_metal4_end(cache, pipeline != nil && !later, "compute", later ? "miss-capture-later" : "miss", op);
++   if (later) limen_metal4_capture_later(cache, key, desc, nil, YES);
+    return pipeline;
+ }
+ 
+@@ -1060,8 +1112,10 @@ limen_metal4_render_linked(id<MTL4Compiler> compiler, MTL4PipelineDescriptor *de
+    BOOL flexible = NO;
+    id<MTLRenderPipelineState> pipeline = limen_flexible_render(compiler, desc, link, key, error, &flexible);
+    if (!flexible) pipeline = limen_metal4_render_task(compiler, desc, link, error);
+-   if (pipeline) limen_metal4_record_pipeline(cache, key);
+-   limen_metal4_end(cache, pipeline != nil, "render", "miss", op);
++   BOOL later = pipeline && !flexible && cache && cache->captureCompiler;
++   if (pipeline && !later) limen_metal4_record_pipeline(cache, key);
++   limen_metal4_end(cache, pipeline != nil && !later, "render", later ? "miss-capture-later" : "miss", op);
++   if (later) limen_metal4_capture_later(cache, key, desc, link, NO);
+    return pipeline;
+ }
+ 
+@@ -1136,7 +1190,10 @@ limen_metal4_binary_keyed(id<MTL4Compiler> compiler, MTL4BinaryFunctionDescripto
+               cache->archives.count > 0);
+    if (op.start) op.lookup = limen_metal4_clock();
+    limen_metal4_capture_binary(cache, desc);
+-   id<MTL4BinaryFunction> function = [compiler newBinaryFunctionWithDescriptor:desc compilerTaskOptions:nil error:error];
++   /* Binary functions are archived through the serializer, so they keep
++    * compiling synchronously on the capture compiler when there is one. */
++   id<MTL4Compiler> binaryCompiler = cache && cache->captureCompiler ? cache->captureCompiler : compiler;
++   id<MTL4BinaryFunction> function = [binaryCompiler newBinaryFunctionWithDescriptor:desc compilerTaskOptions:nil error:error];
+    if (cache && key) {
+       [cache->gate lock];
+       if (function) {
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index 7d674a8..ad7e471 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -25,9 +25,25 @@ mtl_new_compiler(mtl_device *device)
+       LimenMetal4Cache *cache = [[[LimenMetal4Cache alloc] initWithDevice:dev descriptor:desc] autorelease];
+ 
+       NSError *error;
++      /* Keep the archive serializer off the compiler that serves requests so
++       * they can run asynchronously; a second compiler records the archive. */
++      id<MTL4Compiler> capture = nil;
++      if (cache && desc.pipelineDataSetSerializer && limen_metal4_async_requested()) {
++         capture = [dev newCompilerWithDescriptor:desc error:&error];
++         if (capture) desc = [[MTL4CompilerDescriptor new] autorelease];
++      }
+       id<MTL4Compiler> compiler = [dev newCompilerWithDescriptor:desc error:&error];
+-      if (compiler)
++      if (compiler) {
+          objc_setAssociatedObject(compiler, &limen_metal4_cache_key, cache, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++         if (capture) {
++            cache->captureCompiler = capture;
++            cache->captureQueue = dispatch_queue_create("dev.limen.metal-cache.capture",
++               dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
++            capture = nil;
++            fprintf(stderr, "LIMEN_METAL_CACHE:capture=background\n");
++         }
++      }
++      [capture release];
+ 
+       if (compiler == nil) {
+          fprintf(stderr, "Failed to create MTL4Compiler: %s\n", [error.localizedDescription UTF8String]);
+diff --git a/src/kosmickrisp/vulkan/kk_msc_futures.h b/src/kosmickrisp/vulkan/kk_msc_futures.h
+index 3350835..dafc0b4 100644
+--- a/src/kosmickrisp/vulkan/kk_msc_futures.h
++++ b/src/kosmickrisp/vulkan/kk_msc_futures.h
+@@ -193,7 +193,9 @@ msc_future_pool_init(struct kk_device *dev)
+          application_allocator ? "application-allocator" : "policy");
+       return true;
+    }
+-   unsigned automatic = CLAMP(sysconf(_SC_NPROCESSORS_ONLN) / 4, 2, 8);
++   /* Metal compiles asynchronously, so threads mostly wait on Metal; half the
++    * cores keeps a burst of new pipelines from queueing for minutes. */
++   unsigned automatic = CLAMP(sysconf(_SC_NPROCESSORS_ONLN) / 2, 2, 12);
+    unsigned count = debug_get_num_option("LIMEN_KK_PIPELINE_THREADS", 0);
+    if (!count)
+       count = automatic;

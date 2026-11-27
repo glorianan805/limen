@@ -1,0 +1,413 @@
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
+index 7915564..74f5868 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
+@@ -359,7 +359,7 @@ void MVKCommandBuffer::clearPrefilledMTLCommandBuffer() {
+ 	// a prefilled Metal command buffer that the app did not intend to submit, potentially
+ 	// causing unexpected side effects. But unfortunately there is nothing else we can do.
+ 	if (_prefilledMTLCmdBuffer && _prefilledMTLCmdBuffer.status == MTLCommandBufferStatusNotEnqueued) {
+-		[_prefilledMTLCmdBuffer commit];
++		getDevice()->commitMTLCommandBuffer(_prefilledMTLCmdBuffer);
+ 	}
+ 
+ 	[_prefilledMTLCmdBuffer release];
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
+index 6d96014..7528374 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
+@@ -30,6 +30,7 @@
+ #include <shared_mutex>
+ #include <string>
+ #include <mutex>
++#include <memory>
+ #include <os/lock.h>
+ 
+ #import <Metal/Metal.h>
+@@ -37,6 +38,7 @@
+ 
+ class MVKInstance;
+ class MVKDevice;
++class MVKResidencyRetirementContext;
+ class MVKQueue;
+ class MVKQueueFamily;
+ class MVKSurface;
+@@ -964,26 +966,18 @@ public:
+ 
+ #if !MVK_XCODE_16
+ 	void makeResident(id allocation) {}
+-#else
+-	void makeResident(id<MTLAllocation> allocation) {
+-		@synchronized(_residencySet) {
+-			[_residencySet addAllocation: allocation];
+-			[_residencySet commit];
+-		}
+-	}
+-#endif
+-
+-#if !MVK_XCODE_16
+ 	void removeResidency(id allocation) {}
+ #else
+-	void removeResidency(id<MTLAllocation> allocation) {
+-		@synchronized(_residencySet) {
+-			[_residencySet removeAllocation:allocation];
+-			[_residencySet commit];
+-		}
+-	}
++	void makeResident(id<MTLAllocation> allocation);
++	void removeResidency(id<MTLAllocation> allocation);
+ #endif
+ 
++	/**
++	 * Commits a Metal command buffer while tracking its retirement against
++	 * allocations removed from the device-wide residency set.
++	 */
++	void commitMTLCommandBuffer(id<MTLCommandBuffer> commandBuffer);
++
+ 	void addResidencySet(id<MTLCommandQueue> queue) {
+ #if MVK_XCODE_16
+ 		if (_residencySet) [queue addResidencySet:_residencySet];
+@@ -1098,6 +1092,7 @@ protected:
+ 	id<MTLBuffer> _dummyBlitMTLBuffer = nil;
+ #if MVK_XCODE_16
+ 	id<MTLResidencySet> _residencySet = nil;
++	std::shared_ptr<MVKResidencyRetirementContext> _residencyRetirement;
+ #endif
+ 	uint32_t _visibilityBufferCount = 0;
+ 	int _capturePipeFileDesc = -1;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+index 612a527..46b78dc 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -18,6 +18,7 @@
+ 
+ #include "MVKInstance.h"
+ #include "MVKDevice.h"
++#include "MVKResidencyTracker.h"
+ #include "MVKQueue.h"
+ #include "MVKSurface.h"
+ #include "MVKBuffer.h"
+@@ -3846,6 +3847,117 @@ VkResult MVKDevice::waitIdle() {
+ 	}
+ 	return rslt;
+ }
++#if MVK_XCODE_16
++
++class MVKResidencyRetirementContext {
++public:
++    explicit MVKResidencyRetirementContext(id<MTLResidencySet> residencySet)
++        : _residencySet([residencySet retain]) {}
++
++    ~MVKResidencyRetirementContext() {
++        std::vector<id<MTLAllocation>> allocations;
++        @synchronized (_residencySet) {
++            allocations = _tracker.takeAllAllocations();
++            for (id<MTLAllocation> allocation : allocations) {
++                [_residencySet removeAllocation: allocation];
++            }
++            if (!allocations.empty()) { [_residencySet commit]; }
++        }
++        releaseAllocations(allocations);
++        [_residencySet release];
++    }
++
++    void makeResident(id<MTLAllocation> allocation) {
++        if (!allocation) { return; }
++
++        @synchronized (_residencySet) {
++            auto result = _tracker.makeResident((void*)allocation, allocation);
++            if (result == Tracker::MakeResult::FirstOwner) {
++                [allocation retain];
++                [_residencySet addAllocation: allocation];
++                [_residencySet commit];
++            }
++        }
++    }
++
++    void removeResidency(id<MTLAllocation> allocation) {
++        if (!allocation) { return; }
++
++        std::vector<id<MTLAllocation>> retired;
++        @synchronized (_residencySet) {
++            auto result = _tracker.removeResidency((void*)allocation);
++            if (result == Tracker::RemoveResult::BecamePending) {
++                retireSafeAllocationsLocked(retired);
++            }
++        }
++        releaseAllocations(retired);
++    }
++
++    uint64_t registerCommandBuffer() {
++        @synchronized (_residencySet) {
++            return _tracker.registerCommandBuffer();
++        }
++    }
++
++    void commandBufferCompleted(uint64_t serial) {
++        std::vector<id<MTLAllocation>> retired;
++        @synchronized (_residencySet) {
++            _tracker.commandBufferCompleted(serial);
++            retireSafeAllocationsLocked(retired);
++        }
++        releaseAllocations(retired);
++    }
++
++private:
++    using Tracker = MVKResidencyTracker<id<MTLAllocation>>;
++
++    void retireSafeAllocationsLocked(std::vector<id<MTLAllocation>>& retired) {
++        retired = _tracker.takeSafeRetirements();
++        for (id<MTLAllocation> allocation : retired) {
++            [_residencySet removeAllocation: allocation];
++        }
++        if (!retired.empty()) { [_residencySet commit]; }
++    }
++
++    static void releaseAllocations(const std::vector<id<MTLAllocation>>& allocations) {
++        for (id<MTLAllocation> allocation : allocations) {
++            [allocation release];
++        }
++    }
++
++    id<MTLResidencySet> _residencySet = nil;
++    Tracker _tracker;
++};
++
++void MVKDevice::makeResident(id<MTLAllocation> allocation) {
++    auto retirement = _residencyRetirement;
++    if (retirement) { retirement->makeResident(allocation); }
++}
++
++void MVKDevice::removeResidency(id<MTLAllocation> allocation) {
++    auto retirement = _residencyRetirement;
++    if (retirement) { retirement->removeResidency(allocation); }
++}
++
++#endif
++
++void MVKDevice::commitMTLCommandBuffer(id<MTLCommandBuffer> commandBuffer) {
++	if ( !commandBuffer ) { return; }
++
++#if MVK_XCODE_16
++	auto retirement = _residencyRetirement;
++	if (retirement) {
++		const uint64_t serial = retirement->registerCommandBuffer();
++		[commandBuffer addCompletedHandler: ^(id<MTLCommandBuffer> mtlCB) {
++			(void)mtlCB;
++			retirement->commandBufferCompleted(serial);
++		}];
++	}
++#endif
++
++	[commandBuffer commit];
++}
++
+ 
+ VkResult MVKDevice::markLost(bool alsoMarkPhysicalDevice) {
+ 	lock_guard<mutex> lock(_sem4Lock);
+@@ -4764,7 +4876,7 @@ VkResult MVKDevice::invalidateMappedMemoryRanges(uint32_t memRangeCount, const V
+ 		}
+ 		if (mvkBlitEnc.mtlBlitEncoder) { [mvkBlitEnc.mtlBlitEncoder endEncoding]; }
+ 		if (mvkBlitEnc.mtlCmdBuffer) {
+-			[mvkBlitEnc.mtlCmdBuffer commit];
++			commitMTLCommandBuffer(mvkBlitEnc.mtlCmdBuffer);
+ 			[mvkBlitEnc.mtlCmdBuffer waitUntilCompleted];
+ 		}
+ 		return rslt;
+@@ -5429,6 +5541,7 @@ void MVKDevice::initQueues(const VkDeviceCreateInfo* pCreateInfo) {
+ 			reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "Error allocating residency set: %s", error.description.UTF8String);
+ 		}
+ 		[setDescriptor release];
++		if (_residencySet) { _residencyRetirement = std::make_shared<MVKResidencyRetirementContext>(_residencySet); }
+ 	}
+ #endif
+ 
+@@ -5520,6 +5633,9 @@ MVKDevice::~MVKDevice() {
+ 	for (auto &fences: _barrierFences) for (auto fence: fences) [fence release];
+ 
+ #if MVK_XCODE_16
++	// Completion handlers retain the retirement context independently of MVKDevice,
++	// so late/error completions can safely drain after device teardown begins.
++	_residencyRetirement.reset();
+ 	[_residencySet release];
+ #endif
+ 	[_defaultMTLSamplerState release];
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm b/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm
+index 3063472..05e8b38 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm
+@@ -793,7 +793,7 @@ VkResult MVKImage::copyImageToMemory(const VkCopyImageToMemoryInfo* pCopyImageTo
+ 			}
+ 
+ 			[mtlBlitEnc endEncoding];
+-			[mtlCmdBuff commit];
++			getDevice()->commitMTLCommandBuffer(mtlCmdBuff);
+ 			[mtlCmdBuff waitUntilCompleted];
+ 		}
+ 	}
+@@ -1562,7 +1562,7 @@ VkResult MVKPresentableSwapchainImage::acquireAndSignalWhenAvailable(MVKSemaphor
+ 			}
+ 			signal(signaler.semaphore, signaler.semaphoreSignalToken, mtlCmdBuff);
+ 			signal(signaler.fence);
+-			[mtlCmdBuff commit];
++			_device->commitMTLCommandBuffer(mtlCmdBuff);
+ 		}
+ 
+ 		_preSignaler = signaler;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm b/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
+index 42e5646..b0c2368 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
+@@ -157,7 +157,7 @@ VkResult MVKQueue::waitIdle(MVKCommandUse cmdUse) {
+ 	}
+ 	@autoreleasepool {
+ 		auto* mtlCmdBuff = getMTLCommandBuffer(cmdUse);
+-		[mtlCmdBuff commit];
++		_device->commitMTLCommandBuffer(mtlCmdBuff);
+ 		[mtlCmdBuff waitUntilCompleted];
+ 	}
+ 	return _device->getConfigurationResult();
+@@ -553,7 +553,7 @@ VkResult MVKQueueCommandBufferSubmission::commitActiveMTLCommandBuffer(bool sign
+ 
+ 	// Retrieve the result before committing MTLCommandBuffer, because finish() will destroy this instance.
+ 	VkResult rslt = mtlCmdBuff ? getConfigurationResult() : VK_ERROR_OUT_OF_POOL_MEMORY;
+-	[mtlCmdBuff commit];
++	getDevice()->commitMTLCommandBuffer(mtlCmdBuff);
+ 	[mtlCmdBuff release];		// retained
+ 
+ 	// If we need to signal completion, but an error occurred and the MTLCommandBuffer
+@@ -744,7 +744,7 @@ VkResult MVKQueuePresentSurfaceSubmission::execute() {
+ 	VkResult rslt = getConfigurationResult();
+ 	if (mtlCmdBuff) {
+ 		[mtlCmdBuff addCompletedHandler: ^(id<MTLCommandBuffer> mtlCB) { this->finish(); }];
+-		[mtlCmdBuff commit];
++		getDevice()->commitMTLCommandBuffer(mtlCmdBuff);
+ 	} else {
+ 		finish();
+ 	}
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKResidencyTracker.h b/MoltenVK/MoltenVK/GPUObjects/MVKResidencyTracker.h
+new file mode 100644
+index 0000000..f1a1ef7
+--- /dev/null
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKResidencyTracker.h
+@@ -0,0 +1,121 @@
++/*
++ * MVKResidencyTracker.h
++ *
++ * Command-buffer-safe residency retirement bookkeeping.
++ */
++
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++#include <set>
++#include <unordered_map>
++#include <vector>
++
++template<class Allocation>
++class MVKResidencyTracker {
++public:
++    enum class MakeResult {
++        FirstOwner,
++        AdditionalOwner,
++        Reactivated,
++    };
++
++    enum class RemoveResult {
++        NotTracked,
++        StillOwned,
++        BecamePending,
++    };
++
++    struct AllocationState {
++        Allocation allocation{};
++        uint32_t logicalOwnerRefs = 0;
++        bool pending = false;
++        uint64_t cutoffSerial = 0;
++    };
++
++    MakeResult makeResident(void* key, Allocation allocation) {
++        auto [it, inserted] = _allocations.emplace(
++            key, AllocationState{allocation, 1, false, 0});
++        if (inserted) { return MakeResult::FirstOwner; }
++
++        auto& state = it->second;
++        if (state.pending) {
++            state.logicalOwnerRefs = 1;
++            state.pending = false;
++            state.cutoffSerial = 0;
++            return MakeResult::Reactivated;
++        }
++
++        ++state.logicalOwnerRefs;
++        return MakeResult::AdditionalOwner;
++    }
++
++    RemoveResult removeResidency(void* key) {
++        auto it = _allocations.find(key);
++        if (it == _allocations.end()) { return RemoveResult::NotTracked; }
++
++        auto& state = it->second;
++        if (!state.logicalOwnerRefs || state.pending) { return RemoveResult::NotTracked; }
++
++        if (--state.logicalOwnerRefs) { return RemoveResult::StillOwned; }
++
++        state.pending = true;
++        state.cutoffSerial = _lastIssuedSerial;
++        return RemoveResult::BecamePending;
++    }
++
++    uint64_t registerCommandBuffer() {
++        const uint64_t serial = ++_lastIssuedSerial;
++        _outstandingSerials.insert(serial);
++        return serial;
++    }
++
++    void commandBufferCompleted(uint64_t serial) {
++        if (serial) { _outstandingSerials.erase(serial); }
++    }
++
++    std::vector<Allocation> takeSafeRetirements() {
++        std::vector<Allocation> retired;
++        const uint64_t oldestOutstanding = _outstandingSerials.empty()
++            ? std::numeric_limits<uint64_t>::max()
++            : *_outstandingSerials.begin();
++
++        for (auto it = _allocations.begin(); it != _allocations.end(); ) {
++            const auto& state = it->second;
++            if (state.pending && oldestOutstanding > state.cutoffSerial) {
++                retired.push_back(state.allocation);
++                it = _allocations.erase(it);
++            } else {
++                ++it;
++            }
++        }
++        return retired;
++    }
++
++    std::vector<Allocation> takeAllAllocations() {
++        std::vector<Allocation> allocations;
++        allocations.reserve(_allocations.size());
++        for (const auto& entry : _allocations) {
++            allocations.push_back(entry.second.allocation);
++        }
++        _allocations.clear();
++        _outstandingSerials.clear();
++        return allocations;
++    }
++
++    const AllocationState* find(void* key) const {
++        auto it = _allocations.find(key);
++        return it == _allocations.end() ? nullptr : &it->second;
++    }
++
++    uint64_t lastIssuedSerial() const { return _lastIssuedSerial; }
++    bool hasOutstandingCommandBuffers() const { return !_outstandingSerials.empty(); }
++    std::size_t allocationCount() const { return _allocations.size(); }
++
++private:
++    std::unordered_map<void*, AllocationState> _allocations;
++    std::set<uint64_t> _outstandingSerials;
++    uint64_t _lastIssuedSerial = 0;
++};

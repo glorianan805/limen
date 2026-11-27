@@ -1,0 +1,44 @@
+#!/bin/sh
+# Resolves the one trusted key for a guest image build. A release caller must
+# supply its signing secret and matching public key explicitly. Local builds
+# get a recoverable development pair outside the repository.
+set -eu
+
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+. "$project_dir/scripts/lib/cargo-cache-env"
+
+if test -n "${LIMEN_RUNTIME_MANIFEST_SIGNING_KEY:-}"; then
+    public_key=${LIMEN_RUNTIME_MANIFEST_PUBLIC_KEY_PATH:-}
+    key_id=${LIMEN_RUNTIME_MANIFEST_KEY_ID:-release}
+    test -n "$public_key" || {
+        printf '%s\n' 'release manifest signing requires LIMEN_RUNTIME_MANIFEST_PUBLIC_KEY_PATH' >&2
+        exit 2
+    }
+    test -r "$public_key" || {
+        printf '%s\n' "release manifest public key is unreadable: $public_key" >&2
+        exit 2
+    }
+    test -n "$key_id" || {
+        printf '%s\n' 'runtime-manifest key ID cannot be empty' >&2
+        exit 2
+    }
+    configured_public=$(tr -d '[:space:]' < "$public_key")
+    derived_public=$(cargo run --quiet --manifest-path "$project_dir/Cargo.toml" \
+        -p limen-core --bin limen-manifest-tool -- public-key)
+    test "$configured_public" = "$derived_public" || {
+        printf '%s\n' 'release runtime-manifest public key does not match LIMEN_RUNTIME_MANIFEST_SIGNING_KEY' >&2
+        exit 2
+    }
+    # The secret stays in the caller's environment. The output's first field
+    # is only a marker consumed by the builder, never a secret value.
+    printf '%s|%s|%s\n' 'environment' "$public_key" "$key_id"
+    exit 0
+fi
+
+key_dir="$project_dir/build/keys"
+secret="$key_dir/runtime-manifest-development.key"
+public="$key_dir/runtime-manifest-development.pub"
+cargo run --quiet --manifest-path "$project_dir/Cargo.toml" \
+    -p limen-core --bin limen-manifest-tool -- \
+    generate-development-key --secret "$secret" --public "$public"
+printf '%s|%s|%s\n' "$secret" "$public" development

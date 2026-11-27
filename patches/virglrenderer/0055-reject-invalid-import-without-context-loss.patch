@@ -1,0 +1,36 @@
+From: Limen local integration
+Subject: [PATCH] vkr: reject unknown imported resources without losing the context
+
+Upstream checked 2026-11-16: main 29a4b623a8a15416fa12ab21a1982f75bb6b67e4
+and !1696 retain context-fatal handling for these two lookup failures.
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1696
+The discussion concerns SHM sharing and memory types, not resource lookup
+failure recovery. Limen pins a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e.
+
+A stale client buffer can reach the compositor's import path. There is no
+command decoding error here: return the API's invalid-handle result, just as
+for an unsupported fd type, so wlroots can reject that buffer. Keep unknown
+object and malformed command validation fatal elsewhere.
+
+Local patch for human review; no upstream submission.
+Assisted-by: LLM
+
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -21,7 +21,6 @@
+    struct vkr_resource *res = vkr_context_get_resource(ctx, res_info->resourceId);
+    if (!res) {
+       vkr_log("failed to import resource: invalid res_id %u", res_info->resourceId);
+-      vkr_context_set_fatal(ctx);
+       return false;
+    }
+ 
+@@ -525,7 +524,7 @@
+    struct vkr_resource *res = vkr_context_get_resource(ctx, args->resourceId);
+    if (!res) {
+       vkr_log("failed to query resource props: invalid res_id %u", args->resourceId);
+-      vkr_context_set_fatal(ctx);
++      args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+       return;
+    }
+ 

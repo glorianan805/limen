@@ -1,0 +1,158 @@
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+index 6be828b..b0ef730 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+@@ -750,6 +750,114 @@ static MVKResourceUsageStages combineStages(MVKResourceUsageStages a, MVKResourc
+ 	return MVKResourceUsageStages::All;
+ }
+ 
++static void limenTraceDescriptorObject(MVKCommandEncoder& mvkEncoder,
++									  id object,
++									  uint32_t setIndex,
++									  const MVKDescriptorBinding& binding,
++									  uint32_t element,
++									  const char* slot) {
++	if (!object) { return; }
++	char provenance[128];
++	snprintf(provenance,
++			 sizeof(provenance),
++			 "descriptor-set=%u binding=%u element=%u slot=%s",
++			 setIndex,
++			 binding.binding,
++			 element,
++			 slot);
++	mvkEncoder.getDevice()->limenTraceResourceUse(object, mvkEncoder._mtlCmdBuffer, provenance);
++}
++
++static void limenTraceDescriptorSetResources(MVKCommandEncoder& mvkEncoder,
++									 MVKDescriptorSet* set,
++									 const MVKDescriptorSetLayout* layout,
++									 uint32_t setIndex) {
++	if (!set || !layout) { return; }
++	if (set->gpuBufferObject) {
++		char provenance[64];
++		snprintf(provenance, sizeof(provenance), "descriptor-set=%u argument-buffer", setIndex);
++		mvkEncoder.getDevice()->limenTraceResourceUse(set->gpuBufferObject,
++													 mvkEncoder._mtlCmdBuffer,
++													 provenance);
++	}
++	if (!set->cpuBuffer) { return; }
++
++	for (const auto& binding : layout->bindings()) {
++		uint32_t count = binding.getDescriptorCount(set->variableDescriptorCount);
++		size_t stride = descriptorCPUSize(binding.cpuLayout);
++		if (!count || !stride) { continue; }
++		const char* src = set->cpuBuffer + binding.cpuOffset;
++		for (uint32_t element = 0; element < count; element++, src += stride) {
++			switch (binding.cpuLayout) {
++				case MVKDescriptorCPULayout::OneID: {
++					id object = *reinterpret_cast<const id*>(src);
++					limenTraceDescriptorObject(mvkEncoder, object, setIndex, binding, element, "primary");
++					break;
++				}
++				case MVKDescriptorCPULayout::OneIDMeta: {
++					auto* desc = reinterpret_cast<const MVKCPUDescriptorOneIDMeta*>(src);
++					limenTraceDescriptorObject(mvkEncoder, desc->a, setIndex, binding, element, "primary");
++					if (binding.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
++						if (auto immutable = layout->getImmutableSampler(binding, element)) {
++							MVKSampler* sampler = *immutable;
++							if (sampler) {
++								limenTraceDescriptorObject(mvkEncoder,
++														 sampler->getMTLSamplerState(),
++														 setIndex,
++														 binding,
++														 element,
++														 "immutable-sampler");
++								if (sampler->isYCBCR()) {
++									limenTraceDescriptorObject(mvkEncoder, desc->b, setIndex, binding, element, "plane-1");
++								}
++							}
++						} else {
++							limenTraceDescriptorObject(mvkEncoder, desc->b, setIndex, binding, element, "sampler");
++						}
++					}
++					break;
++				}
++				case MVKDescriptorCPULayout::TwoIDMeta: {
++					auto* desc = reinterpret_cast<const MVKCPUDescriptorTwoIDMeta*>(src);
++					limenTraceDescriptorObject(mvkEncoder, desc->a, setIndex, binding, element, "primary");
++					if (auto immutable = layout->getImmutableSampler(binding, element)) {
++						MVKSampler* sampler = *immutable;
++						if (sampler) {
++							limenTraceDescriptorObject(mvkEncoder,
++													 sampler->getMTLSamplerState(),
++													 setIndex,
++													 binding,
++													 element,
++													 "immutable-sampler");
++							if (sampler->isYCBCR()) {
++								limenTraceDescriptorObject(mvkEncoder, desc->b, setIndex, binding, element, "plane-1");
++								limenTraceDescriptorObject(mvkEncoder, desc->c, setIndex, binding, element, "plane-2");
++							}
++						}
++					} else {
++						limenTraceDescriptorObject(mvkEncoder, desc->b, setIndex, binding, element, "sampler");
++					}
++					break;
++				}
++				case MVKDescriptorCPULayout::OneID2Meta: {
++					auto* desc = reinterpret_cast<const MVKCPUDescriptorOneID2Meta*>(src);
++					limenTraceDescriptorObject(mvkEncoder, desc->a, setIndex, binding, element, "buffer");
++					break;
++				}
++				case MVKDescriptorCPULayout::TwoID2Meta: {
++					auto* desc = reinterpret_cast<const MVKCPUDescriptorTwoID2Meta*>(src);
++					limenTraceDescriptorObject(mvkEncoder, desc->a, setIndex, binding, element, "texture");
++					limenTraceDescriptorObject(mvkEncoder, desc->b, setIndex, binding, element, "backing-buffer");
++					break;
++				}
++				case MVKDescriptorCPULayout::None:
++				case MVKDescriptorCPULayout::InlineData:
++					break;
++			}
++		}
++	}
++}
++
+ static void bindMetalResources(id<MTLCommandEncoder> encoder,
+                                MVKCommandEncoder& mvkEncoder,
+                                const MVKVulkanCommonEncoderState& common,
+@@ -768,6 +876,7 @@ static void bindMetalResources(id<MTLCommandEncoder> encoder,
+ 		MVKDescriptorSet* set = common._descriptorSets[idx];
+ 		const MVKDescriptorSetLayout* layout = common._layout->getDescriptorSetLayout(idx);
+ 		bindings.descriptorSetResourceUse[idx].resizeAndClear(layout->bindings().size());
++		limenTraceDescriptorSetResources(mvkEncoder, set, layout, (uint32_t)idx);
+ 		bindBuffer(encoder, set->gpuBufferObject, set->gpuBufferOffset, idx, exists, bindings, binder);
+ 	}
+ 
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+index 89e8d5d..a84baab 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -139,21 +139,24 @@ void MVKDevice::limenTraceResourceUse(id resource,
+ 	if (cbIt == _limenTraceCommandBuffers.end()) { return; }
+ 	auto resIt = _limenTraceResources.find((void*)resource);
+ 	bool firstUse = resIt == _limenTraceResources.end();
++	bool firstUseInCommandBuffer = firstUse;
+ 	if (firstUse) {
+ 		LimenResourceTrace trace { _limenTraceNextResource++, cbIt->second.id };
+ 		resIt = _limenTraceResources.emplace((void*)resource, trace).first;
+ 	} else {
++		firstUseInCommandBuffer = resIt->second.lastCommandBuffer != cbIt->second.id;
+ 		resIt->second.lastCommandBuffer = cbIt->second.id;
+ 	}
+-	if (!firstUse) { return; }
++	if (!firstUseInCommandBuffer) { return; }
+ 	const char* className;
+ 	long storageMode;
+ 	void* heap;
+ 	mvkLimenDescribeResource(resource, &className, &storageMode, &heap);
+ 	fprintf(mvkLimenResourceTraceStream(),
+-			"LIMEN_MVK_RESOURCE t=%llu id=%llu phase=first-use cb=%llu ptr=%p class=%s storage=%ld heap=%p provenance=%s\n",
++			"LIMEN_MVK_RESOURCE t=%llu id=%llu phase=%s cb=%llu ptr=%p class=%s storage=%ld heap=%p provenance=%s\n",
+ 			(unsigned long long)mach_absolute_time(),
+ 			(unsigned long long)resIt->second.id,
++			firstUse ? "first-use" : "use",
+ 			(unsigned long long)cbIt->second.id,
+ 			(void*)resource,
+ 			className,

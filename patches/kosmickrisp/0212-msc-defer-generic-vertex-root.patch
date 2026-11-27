@@ -1,0 +1,143 @@
+Subject: [PATCH 0212] kk: compute generic vertex root only when consumed, opt in
+
+What: mark generic vertex clamps/base addresses pending after vertex-input,
+stride or buffer changes, and materialize them when the generic graphics root
+is bound. Ordinary MSC draws install their own independent metadata and do
+not consume this generic root. The existing generic-root consumers still get
+the current clamps before upload, including prepasses, unroll, point, GS and
+tessellation paths. Non-MSC draws retain eager calculation.
+
+Why: 0205 deferred uploading the unused generic root, but every MSC vertex
+buffer bind still recalculated all generic per-attribute clamps first. This
+is duplicate CPU work before msc_vertex_metadata builds the converter record.
+No claim about its measured size is made until the isolated switch is run.
+
+Switch: LIMEN_KK_MSC_DEFER_VERTEX_ROOT=1. Default OFF; only literal 1 enables
+it. Apply after 0210. This switch is independent of 0210 and 0207/0208 modes.
+The pending bit belongs to graphics state and is cleared by command reset.
+Vertex dirty-all and meta restoration retain their existing dirty sources;
+the root consumer flushes pending data even when no new dirty bit is present.
+
+Classification: runtime only. Shader output, vertex metadata ABI and cache
+identity do not change. The baseline and candidate write the same generic
+clamp fields before any generic graphics-root upload. Only that upload's
+single caller in kk_bind_gfx_root consumes pending graphics-root state;
+compute root upload is a different descriptor state.
+
+Upstream checked 2026-11-24 at Mesa main
+ afcfe21a2b90a78192e944777e0c9d3797d0af31, versus local pin
+ f5cb8ee032adabef599ae892ec4e42d796b84da9. The open KK list, 12 recently
+updated merged KK MRs and feature wish list #14209 contain no corresponding
+MSC-only lazy generic-root fix. The MSC consumer is a local Limen path.
+https://gitlab.freedesktop.org/mesa/mesa/-/commit/afcfe21a2b90a78192e944777e0c9d3797d0af31
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests?scope=all&state=opened&search=kk%3A
+https://gitlab.freedesktop.org/mesa/mesa/-/issues/14209
+Read public review discussions of !45831 (vertex prologs), !46361 (ICBs),
+!46247 (barriers), and !46515 (render-pass stitching). This runtime metadata
+change does not duplicate those projects or revive rejected runtime format
+decoding. Local-only source review; no timing or frame acceptance yet.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45831
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46361
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46247
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46515
+No upstream submission or comment. The human submitter must review the code
+and write any published prose personally.
+
+Generated-by: LLM
+---
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -183,6 +183,7 @@
+    bool is_depth_stencil_dynamic;
+    bool is_cull_front_and_back;
+    bool need_to_start_render_pass;
++   bool vertex_root_dirty;
+ 
+    enum kk_dirty dirty;
+    uint32_t pipeline_sample_count;
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1834,6 +1834,48 @@
+ }
+ 
+ static bool
++kk_msc_defer_vertex_root_enabled(void)
++{
++   static int cached_mode = -1;
++   int mode = __atomic_load_n(&cached_mode, __ATOMIC_RELAXED);
++   if (mode < 0) {
++      const char *value = getenv("LIMEN_KK_MSC_DEFER_VERTEX_ROOT");
++      mode = value && !strcmp(value, "1");
++      __atomic_store_n(&cached_mode, mode, __ATOMIC_RELAXED);
++   }
++   return mode;
++}
++
++static void
++kk_flush_vertex_root(struct kk_cmd_buffer *cmd)
++{
++   struct kk_graphics_state *gfx = &cmd->state.gfx;
++   if (!gfx->vertex_root_dirty)
++      return;
++
++   struct kk_descriptor_state *desc = &gfx->descriptors;
++   const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
++   const struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
++   unsigned slot = 0;
++   u_foreach_bit(i, vs->info.vs.attribs_read) {
++      if (dyn->vi->attributes_valid & BITFIELD_BIT(i)) {
++         struct vk_vertex_attribute_state attr = dyn->vi->attributes[i];
++         struct kk_addr_range vb = gfx->vb.addr_range[attr.binding];
++
++         desc->root.draw.attrib_clamps[slot] = kk_calculate_vbo_clamp(
++            vb.addr, 0, vk_format_to_pipe_format(attr.format), vb.range,
++            dyn->vi_binding_strides[attr.binding], attr.offset,
++            &desc->root.draw.attrib_base[slot]);
++         desc->root.draw.buffer_strides[attr.binding] =
++            dyn->vi_binding_strides[attr.binding];
++      }
++      slot++;
++   }
++   gfx->vertex_root_dirty = false;
++   desc->root_dirty = true;
++}
++
++static bool
+ kk_msc_raster_state_reuse_enabled(void)
+ {
+    static int cached_mode = -1;
+@@ -2037,23 +2079,9 @@
+ 
+    if (IS_DIRTY(VI) || IS_DIRTY(VI_BINDINGS_VALID) ||
+        IS_DIRTY(VI_BINDING_STRIDES) || gfx->dirty & KK_DIRTY_VB) {
+-      struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+-      unsigned slot = 0;
+-      u_foreach_bit(i, vs->info.vs.attribs_read) {
+-         if (dyn->vi->attributes_valid & BITFIELD_BIT(i)) {
+-            struct vk_vertex_attribute_state attr = dyn->vi->attributes[i];
+-            struct kk_addr_range vb = gfx->vb.addr_range[attr.binding];
+-
+-            desc->root.draw.attrib_clamps[slot] = kk_calculate_vbo_clamp(
+-               vb.addr, 0, vk_format_to_pipe_format(attr.format), vb.range,
+-               dyn->vi_binding_strides[attr.binding], attr.offset,
+-               &desc->root.draw.attrib_base[slot]);
+-            desc->root.draw.buffer_strides[attr.binding] =
+-               dyn->vi_binding_strides[attr.binding];
+-         }
+-         slot++;
+-      }
+-      desc->root_dirty = true;
++      gfx->vertex_root_dirty = true;
++      if (!vs->uses_msc || !kk_msc_defer_vertex_root_enabled())
++         kk_flush_vertex_root(cmd);
+    }
+ 
+    if (gfx->dirty & KK_DIRTY_OCCLUSION) {
+@@ -2109,6 +2137,7 @@
+ static void
+ kk_bind_gfx_root(struct kk_cmd_buffer *cmd)
+ {
++   kk_flush_vertex_root(cmd);
+    struct kk_descriptor_state *desc = &cmd->state.gfx.descriptors;
+    if (desc->root_dirty)
+       kk_upload_descriptor_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);

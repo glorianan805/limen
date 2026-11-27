@@ -1,0 +1,25 @@
+#!/bin/sh
+# Isolated diagnostic build of the production kernel with ftrace enabled.
+set -eu
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+output="$project_dir/build/results/freeze-20261015/kernel"
+volume=limen-frame-trace-20261015
+builder=limen-linux-kernel-builder:bookworm-arm64
+archive="$project_dir/build/upstream/linux-6.18.52.tar.xz"
+printf '%s  %s\n' 2b69564f7d4fea0c859b1959ba33709ee6e9139bd100e30a853b57159a8221b8 "$archive" | shasum -a 256 -c -
+mkdir -p "$output"
+docker build --platform linux/arm64 --file "$project_dir/tools/linux-kernel-builder/Dockerfile" \
+    --tag "$builder" "$project_dir/tools/linux-kernel-builder"
+docker volume create "$volume" >/dev/null
+docker run --rm --platform linux/arm64 --cpus 2 --memory 4g \
+    --env "LIMEN_HOST_UID=$(id -u)" --env "LIMEN_HOST_GID=$(id -g)" \
+    --env LIMEN_BUILD_JOBS=2 --env LIMEN_KERNEL_TRACE=1 \
+    --env LIMEN_KERNEL_OUTPUT_DIR=/workspace/build/results/freeze-20261015/kernel \
+    --volume "$project_dir:/workspace" --volume "$volume:/build" \
+    "$builder" 6.18.52 4k
+{
+    printf 'diagnostic_ftrace=1\nversion=6.18.52\npage_size=4k\n'
+    docker image inspect --format 'builder={{.Id}}' "$builder"
+    shasum -a 256 "$archive" "$project_dir/tools/linux-kernel-builder/build.sh" \
+        "$project_dir"/tools/linux-kernel-builder/*.patch "$output/Image" "$output/config"
+} > "$output/build.lock"

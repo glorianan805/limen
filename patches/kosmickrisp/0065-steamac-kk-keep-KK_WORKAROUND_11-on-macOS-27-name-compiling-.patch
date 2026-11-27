@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: steamac <steamac@local>
+Date: Tue, 13 Oct 2026 20:49:13 +0300
+Subject: [PATCH 47/47] kk: keep KK_WORKAROUND_11 on macOS 27, name compiling
+ threads after their compile
+
+STEAMAC-31/39. KosmicKrisp turned KK_WORKAROUND_11 (one MTL4Compiler per
+MTLDevice, shared by every Vulkan device) off from macOS 27.0.0, as
+FB22683138 (concurrent compiles on several MTL4Compilers corrupt the heap)
+was fixed in macOS 27 beta 5. Betas 1-4 report 27.0.0 as well, and on them
+virglrenderer, which creates an instance and a device per Venus context,
+crashed in libmalloc's heap corruption trap: 4 crashes on beta 1 (26A5353q,
+M4 Pro) and beta 4 (26A5388g, M3 Max), all within a second of a guest
+session (re)starting, when gamescope, Xwayland and Steam create their devices
+at once. In three of them two ring threads were in
+newComputePipelineStateWithDescriptor: of kk_device_init_lib, each on its own
+device's compiler, and both were freeing memory when the trap fired (inside
+AGXMetalG16X, or in the autorelease pool popped after the call); a render
+pipeline of the same user crashed with a protection fault inside AGX's
+compiler in the same kind of burst. The workaround stays on: one shared
+compiler compiles concurrently as fast as one per device (16 threads
+compiling on an M1 Max, macOS 27.0.1: the same time either way).
+
+Every Metal compile (library, compute or render pipeline) now names its
+thread for as long as it runs: "kk <kind> <MSL hashes> compiler <n>: <k> in
+flight on <m>" (MSL hashes as in MESA_KK_DEBUG=cbs, n the serial number of
+the MTL4Compiler), so a crash report's thread list shows every compile in
+flight, its compiler and how many ran at once. MESA_KK_DEBUG=compiles logs
+each MTL4Compiler created and each compile with its thread, compiler,
+duration and the most compiles and distinct compilers that overlapped it.
+
+host/moltenvk/repro compilers.c: 8 threads create an instance and a device
+each at the same moment and compile 16 compute pipelines each at the same
+time; 0001-0046 on macOS 27: 8 MTL4Compilers, compiles on up to 8 at once;
+now one, compiles still overlapping on it.
+
+Origin: From fxgl/steamac 6ef3992d869e41291bb2841bef2e71ae318d2a02 host/kosmickrisp/patches/0047-kk-keep-KK_WORKAROUND_11-on-macOS-27-name-compiling-.patch, Apache-2.0/MIT
+Licence: modified Mesa files retain MIT; steamac distribution Apache-2.0.
+Limen subset: retain KK_WORKAROUND_11; optional compile-thread logging and
+thread names are omitted to preserve our compiler/cache integration.
+Rebased for Limen Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9.
+Author identity retained; local identities do not establish AI authorship.
+Assisted-by: LLM
+
+diff --git a/docs/drivers/kosmickrisp/workarounds.rst b/docs/drivers/kosmickrisp/workarounds.rst
+index a7f16fac..d1ddcf21 100644
+--- a/docs/drivers/kosmickrisp/workarounds.rst
++++ b/docs/drivers/kosmickrisp/workarounds.rst
+@@ -174,9 +174,22 @@ instances are unique within the process, so no matter how many Vulkan devices
+ we create, the same GPU uses the same `MTLDevice`. Each `MTL4Compiler` instance
+ is still capable of performing concurrent compilation.
+ 
++macOS 27 betas before beta 5 also report version 27.0.0, so turning the
++workaround off from 27.0.0 brought the bug back on them: virglrenderer (one
++Vulkan device per Venus context) crashed in libmalloc's heap corruption trap
++on beta 1 (26A5353q, M4 Pro) and beta 4 (26A5388g, M3 Max). When a guest
++session started, two threads were compiling libkk's compute pipelines in
++``vkCreateDevice`` of two devices at once, both freeing memory inside the
++Metal compiler (``newComputePipelineStateWithDescriptor:`` or the autorelease
++pool popped after it) when the trap fired; a render pipeline crashed with a
++protection fault inside AGXMetalG16X's compiler in the same burst. One shared
++compiler compiles as many pipelines concurrently as one compiler per device
++(16 threads compiling on an M1 Max), so the workaround stays on everywhere.
++
+ | Log:
+ | 2026-05-28: Workaround implemented
+ | 2026-08-10: Resolved in macOS 27 beta 5
++| 2026-10-13: Kept on macOS 27: its betas 1-4 crash without it (steamac STEAMAC-31/39)
+ 
+ KK_WORKAROUND_10
+ ----------------
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index cbcce9c8..b036cb90 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -1146,7 +1146,6 @@ kk_parse_environment_options(struct kk_physical_device *pdev)
+       settings->disabled_workarounds |= BITFIELD64_MASK(7);
+ 
+       settings->disabled_workarounds |= BITFIELD64_BIT(8);
+-      settings->disabled_workarounds |= BITFIELD64_BIT(11);
+       settings->disabled_workarounds |= BITFIELD64_BIT(12);
+       settings->disabled_workarounds |= BITFIELD64_BIT(17);
+       settings->disabled_workarounds |= BITFIELD64_BIT(18);

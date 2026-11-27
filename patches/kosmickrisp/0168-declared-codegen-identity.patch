@@ -1,0 +1,41 @@
+kk: use Limen's declared codegen identity for cache UUIDs
+
+Local only. The builder hashes the Mesa revision, reviewed codegen patches,
+native codegen helpers, converter pin and key format; never the link UUID.
+Unclassified inputs invalidate caches. Diagnostic-only patches and two
+reviewed logging-context lines do not. All other context is hashed too.
+Normal upstream builds retain the build-ID behavior.
+Upstream checked 2026-11-03: Mesa main b7d2cb6d1e41 still derives this from
+the binary build ID; no replacement found in current kk/cache work.
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_instance.c
++++ b/src/kosmickrisp/vulkan/kk_instance.c
+@@ -115,6 +115,19 @@
+    instance->vk.physical_devices.enumerate = kk_enumerate_physical_devices;
+    instance->vk.physical_devices.destroy = kk_physical_device_destroy;
+ 
++#ifdef LIMEN_KK_CODEGEN_ID
++#define KK_STRINGIFY_(x) #x
++#define KK_STRINGIFY(x) KK_STRINGIFY_(x)
++   const char identity[] = KK_STRINGIFY(LIMEN_KK_CODEGEN_ID);
++   static_assert(sizeof(identity) == 65, "codegen SHA-256 required");
++   for (unsigned i = 0; i < VK_UUID_SIZE; i++) {
++      unsigned byte = 0;
++      sscanf(identity + 2 * i, "%2x", &byte);
++      instance->driver_build_sha[i] = byte;
++   }
++#undef KK_STRINGIFY
++#undef KK_STRINGIFY_
++#else
+    const struct build_id_note *note =
+       build_id_find_nhdr_for_addr(kk_CreateInstance);
+    if (!note) {
+@@ -134,6 +147,7 @@
+    static_assert(sizeof(instance->driver_build_sha) == VK_UUID_SIZE,
+                  "UUID size mismatch");
+    memcpy(instance->driver_build_sha, build_id_data(note), VK_UUID_SIZE);
++#endif
+ 
+    kk_process_debug_variable();
+ 

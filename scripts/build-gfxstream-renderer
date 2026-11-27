@@ -1,0 +1,90 @@
+#!/bin/sh
+set -eu
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+revision=a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e
+source_dir=${LIMEN_GFXSTREAM_RENDERER_SOURCE_DIR:-"$project_dir/build/upstream/virglrenderer-gfxstream"}
+build_dir=${LIMEN_GFXSTREAM_RENDERER_BUILD_DIR:-"$project_dir/build/build/gfxstream-renderer"}
+output_dir=${LIMEN_GFXSTREAM_RENDERER_OUTPUT_DIR:-"$project_dir/build/runtime/gfxstream-renderer"}
+patch="$project_dir/patches/gfxstream/0001-virgl-isolated-context.patch"
+patch_sha256=79e049f0b815dcdf74f35f6e6750afa36853c73d3c61252c681ee8a73adc88a2
+receiver_patch="$project_dir/patches/gfxstream/0010-virgl-receiver-shm-blobs.patch"
+receiver_patch_sha256=052df548224cc9df8ef007f46ec71c69c9c0ce6fe9819e47693b8fe71846bbb8
+image_patch="$project_dir/patches/gfxstream/0012-virgl-image-layout-contract.patch"
+image_patch_sha256=4961ab0221c239427a33722fc47c650446f348fde39aa79334d1c2ed13838864
+cancellation_patch="$project_dir/patches/gfxstream/0014-virgl-fence-cancellation.patch"
+cancellation_patch_sha256=10f93f0e10ed35b05553765fb694fdaa759e6f924fa7f8cbfdc017c35e066d24
+generation_patch="$project_dir/patches/gfxstream/0015-resource-release-generations.patch"
+generation_patch_sha256=652c8b5cef50bea3665d2c64d267af92760c559ef9a07453cb1e5a73bb134926
+host_runtime=${LIMEN_GFXSTREAM_HOST_RUNTIME:-"$project_dir/build/runtime/gfxstream"}
+meson="$project_dir/build/tools/meson/bin/meson"
+jobs=${LIMEN_BUILD_JOBS:-4}
+case "$jobs" in ''|*[!0-9]*|0) echo 'LIMEN_BUILD_JOBS must be positive' >&2; exit 2;; esac
+test "$(shasum -a 256 "$patch" | awk '{print $1}')" = "$patch_sha256" || { echo 'gfxstream bridge patch checksum mismatch' >&2; exit 1; }
+test "$(shasum -a 256 "$receiver_patch" | awk '{print $1}')" = "$receiver_patch_sha256" || { echo 'gfxstream receiver bridge checksum mismatch' >&2; exit 1; }
+test "$(shasum -a 256 "$image_patch" | awk '{print $1}')" = "$image_patch_sha256" || { echo 'gfxstream image bridge checksum mismatch' >&2; exit 1; }
+test "$(shasum -a 256 "$cancellation_patch" | awk '{print $1}')" = "$cancellation_patch_sha256" || { echo 'gfxstream cancellation checksum mismatch' >&2; exit 1; }
+test "$(shasum -a 256 "$generation_patch" | awk '{print $1}')" = "$generation_patch_sha256" || { echo 'gfxstream generation checksum mismatch' >&2; exit 1; }
+test "$(uname -m)" = arm64 || { echo 'gfxstream renderer requires ARM64' >&2; exit 1; }
+mkdir -p "$project_dir/build/upstream" "$project_dir/build/build" "$output_dir"
+mkdir "$build_dir.lock" 2>/dev/null || { echo 'gfxstream renderer build already active' >&2; exit 1; }
+trap 'rmdir "$build_dir.lock"' EXIT HUP INT TERM
+test -f "$host_runtime/artifacts.sha256" || { echo 'run scripts/build-gfxstream-host first' >&2; exit 1; }
+(cd "$host_runtime" && shasum -a 256 -c artifacts.sha256)
+rg -q 'afc6973c1cca8c4934af479f40a860b8501e5a1187564c9af91ca0e743d4f699' "$host_runtime/build.lock" || { echo 'host runtime lacks the pinned receiver SHM patch' >&2; exit 1; }
+rg -q '9c1370eae24546148facf89265f78d819ff16d15c5c1104eb43383dcd1060f13' "$host_runtime/build.lock" || { echo 'host runtime lacks the pinned image layout ABI' >&2; exit 1; }
+export PATH="$project_dir/build/tools/meson/bin:$PATH"
+export PKG_CONFIG_PATH="$host_runtime/lib/pkgconfig:$project_dir/build/runtime/epoxy-angle/lib/pkgconfig:$project_dir/build/runtime/angle/lib/pkgconfig"
+if test ! -d "$source_dir/.git"; then
+    git init -q "$source_dir"
+    git -C "$source_dir" remote add origin https://github.com/utmapp/virglrenderer.git
+    git -C "$source_dir" fetch --depth 1 origin "$revision"
+    git -C "$source_dir" -c advice.detachedHead=false checkout --detach FETCH_HEAD
+fi
+test "$(git -C "$source_dir" rev-parse HEAD)" = "$revision" || { echo 'gfxstream renderer base revision mismatch' >&2; exit 1; }
+inputs="$output_dir/inputs.next"
+{
+    printf 'revision=%s\nbuildtype=release\n' "$revision"
+    shasum -a 256 "$0" "$patch" "$receiver_patch" "$image_patch" "$cancellation_patch" "$generation_patch" "$project_dir/tools/gfxstream_release.c" "$project_dir/tools/gfxstream_release.h" "$project_dir/tools/limen_device_loss.h" "$project_dir"/patches/virglrenderer/*.patch
+    cat "$host_runtime/build.lock" "$host_runtime/artifacts.sha256"
+    cat "$project_dir/build/runtime/angle/artifacts.sha256" "$project_dir/build/runtime/epoxy-angle/artifacts.sha256"
+    xcrun clang --version
+    xcrun --show-sdk-version
+    "$meson" --version
+} >"$inputs"
+if test -f "$output_dir/build.inputs"; then
+    cmp "$inputs" "$output_dir/build.inputs" || { echo 'gfxstream renderer inputs changed; use a separately named checkout/build before rebasing' >&2; exit 1; }
+    test "$(git -C "$source_dir" diff HEAD | shasum -a 256 | awk '{print $1}')" = "$(cat "$output_dir/source.diff.sha256")" || { echo 'gfxstream renderer source differs from the recorded patch tree' >&2; exit 1; }
+else
+    test -z "$(git -C "$source_dir" status --porcelain)" || { echo 'unrecorded gfxstream renderer source changes' >&2; exit 1; }
+    for prerequisite in "$project_dir"/patches/virglrenderer/*.patch; do
+        git -C "$source_dir" apply "$prerequisite"
+    done
+    git -C "$source_dir" apply "$patch"
+    git -C "$source_dir" apply "$receiver_patch"
+    git -C "$source_dir" apply "$image_patch"
+    git -C "$source_dir" apply "$cancellation_patch"
+    git -C "$source_dir" apply "$generation_patch"
+    cp "$project_dir/tools/gfxstream_release.c" "$project_dir/tools/gfxstream_release.h" "$source_dir/src/"
+    git -C "$source_dir" add -N src/gfxstream_release.c src/gfxstream_release.h
+    cp "$project_dir/tools/limen_device_loss.h" "$source_dir/src/venus/limen_device_loss.h"
+    git -C "$source_dir" add -N src/venus/limen_device_loss.h
+    git -C "$source_dir" add -N src/gfxstream_bridge.c src/gfxstream_bridge.h
+    git -C "$source_dir" diff HEAD | shasum -a 256 | awk '{print $1}' >"$output_dir/source.diff.sha256"
+    cp "$inputs" "$output_dir/build.inputs"
+fi
+if test -f "$build_dir/build.ninja"; then
+    reconfigure=--reconfigure
+else
+    reconfigure=
+fi
+"$meson" setup $reconfigure "$build_dir" "$source_dir" --buildtype=release \
+    -Dgfxstream=enabled -Dtests=false -Dvtest=false -Dcheck-gl-errors=false \
+    -Dvenus=true -Dneptune=true -Dvulkan-dload=true \
+    -Drender-server-mode=process -Dplatforms=egl >"$output_dir/configure.log" 2>&1
+"$meson" compile -C "$build_dir" -j "$jobs" >"$output_dir/build.log" 2>&1
+for artifact in "$build_dir/src/libvirglrenderer.1.dylib" "$build_dir/server/virgl_render_server"; do
+    test "$(lipo -archs "$artifact")" = arm64 || { echo 'renderer artifact is not ARM64-only' >&2; exit 1; }
+done
+cp "$output_dir/build.inputs" "$output_dir/build.lock"
+(cd "$build_dir" && shasum -a 256 src/libvirglrenderer.1.dylib server/virgl_render_server) >"$output_dir/artifacts.sha256"
+cat "$output_dir/build.lock" "$output_dir/artifacts.sha256"

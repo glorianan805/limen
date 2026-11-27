@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#262a63"/><stop offset=".55" stop-color="#14173f"/><stop offset="1" stop-color="#0a0b24"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="563" cy="560" r="360" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#ffcf8a" stop-opacity=".55"/><stop offset=".45" stop-color="#ff9a5a" stop-opacity=".16"/><stop offset="1" stop-color="#ff9a5a" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="door" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#fff8e6"/><stop offset=".7" stop-color="#ffd9a0"/><stop offset="1" stop-color="#ffb46e"/>
+    </linearGradient>
+    <linearGradient id="spill" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#ffd49a" stop-opacity=".55"/><stop offset="1" stop-color="#ffd49a" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="ell" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#f4f2ff"/><stop offset="1" stop-color="#b8bdf2"/>
+    </linearGradient>
+    <clipPath id="tileclip"><rect x="100" y="100" width="824" height="824" rx="185"/></clipPath>
+  </defs>
+  <rect x="100" y="112" width="824" height="824" rx="185" fill="#04050f" fill-opacity=".35"/>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#tile)"/>
+  <g clip-path="url(#tileclip)">
+    <circle cx="563" cy="560" r="360" fill="url(#glow)"/>
+    <path d="M478 696 L648 696 L800 924 L326 924 Z" fill="url(#spill)"/>
+  </g>
+  <path d="M478 696 V378 A85 85 0 0 1 648 378 V696 Z" fill="url(#door)"/>
+  <path d="M352 268 V762 H740" fill="none" stroke="url(#ell)" stroke-width="104" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="101.5" y="101.5" width="821" height="821" rx="183.5" fill="none" stroke="#ffffff" stroke-opacity=".12" stroke-width="3"/>
+</svg>

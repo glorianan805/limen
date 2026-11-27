@@ -1,0 +1,44 @@
+Subject: [PATCH] kk: keep MSC compile workers after valid rejections
+
+Keep an isolated compile worker after a well-formed rejection (for example a
+pipeline-library stage without a push-constant layout). Transport failures,
+malformed frames and payloads the parent cannot use still retire it.
+
+Previously every unsuccessful request killed the thread's worker. The exact
+Warframe/DXVK replay on 2026-10-22 produced 10,126 such rejections and 6,627
+worker restarts; each restart pays process creation, converter load and Metal
+start-up before the next compile.
+
+
+
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_msc_worker.h
++++ b/src/kosmickrisp/vulkan/kk_msc_worker.h
+@@ -186,6 +186,9 @@
+    if (worker) worker_pid = worker->pid;
+    *reason = "MSC compiler worker unavailable";
+    bool ok = false;
++   /* A well-formed rejection leaves the child reusable. Transport failures,
++    * malformed frames and unusable payloads still retire it. */
++   bool keep_worker = false;
+    void *response = NULL;
+    if (!worker) goto done;
+    fprintf(stderr, "LIMEN_KK_MSC worker_request pid=%d bytes=%zu\n", worker->pid, request.size);
+@@ -219,6 +222,7 @@
+    if (!size) {
+       *rejection = worker_rejection;
+       *reason = msc_dump_diagnostic;
++      keep_worker = true;
+       goto done;
+    }
+    struct kk_msc_cache_record record;
+@@ -229,7 +233,7 @@
+    if (ok && key) msc_cache_write(dev->msc->cache, key, &record);
+ done:
+    if (profile) finalized = msc_worker_now();
+-   if (!ok && worker) {
++   if (!ok && !keep_worker && worker) {
+       pthread_setspecific(msc_worker_key, NULL);
+       msc_worker_destroy(worker);
+    }

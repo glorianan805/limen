@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""Print graphics API hints from exact launch options or bounded PE metadata.
+
+An empty result proves nothing about runtime DLL loads. Dynamic-only images
+above the scan budget require renderer arguments or LIMEN_PROCESS_APIS.
+"""
+import re
+import struct
+import sys
+from pathlib import Path
+
+DLL_APIS = {
+    "d3d8.dll": "d3d8", "d3d9.dll": "d3d9", "d3d10.dll": "d3d10",
+    "d3d10_1.dll": "d3d10", "d3d10core.dll": "d3d10", "d3d11.dll": "d3d11",
+    "d3d12.dll": "d3d12", "vulkan-1.dll": "vulkan", "opengl32.dll": "opengl",
+}
+ARG_APIS = {"d3d8": "d3d8", "dx8": "d3d8", "d3d9": "d3d9", "dx9": "d3d9",
+            "d3d10": "d3d10", "dx10": "d3d10", "d3d11": "d3d11", "dx11": "d3d11",
+            "d3d12": "d3d12", "dx12": "d3d12", "vulkan": "vulkan", "opengl": "opengl"}
+FLAGS = {prefix + word: api for word, api in ARG_APIS.items()
+         for prefix in ("-", "--", "-force-", "--force-")}
+FLAGS.update({"-force-glcore": "opengl", "-opengl4": "opengl"})
+VALUE_OPTIONS = {"-renderer", "--renderer", "--graphics-api", "--rendering-driver"}
+MAX_SECTIONS = 96
+MAX_IMPORTS = 4096
+MAX_DLL_NAME = 256
+MAX_REFERENCE_BYTES = 16 * 1024 * 1024
+REFERENCE_CHUNK = 64 * 1024
+REFERENCE_OVERLAP = max(len(name.encode("utf-16le")) for name in DLL_APIS) + 4
+ASCII_DLLS = re.compile(rb"(?<![a-z0-9_.-])(" +
+                        b"|".join(re.escape(name.encode()) for name in DLL_APIS) + rb")\0", re.I)
+UTF16_DLLS = re.compile(rb"(?<![a-z0-9_.-]\x00)(" +
+                        b"|".join(re.escape(name.encode("utf-16le")) for name in DLL_APIS) +
+                        rb")\0\0", re.I)
+
+
+def argument_apis(arguments):
+    found = set()
+    arguments = iter(arguments)
+    for argument in arguments:
+        argument = argument.lower()
+        if argument == "--":
+            break
+        if argument in FLAGS:
+            found.add(FLAGS[argument])
+            continue
+        option, separator, value = argument.partition("=")
+        if option in VALUE_OPTIONS:
+            if not separator:
+                value = next(arguments, "").lower()
+            if value in ARG_APIS:
+                found.add(ARG_APIS[value])
+    return found
+
+
+def metadata(stream):
+    """Read each PE header/table once; never load executable code or overlays."""
+    stream.seek(0, 2)
+    file_size = stream.tell()
+
+    def read_at(offset, size):
+        if offset < 0 or offset + size > file_size:
+            raise ValueError("truncated PE metadata")
+        stream.seek(offset)
+        data = stream.read(size)
+        if len(data) != size:
+            raise ValueError("truncated PE metadata")
+        return data
+
+    dos = read_at(0, 64)
+    if dos[:2] != b"MZ":
+        raise ValueError("not a PE image")
+    pe = struct.unpack_from("<I", dos, 0x3C)[0]
+    coff = read_at(pe, 24)
+    if coff[:4] != b"PE\0\0":
+        raise ValueError("not a PE image")
+    sections = struct.unpack_from("<H", coff, 6)[0]
+    optional_size = struct.unpack_from("<H", coff, 20)[0]
+    if not 0 < sections <= MAX_SECTIONS or not 2 <= optional_size <= 4096:
+        raise ValueError("oversized or absent PE headers")
+    optional = read_at(pe + 24, optional_size)
+    magic = struct.unpack_from("<H", optional)[0]
+    if magic not in (0x10B, 0x20B):
+        raise ValueError("unsupported PE optional header")
+    directories = 96 if magic == 0x10B else 112
+    if optional_size < directories:
+        raise ValueError("truncated PE optional header")
+    directory_count = struct.unpack_from("<I", optional, directories - 4)[0]
+    header_size = struct.unpack_from("<I", optional, 60)[0]
+    image_base = struct.unpack_from("<I" if magic == 0x10B else "<Q", optional,
+                                    28 if magic == 0x10B else 24)[0]
+    table = read_at(pe + 24 + optional_size, sections * 40)
+    spans = [struct.unpack_from("<IIII", table, 40 * i + 8) for i in range(sections)]
+
+    def span(rva):
+        if 0 <= rva < min(header_size, file_size):
+            return rva, min(header_size, file_size) - rva
+        for _virtual_size, address, raw_size, raw in spans:
+            if address <= rva < address + raw_size:
+                offset = raw + rva - address
+                if offset >= file_size:
+                    raise ValueError("PE section outside file")
+                return offset, min(raw_size - (rva - address), file_size - offset)
+        raise ValueError("unmapped PE RVA")
+
+    names = set()
+    for index, stride, name_field in ((1, 20, 12), (13, 32, 4)):
+        if directory_count <= index:
+            continue
+        if directories + (index + 1) * 8 > optional_size:
+            raise ValueError("directory outside optional header")
+        rva, declared_size = struct.unpack_from("<II", optional, directories + index * 8)
+        if not rva:
+            continue
+        offset, available = span(rva)
+        size = min(available, declared_size or available, MAX_IMPORTS * stride)
+        descriptors = read_at(offset, size)
+        terminated = False
+        for entry in range(0, len(descriptors) - stride + 1, stride):
+            name_rva = struct.unpack_from("<I", descriptors, entry + name_field)[0]
+            if not name_rva:
+                terminated = True
+                break
+            if index == 13 and not struct.unpack_from("<I", descriptors, entry)[0] & 1:
+                name_rva -= image_base
+            name_at, available = span(name_rva)
+            name = read_at(name_at, min(available, MAX_DLL_NAME))
+            end = name.find(b"\0")
+            if end < 0:
+                raise ValueError("unterminated DLL name")
+            names.add(name[:end].decode("ascii", "replace").lower())
+        if not terminated:
+            raise ValueError("oversized or truncated import table")
+    return names, file_size
+
+
+def imports(path):
+    """DLL names a PE imports or delay-loads, for limen-deps; empty if not a valid PE."""
+    try:
+        with open(path, "rb") as stream:
+            return metadata(stream)[0]
+    except (OSError, ValueError, struct.error):
+        return set()
+
+
+def dynamic_references(stream, size):
+    """One bounded chunk scan, only when graphics imports did not identify APIs."""
+    if size > MAX_REFERENCE_BYTES:
+        print("LIMEN_GRAPHICS_ROUTE_UNRESOLVED:dynamic-reference-scan-limit:"
+              "provide-renderer-arguments-or-LIMEN_PROCESS_APIS", file=sys.stderr)
+        return set()
+    stream.seek(0)
+    found = set()
+    tail = b""
+    remaining = size
+    while remaining:
+        block = stream.read(min(REFERENCE_CHUNK, remaining))
+        if not block:
+            return set()  # The file changed/truncated while being classified.
+        remaining -= len(block)
+        data = tail + block
+        found.update(DLL_APIS[match[1].decode().lower()] for match in ASCII_DLLS.finditer(data))
+        found.update(DLL_APIS[match[1].decode("utf-16le").lower()] for match in UTF16_DLLS.finditer(data))
+        tail = data[-REFERENCE_OVERLAP:]
+    return found
+
+
+def detect(path, arguments):
+    explicit = argument_apis(arguments)
+    if explicit:
+        if len(explicit) == 1:
+            return explicit
+        print("LIMEN_GRAPHICS_ROUTE_UNRESOLVED:conflicting-renderer-arguments=" +
+              ",".join(sorted(explicit)), file=sys.stderr)
+        return set()
+    try:
+        with Path(path).open("rb") as stream:
+            names, size = metadata(stream)
+            found = {DLL_APIS[name] for name in names if name in DLL_APIS}
+            if found:
+                return found
+            references = dynamic_references(stream, size)
+    except (OSError, struct.error, ValueError, IndexError):
+        return set()
+    if len(references) <= 1:
+        return references
+    print("LIMEN_GRAPHICS_ROUTE_UNRESOLVED:multiple-dynamic-api-references=" +
+          ",".join(sorted(references)) + ":provide-renderer-arguments-or-LIMEN_PROCESS_APIS",
+          file=sys.stderr)
+    return set()
+
+
+def main():
+    if len(sys.argv) < 2:
+        raise SystemExit("usage: limen-pe-apis PROGRAM [ARGUMENTS...]")
+    print("\n".join(sorted(detect(sys.argv[1], sys.argv[2:]))))
+
+
+if __name__ == "__main__":
+    main()

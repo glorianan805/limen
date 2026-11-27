@@ -1,0 +1,67 @@
+From: Limen developers
+Subject: [PATCH] kk/msc: load the packaged converter and locate the app worker
+
+Resolve a missing LIMEN_KK_MSC_DYLIB override beside the actual loaded driver.
+Explicit overrides keep the existing absolute-path and loaded-image checks.
+Use Contents/MacOS for a Contents/Frameworks driver and retain the ordinary lib/../bin
+layout for standalone drivers. Do not change worker transport or QoS.
+
+Limen-local MSC integration; the converter binary remains untouched (ADR 0012).
+Upstream checked 2026-10-22: Mesa main 9b8e8c73516369b2ad929a153c8e71d26ef49838;
+public MR and issue searches for "metal shader converter" returned no matches.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests?search=metal%20shader%20converter
+https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/dladdr.3.html
+
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -91,7 +91,27 @@
+    if (!kk_msc_requested())
+       return;
+    const char *path = getenv("LIMEN_KK_MSC_DYLIB");
+-   if (!path || path[0] != '/') {
++   char bundled_path[PATH_MAX];
++   if (!path) {
++      /* Resolve beside this driver, including in the isolated worker. Never
++       * search the working directory, SDK cache, or another installed runtime. */
++      Dl_info image;
++      if (!dladdr((void *)msc_load, &image) || !image.dli_fname ||
++          !realpath(image.dli_fname, bundled_path)) {
++         msc_load_reason = "cannot resolve driver for bundled converter";
++         return;
++      }
++      char *name = strrchr(bundled_path, '/');
++      const char library[] = "libmetalirconverter.dylib";
++      if (!name || (size_t)(name + 1 - bundled_path) + sizeof(library) > sizeof(bundled_path)) {
++         msc_load_reason = "bundled converter path is too long";
++         return;
++      }
++      memcpy(name + 1, library, sizeof(library));
++      path = bundled_path;
++   }
++   /* An explicit but invalid override must fail instead of falling back. */
++   if (path[0] != '/') {
+       msc_load_reason = "LIMEN_KK_MSC_DYLIB must be an absolute path";
+       return;
+    }
+diff --git a/src/kosmickrisp/vulkan/kk_msc_worker.h b/src/kosmickrisp/vulkan/kk_msc_worker.h
+--- a/src/kosmickrisp/vulkan/kk_msc_worker.h
++++ b/src/kosmickrisp/vulkan/kk_msc_worker.h
+@@ -34,8 +34,13 @@
+    Dl_info image;
+    if (!dladdr((void *)kk_msc_compile_stage, &image) || !image.dli_fname) return NULL;
+    NSString *driver = [@(image.dli_fname) stringByResolvingSymlinksInPath];
+-   NSString *helper = [[driver.stringByDeletingLastPathComponent stringByDeletingLastPathComponent]
+-      stringByAppendingPathComponent:@"bin/limen-msc-compile-worker"];
++   NSString *directory = driver.stringByDeletingLastPathComponent;
++   bool app_layout = [directory.lastPathComponent isEqualToString:@"Frameworks"] &&
++      [directory.stringByDeletingLastPathComponent.lastPathComponent isEqualToString:@"Contents"];
++   NSString *relative_helper = app_layout ?
++      @"MacOS/limen-msc-compile-worker" : @"bin/limen-msc-compile-worker";
++   NSString *helper = [directory.stringByDeletingLastPathComponent
++      stringByAppendingPathComponent:relative_helper];
+    bool inherit_std[3];
+    for (int fd = 0; fd < 3; fd++) inherit_std[fd] = fcntl(fd, F_GETFD) >= 0;
+    int input[2] = {-1, -1}, output[2] = {-1, -1};

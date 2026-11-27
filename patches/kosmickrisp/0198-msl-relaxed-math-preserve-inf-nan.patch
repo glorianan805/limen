@@ -1,0 +1,90 @@
+From: Limen local fix
+Subject: [PATCH] kk: compile application MSL with relaxed math (keep inf/NaN)
+
+KosmicKrisp compiles every application MSL library with MTLMathModeFast.
+Fast mode lets the Metal compiler assume no infinities or NaNs, so it may
+delete the guards translators emit for exactly those values. DXVK's D3D9
+float emulation (the default "Enabled" mode on drivers without mulz) clamps
+rcp/rsq/exp/log/lit results with NMin(x, FLT_MAX) so that a later 0 * x
+stays 0; under fast math min(x, FLT_MAX) folds to x, rcp(0) stays +inf, and
+0 * inf writes NaN, which a UNORM target stores as black. TrackMania Nations
+Forever on an M2 (Apple8) showed 8,000-14,000 isolated (0,0,0) pixels per
+frame on lit surfaces. Apple8 routes nearly every textured shader to MSL
+(software sampler reduction, gpu_apple_family < 10); Apple10 converts the
+same pipelines with Metal Shader Converter, which Limen already runs with
+IRCompatibilityFlagDisableNanInfOptimization, and shows 7 such pixels.
+
+MTLMathModeRelaxed keeps the aggressive reassociation/contraction of fast
+mode but preserves infs and NaNs (MTLLibrary.h), which is MSC parity.
+Fast floating-point functions are unchanged. Internal precompiled programs
+(kk_device_lib.c) keep fast mode; meta and draw helpers already use safe.
+The math mode is part of the Metal library cache key, and this patch is
+codegen-class, so cached libraries and archives are rebuilt once.
+
+Upstream checked 2026-11-17: Mesa main kk_shader.c still passes
+MTL_MATH_MODE_FAST (3 call sites). Upstream chose fast math by default with
+per-instruction pragmas from NIR float controls (!42814, merged; !42900 safe
+math for nir_fp_no_reassoc; draft !42580 measured fast at 2.5x safe on
+GFXBench). DXVK's D3D9 SPIR-V requests no float controls, so those pragmas
+never protect its guards. Relaxed was not measured upstream; check the M2
+frame rate in the candidate before keeping it.
+Assisted-by: LLM
+Generated-by: LLM
+---
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index ad7e471..7c58bb2 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -124,7 +124,7 @@ mtl_new_gpl_wrapper(mtl_compiler *compiler, const char *source,
+       if (persistent && persistent->requestLogging)
+          fprintf(stderr, "LIMEN_GPL:wrapper-source-request=1\n");
+       library = (id<MTLLibrary>)mtl_new_library(compiler, source, version,
+-         MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++         MTL_MATH_MODE_RELAXED, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
+       if (library)
+          [cache setObject:library forKey:key cost:strlen(source)];
+       return library;
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 42195c9..6058efb 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1815,7 +1815,7 @@ kk_compile_compute_pipeline(struct kk_device *device,
+ 
+    mtl_library *library = mtl_new_library(
+       device->mtl_compiler_handle, data->code, pdev->info.msl_version,
+-      MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++      MTL_MATH_MODE_RELAXED, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
+    if (library == NULL)
+       return VK_ERROR_INVALID_SHADER_NV;
+ 
+@@ -2139,7 +2139,7 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+          : &vs->msl_data[vs_stage];
+    mtl_library *vertex_library = mtl_new_library(
+       device->mtl_compiler_handle, vs_data->code, pdev->info.msl_version,
+-      MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++      MTL_MATH_MODE_RELAXED, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
+    if (vertex_library == NULL)
+       return VK_ERROR_INVALID_SHADER_NV;
+ 
+@@ -2150,7 +2150,7 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+    const struct msl_compile_data *fs_data = &vs->msl_data[MESA_SHADER_FRAGMENT];
+    mtl_library *fragment_library = mtl_new_library(
+       device->mtl_compiler_handle, fs_data->code, pdev->info.msl_version,
+-      MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++      MTL_MATH_MODE_RELAXED, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
+    if (fragment_library == NULL) {
+       result = VK_ERROR_INVALID_SHADER_NV;
+       goto destroy_vertex;
+diff --git a/src/kosmickrisp/vulkan/kk_shader_gpl.h b/src/kosmickrisp/vulkan/kk_shader_gpl.h
+index 1c924f5..8eaa9bf 100644
+--- a/src/kosmickrisp/vulkan/kk_shader_gpl.h
++++ b/src/kosmickrisp/vulkan/kk_shader_gpl.h
+@@ -190,7 +190,7 @@ kk_gpl_compile_body(struct kk_device *dev, struct vk_shader_compile_info *info,
+    if (kk_gpl_request_logging())
+       fprintf(stderr, "LIMEN_GPL:body-source-request=1:stage=%u\n", info->stage);
+    body->library = mtl_new_library(dev->mtl_compiler_handle, source,
+-      pdev->info.msl_version, MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++      pdev->info.msl_version, MTL_MATH_MODE_RELAXED, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
+    ralloc_free(source);
+    if (!body->library)
+       goto fail;

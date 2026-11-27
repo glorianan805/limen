@@ -1,0 +1,181 @@
+Tracks-upstream: none (Limen-only diagnostic, not a driver fix)
+Upstream-checked: 2026-10-06, virglrenderer device-loss MR search and Mesa
+  device-lost MR search; no matching fault injection found. See report.
+Scope: process-mode Venus workers only. Returns VK_ERROR_DEVICE_LOST at
+  submit/fence dispatch without calling the host driver or resetting hardware.
+  Destruction still drains the real device through the existing teardown.
+  Opt-in idle queue checks latch asynchronous loss while a presenter read
+  remains pending; future wrapped API calls return device loss as well.
+Assisted-by: LLM
+
+--- a/src/venus/vkr_device.h
++++ b/src/venus/vkr_device.h
+@@ -7,6 +7,7 @@
+ #define VKR_DEVICE_H
+ 
+ #include "vkr_common.h"
++#include "limen_device_loss.h"
+ 
+ #include "venus-protocol/vn_protocol_renderer_util.h"
+ 
+@@ -14,6 +15,7 @@
+ 
+ struct vkr_device {
+    struct vkr_object base;
++   struct limen_device_loss diagnostic_loss;
+ 
+    struct vkr_physical_device *physical_device;
+ 
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -193,6 +193,8 @@
+       return;
+    }
+ 
++   atomic_init(&dev->diagnostic_loss.lost, false);
++
+    vn_replace_vkCreateDevice_args_handle(args);
+    args->ret = vk->CreateDevice(args->physicalDevice, args->pCreateInfo, NULL,
+                                 &dev->base.handle.device);
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -11,6 +11,16 @@
+ #include "vkr_physical_device.h"
+ #include "vkr_queue_gen.h"
+ 
++/* Only process workers may accept this opt-in fault. Client-side and thread
++ * renderers must not inject into the VMM's own Vulkan work. */
++static bool
++vkr_diagnostic_device_lost(struct vkr_context *ctx, struct vkr_device *dev,
++                           const char *point)
++{
++   return !ctx->on_worker_thread &&
++          limen_device_loss_check(&dev->diagnostic_loss, point);
++}
++
+ static struct vkr_queue_sync *
+ vkr_device_alloc_queue_sync(struct vkr_device *dev,
+                             uint32_t fence_flags,
+@@ -91,7 +101,9 @@ vkr_queue_sync_submit(struct vkr_queue *queue,
+       return false;
+ 
+    mtx_lock(&queue->vk_mutex);
+-   VkResult result = vk->QueueSubmit(queue->base.handle.queue, 0, NULL, sync->fence);
++   VkResult result = vkr_diagnostic_device_lost(queue->context, dev, "submit")
++                        ? VK_ERROR_DEVICE_LOST
++                        : vk->QueueSubmit(queue->base.handle.queue, 0, NULL, sync->fence);
+    mtx_unlock(&queue->vk_mutex);
+ 
+    if (result == VK_ERROR_DEVICE_LOST) {
+@@ -162,8 +174,25 @@ vkr_queue_thread(void *arg)
+ 
+    mtx_lock(&queue->sync_thread.mutex);
+    while (true) {
+-      while (list_is_empty(&queue->sync_thread.syncs) && !queue->sync_thread.join)
+-         cnd_wait(&queue->sync_thread.cond, &queue->sync_thread.mutex);
++      while (list_is_empty(&queue->sync_thread.syncs) && !queue->sync_thread.join) {
++         const char *diagnostic = getenv("LIMEN_RENDERER_DEVICE_LOSS_DIR");
++         if (diagnostic && diagnostic[0] && !ctx->on_worker_thread) {
++            /* An asynchronous loss may happen while the queue is idle and
++             * the presenter still reads its last source. Wake only diagnostic
++             * workers; the normal queue retains its indefinite wait. */
++            struct timespec timeout;
++            timespec_get(&timeout, TIME_UTC);
++            timeout.tv_nsec += 10000000;
++            if (timeout.tv_nsec >= 1000000000) {
++               timeout.tv_sec++;
++               timeout.tv_nsec -= 1000000000;
++            }
++            cnd_timedwait(&queue->sync_thread.cond, &queue->sync_thread.mutex, &timeout);
++            vkr_diagnostic_device_lost(ctx, dev, "idle");
++         } else {
++            cnd_wait(&queue->sync_thread.cond, &queue->sync_thread.mutex);
++         }
++      }
+ 
+       if (queue->sync_thread.join)
+          break;
+@@ -178,7 +207,8 @@ vkr_queue_thread(void *arg)
+          result = VK_ERROR_DEVICE_LOST;
+       } else {
+          TRACE_SCOPE("vk->WaitForFences");
+-         result = vk->WaitForFences(dev->base.handle.device, 1, &sync->fence, true,
++         result = vkr_diagnostic_device_lost(ctx, dev, "poll") ? VK_ERROR_DEVICE_LOST
++                  : vk->WaitForFences(dev->base.handle.device, 1, &sync->fence, true,
+                                     ns_per_sec * 3);
+       }
+ 
+@@ -378,7 +408,9 @@ vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
+ 
+    mtx_lock(&queue->vk_mutex);
+    args->ret =
+-      vk->QueueSubmit(args->queue, args->submitCount, args->pSubmits, args->fence);
++      vkr_diagnostic_device_lost(queue->context, queue->device, "submit")
++         ? VK_ERROR_DEVICE_LOST
++         : vk->QueueSubmit(args->queue, args->submitCount, args->pSubmits, args->fence);
+    mtx_unlock(&queue->vk_mutex);
+ }
+ 
+@@ -394,7 +426,9 @@ vkr_dispatch_vkQueueBindSparse(UNUSED struct vn_dispatch_context *dispatch,
+ 
+    mtx_lock(&queue->vk_mutex);
+    args->ret =
+-      vk->QueueBindSparse(args->queue, args->bindInfoCount, args->pBindInfo, args->fence);
++      vkr_diagnostic_device_lost(queue->context, queue->device, "submit")
++         ? VK_ERROR_DEVICE_LOST
++         : vk->QueueBindSparse(args->queue, args->bindInfoCount, args->pBindInfo, args->fence);
+    mtx_unlock(&queue->vk_mutex);
+ }
+ 
+@@ -419,7 +453,9 @@ vkr_dispatch_vkQueueSubmit2(UNUSED struct vn_dispatch_context *dispatch,
+ 
+    mtx_lock(&queue->vk_mutex);
+    args->ret =
+-      vk->QueueSubmit2(args->queue, args->submitCount, args->pSubmits, args->fence);
++      vkr_diagnostic_device_lost(queue->context, queue->device, "submit")
++         ? VK_ERROR_DEVICE_LOST
++         : vk->QueueSubmit2(args->queue, args->submitCount, args->pSubmits, args->fence);
+    mtx_unlock(&queue->vk_mutex);
+ }
+ 
+@@ -457,7 +493,8 @@ vkr_dispatch_vkGetFenceStatus(UNUSED struct vn_dispatch_context *dispatch,
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+    vn_replace_vkGetFenceStatus_args_handle(args);
+-   args->ret = vk->GetFenceStatus(args->device, args->fence);
++   args->ret = vkr_diagnostic_device_lost(dispatch->data, dev, "poll")
++                  ? VK_ERROR_DEVICE_LOST : vk->GetFenceStatus(args->device, args->fence);
+ }
+ 
+ static void
+@@ -469,7 +506,9 @@ vkr_dispatch_vkWaitForFences(UNUSED struct vn_dispatch_context *dispatch,
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+    vn_replace_vkWaitForFences_args_handle(args);
+-   args->ret = vk->WaitForFences(args->device, args->fenceCount, args->pFences,
++   args->ret = vkr_diagnostic_device_lost(dispatch->data, dev, "poll")
++                  ? VK_ERROR_DEVICE_LOST
++                  : vk->WaitForFences(args->device, args->fenceCount, args->pFences,
+                                  args->waitAll, args->timeout);
+ }
+ 
+@@ -526,7 +565,8 @@ vkr_dispatch_vkGetSemaphoreCounterValue(UNUSED struct vn_dispatch_context *dispa
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+    vn_replace_vkGetSemaphoreCounterValue_args_handle(args);
+-   args->ret = vk->GetSemaphoreCounterValue(args->device, args->semaphore, args->pValue);
++   args->ret = vkr_diagnostic_device_lost(dispatch->data, dev, "poll")
++                  ? VK_ERROR_DEVICE_LOST : vk->GetSemaphoreCounterValue(args->device, args->semaphore, args->pValue);
+ }
+ 
+ static void
+@@ -538,7 +578,8 @@ vkr_dispatch_vkWaitSemaphores(UNUSED struct vn_dispatch_context *dispatch,
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+    vn_replace_vkWaitSemaphores_args_handle(args);
+-   args->ret = vk->WaitSemaphores(args->device, args->pWaitInfo, args->timeout);
++   args->ret = vkr_diagnostic_device_lost(dispatch->data, dev, "poll")
++                  ? VK_ERROR_DEVICE_LOST : vk->WaitSemaphores(args->device, args->pWaitInfo, args->timeout);
+ }
+ 
+ static void

@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""Build the real proxy and server socket code with their Meson compile flags."""
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parent.parent
+build = Path(os.environ.get("LIMEN_VENUS_HOST_SOURCE_DIR", root / "build/upstream/virglrenderer")) / "build-limen"
+entries = json.loads((build / "compile_commands.json").read_text())
+
+
+def flags_for(suffix):
+    entry = next(e for e in entries if e["file"].endswith(suffix))
+    args = shlex.split(entry["command"])
+    flags = []
+    i = 1
+    while i < len(args):
+        arg = args[i]
+        if arg in ("-o", "-c", "-MQ", "-MF"):
+            i += 2
+            continue
+        if arg not in ("-MD", "-DNDEBUG"):
+            flags.append(arg)
+        i += 1
+    return entry, args[0], flags
+
+
+with tempfile.TemporaryDirectory(prefix="limen-proxy-test-") as tmp:
+    # Liveness, then malformed stream records (0040) against the proxy and
+    # server receive paths, each with its own target's compile flags.
+    for suffix, fixture, extra in (
+        ("/proxy_socket.c", "proxy_socket_liveness.c", []),
+        ("/proxy_socket.c", "virgl_socket_framing.c", ["-DFRAMING_TARGET_PROXY"]),
+        ("/render_socket.c", "virgl_socket_framing.c", ["-DFRAMING_TARGET_SERVER"]),
+    ):
+        entry, compiler, flags = flags_for(suffix)
+        binary = str(Path(tmp) / (Path(fixture).stem + suffix.replace("/", "-")))
+        subprocess.run([compiler, *flags, *extra, entry["file"],
+                        str(root / "tools/tests" / fixture),
+                        "-o", binary], cwd=entry["directory"], check=True)
+        subprocess.run([binary], check=True, timeout=20)

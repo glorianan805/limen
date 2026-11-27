@@ -1,0 +1,11 @@
+#version 450
+layout(local_size_x = 1) in;
+layout(set=0, binding=0, std430) buffer Input { uint words[4]; } input_data;
+layout(set=0, binding=1, std430) buffer Output { uint values[16]; } output_data;
+void main() {
+    // Both in-range and out-of-range operations use the same underlying word.
+    for (uint i = 0u; i < 4u; ++i) {
+        output_data.values[i * 2u] = atomicAdd(input_data.words[i], 100u);
+        output_data.values[i * 2u + 1u] = atomicExchange(input_data.words[i], 201u + i);
+    }
+}

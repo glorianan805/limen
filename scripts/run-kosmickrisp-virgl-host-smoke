@@ -1,0 +1,38 @@
+#!/bin/sh
+# Verify that the rebuilt KosmicKrisp ICD also initializes Limen's native
+# VirGL/Venus host renderer. This is still a host-only gate: no guest disk,
+# presentation window, or fallback lane is involved.
+set -eu
+
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+runtime_dir=${LIMEN_KOSMICKRISP_RUNTIME_DIR:-"$project_dir/build/runtime/kosmickrisp"}
+driver="$runtime_dir/lib/libvulkan_kosmickrisp.dylib"
+spirv_tools="$runtime_dir/lib/libSPIRV-Tools.dylib"
+build_dir="$project_dir/build/upstream/virglrenderer/build-limen"
+lib_dir="$build_dir/src"
+server="$build_dir/server/virgl_render_server"
+
+test -f "$driver" || { printf '%s\n' 'missing KosmicKrisp driver; run scripts/build-kosmickrisp-host' >&2; exit 1; }
+test -f "$spirv_tools" || { printf '%s\n' 'missing KosmicKrisp SPIR-V Tools dependency' >&2; exit 1; }
+test -f "$lib_dir/libvirglrenderer.1.dylib" || { printf '%s\n' 'missing pinned VirGL renderer' >&2; exit 1; }
+test -x "$server" || { printf '%s\n' 'missing pinned VirGL render server' >&2; exit 1; }
+
+cd "$project_dir"
+scripts/run-kosmickrisp-host-smoke
+LIMEN_VIRGL_LIB_DIR="$lib_dir" \
+    cargo build -p limen-vmm --features venus
+
+VIRGL_VULKAN_LIBRARY="$driver" \
+RENDER_SERVER_EXEC_PATH="$server" \
+DYLD_LIBRARY_PATH="$project_dir/build/runtime/angle/lib:$project_dir/build/runtime/epoxy-angle/lib:$runtime_dir/lib:$lib_dir:$project_dir/build/runtime/dxmt/lib:/opt/homebrew/lib" \
+    target/debug/limen-vmm venus-host-smoke
+
+target/release/limen host audit \
+    target/release/limen-vmm \
+    "$lib_dir/libvirglrenderer.1.dylib" \
+    "$server" \
+    "$driver" \
+    "$spirv_tools" \
+    "$project_dir/build/runtime/epoxy-angle/lib/libepoxy.0.dylib" \
+    "$project_dir/build/runtime/angle/lib/libEGL.dylib" \
+    "$project_dir/build/runtime/angle/lib/libGLESv2.dylib"

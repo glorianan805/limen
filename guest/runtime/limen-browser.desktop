@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Browser
+Comment=Browse the web and download installers
+Exec=/usr/local/bin/limen-browser %U
+Icon=/opt/limen/chromium/limen-browser.png
+MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
+StartupWMClass=chromium-browser
+Terminal=false
+Categories=Network;WebBrowser;
+StartupNotify=true

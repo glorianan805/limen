@@ -1,0 +1,141 @@
+#!/bin/sh
+# An opt-in upstream compatibility build; never overwrite official Proton DLLs.
+set -eu
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+source_dir="$project_dir/build/upstream/dxvk-compat-3.1.1"
+build_dir="$project_dir/build/build/dxvk-compat-3.1.1-arm64ec"
+output_dir="$project_dir/build/runtime/dxvk-compat"
+revision=b1a1c99ab52b687cf950d62c88bc2fa316b41663
+version=3.1.1
+sdk=registry.gitlab.steamos.cloud/proton/steamrt4/sdk/arm64-llvm@sha256:99db33ac7a587feb12e91150787b5e7ca5380d5506ae019574b44d3c7b611f7a
+shared_clear_upstream=84383189679b3922ffd0d22da68d1be346ef31df
+shared_clear_patch="$project_dir/patches/proton/0002-upstream-8438318967-shared-image-clears.patch"
+cross_file="$project_dir/tools/dxvk-arm64ec.ini"
+jobs=${LIMEN_BUILD_JOBS:-2}
+compute_patch="$project_dir/patches/dxvk/0001-compute-precompile-without-gpl.patch"
+# The product-pin mode isolates a DXVK-only comparison without rebuilding Wine.
+# It carries the same existing DXVK backports as build-proton-guest.
+profile=${LIMEN_DXVK_PROFILE:-compat}
+status=experimental-upstream-candidate-shared-clear-fix
+case "$profile" in
+    compat) extra_patches= ;;
+    proton-stable|proton-stable-low-spin)
+        source_dir="$project_dir/build/upstream/proton/dxvk"
+        revision=a6764047e587178283fcde4073ae6e1410af594f
+        version=2.7.1
+        extra_patches="$project_dir/patches/proton/0005-dxvk-reject-unsupported-pipeline-statistics.patch $project_dir/patches/proton/0008-dxvk-flush-cache-on-last-reference.patch"
+        if test "$profile" = proton-stable-low-spin; then
+            extra_patches="$extra_patches $project_dir/patches/dxvk/candidates/0002-cap-frame-limiter-spin.patch"
+            status=experimental-product-pin-low-spin
+        fi
+        ;;
+    *) echo 'invalid LIMEN_DXVK_PROFILE' >&2; exit 2 ;;
+esac
+results_override() {
+    python3 - "$project_dir/build/results" "$1" <<'PY_PATH'
+from pathlib import Path
+import sys
+root, requested = Path(sys.argv[1]).resolve(), Path(sys.argv[2])
+resolved = requested.resolve()
+if not requested.is_absolute() or root not in resolved.parents:
+    raise SystemExit('DXVK overrides must be absolute paths below build/results')
+print(resolved)
+PY_PATH
+}
+if test -n "${LIMEN_DXVK_BUILD_DIR:-}"; then build_dir=$(results_override "$LIMEN_DXVK_BUILD_DIR"); fi
+if test -n "${LIMEN_DXVK_OUTPUT_DIR:-}"; then output_dir=$(results_override "$LIMEN_DXVK_OUTPUT_DIR"); fi
+stage_dir="$build_dir-source"
+if test "$profile" != compat && { test -z "${LIMEN_DXVK_BUILD_DIR:-}" || test -z "${LIMEN_DXVK_OUTPUT_DIR:-}"; }; then
+    echo 'product-pin comparisons require isolated build and output directories' >&2; exit 2
+fi
+case "$jobs" in ''|*[!0-9]*|0) echo 'invalid LIMEN_BUILD_JOBS' >&2; exit 2;; esac
+if test ! -e "$source_dir/.git"; then
+    mkdir -p "$source_dir"
+    git -C "$source_dir" init -q
+    git -C "$source_dir" remote add origin https://github.com/doitsujin/dxvk.git
+    git -C "$source_dir" fetch --depth 1 origin "$revision"
+    git -C "$source_dir" -c advice.detachedHead=false checkout --detach FETCH_HEAD
+fi
+test "$(git -C "$source_dir" rev-parse HEAD)" = "$revision"
+git -C "$source_dir" submodule update --init --recursive --depth 1
+test -z "$(git -C "$source_dir" status --porcelain --untracked-files=no)"
+source_date_epoch=$(git -C "$source_dir" show -s --format=%ct "$revision")
+shared_clear_patch_sha256=$(shasum -a 256 "$shared_clear_patch" | awk '{print $1}')
+compute_patch_sha256=$(shasum -a 256 "$compute_patch" | awk '{print $1}')
+test "$compute_patch_sha256" = 1f9d19f4029dc4d799faf5a32c5aa6bb66f76134976e06ae4c8bbc383a18022f || exit 1
+extra_patch_hashes=$(for file in $extra_patches; do shasum -a 256 "$file"; done)
+cross_file_sha256=$(shasum -a 256 "$cross_file" | awk '{print $1}')
+builder_sha256=$(shasum -a 256 "$0" | awk '{print $1}')
+build_inputs=$(
+    {
+        printf '%s\n' \
+            "revision=$revision" \
+            "version=$version" \
+            "sdk=$sdk" \
+            "source_date_epoch=$source_date_epoch" \
+            "shared_clear_patch_sha256=$shared_clear_patch_sha256" \
+            "compute_patch_sha256=$compute_patch_sha256" \
+            "extra_patches=$extra_patch_hashes" \
+            "cross_file_sha256=$cross_file_sha256" \
+            "builder_sha256=$builder_sha256" \
+            'meson=-Denable_d3d8=false -Denable_d3d9=false -Denable_d3d10=false -Denable_d3d11=true -Denable_dxgi=true'
+        git -C "$source_dir" submodule status --recursive
+    } | shasum -a 256 | awk '{print $1}'
+)
+input_stamp="$build_dir/.limen-inputs"
+if test ! -f "$input_stamp" || test "$(cat "$input_stamp")" != "$build_inputs"; then
+    rm -rf "$build_dir"
+fi
+rm -rf "$stage_dir"
+mkdir -p "$build_dir" "$output_dir" "$stage_dir"
+rsync -a --exclude=.git "$source_dir/" "$stage_dir/"
+patch -d "$stage_dir" -p1 < "$shared_clear_patch"
+for file in $extra_patches; do patch -d "$stage_dir" -p1 < "$file"; done
+patch -d "$stage_dir" -p1 < "$compute_patch"
+docker run --rm --platform linux/arm64 --cpus "$jobs" --memory 3g \
+    --env JOBS="$jobs" \
+    --env SOURCE_DATE_EPOCH="$source_date_epoch" \
+    --env CFLAGS="-ffile-prefix-map=/source=/usr/src/dxvk -ffile-prefix-map=/build=/usr/src/dxvk-build" \
+    --env CXXFLAGS="-ffile-prefix-map=/source=/usr/src/dxvk -ffile-prefix-map=/build=/usr/src/dxvk-build" \
+    --env TZ=UTC \
+    --env LC_ALL=C \
+    --volume "$stage_dir:/source:ro" \
+    --volume "$build_dir:/build" \
+    --volume "$cross_file:/cross.ini:ro" \
+    "$sdk" sh -ec '
+        if test ! -f /build/build.ninja; then
+            meson setup /build /source --cross-file /cross.ini --buildtype release \
+                -Dc_args="$CFLAGS" -Dcpp_args="$CXXFLAGS" \
+                --wrap-mode=nodownload -Denable_d3d8=false -Denable_d3d9=false \
+                -Denable_d3d10=false -Denable_d3d11=true -Denable_dxgi=true
+        fi
+        ninja -C /build -j "$JOBS" src/d3d11/d3d11.dll src/dxgi/dxgi.dll
+    ' > "$output_dir/build.log" 2>&1 || {
+        tail -n 60 "$output_dir/build.log" >&2
+        exit 1
+    }
+printf '%s\n' "$build_inputs" > "$input_stamp"
+for dll in d3d11 dxgi; do
+    file="$build_dir/src/$dll/$dll.dll"
+    llvm_readobj=${LIMEN_LLVM_READOBJ:-/opt/homebrew/opt/llvm@15/bin/llvm-readobj}
+    if test "$(uname -s)" = Linux; then llvm_readobj=${LIMEN_LLVM_READOBJ:-$(command -v llvm-readobj-15)}; fi
+    "$llvm_readobj" --coff-load-config "$file" \
+        | grep -Eq 'CHPEMetadataPointer: 0x[1-9A-Fa-f][0-9A-Fa-f]*'
+    install -m 0644 "$file" "$output_dir/$dll.dll"
+done
+{
+    printf 'dxvk_version=%s\ndxvk_revision=%s\nabi=arm64ec\nsdk=%s\n' "$version" "$revision" "$sdk"
+    printf 'status=%s\nrequired_vulkan_api=1.3\n' "$status"
+    printf 'source_date_epoch=%s\n' "$source_date_epoch"
+    printf 'build_inputs_sha256=%s\n' "$build_inputs"
+    printf 'shared_clear_patch_sha256=%s\n' "$shared_clear_patch_sha256"
+    printf 'compute_patch_sha256=%s\n' "$compute_patch_sha256"
+    printf 'profile=%s\n%s\n' "$profile" "$extra_patch_hashes"
+    printf 'shared_clear_upstream=%s\n' "$shared_clear_upstream"
+    printf 'cross_file_sha256=%s\n' "$cross_file_sha256"
+    printf 'builder_sha256=%s\n' "$builder_sha256"
+    git -C "$source_dir" submodule status --recursive
+} > "$output_dir/build.lock"
+(cd "$output_dir" && shasum -a 256 d3d11.dll dxgi.dll > artifacts.sha256)
+cp "$source_dir/LICENSE" "$output_dir/LICENSE"
+cat "$output_dir/artifacts.sha256"

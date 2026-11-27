@@ -1,0 +1,21 @@
+#!/bin/sh
+# Focused ownership and multi-queue tests for the 0016 residency state machine.
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+source_dir=${LIMEN_MOLTENVK_SOURCE_DIR:-"$project_dir/build/agent1-moltenvk-retirement"}
+output_dir=${LIMEN_MOLTENVK_RESIDENCY_TRACKER_OUTPUT:-"$project_dir/build/results/moltenvk-residency-tracker"}
+header_dir="$source_dir/MoltenVK/MoltenVK/GPUObjects"
+
+test -f "$header_dir/MVKResidencyTracker.h" || {
+    echo "MVKResidencyTracker.h not found in $source_dir; apply 0016 to that source tree first" >&2
+    exit 2
+}
+
+mkdir -p "$output_dir"
+xcrun clang++ -std=c++17 -Wall -Wextra -Werror \
+    -I"$header_dir" \
+    "$project_dir/tools/tests/moltenvk_residency_tracker.cpp" \
+    -o "$output_dir/moltenvk-residency-tracker"
+
+exec "$output_dir/moltenvk-residency-tracker"

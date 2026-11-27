@@ -1,0 +1,595 @@
+KosmicKrisp: optional whole-pipeline futures with retained compile inputs.
+Base: Limen KK through 0148. Scheduling stays off by default pending qualification.
+Upstream checked 2026-10-25: Mesa !41842 and steamac PR #18 review.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/41842
+https://github.com/fxgl/steamac/pull/18
+MSC conversion and final Metal creation use a pool; pending shaders keep inline
+bind metadata and depth/stencil state. First use waits for its own future.
+Keep synchronous compile-required/early-return handling and existing MSL fallback.
+Helper sources are copied and separately hashed by the reproducible builder.
+No Asahi, DXMT, FEX or converter dylib changes. Local review copy only.
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -32,11 +32,15 @@
+ #include "vk_graphics_state.h"
+ #include "vk_nir_convert_ycbcr.h"
+ #include "vk_pipeline.h"
++#include "vk_common_entrypoints.h"
++#include "kk_entrypoints.h"
+ 
+ #include <pthread.h>
+ #include <unistd.h>
+ 
+-static void
++_Thread_local uint64_t kk_pipeline_future_id;
++
++void
+ kk_compiler_event(const char *path, unsigned stages, const char *reason)
+ {
+    uint64_t thread = 0;
+@@ -47,8 +51,9 @@
+       strstr(reason, "unsupported") || strstr(reason, "stages only") ? "unsupported" : "other";
+    char line[320];
+    int size = snprintf(line, sizeof(line),
+-      "LIMEN_SHADER_COMPILE:{\"worker\":%u,\"thread\":%llu,\"path\":\"%s\",\"stages\":%u,\"reason\":\"%s\"}\n",
+-      (unsigned)getpid(), (unsigned long long)thread, path, stages, category);
++      "LIMEN_SHADER_COMPILE:{\"worker\":%u,\"thread\":%llu,\"path\":\"%s\",\"stages\":%u,\"reason\":\"%s\",\"future\":%llu}\n",
++      (unsigned)getpid(), (unsigned long long)thread, path, stages, category,
++      (unsigned long long)kk_pipeline_future_id);
+    if (size > 0 && size < (int)sizeof(line))
+       (void)write(STDERR_FILENO, line, size);
+ }
+@@ -1079,6 +1084,13 @@
+    struct kk_device *dev = container_of(vk_dev, struct kk_device, vk);
+ 
+    struct kk_pipeline_handles *pipe = &shader->pipeline;
++   if (shader->future) {
++      kk_msc_future_unref(shader);
++      if (shader->info.stage == MESA_SHADER_VERTEX)
++         mtl_release(pipe->gfx.ds_handle);
++      vk_shader_free(vk_dev, pAllocator, &shader->vk);
++      return;
++   }
+    if (shader->uses_msc) {
+       kk_msc_shader_finish(dev, shader);
+       mtl_release(shader->msc.library);
+@@ -2375,8 +2387,8 @@
+    return gs;
+ }
+ 
+-static VkResult
+-kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
++VkResult
++kk_compile_shaders_now(struct vk_device *device, uint32_t shader_count,
+                    struct vk_shader_compile_info *infos,
+                    const struct vk_graphics_pipeline_state *state,
+                    const struct vk_features *enabled_features,
+@@ -2630,6 +2642,191 @@
+    return result;
+ }
+ 
++static _Thread_local bool kk_pipeline_sync;
++
++static VkResult
++kk_compile_shaders(struct vk_device *device, uint32_t count,
++   struct vk_shader_compile_info *infos,
++   const struct vk_graphics_pipeline_state *state,
++   const struct vk_features *features, const VkAllocationCallbacks *alloc,
++   struct vk_shader **out)
++{
++   struct kk_device *dev = container_of(device, struct kk_device, vk);
++   if (!kk_pipeline_sync) {
++      VkResult result = kk_msc_defer(dev, count, infos, state, alloc, out);
++      if (result != VK_NOT_READY) {
++         for (unsigned i = 0; i < count; ++i)
++            ralloc_free(infos[i].nir);
++         return result;
++      }
++   }
++   return kk_compile_shaders_now(device, count, infos, state, features, alloc, out);
++}
++
++VkResult
++kk_prepare_pending_shaders(struct kk_device *dev, uint32_t count,
++   struct vk_shader_compile_info *infos,
++   const struct vk_graphics_pipeline_state *state,
++   const VkAllocationCallbacks *alloc, struct vk_shader **out)
++{
++   struct kk_shader *shaders[MESA_SHADER_STAGES] = {0};
++   memset(out, 0, count * sizeof(*out));
++   for (unsigned i = 0; i < count; ++i) {
++      struct kk_shader *s = vk_shader_zalloc(&dev->vk, &kk_shader_ops,
++                                            infos[i].stage, alloc, sizeof(*s));
++      if (!s)
++         goto fail;
++      shaders[i] = s;
++      out[i] = &s->vk;
++      s->uses_msc = true;
++      s->info.stage = infos[i].stage;
++      if (infos[i].stage == MESA_SHADER_VERTEX) {
++         s->info.vs.attribs_read = infos[i].nir->info.inputs_read >> VERT_ATTRIB_GENERIC0;
++         s->info.vs.outputs_written = infos[i].nir->info.outputs_written;
++      } else if (infos[i].stage == MESA_SHADER_FRAGMENT) {
++         nir_foreach_variable_with_modes(var, infos[i].nir, nir_var_shader_in)
++            s->info.fs.uses_flat_varyings |= var->data.interpolation == INTERP_MODE_FLAT;
++      } else {
++         const uint16_t *local = infos[i].nir->info.workgroup_size;
++         s->info.cs.local_size = (struct mtl_size){local[0], local[1], local[2]};
++      }
++   }
++   if (state) {
++      gather_graphics_pipeline_create_info(state, shaders, count);
++      if (shaders[0]->info.vs.has_ds) {
++         shaders[0]->pipeline.gfx.ds_handle = kk_compile_depth_stencil_state(dev,
++            state->ds, state->rp->depth_attachment_format != VK_FORMAT_UNDEFINED,
++            state->rp->stencil_attachment_format != VK_FORMAT_UNDEFINED);
++         if (!shaders[0]->pipeline.gfx.ds_handle)
++            goto fail;
++      }
++   }
++   return VK_SUCCESS;
++fail:
++   for (unsigned i = 0; i < count; ++i) {
++      if (out[i])
++         out[i]->ops->destroy(&dev->vk, out[i], alloc);
++      out[i] = NULL;
++   }
++   return VK_ERROR_OUT_OF_HOST_MEMORY;
++}
++
++static VkResult
++kk_pending_pipeline_result(VkPipeline handle, VkPipelineCreateFlags2KHR flags)
++{
++   VK_FROM_HANDLE(vk_pipeline, pipeline, handle);
++   if (!pipeline)
++      return VK_SUCCESS;
++   const bool probe = flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR;
++   for (unsigned i = 0; i < MESA_SHADER_STAGES; ++i) {
++      if (pipeline->bind_point == VK_PIPELINE_BIND_POINT_COMPUTE && i != MESA_SHADER_COMPUTE)
++         continue;
++      struct vk_shader *s = vk_pipeline_get_shader(pipeline, i);
++      if (!s)
++         continue;
++      VkResult result = kk_msc_future_status(container_of(s, struct kk_shader, vk), !probe);
++      if (result != VK_SUCCESS)
++         return result == VK_NOT_READY ? VK_PIPELINE_COMPILE_REQUIRED : result;
++   }
++   return VK_SUCCESS;
++}
++
++#define KK_SYNC_CREATE_FLAGS (VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR | \
++                              VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT_KHR | \
++                              VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR)
++
++VKAPI_ATTR VkResult VKAPI_CALL
++kk_DeviceWaitIdle(VkDevice handle)
++{
++   VK_FROM_HANDLE(kk_device, dev, handle);
++   VkResult result = kk_msc_future_drain(dev);
++   if (result != VK_SUCCESS) {
++      vk_device_set_lost(&dev->vk, "diagnostic pipeline drain failed (%d)", result);
++      return VK_ERROR_DEVICE_LOST;
++   }
++   return vk_common_DeviceWaitIdle(handle);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++kk_GetFenceStatus(VkDevice handle, VkFence fence)
++{
++   VK_FROM_HANDLE(kk_device, dev, handle);
++   VkResult result = kk_msc_future_drain(dev);
++   if (result != VK_SUCCESS) {
++      vk_device_set_lost(&dev->vk, "diagnostic pipeline drain failed (%d)", result);
++      return VK_ERROR_DEVICE_LOST;
++   }
++   return vk_common_GetFenceStatus(handle, fence);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++kk_CreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
++   const VkGraphicsPipelineCreateInfo *infos, const VkAllocationCallbacks *alloc,
++   VkPipeline *out)
++{
++   bool previous = kk_pipeline_sync;
++   VkResult result = VK_SUCCESS;
++   memset(out, 0, count * sizeof(*out));
++   for (unsigned i = 0; i < count; ++i) {
++      VkPipelineCreateFlags2KHR flags = vk_graphics_pipeline_create_flags(&infos[i]);
++      kk_pipeline_sync = previous || (flags & KK_SYNC_CREATE_FLAGS) != 0;
++      VkGraphicsPipelineCreateInfo info = infos[i];
++      if (info.basePipelineIndex >= 0 && (unsigned)info.basePipelineIndex < i) {
++         info.basePipelineHandle = out[info.basePipelineIndex];
++         info.basePipelineIndex = -1;
++      }
++      VkResult ready = vk_common_CreateGraphicsPipelines(device, cache, 1, &info, alloc, &out[i]);
++      if (ready == VK_SUCCESS && out[i] && (flags & KK_SYNC_CREATE_FLAGS))
++         ready = kk_pending_pipeline_result(out[i], flags);
++      if (ready != VK_SUCCESS) {
++         if (out[i])
++            vk_common_DestroyPipeline(device, out[i], alloc);
++         out[i] = VK_NULL_HANDLE;
++         if (result == VK_SUCCESS)
++            result = ready;
++         if (ready != VK_PIPELINE_COMPILE_REQUIRED ||
++             (flags & VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT_KHR))
++            break;
++      }
++   }
++   kk_pipeline_sync = previous;
++   return result;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++kk_CreateComputePipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
++   const VkComputePipelineCreateInfo *infos, const VkAllocationCallbacks *alloc,
++   VkPipeline *out)
++{
++   bool previous = kk_pipeline_sync;
++   VkResult result = VK_SUCCESS;
++   memset(out, 0, count * sizeof(*out));
++   for (unsigned i = 0; i < count; ++i) {
++      VkPipelineCreateFlags2KHR flags = vk_compute_pipeline_create_flags(&infos[i]);
++      kk_pipeline_sync = previous || (flags & KK_SYNC_CREATE_FLAGS) != 0;
++      VkComputePipelineCreateInfo info = infos[i];
++      if (info.basePipelineIndex >= 0 && (unsigned)info.basePipelineIndex < i) {
++         info.basePipelineHandle = out[info.basePipelineIndex];
++         info.basePipelineIndex = -1;
++      }
++      VkResult ready = vk_common_CreateComputePipelines(device, cache, 1, &info, alloc, &out[i]);
++      if (ready == VK_SUCCESS && out[i] && (flags & KK_SYNC_CREATE_FLAGS))
++         ready = kk_pending_pipeline_result(out[i], flags);
++      if (ready != VK_SUCCESS) {
++         if (out[i])
++            vk_common_DestroyPipeline(device, out[i], alloc);
++         out[i] = VK_NULL_HANDLE;
++         if (result == VK_SUCCESS)
++            result = ready;
++         if (ready != VK_PIPELINE_COMPILE_REQUIRED ||
++             (flags & VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT_KHR))
++            break;
++      }
++   }
++   kk_pipeline_sync = previous;
++   return result;
++}
++
+ /* A GS and the VS holding its pipeline also carry the GS compute pass. */
+ static bool
+ kk_has_gs_main(const struct kk_shader_info *info)
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -168,6 +168,8 @@
+ 
+ struct kk_shader {
+    struct vk_shader vk;
++   struct kk_future *future;
++   uint32_t future_stage;
+    bool uses_msc;
+    struct kk_msc_shader msc;
+ 
+@@ -188,6 +190,16 @@
+                                VK_OBJECT_TYPE_SHADER_EXT);
+ 
+ extern const struct vk_device_shader_ops kk_device_shader_ops;
++extern _Thread_local uint64_t kk_pipeline_future_id;
++VkResult kk_compile_shaders_now(struct vk_device *device, uint32_t count,
++   struct vk_shader_compile_info *infos,
++   const struct vk_graphics_pipeline_state *state,
++   const struct vk_features *features, const VkAllocationCallbacks *alloc,
++   struct vk_shader **out);
++VkResult kk_prepare_pending_shaders(struct kk_device *dev, uint32_t count,
++   struct vk_shader_compile_info *infos,
++   const struct vk_graphics_pipeline_state *state,
++   const VkAllocationCallbacks *alloc, struct vk_shader **out);
+ void gather_graphics_pipeline_create_info(
+    const struct vk_graphics_pipeline_state *state, struct kk_shader **shaders,
+    uint32_t shader_count);
+@@ -239,4 +251,6 @@
+ void kk_cmd_bind_compute_shader(struct kk_cmd_buffer *cmd,
+                                 struct kk_shader *shader);
+ 
++void kk_compiler_event(const char *path, unsigned stages, const char *reason);
++
+ #endif /* KK_SHADER_H */
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -628,6 +628,8 @@
+ }
+ 
+ static void msc_worker_pool_hold(bool hold);
++static bool msc_future_pool_init(struct kk_device *dev);
++static void msc_future_pool_finish(struct kk_device *dev);
+ 
+ VkResult
+ kk_msc_device_init(struct kk_device *dev)
+@@ -666,6 +668,10 @@
+    dev->msc = msc;
+    @autoreleasepool { msc->cache = [[KKMSCCache alloc] initWithDevice:dev]; }
+    msc_worker_pool_hold(true);
++   if (!msc_future_pool_init(dev)) {
++      kk_msc_device_finish(dev);
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
+    return VK_SUCCESS;
+ }
+ 
+@@ -673,6 +679,7 @@
+ kk_msc_device_finish(struct kk_device *dev)
+ {
+    if (!dev->msc) return;
++   msc_future_pool_finish(dev);
+    [(KKMSCCache *)dev->msc->cache release];
+    msc_address_unref_locked(dev, dev->msc->address_snapshot);
+    kk_destroy_bo(dev, dev->msc->heap);
+@@ -2173,6 +2180,7 @@
+ 
+ #include "kk_msc_worker.h"
+ #include "kk_msc_lean.h"
++#include "kk_msc_futures.h"
+ 
+ static bool
+ msc_compile_stage(struct kk_device *dev, struct vk_shader_compile_info *info,
+@@ -2434,7 +2442,35 @@
+                msc_shader_emulation(dev, &infos[i])), false, *reason);
+       }
+       return ok;
++   }
++}
++
++static bool
++msc_upgrade_compile(struct kk_device *dev, struct kk_msc_recipe *recipe,
++                    struct vk_shader **out, const char **reason)
++{
++   struct kk_shader *compiled[2] = {0};
++   const struct vk_graphics_pipeline_state *state =
++      recipe->has_state ? &recipe->state : NULL;
++   for (unsigned i = 0; i < recipe->count; i++) {
++      struct vk_shader_compile_info info = recipe->infos[i];
++      struct blob_reader nir_blob;
++      blob_reader_init(&nir_blob, recipe->nir_data[i], recipe->nir_size[i]);
++      info.nir = nir_deserialize(NULL, recipe->nir_options[i], &nir_blob);
++      if (!info.nir || nir_blob.overrun) {
++         ralloc_free(info.nir);
++         *reason = "MSC retained NIR decode failed";
++         return false;
++      }
++      bool ok = msc_compile_stage(dev, &info, state, &dev->vk.alloc,
++                                 &out[i], reason, KK_MSC_EMULATE_ALL);
++      ralloc_free(info.nir);
++      if (!ok)
++         return false;
++      compiled[i] = container_of(out[i], struct kk_shader, vk);
+    }
++   return recipe->infos[0].stage != MESA_SHADER_VERTEX ||
++      kk_msc_graphics_pipeline(dev, compiled, recipe->count, state, reason);
+ }
+ 
+ struct kk_shader *
+@@ -2452,34 +2488,41 @@
+    simple_mtx_lock(&recipe->lock);
+    if (!recipe->upgraded[0]) {
+       struct vk_shader *out[2] = {0};
+-      struct kk_shader *compiled[2] = {0};
+-      const struct vk_graphics_pipeline_state *state =
+-         recipe->has_state ? &recipe->state : NULL;
+       const char *reason = "MSC lean upgrade failed";
+-      bool ok = true;
+-      for (unsigned i = 0; i < recipe->count; i++) {
+-         struct vk_shader_compile_info info = recipe->infos[i];
+-         struct blob_reader nir_blob;
+-         blob_reader_init(&nir_blob, recipe->nir_data[i], recipe->nir_size[i]);
+-         info.nir = nir_deserialize(NULL, recipe->nir_options[i], &nir_blob);
+-         if (!info.nir || nir_blob.overrun) {
+-            ralloc_free(info.nir);
+-            reason = "MSC retained NIR decode failed";
+-            ok = false;
+-            break;
++      bool ok = false;
++      if (dev->msc->future_pool) {
++         struct kk_msc_future_data *data = calloc(1, sizeof(*data));
++         if (data) {
++            data->dev = dev;
++            data->recipe = recipe;
++            data->count = recipe->count;
++            data->full_emulation = true;
++            p_atomic_inc(&recipe->refs);
++            msc_future_identity(data);
++            msc_future_event(data, "enqueue", VK_SUCCESS, 0);
++            struct kk_future *job = kk_future_submit(dev->msc->future_pool,
++               NULL, data, msc_future_run, msc_future_destroy);
++            if (job) {
++               int64_t started = os_time_get_nano();
++               VkResult result = kk_future_wait(job,
++                  debug_get_bool_option("LIMEN_KK_PIPELINE_PROMOTE", true));
++               msc_future_event(data, "wait", result, os_time_get_nano() - started);
++               ok = result == VK_SUCCESS;
++               if (ok) {
++                  for (unsigned i = 0; i < recipe->count; ++i) {
++                     out[i] = data->out[i];
++                     data->out[i] = NULL;
++                  }
++               }
++               kk_future_unref(job);
++            }
+          }
+-         ok = msc_compile_stage(dev, &info, state, &dev->vk.alloc,
+-                                &out[i], &reason, KK_MSC_EMULATE_ALL);
+-         ralloc_free(info.nir);
+-         if (!ok)
+-            break;
+-         compiled[i] = container_of(out[i], struct kk_shader, vk);
++      } else {
++         ok = msc_upgrade_compile(dev, recipe, out, &reason);
+       }
+-      if (ok && shader->info.stage == MESA_SHADER_VERTEX)
+-         ok = kk_msc_graphics_pipeline(dev, compiled, recipe->count, state, &reason);
+       if (ok) {
+          for (unsigned i = 0; i < recipe->count; i++)
+-            recipe->upgraded[i] = compiled[i];
++            recipe->upgraded[i] = container_of(out[i], struct kk_shader, vk);
+          fprintf(stderr, "LIMEN_KK_MSC lean-upgrade stage=%u missing=0x%x complete=1\n",
+                  shader->info.stage, missing);
+       } else {
+@@ -2487,7 +2530,10 @@
+             if (out[i])
+                out[i]->ops->destroy(&dev->vk, out[i], &dev->vk.alloc);
+          fprintf(stderr, "LIMEN_KK_MSC lean-upgrade-failed reason=%s\n", reason);
+-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
++         vk_command_buffer_set_error(&cmd->vk, dev->msc->future_pool ?
++            VK_ERROR_DEVICE_LOST : VK_ERROR_UNKNOWN);
++         if (dev->msc->future_pool)
++            vk_device_set_lost(&dev->vk, "deferred lean shader upgrade failed");
+       }
+    }
+    struct kk_shader *result = recipe->upgraded[0];
+--- a/src/kosmickrisp/vulkan/kk_msc.h
++++ b/src/kosmickrisp/vulkan/kk_msc.h
+@@ -19,6 +19,7 @@
+ struct kk_sampler;
+ struct msc_address_snapshot;
+ struct kk_msc_device {
++   void *future_pool;
+    void *cache;
+    struct kk_bo *heap;
+    struct kk_bo *null_table;
+@@ -62,6 +63,15 @@
+ struct kk_shader *kk_msc_shader_for_record(struct kk_cmd_buffer *cmd,
+                                            struct kk_shader *shader);
+ bool kk_msc_requested(void);
++VkResult kk_msc_defer(struct kk_device *dev, uint32_t count,
++                     struct vk_shader_compile_info *infos,
++                     const struct vk_graphics_pipeline_state *state,
++                     const VkAllocationCallbacks *alloc, struct vk_shader **out);
++void kk_msc_future_unref(struct kk_shader *shader);
++struct kk_shader *kk_msc_future_resolve(struct kk_cmd_buffer *cmd,
++                                       struct kk_shader *shader);
++VkResult kk_msc_future_status(struct kk_shader *shader, bool wait);
++VkResult kk_msc_future_drain(struct kk_device *dev);
+ bool kk_msc_strict(void);
+ const unsigned char *kk_msc_identity(void);
+ VkResult kk_msc_device_init(struct kk_device *dev);
+--- a/src/kosmickrisp/vulkan/kk_msc_lean.h
++++ b/src/kosmickrisp/vulkan/kk_msc_lean.h
+@@ -4,15 +4,15 @@
+    int refs;
+    simple_mtx_t lock;
+    uint32_t count;
+-   struct vk_shader_compile_info infos[2];
+-   void *nir_data[2];
+-   size_t nir_size[2];
+-   const nir_shader_compiler_options *nir_options[2];
+-   struct vk_pipeline_robustness_state robustness[2];
++   struct vk_shader_compile_info infos[MESA_SHADER_STAGES];
++   void *nir_data[MESA_SHADER_STAGES];
++   size_t nir_size[MESA_SHADER_STAGES];
++   const nir_shader_compiler_options *nir_options[MESA_SHADER_STAGES];
++   struct vk_pipeline_robustness_state robustness[MESA_SHADER_STAGES];
+    bool has_state;
+    struct vk_graphics_pipeline_state state;
+    void *state_memory;
+-   struct kk_shader *upgraded[2];
++   struct kk_shader *upgraded[MESA_SHADER_STAGES];
+ };
+ 
+ static void
+@@ -39,6 +39,7 @@
+                    const struct vk_graphics_pipeline_state *state,
+                    struct kk_msc_recipe *const *sources)
+ {
++   assert(count <= MESA_SHADER_STAGES);
+    struct kk_msc_recipe *recipe = rzalloc(NULL, struct kk_msc_recipe);
+    if (!recipe)
+       return NULL;
+@@ -79,6 +80,15 @@
+          recipe->robustness[i] = *infos[i].robustness;
+          dst->robustness = &recipe->robustness[i];
+       }
++      if (infos[i].embedded_sampler_count) {
++         struct vk_sampler_state *samplers = ralloc_array(recipe,
++            struct vk_sampler_state, infos[i].embedded_sampler_count);
++         if (!samplers)
++            goto fail;
++         memcpy(samplers, infos[i].embedded_samplers,
++            sizeof(*samplers) * infos[i].embedded_sampler_count);
++         dst->embedded_samplers = samplers;
++      }
+       if (infos[i].set_layout_count) {
+          struct vk_descriptor_set_layout **layouts =
+             rzalloc_array(recipe, struct vk_descriptor_set_layout *,
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -3063,6 +3063,27 @@
+ static void
+ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+ {
++   if (vk_device_is_lost_no_report(&kk_cmd_buffer_device(cmd)->vk)) {
++      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_DEVICE_LOST);
++      return;
++   }
++   bool resolved_future = false;
++   for (unsigned i = 0; i < MESA_SHADER_STAGES; ++i) {
++      struct kk_shader *shader = cmd->state.shaders[i];
++      if (!shader || !shader->future)
++         continue;
++      shader = kk_msc_future_resolve(cmd, shader);
++      if (!shader)
++         return;
++      cmd->state.shaders[i] = shader;
++      cmd->state.dirty_shaders |= BITFIELD_BIT(i);
++      resolved_future = true;
++   }
++   // Entry points constructed the draw while pending shaders still carried
++   // creation-time metadata. GS/XFB and other compatibility paths can reveal
++   // additional per-draw inputs only after compilation has finished.
++   if (resolved_future)
++      data->upload_mask = build_per_draw_upload_mask(cmd);
+    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+ 
+    kk_flush_gfx_state(cmd);
+--- a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
+@@ -63,6 +63,23 @@
+    }
+ }
+ 
++static bool
++kk_resolve_compute_future(struct kk_cmd_buffer *cmd)
++{
++   if (vk_device_is_lost_no_report(&kk_cmd_buffer_device(cmd)->vk)) {
++      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_DEVICE_LOST);
++      return false;
++   }
++   struct kk_shader *shader = cmd->state.shaders[MESA_SHADER_COMPUTE];
++   if (shader && shader->future) {
++      shader = kk_msc_future_resolve(cmd, shader);
++      if (!shader)
++         return false;
++      cmd->state.shaders[MESA_SHADER_COMPUTE] = shader;
++   }
++   return true;
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ kk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
+                    uint32_t baseGroupY, uint32_t baseGroupZ,
+@@ -75,6 +92,9 @@
+ 
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+ 
++   if (!kk_resolve_compute_future(cmd))
++      return;
++
+    struct kk_descriptor_state *desc = &cmd->state.cs.descriptors;
+    desc->root_dirty |= desc->root.cs.base_group[0] != baseGroupX;
+    desc->root_dirty |= desc->root.cs.base_group[1] != baseGroupY;
+@@ -129,6 +149,8 @@
+                            const VkDispatchIndirect2InfoKHR *pInfo)
+ {
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
++   if (!kk_resolve_compute_future(cmd))
++      return;
+ 
+    struct kk_descriptor_state *desc = &cmd->state.cs.descriptors;
+    desc->root_dirty |= desc->root.cs.base_group[0] != 0;

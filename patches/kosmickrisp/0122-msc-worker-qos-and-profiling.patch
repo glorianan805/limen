@@ -1,0 +1,184 @@
+Reference-commit: 73a62223796ae3231e662436ae53083f529a9c6b
+
+From: Limen Contributors <limen@local>
+Subject: [PATCH] kosmickrisp: set utility compiler process QoS and opt-in phase traces
+
+Set the public Darwin spawn QoS attribute before helper initialization.
+Keep one reusable helper per calling thread and fail the existing worker
+acquisition path if the requested policy cannot be installed.
+
+Optional phase records separate serialization, worker acquisition, transport,
+child work and renderer finalization without changing the version-2 protocol.
+The existing absolute deadline still starts before serialization. This adds
+observability for an approved Quiet benchmark; it does not tune pool size or
+claim performance results.
+
+Public API checked 2026-10-22: Apple's pthread/spawn.h at libpthread
+42d026df5b07825070f60134b980a1ec2552dfee documents Utility process QoS
+and the initial main-thread request. qos_class_self reports requested
+QoS, not effective scheduling or the priority of opaque converter threads.
+https://github.com/apple-oss-distributions/libpthread/blob/42d026df5b07825070f60134b980a1ec2552dfee/include/pthread/spawn.h
+
+
+
+Assisted-by: LLM
+---
+diff --git a/src/kosmickrisp/vulkan/kk_msc_worker.h b/src/kosmickrisp/vulkan/kk_msc_worker.h
+--- a/src/kosmickrisp/vulkan/kk_msc_worker.h
++++ b/src/kosmickrisp/vulkan/kk_msc_worker.h
+@@ -1,5 +1,18 @@
+ #ifndef KK_MSC_WORKER_H
+ #define KK_MSC_WORKER_H
++
++#include <pthread/spawn.h>
++
++static bool
++msc_worker_profile_enabled(void)
++{
++   static _Thread_local int enabled = -1;
++   if (enabled < 0) {
++      const char *value = getenv("LIMEN_KK_MSC_WORKER_PROFILE");
++      enabled = value && !strcmp(value, "1");
++   }
++   return enabled;
++}
+ 
+ static pthread_key_t msc_worker_key;
+ static pthread_once_t msc_worker_once = PTHREAD_ONCE_INIT;
+@@ -59,6 +72,14 @@
+    if (posix_spawnattr_init(&attributes)) goto failed;
+    attributes_ready = true;
+    if (posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT)) goto failed;
++   /* Apply process QoS before dyld or converter initialization. A failed policy
++    * setup must not silently run an unbounded-priority compiler child. */
++   int qos_error = posix_spawnattr_set_qos_class_np(&attributes, QOS_CLASS_UTILITY);
++   if (qos_error) {
++      fprintf(stderr, "LIMEN_KK_MSC worker_qos_failed error=%d\n", qos_error);
++      errno = qos_error;
++      goto failed;
++   }
+    char *argv[] = {(char *)helper.fileSystemRepresentation, (char *)driver.fileSystemRepresentation, NULL};
+    extern char **environ;
+    w = calloc(1, sizeof(*w));
+@@ -120,6 +141,11 @@
+ {
+    *rejection = 0;
+    int64_t deadline = msc_worker_deadline();
++   bool profile = msc_worker_profile_enabled();
++   int64_t started = profile ? msc_worker_now() : 0;
++   int64_t serialized = 0, acquired = 0, transported = 0, finalized = 0;
++   pid_t worker_pid = -1;
++   uint32_t response_size = 0;
+    struct blob request;
+    blob_init(&request);
+    blob_write_uint32(&request, 2);
+@@ -147,18 +173,23 @@
+    blob_write_bytes(&request, info->push_constant_ranges,
+                     info->push_constant_range_count * sizeof(VkPushConstantRange));
+    nir_serialize(&request, info->nir, false);
++   if (profile) serialized = msc_worker_now();
+    struct msc_worker *worker = request.out_of_memory || !msc_worker_remaining(deadline) ?
+       NULL : msc_worker_get();
++   if (profile) acquired = transported = msc_worker_now();
++   if (worker) worker_pid = worker->pid;
+    *reason = "MSC compiler worker unavailable";
+    bool ok = false;
+    void *response = NULL;
+    if (!worker) goto done;
+    fprintf(stderr, "LIMEN_KK_MSC worker_request pid=%d bytes=%zu\n", worker->pid, request.size);
+-   uint32_t response_size;
+    *reason = "MSC compiler worker lost or timed out";
+-   if (!msc_worker_send(worker->input, request.data, request.size, deadline) ||
+-       !(response = msc_worker_receive(worker->output, &response_size, deadline))) {
+-      int error = errno;
++   bool exchanged = msc_worker_send(worker->input, request.data, request.size, deadline) &&
++      (response = msc_worker_receive(worker->output, &response_size, deadline));
++   int exchange_error = errno;
++   if (profile) transported = msc_worker_now();
++   if (!exchanged) {
++      int error = exchange_error;
+       *reason = error == ETIMEDOUT ? "MSC compiler worker timed out" :
+          error == EMSGSIZE ? "invalid MSC compiler worker frame" : "MSC compiler worker lost";
+       snprintf(msc_dump_diagnostic, sizeof(msc_dump_diagnostic), "pid=%d errno=%d (%s)",
+@@ -191,25 +222,50 @@
+    ok = msc_finish_cached_stage(dev, info, state, alloc, &record, key, out, reason);
+    if (ok && key) msc_cache_write(dev->msc->cache, key, &record);
+ done:
++   if (profile) finalized = msc_worker_now();
+    if (!ok && worker) {
+       pthread_setspecific(msc_worker_key, NULL);
+       msc_worker_destroy(worker);
+    }
+    free(response);
++   size_t request_size = request.size;
+    blob_finish(&request);
++   if (profile) {
++      int64_t ended = msc_worker_now();
++      uint64_t thread = 0;
++      pthread_threadid_np(NULL, &thread);
++      fprintf(stderr, "LIMEN_KK_MSC_WORKER_PROFILE phase=parent pid=%d worker=%d thread=%llu "
++              "start_ns=%lld serialize_ns=%lld acquire_ns=%lld roundtrip_ns=%lld "
++              "finalize_ns=%lld cleanup_ns=%lld total_ns=%lld request_bytes=%zu "
++              "response_bytes=%u ok=%d stage=%u\n", getpid(), worker_pid, (unsigned long long)thread,
++              (long long)started, (long long)(serialized - started),
++              (long long)(acquired - serialized), (long long)(transported - acquired),
++              (long long)(finalized - transported), (long long)(ended - finalized),
++              (long long)(ended - started), request_size, response_size, ok, info->stage);
++   }
+    return ok;
+ }
+ 
+ __attribute__((visibility("default"))) int
+ kk_msc_worker_run(int input, int output)
+ {
++   bool profile = msc_worker_profile_enabled();
++   int64_t started = profile ? msc_worker_now() : 0;
+    pthread_once(&msc_once, msc_load);
+    if (!msc_available) return 2;
+    glsl_type_singleton_init_or_ref();
++   if (profile)
++      fprintf(stderr, "LIMEN_KK_MSC_WORKER_PROFILE phase=ready pid=%d "
++              "converter_load_ns=%lld requested_qos=%u\n", getpid(),
++              (long long)(msc_worker_now() - started),
++              (unsigned)qos_class_self());
++   uint64_t sequence = 0;
+    for (;;) {
+       uint32_t size;
+       void *request = msc_worker_receive(input, &size, 0);
+       if (!request) return 0;
++      int64_t received = profile ? msc_worker_now() : 0;
++      if (profile) sequence++;
+       @autoreleasepool {
+          struct blob_reader r;
+          blob_reader_init(&r, request, size);
+@@ -289,8 +345,10 @@
+             continue;
+          }
+          bool bad_rejection = msc_worker_test_fault == MSC_WORKER_FAULT_BAD_REJECTION;
++         int64_t prepared = profile ? msc_worker_now() : 0;
+          bool ok = !bad_rejection && msc_compile_stage_uncached(&dev, &info,
+             graphics ? &state : NULL, NULL, &unused, &reason, NULL, &rejection, true);
++         int64_t compiled_at = profile ? msc_worker_now() : 0;
+          msc_worker_result = NULL;
+          if (ok && (compiled.out_of_memory || !compiled.size)) {
+             reason = "MSC worker AIR serialization failed";
+@@ -305,7 +363,19 @@
+          if (ok && !compiled.out_of_memory)
+             blob_write_bytes(&response, compiled.data, compiled.size);
+          if (bad_rejection) blob_write_uint32(&response, UINT32_MAX);
++         int64_t encoded_at = profile ? msc_worker_now() : 0;
+          bool sent = !response.out_of_memory && msc_worker_send(output, response.data, response.size, 0);
++         if (profile) {
++            int64_t sent_at = msc_worker_now();
++            fprintf(stderr, "LIMEN_KK_MSC_WORKER_PROFILE phase=child pid=%d sequence=%llu "
++                    "start_ns=%lld prepare_ns=%lld compile_ns=%lld encode_ns=%lld "
++                    "send_ns=%lld service_ns=%lld request_bytes=%u response_bytes=%zu "
++                    "ok=%d sent=%d stage=%u\n", getpid(), (unsigned long long)sequence,
++                    (long long)received, (long long)(prepared - received),
++                    (long long)(compiled_at - prepared), (long long)(encoded_at - compiled_at),
++                    (long long)(sent_at - encoded_at), (long long)(sent_at - received),
++                    size, response.size, ok, sent, info.stage);
++         }
+          blob_finish(&response); blob_finish(&compiled);
+          ralloc_free(ctx); free(request);
+          if (!sent) return 2;

@@ -1,0 +1,134 @@
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -332,6 +332,7 @@
+    struct util_dynarray msc_address_roots;
+    struct msc_address_snapshot *msc_address_snapshot;
+    void *msc_vertex_snapshot;
++   void *msc_draw_uploads;
+ 
+    /*
+     * MTL4 resources created while recording and referenced by encoded commands
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -1015,6 +1015,8 @@
+ void
+ kk_msc_release_cmd(struct kk_cmd_buffer *cmd)
+ {
++   free(cmd->msc_draw_uploads);
++   cmd->msc_draw_uploads = NULL;
+    free(cmd->msc_vertex_snapshot);
+    cmd->msc_vertex_snapshot = NULL;
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+@@ -2865,6 +2867,74 @@
+    mtl_set_address(cmd->argument_table, top.gpu, 2);
+ }
+ 
++struct msc_draw_upload_slot {
++   uint8_t bytes[256];
++   struct kk_ptr ptr;
++   size_t size;
++};
++
++struct msc_draw_uploads {
++   bool enabled;
++   struct msc_draw_upload_slot slots[4];
++};
++
++static bool
++msc_draw_upload_reuse_enabled(struct kk_cmd_buffer *cmd)
++{
++   const char *enabled = getenv("LIMEN_KK_DRAW_UPLOAD_REUSE");
++   bool value = !enabled || strcmp(enabled, "0");
++   const char *name = kk_cmd_buffer_device(cmd)->vk.physical->instance->app_info.app_name;
++   if (!name)
++      return value;
++   uint64_t hash = 14695981039346656037ull;
++   for (const unsigned char *p = (const unsigned char *)name; *p; ++p)
++      hash = (hash ^ *p) * 1099511628211ull;
++   char key[20];
++   snprintf(key, sizeof(key), "%016" PRIx64 "=", hash);
++   const char *overrides = getenv("LIMEN_KK_DRAW_UPLOAD_REUSE_APPS");
++   for (const char *p = overrides; p && *p; p = strchr(p, ',')) {
++      if (*p == ',')
++         ++p;
++      if (!strncmp(p, key, 17) && (p[17] == '0' || p[17] == '1') &&
++          (p[18] == ',' || !p[18]))
++         return p[17] == '1';
++   }
++   return value;
++}
++
++static struct kk_ptr
++msc_draw_upload(struct kk_cmd_buffer *cmd, unsigned index,
++                const void *data, size_t size, size_t alignment)
++{
++   struct msc_draw_uploads *cache = cmd->msc_draw_uploads;
++   if (!cache) {
++      cache = calloc(1, sizeof(*cache));
++      if (cache) {
++         cache->enabled = msc_draw_upload_reuse_enabled(cmd);
++         cmd->msc_draw_uploads = cache;
++      }
++   }
++   if (!cache || !cache->enabled || size > sizeof(cache->slots[0].bytes)) {
++      struct kk_ptr ptr = kk_pool_upload(cmd, data, size, alignment);
++      if (index == 1)
++         msc_address_track_runtime(cmd, ptr);
++      return ptr;
++   }
++   assert(index < ARRAY_SIZE(cache->slots));
++   struct msc_draw_upload_slot *slot = &cache->slots[index];
++   if (slot->ptr.gpu && slot->size == size && !memcmp(slot->bytes, data, size))
++      return slot->ptr;
++   struct kk_ptr ptr = kk_pool_upload(cmd, data, size, alignment);
++   if (ptr.gpu) {
++      memcpy(slot->bytes, data, size);
++      slot->size = size;
++      slot->ptr = ptr;
++   }
++   if (index == 1)
++      msc_address_track_runtime(cmd, ptr);
++   return ptr;
++}
++
+ void
+ kk_msc_bind_draw(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+                   uint64_t args, bool indexed, uint32_t index_size,
+@@ -2884,8 +2954,7 @@
+    if (!msc_push_tables(cmd, desc)) return;
+    uint64_t dynamic = msc_dynamic_table(cmd, shader, desc);
+    if (!dynamic) return;
+-   struct kk_ptr top = kk_pool_alloc(cmd, 256, 8);
+-   struct kk_ptr push = kk_pool_upload(cmd, desc->root.push, sizeof(desc->root.push), 16);
++   struct kk_ptr push = msc_draw_upload(cmd, 0, desc->root.push, sizeof(desc->root.push), 16);
+    struct dxil_spirv_vertex_runtime_data vertex_runtime = {
+       .first_vertex = first_vertex, .base_instance = first_instance,
+       .is_indexed_draw = indexed, .draw_id = draw_id,
+@@ -2899,13 +2968,10 @@
+    memcpy(&runtime[MSC_CLIP_COEFF_WORD], &clip_coeff, sizeof(clip_coeff));
+    msc_set_counts(shader, desc, runtime);
+    if (!msc_vertex_metadata(cmd, shader, &runtime[MSC_VERTEX_RUNTIME_WORD])) return;
+-   struct kk_ptr rt = kk_pool_upload(cmd, runtime, sizeof(runtime), 16);
+-   msc_address_track_runtime(cmd, rt);
++   struct kk_ptr rt = msc_draw_upload(cmd, 1, runtime, sizeof(runtime), 16);
+    uint16_t index_type = indexed ? (index_size == 2 ? 1 : 2) : 0;
+-   struct kk_ptr draw_info = kk_pool_upload(cmd, &index_type, sizeof(index_type), 16);
+-   if (!top.gpu || !push.gpu || !rt.gpu || !draw_info.gpu) return;
+-   uint64_t *addresses = top.cpu;
+-   memset(addresses, 0, 256);
++   struct kk_ptr draw_info = msc_draw_upload(cmd, 2, &index_type, sizeof(index_type), 16);
++   uint64_t addresses[32] = {0};
+    for (unsigned s = 0; s < 30; s++)
+       addresses[s] = (desc->msc_push_active & BITFIELD_BIT(s)) ? desc->push[s]->msc_table :
+          desc->sets[s] && desc->sets[s]->msc_table ?
+@@ -2913,6 +2979,8 @@
+    if (shader->msc.dynamic_count) addresses[29] = dynamic;
+    addresses[30] = push.gpu;
+    addresses[31] = rt.gpu;
++   struct kk_ptr top = msc_draw_upload(cmd, 3, addresses, sizeof(addresses), 8);
++   if (!top.gpu || !push.gpu || !rt.gpu || !draw_info.gpu) return;
+    mtl_set_address(cmd->argument_table, dev->msc->heap->gpu, 0);
+    mtl_set_address(cmd->argument_table, dev->msc->heap->gpu + MSC_SAMPLER_OFFSET, 1);
+    mtl_set_address(cmd->argument_table, top.gpu, 2);

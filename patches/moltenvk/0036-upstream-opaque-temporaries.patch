@@ -1,0 +1,27 @@
+Backport: SPIRV-Cross 2549b079220cd6cc02005e99967aba6eb3b05ea6 (2026-06-01).
+Merged as 146679ff8255a6068518685599d7fb8761d1b570, PR 2638.
+Upstream: https://github.com/KhronosGroup/SPIRV-Cross/pull/2638
+Fixes: https://github.com/KhronosGroup/SPIRV-Cross/issues/2637
+MoltenVK pulled it in via PR 2746. UTM SPIRV-Cross pin lacks it.
+Checked: 2026-10-16, SPIRV-Cross main 300681bbcb8365a8d1eacdacdbdd0249bbf1d6b1.
+No serialized state changes; retain Limen archive marker 4c4d0002.
+Assisted-by: LLM
+
+diff --git a/External/SPIRV-Cross/spirv_glsl.cpp b/External/SPIRV-Cross/spirv_glsl.cpp
+index aa893d4b..fd7180cd 100644
+--- a/External/SPIRV-Cross/spirv_glsl.cpp
++++ b/External/SPIRV-Cross/spirv_glsl.cpp
+@@ -18656,7 +18656,11 @@ void CompilerGLSL::emit_hoisted_temporaries(SmallVector<pair<TypeID, ID>> &tempo
+ 		// There are some rare scenarios where we are asked to declare pointer types as hoisted temporaries.
+ 		// This should be ignored unless we're doing actual variable pointers and backend supports it.
+ 		// Access chains cannot normally be lowered to temporaries in GLSL and HLSL.
+-		if (type.pointer && !backend.native_pointers)
++		if (type.pointer && (!backend.native_pointers || type_is_opaque_value(get_pointee_type(type))))
++			continue;
++
++		// Anything involving opaque objects cannot be lowered to temporaries ever.
++		if (type_is_opaque_value(type))
+ 			continue;
+ 
+ 		add_local_variable_name(tmp.second);
+

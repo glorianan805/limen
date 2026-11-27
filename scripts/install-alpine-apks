@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""Resolve or install locked Alpine packages into a staged root filesystem."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import io
+import json
+import subprocess
+import tarfile
+import urllib.request
+import zlib
+from collections import deque
+from pathlib import Path
+
+
+def fetch(url: str, destination: Path) -> bytes:
+    if destination.exists():
+        return destination.read_bytes()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with urllib.request.urlopen(url) as response:
+        data = response.read()
+    temporary = destination.with_suffix(destination.suffix + ".part")
+    temporary.write_bytes(data)
+    temporary.replace(destination)
+    return data
+
+
+def parse_index(data: bytes, repository: str) -> list[dict[str, str]]:
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+        index = archive.extractfile("APKINDEX")
+        if index is None:
+            raise RuntimeError(f"{repository} APKINDEX has no APKINDEX member")
+        text = index.read().decode()
+    records = []
+    for paragraph in text.split("\n\n"):
+        fields = {}
+        for line in paragraph.splitlines():
+            if len(line) >= 3 and line[1] == ":":
+                fields[line[0]] = line[2:]
+        if "P" in fields:
+            fields["repository"] = repository
+            records.append(fields)
+    return records
+
+
+def dependency_name(value: str) -> str:
+    for operator in (">=", "<=", "=", ">", "<", "~"):
+        if operator in value:
+            return value.split(operator, 1)[0]
+    return value
+
+
+def split_gzip_members(package: str, data: bytes) -> list[bytes]:
+    remaining = data
+    members = []
+    while remaining:
+        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        decoder.decompress(remaining)
+        decoder.flush()
+        consumed = len(remaining) - len(decoder.unused_data)
+        if consumed == 0:
+            raise RuntimeError(f"could not decode gzip members for {package}")
+        members.append(remaining[:consumed])
+        remaining = decoder.unused_data
+    return members
+
+
+def checksum_is_valid(record: dict[str, str], data: bytes) -> bool:
+    encoded = record.get("C", "")
+    if not encoded.startswith("Q1"):
+        raise RuntimeError(f"unsupported checksum for {record['P']}: {encoded}")
+    expected = base64.b64decode(encoded[2:])
+    members = split_gzip_members(record["P"], data)
+    if len(members) != 3:
+        raise RuntimeError(
+            f"package {record['P']} has {len(members)} gzip members, expected 3"
+        )
+    if hashlib.sha1(members[1]).digest() != expected:
+        return False
+
+    control = gzip_decompress(members[1])
+    with tarfile.open(fileobj=io.BytesIO(control), mode="r:") as archive:
+        pkginfo = archive.extractfile(".PKGINFO")
+        if pkginfo is None:
+            raise RuntimeError(f"package {record['P']} has no .PKGINFO")
+        fields = {}
+        for line in pkginfo.read().decode().splitlines():
+            if " = " in line:
+                key, value = line.split(" = ", 1)
+                fields[key] = value
+    datahash = fields.get("datahash")
+    if datahash is None:
+        raise RuntimeError(f"package {record['P']} has no payload hash")
+    return hashlib.sha256(members[2]).hexdigest() == datahash
+
+
+def gzip_decompress(data: bytes) -> bytes:
+    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    result = decoder.decompress(data) + decoder.flush()
+    if decoder.unused_data:
+        raise RuntimeError("expected exactly one gzip member")
+    return result
+
+
+def resolve_packages(
+    records: list[dict[str, str]], requested_packages: list[str]
+) -> dict[str, dict[str, str]]:
+    by_name = {record["P"]: record for record in records}
+    by_provide = {}
+    for record in records:
+        by_provide.setdefault(record["P"], record)
+        for provided in record.get("p", "").split():
+            by_provide.setdefault(dependency_name(provided), record)
+
+    selected = {}
+    pending = deque(requested_packages)
+    while pending:
+        requested = dependency_name(pending.popleft())
+        if requested.startswith("!") or requested in selected:
+            continue
+        record = by_name.get(requested) or by_provide.get(requested)
+        if record is None:
+            raise RuntimeError(f"no Alpine package provides {requested}")
+        package = record["P"]
+        if package in selected:
+            selected[requested] = record
+            continue
+        selected[package] = record
+        selected[requested] = record
+        pending.extend(record.get("D", "").split())
+
+    return {record["P"]: record for record in selected.values()}
+
+
+def lock_document(
+    release: str, arch: str, records: dict[str, dict[str, str]]
+) -> dict[str, object]:
+    packages = []
+    for name in sorted(records):
+        record = records[name]
+        packages.append(
+            {
+                "name": name,
+                "version": record["V"],
+                "repository": record["repository"],
+                "checksum": record["C"],
+            }
+        )
+    return {
+        "schema_version": 1,
+        "release": release,
+        "arch": arch,
+        "packages": packages,
+    }
+
+
+def load_lock(path: Path, release: str, arch: str) -> dict[str, dict[str, str]]:
+    document = json.loads(path.read_text())
+    if document.get("schema_version") != 1:
+        raise RuntimeError(f"unsupported Alpine lock schema in {path}")
+    if document.get("release") != release or document.get("arch") != arch:
+        raise RuntimeError(
+            f"Alpine lock targets {document.get('release')}/{document.get('arch')}, "
+            f"not {release}/{arch}"
+        )
+    records = {}
+    for package in document.get("packages", []):
+        name = package["name"]
+        if name in records:
+            raise RuntimeError(f"duplicate package {name} in {path}")
+        records[name] = {
+            "P": name,
+            "V": package["version"],
+            "repository": package["repository"],
+            "C": package["checksum"],
+        }
+    return records
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--root", required=True, type=Path)
+    parser.add_argument("--cache", required=True, type=Path)
+    parser.add_argument("--release", default="v3.24")
+    parser.add_argument("--arch", default="aarch64")
+    parser.add_argument("--lock", type=Path)
+    parser.add_argument(
+        "--emit-lock",
+        action="store_true",
+        help="resolve against APKINDEX, print a lock document, and exit",
+    )
+    parser.add_argument("packages", nargs="+")
+    args = parser.parse_args()
+
+    base = f"https://dl-cdn.alpinelinux.org/alpine/{args.release}"
+    if args.lock:
+        if args.emit_lock:
+            parser.error("--lock and --emit-lock cannot be used together")
+        unique = load_lock(args.lock, args.release, args.arch)
+        missing = sorted(set(args.packages) - set(unique))
+        if missing:
+            raise RuntimeError(
+                f"Alpine lock {args.lock} does not contain requested packages: "
+                + ", ".join(missing)
+            )
+    else:
+        records = []
+        for repository in ("main", "community"):
+            index_path = args.cache / repository / args.arch / "APKINDEX.tar.gz"
+            records.extend(
+                parse_index(
+                    fetch(
+                        f"{base}/{repository}/{args.arch}/APKINDEX.tar.gz",
+                        index_path,
+                    ),
+                    repository,
+                )
+            )
+        unique = resolve_packages(records, args.packages)
+        if args.emit_lock:
+            print(json.dumps(lock_document(args.release, args.arch, unique), indent=2))
+            return
+
+    for package in sorted(unique):
+        record = unique[package]
+        filename = f"{package}-{record['V']}.apk"
+        apk_path = args.cache / record["repository"] / args.arch / filename
+        data = fetch(
+            f"{base}/{record['repository']}/{args.arch}/{filename}", apk_path
+        )
+        if not checksum_is_valid(record, data):
+            raise RuntimeError(f"checksum mismatch for {filename}")
+        subprocess.run(
+            [
+                "tar",
+                "-xf",
+                str(apk_path),
+                "-C",
+                str(args.root),
+                "--exclude=.SIGN.*",
+                "--exclude=.PKGINFO",
+                "--exclude=.INSTALL",
+            ],
+            check=True,
+        )
+
+    print(f"installed {len(unique)} Alpine packages into {args.root}")
+
+
+if __name__ == "__main__":
+    main()

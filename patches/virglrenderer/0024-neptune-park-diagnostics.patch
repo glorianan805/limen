@@ -1,0 +1,143 @@
+Subject: neptune: make the idle park bound tunable and count doorbell wakes
+
+Diagnostic only. NPT_RING_PARK_US (default 1000, unchanged behaviour)
+sets the bounded idle park; NPT_DEBUG=profile now reports how many
+parks a guest doorbell ended (idle_notified). Used for the 2026-10-14
+DXMT frame-rate investigation.
+
+Assisted-by: LLM
+
+diff --git a/src/neptune/npt_common.c b/src/neptune/npt_common.c
+index f8f0c8a1..66c16577 100644
+--- a/src/neptune/npt_common.c
++++ b/src/neptune/npt_common.c
+@@ -21,6 +21,15 @@ uint32_t npt_profile_period_ms;
+ DEBUG_GET_ONCE_FLAGS_OPTION(npt_debug_flags, "NPT_DEBUG", npt_debug_options, 0)
+ DEBUG_GET_ONCE_NUM_OPTION(npt_profile_period_ms_raw,
+                           "NPT_PROFILE_PERIOD_MS", 1000)
++DEBUG_GET_ONCE_NUM_OPTION(npt_ring_park_us_raw, "NPT_RING_PARK_US", 1000)
++
++/* Diagnostic: the bounded idle park in microseconds (default 1000). */
++uint32_t
++npt_ring_park_us(void)
++{
++   const long v = debug_get_option_npt_ring_park_us_raw();
++   return (v > 0 && v <= 1000000) ? (uint32_t)v : 1000u;
++}
+ 
+ /* Capset overrides.  The capset is filled in the process hosting the
+  * virtio device, which need not share an environment -- or an
+diff --git a/src/neptune/npt_common.h b/src/neptune/npt_common.h
+index c9f04120..ad5c822e 100644
+--- a/src/neptune/npt_common.h
++++ b/src/neptune/npt_common.h
+@@ -69,6 +69,9 @@ struct npt_region {
+ 
+ extern uint32_t npt_debug_flags;
+ 
++uint32_t
++npt_ring_park_us(void);
++
+ /* Periodic profiler dump cadence, parsed from NPT_PROFILE_PERIOD_MS.
+  * Only consulted when NPT_DEBUG=profile is set. */
+ extern uint32_t npt_profile_period_ms;
+diff --git a/src/neptune/npt_profile.c b/src/neptune/npt_profile.c
+index 2f789487..771c4f23 100644
+--- a/src/neptune/npt_profile.c
++++ b/src/neptune/npt_profile.c
+@@ -114,12 +114,13 @@ npt_profile_dump(const char *reason)
+       agg.relax_calls  += p->relax_calls;
+       agg.idle_waits   += p->idle_waits;
+       agg.idle_wait_ns += p->idle_wait_ns;
++      agg.idle_notified += p->idle_notified;
+       agg.read_bytes   += p->read_bytes;
+ 
+       npt_log("NPT-PROF-HOST-RING reason=%s ring_id=%llu "
+               "dispatches=%llu dispatch_ns=%llu relax_ns=%llu "
+               "relax_calls=%llu idle_waits=%llu idle_ns=%llu "
+-              "read_bytes=%llu",
++              "read_bytes=%llu idle_notified=%llu park_us=%u",
+               reason ? reason : "?",
+               (unsigned long long)r->id,
+               (unsigned long long)p->dispatches,
+@@ -128,13 +129,16 @@ npt_profile_dump(const char *reason)
+               (unsigned long long)p->relax_calls,
+               (unsigned long long)p->idle_waits,
+               (unsigned long long)p->idle_wait_ns,
+-              (unsigned long long)p->read_bytes);
++              (unsigned long long)p->read_bytes,
++              (unsigned long long)p->idle_notified,
++              (unsigned)npt_ring_park_us());
+    }
+    mtx_unlock(&npt_profile.rings_mutex);
+ 
+    npt_log("NPT-PROF-HOST reason=%s dispatches=%llu dispatch_ns=%llu "
+            "relax_ns=%llu relax_calls=%llu idle_waits=%llu idle_ns=%llu "
+-           "read_bytes=%llu lookups=%llu lookup_ns=%llu lookup_misses=%llu",
++           "read_bytes=%llu lookups=%llu lookup_ns=%llu lookup_misses=%llu "
++           "idle_notified=%llu",
+            reason ? reason : "?",
+            (unsigned long long)agg.dispatches,
+            (unsigned long long)agg.dispatch_ns,
+@@ -145,7 +149,8 @@ npt_profile_dump(const char *reason)
+            (unsigned long long)agg.read_bytes,
+            (unsigned long long)npt_profile.lookups,
+            (unsigned long long)npt_profile.lookup_ns,
+-           (unsigned long long)npt_profile.lookup_misses);
++           (unsigned long long)npt_profile.lookup_misses,
++           (unsigned long long)agg.idle_notified);
+ 
+    /* Snapshot slots before sorting + printing.  Ring threads keep
+     * writing into npt_profile.slots[] concurrently (the per-cmd_type
+diff --git a/src/neptune/npt_profile.h b/src/neptune/npt_profile.h
+index 7e6276c4..a8617b99 100644
+--- a/src/neptune/npt_profile.h
++++ b/src/neptune/npt_profile.h
+@@ -30,6 +30,7 @@ struct npt_profile_ring {
+    uint64_t relax_calls;
+    uint64_t idle_waits;
+    uint64_t idle_wait_ns;
++   uint64_t idle_notified;
+    uint64_t read_bytes;
+ };
+ 
+@@ -142,12 +143,15 @@ npt_profile_record_relax(struct npt_profile_ring *p, uint64_t relax_ns)
+ }
+ 
+ static inline void
+-npt_profile_record_idle_wait(struct npt_profile_ring *p, uint64_t wait_ns)
++npt_profile_record_idle_wait(struct npt_profile_ring *p, uint64_t wait_ns,
++                             bool notified)
+ {
+    if (!npt_profile.enabled)
+       return;
+    p->idle_waits++;
+    p->idle_wait_ns += wait_ns;
++   if (notified)
++      p->idle_notified++;
+ }
+ 
+ static inline void
+diff --git a/src/neptune/npt_ring.c b/src/neptune/npt_ring.c
+index 06eb2b8a..ac97d901 100644
+--- a/src/neptune/npt_ring.c
++++ b/src/neptune/npt_ring.c
+@@ -517,7 +517,7 @@ npt_ring_thread(void *arg)
+                 * timeout bounds how long published work can sit behind
+                 * that, and it is what the guest's ring-space and reply
+                 * waits see as latency, so it is short. */
+-               npt_ring_cond_wait_ns(ring, 1000ull * 1000);
++               npt_ring_cond_wait_ns(ring, (uint64_t)npt_ring_park_us() * 1000);
+             }
+          }
+          npt_ring_unset_status_bits(ring, NPT_RING_STATUS_IDLE_BIT);
+@@ -531,7 +531,8 @@ npt_ring_thread(void *arg)
+ 
+          if (wait && npt_profile_enabled())
+             npt_profile_record_idle_wait(&ring->profile,
+-                                         npt_profile_now_ns() - idle_t0);
++                                         npt_profile_now_ns() - idle_t0,
++                                         notified);
+ 
+          if (!ring->started)
+             break;

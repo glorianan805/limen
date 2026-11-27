@@ -1,0 +1,69 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+boot_dir="$project_dir/build/boot/alpine-3.24.2"
+base_url="https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/aarch64/netboot-3.24.2"
+
+kernel_sha256="e45e1f6083d1ed45db6647b422e32b6ae6dc54de7b8190b7b97744fb293412e3"
+initrd_sha256="ffe65ec5a0c0bf470042ad28f7ce7aa5f842ce8090e4230fb2703a7a34e1bebe"
+image_sha256="e698a107e4d04117db1a7b0daee99bdae5f0647fba2af50f3cd020a666950ab9"
+
+mkdir -p "$boot_dir"
+
+verify() {
+    expected=$1
+    path=$2
+    actual=$(shasum -a 256 "$path" | awk '{print $1}')
+    test "$actual" = "$expected"
+}
+
+fetch() {
+    name=$1
+    expected=$2
+    destination="$boot_dir/$name"
+
+    if test -e "$destination"; then
+        if verify "$expected" "$destination"; then
+            printf '%s\n' "verified existing $destination"
+            return
+        fi
+        printf '%s\n' "checksum mismatch for existing $destination; refusing to replace it" >&2
+        exit 1
+    fi
+
+    temporary=$(mktemp "$boot_dir/$name.download.XXXXXX")
+    trap 'rm -f "$temporary"' EXIT HUP INT TERM
+    curl --fail --location --silent --show-error \
+        --output "$temporary" "$base_url/$name"
+    if ! verify "$expected" "$temporary"; then
+        printf '%s\n' "checksum mismatch for downloaded $name" >&2
+        exit 1
+    fi
+    mv "$temporary" "$destination"
+    trap - EXIT HUP INT TERM
+    printf '%s\n' "downloaded and verified $destination"
+}
+
+fetch vmlinuz-virt "$kernel_sha256"
+fetch initramfs-virt "$initrd_sha256"
+
+image="$boot_dir/Image-virt"
+if test -e "$image"; then
+    if ! verify "$image_sha256" "$image"; then
+        printf '%s\n' "checksum mismatch for existing $image; refusing to replace it" >&2
+        exit 1
+    fi
+    printf '%s\n' "verified existing $image"
+else
+    cargo run --quiet --manifest-path "$project_dir/Cargo.toml" \
+        -p limen-vmm -- prepare-kernel \
+        --input "$boot_dir/vmlinuz-virt" \
+        --output "$image"
+    if ! verify "$image_sha256" "$image"; then
+        printf '%s\n' "prepared Image checksum mismatch" >&2
+        exit 1
+    fi
+fi
+
+printf '%s\n' "$image"

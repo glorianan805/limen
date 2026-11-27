@@ -1,0 +1,13 @@
+{
+  "format": 1,
+  "direct": {
+    "gtaiv.exe": {
+      "verbs": ["vcrun2012", "d3dx9"],
+      "reason": "Limen GTA IV recipe: Steam app 12210 declares Common Redistributable depots 228984 (VC++ 2012) and 228990 (DirectX June 2010), checked 2026-10-13. Rockstar setup may still require interaction."
+    },
+    "playgtaiv.exe": {
+      "verbs": ["vcrun2012", "d3dx9"],
+      "reason": "Limen GTA IV launcher recipe: same declared Common Redistributables as GTAIV.exe; this doesn't complete Rockstar setup."
+    }
+  }
+}

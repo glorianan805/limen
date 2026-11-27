@@ -1,0 +1,37 @@
+#!/bin/sh
+# Explicit builds; validation itself must not silently rebuild kernels or disks.
+set -eu
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+export CARGO_BUILD_JOBS="${LIMEN_BUILD_JOBS:-2}"
+export LIMEN_BUILD_JOBS="${LIMEN_BUILD_JOBS:-2}"
+if test "${1:-}" = --build-runtime; then
+    "$project_dir/scripts/build-runtime-guest"
+elif test "$#" -ne 0; then
+    echo 'usage: prepare-proton-validation [--build-runtime]' >&2
+    exit 2
+fi
+for artifact in \
+    build/boot/linux-6.18.52-4k/Image \
+    build/boot/alpine-3.24.2/initramfs-limen \
+    build/guest/runtime-dev.ext4; do
+    test -s "$project_dir/$artifact" || {
+        echo "missing prepared artifact: $artifact; run the documented builder explicitly" >&2
+        exit 1
+    }
+done
+"$project_dir/scripts/build-venus-host"
+lib_dir="$project_dir/build/upstream/virglrenderer/build-limen/src"
+LIMEN_VIRGL_LIB_DIR="$lib_dir" \
+LIMEN_ANGLE_LIB_DIR="$project_dir/build/runtime/angle/lib" \
+    cargo build --release --manifest-path "$project_dir/Cargo.toml" \
+        -p limen-vmm -p limen-cli --features limen-vmm/venus
+codesign --force --sign - --entitlements "$project_dir/config/limen-vmm.entitlements" \
+    "$project_dir/target/release/limen-vmm"
+"$project_dir/target/release/limen" host audit \
+    "$project_dir/target/release/limen-vmm" \
+    "$lib_dir/libvirglrenderer.1.dylib" \
+    "$project_dir/build/upstream/virglrenderer/build-limen/server/virgl_render_server" \
+    "$project_dir/build/runtime/moltenvk/libMoltenVK.dylib" \
+    "$project_dir/build/runtime/epoxy-angle/lib/libepoxy.0.dylib" \
+    "$project_dir/build/runtime/angle/lib/libEGL.dylib" \
+    "$project_dir/build/runtime/angle/lib/libGLESv2.dylib"

@@ -1,0 +1,182 @@
+Subject: [PATCH] local: batch descriptor object lookups during decode
+
+Upstream-checked: 2026-11-10, virglrenderer object/submit/fence MR searches.
+No equivalent batching found. Keep the object-table lock through decode only,
+release before the Vulkan driver call and on malformed-command exits.
+Opt-in timeline diagnostics aggregate 1024 updates per row; disabled by default.
+Assisted-by: LLM
+
+--- a/src/venus/vkr_cs.h
++++ b/src/venus/vkr_cs.h
+@@ -67,6 +67,12 @@
+    uint32_t command_flags;
+    const struct hash_table *object_table;
+    mtx_t *object_mutex;
++   bool objects_locked;
++   bool trace_lookups;
++   uint64_t lookup_count;
++   struct {
++      uint64_t commands, begin_ns, lookups, decode_ns;
++   } limen_descriptor_stats;
+ 
+    bool *fatal_error;
+    struct vkr_cs_decoder_temp_pool temp_pool;
+@@ -306,6 +312,22 @@
+    vkr_cs_decoder_peek_internal(dec, size, val, val_size);
+ }
+ 
++static inline void
++vkr_cs_decoder_end_object_batch(struct vkr_cs_decoder *dec)
++{
++   if (dec->objects_locked) {
++      dec->objects_locked = false;
++      mtx_unlock(dec->object_mutex);
++   }
++}
++
++static inline void
++vkr_cs_decoder_unlock_object(const struct vkr_cs_decoder *dec)
++{
++   if (!dec->objects_locked)
++      mtx_unlock(dec->object_mutex);
++}
++
+ static inline struct vkr_object *
+ vkr_cs_decoder_lookup_object(const struct vkr_cs_decoder *dec,
+                              vkr_object_id id,
+@@ -316,7 +338,10 @@
+    if (!id)
+       return NULL;
+ 
+-   mtx_lock(dec->object_mutex);
++   if (!dec->objects_locked)
++      mtx_lock(dec->object_mutex);
++   if (dec->trace_lookups)
++      ((struct vkr_cs_decoder *)dec)->lookup_count++;
+    const struct hash_entry *entry =
+       _mesa_hash_table_search((struct hash_table *)dec->object_table, &id);
+    obj = likely(entry) ? entry->data : NULL;
+@@ -329,7 +354,7 @@
+           dec->command_type == 93 /* vkCmdBindPipeline wire opcode */) {
+          /* The bind handler reports logical-device loss. Keep the failed
+           * identity until destruction; unknown IDs still fail validation. */
+-         mtx_unlock(dec->object_mutex);
++         vkr_cs_decoder_unlock_object(dec);
+          return obj;
+       }
+       if (type == VK_OBJECT_TYPE_PIPELINE &&
+@@ -338,15 +363,15 @@
+          _mesa_hash_table_remove((struct hash_table *)dec->object_table,
+                                 (struct hash_entry *)entry);
+          free(obj);
+-         mtx_unlock(dec->object_mutex);
++         vkr_cs_decoder_unlock_object(dec);
+          return NULL;
+       }
+-      mtx_unlock(dec->object_mutex);
++      vkr_cs_decoder_unlock_object(dec);
+       vkr_log("protocol error: use of failed pipeline %" PRIu64, id);
+       vkr_cs_decoder_set_fatal(dec);
+       return NULL;
+    }
+-   mtx_unlock(dec->object_mutex);
++   vkr_cs_decoder_unlock_object(dec);
+    if (unlikely(!obj || obj->type != type)) {
+       if (obj)
+          vkr_log("object %" PRIu64 " has type %d, not %d", id, obj->type, type);
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -84,6 +84,7 @@
+    } ring_monitor;
+ 
+    mtx_t object_mutex;
++   atomic_bool descriptor_decode_batch;
+    struct hash_table *object_table;
+ 
+    mtx_t resource_mutex;
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -4,6 +4,9 @@
+  */
+ 
+ #include "vkr_ring.h"
++
++#define LFT_STREAM "host-decode"
++#include "limen_frame_timeline.h"
+ 
+ #include <stdio.h>
+ #include <sys/resource.h>
+@@ -230,7 +233,38 @@
+ 
+    while (vkr_cs_decoder_has_command(dec)) {
+       dec->limen_ring_pos=ring_head+(dec->cur-buffer);
++      const bool descriptors = dec->command_type == VK_COMMAND_TYPE_vkUpdateDescriptorSets_EXT;
++      const bool batch = descriptors && atomic_load_explicit(
++         &((struct vkr_context *)ring->dispatch.data)->descriptor_decode_batch,
++         memory_order_relaxed);
++      const bool trace = descriptors && lft_enabled();
++      const uint64_t begin = trace ? lft_now() : 0;
++      dec->trace_lookups = trace;
++      dec->lookup_count = 0;
++      if (batch) {
++         mtx_lock(dec->object_mutex);
++         dec->objects_locked = true;
++      }
+       vn_dispatch_command(&ring->dispatch);
++      vkr_cs_decoder_end_object_batch(dec);
++      if (trace) {
++         if (!dec->limen_descriptor_stats.commands)
++            dec->limen_descriptor_stats.begin_ns = begin;
++         dec->limen_descriptor_stats.commands++;
++         dec->limen_descriptor_stats.lookups += dec->lookup_count;
++         dec->limen_descriptor_stats.decode_ns += lft_now() - begin;
++         /* Bound diagnostics overhead and retain several seconds even when
++          * a title sends hundreds of thousands of small updates per second.
++          * The final partial block (at most 1023 commands) is not emitted. */
++         if (dec->limen_descriptor_stats.commands == 1024) {
++            lft_emit(26, 1024, 0, ring->id,
++                     dec->limen_descriptor_stats.begin_ns,
++                     dec->limen_descriptor_stats.lookups,
++                     dec->limen_descriptor_stats.decode_ns, batch);
++            memset(&dec->limen_descriptor_stats, 0, sizeof(dec->limen_descriptor_stats));
++         }
++      }
++      dec->trace_lookups = false;
+       if (vkr_cs_decoder_get_fatal(dec)) {
+          vkr_log("ring_submit_cmd: vn_dispatch_command failed");
+ 
+--- a/src/venus/vkr_instance.c
++++ b/src/venus/vkr_instance.c
+@@ -5,6 +5,7 @@
+ 
+ #include "vkr_instance.h"
+ #include "limen_host_compilation_policy.h"
++#include "limen_vkr_decode.h"
+ 
+ #include "venus-protocol/vn_protocol_renderer_instance.h"
+ 
+@@ -206,6 +207,10 @@
+    }
+    create_info->pApplicationInfo = &app_info;
+ 
++   const bool descriptor_batch = limen_vkr_descriptor_batch(app_info.pApplicationName);
++   atomic_store_explicit(&ctx->descriptor_decode_batch, descriptor_batch, memory_order_relaxed);
++   fprintf(stderr, "LIMEN_VKR_DECODE:descriptor_batch=%u\n", descriptor_batch);
++
+    if (!limen_apply_host_compilation_policy(app_info.pApplicationName ?
+                                         app_info.pApplicationName : "unknown")) {
+       args->ret = VK_ERROR_INITIALIZATION_FAILED;
+--- a/src/venus/vkr_descriptor_set.c
++++ b/src/venus/vkr_descriptor_set.c
+@@ -133,9 +133,10 @@
+ }
+ 
+ static void
+-vkr_dispatch_vkUpdateDescriptorSets(UNUSED struct vn_dispatch_context *dispatch,
++vkr_dispatch_vkUpdateDescriptorSets(struct vn_dispatch_context *dispatch,
+                                     struct vn_command_vkUpdateDescriptorSets *args)
+ {
++   vkr_cs_decoder_end_object_batch((void *)dispatch->decoder);
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 

@@ -1,0 +1,447 @@
+From: Yiwei Zhang <zzyiwei@chromium.org>
+Subject: [PATCH] venus: backport selected fixes from Mesa !45415
+
+Upstream: https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45415
+Reviewed head: 7c03855a72b3d1a64ec3caf08ef463bf512be975
+Reviewed state: merged
+Guest base: Mesa 26.2.4, 7b5c29eef7a7508d368153b5cc187ac9f73e5f7b
+Local integration: preserve 0013/0017/0018 synchronous host-error handling.
+
+
+
+Selected upstream commits (original author: Yiwei Zhang <zzyiwei@chromium.org>):
+  b9174e097b103397c9a71d065bc5c51b2018b612 venus: fix DMR on import failure
+    Authored: 2026-10-19T16:37:53.000-07:00
+    Local adaptation: Retain 26.2.4 vk_emit_device_memory_report API; identical result guard on import/export BO access.
+  b52115b903430009824cf68c112e7ccddbb86f1f venus: amend TLS ring error check in pipeline cache retrieval
+    Authored: 2026-10-19T16:48:44.000-07:00
+  5fe8e31fadc0694f6c6f439cdaa9cabc8b685753 venus: fix a race condition for TLS ring creations
+    Authored: 2026-10-19T17:05:04.000-07:00
+  2e0010b351939b766c71820ef884afb5b4b6e296 venus: return TIMEOUT instead of NOT_READY on fence wait timeout
+    Authored: 2026-10-19T18:56:56.000-07:00
+  aaf256eb2492ee03edb4100bc23af43d595c2ab8 venus: fix legacy semaphore wait values to align with semaphores
+    Authored: 2026-10-19T19:07:27.000-07:00
+  4f4a22237bc6fcb41e7fc4a6ac2b2eb411df2968 venus: early return for timeline counter zero wait under WAIT_ANY
+    Authored: 2026-10-19T19:21:03.000-07:00
+  6c501a4d44cd4c1a810ceedebdb3e33b2284338a venus: fix lockless query of descriptor size cache
+    Authored: 2026-10-19T22:59:19.000-07:00
+  107458770b799ae606c6dfcb0cde577b073fa248 venus: improve async present error handling
+    Authored: 2026-10-19T20:44:29.000-07:00
+  be8072086435acedbe1b387e96a30590fcac7bd4 venus: fix vk_command_pool adoption
+    Authored: 2026-10-20T19:34:40.000-07:00
+    Local adaptation: Retain local0018 synchronous command-pool creation/error cleanup; adopt all three upstream allocator/reset/destroy-order fixes.
+  b336503c36ab23faa1968cc8249e61b2f8b2f4ce venus: recycle sfb cmds when wait is done elsewhere
+    Authored: 2026-10-20T20:10:58.000-07:00
+  a3ee6b08c9dc875b7cfd73dce334b147d02b6237 venus: avoid new sfb cmds being prematurely recycled
+    Authored: 2026-10-21T01:54:14.000-07:00
+  6dbfd921ed1c67f30208f3cdf792ba02f6172538 venus: avoid leaking the cpu timeline syncobj
+    Authored: 2026-10-21T01:35:52.000-07:00
+  866993d21747cfddb43ea58346f6d2b4dceeaa00 venus/sim_syncobj: amend to set errno on wait timeout
+    Authored: 2026-10-20T23:14:42.000-07:00
+  e0f808dd3762e46c132da78b821f319a68b7e31a venus/virtgpu: emulate fence query via wait without timeline sync
+    Authored: 2026-10-21T00:33:42.000-07:00
+  d3e15eb02c05feeb4f30ad703b65c5708de52694 venus/virtgpu: avoid potential double BO destroy
+    Authored: 2026-10-21T02:14:16.000-07:00
+  9660569e28f2e6a0af04a4c689b6971bef104da7 venus: fix maint7 zero layeredApiCount with non-NULL pLayeredApis
+    Authored: 2026-10-21T00:58:34.000-07:00
+  386f323811f5bfe91e7ed7302998a8eca39b9086 venus: avoid null ptr dereference for zero external image handleType
+    Authored: 2026-10-21T01:11:48.000-07:00
+  7c03855a72b3d1a64ec3caf08ef463bf512be975 venus: properly scrub VkGraphicsPipelineCreateInfo::renderPass
+    Authored: 2026-10-21T01:21:36.000-07:00
+
+Assisted-by: LLM
+---
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+index ca3457ebcab4f580861b50359285d8802443be1f..46625ccf53531e14b00834734c2b2bd399518336 100644
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -711,7 +711,7 @@ vn_CreateCommandPool(VkDevice device,
+ 
+    list_inithead(&pool->free_query_records);
+ 
+-   vn_cached_storage_init(&pool->storage, alloc);
++   vn_cached_storage_init(&pool->storage, &pool->base.vk.alloc);
+ 
+    VkCommandPool pool_handle = vn_command_pool_to_handle(pool);
+    VkResult result = vn_call_vkCreateCommandPool(
+@@ -738,7 +738,7 @@ vn_cmd_reset(struct vn_command_buffer *cmd)
+ 
+    vn_cs_encoder_reset(&cmd->cs);
+ 
+-   cmd->base.vk.state = MESA_VK_COMMAND_BUFFER_STATE_INITIAL;
++   vk_command_buffer_reset(&cmd->base.vk);
+ 
+    /* reset cmd builder */
+    vk_free(&cmd->base.vk.pool->alloc, cmd->builder.present_src_images);
+@@ -770,13 +770,14 @@ vn_DestroyCommandPool(VkDevice device,
+    vn_async_vkDestroyCommandPool(dev->primary_ring, device, commandPool,
+                                  NULL);
+ 
++   vn_cached_storage_fini(&pool->storage);
++
++   vn_command_pool_base_fini(&pool->base);
++
+    list_for_each_entry_safe(struct vn_cmd_query_record, record,
+                             &pool->free_query_records, head)
+       vk_free(alloc, record);
+ 
+-   vn_cached_storage_fini(&pool->storage);
+-
+-   vn_command_pool_base_fini(&pool->base);
+    vk_free(alloc, pool);
+ }
+ 
+diff --git a/src/virtio/vulkan/vn_common.c b/src/virtio/vulkan/vn_common.c
+index 605631d26d08e8dc5b8c1ebd33494962b81a284f..fe9c3755c5345eb132b73c46fdb94b84799003f4 100644
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -342,7 +342,10 @@ vn_tls_get_ring(struct vn_instance *instance)
+    mtx_init(&tls_ring->mutex, mtx_plain);
+    tls_ring->instance = instance;
+    list_add(&tls_ring->tls_head, &tls->tls_rings);
++
++   simple_mtx_lock(&instance->ring.tls_rings_mutex);
+    list_add(&tls_ring->vk_head, &instance->ring.tls_rings);
++   simple_mtx_unlock(&instance->ring.tls_rings_mutex);
+ 
+    return tls_ring->ring;
+ }
+diff --git a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_device_memory.c
+index 9291887d4db837b7590086bb608fae282d483945..ff5b88943ad098e9e332191f8e042a3e7a6a5d13 100644
+--- a/src/virtio/vulkan/vn_device_memory.c
++++ b/src/virtio/vulkan/vn_device_memory.c
+@@ -345,7 +345,7 @@ vn_device_memory_emit_report(struct vn_device *dev,
+    }
+    const uint64_t mem_obj_id =
+       (mem_vk->import_handle_type | mem_vk->export_handle_types)
+-         ? mem->base_bo->res_id
++         ? (result != VK_SUCCESS ? 0 : mem->base_bo->res_id)
+          : mem->base.id;
+    const VkMemoryType *mem_type = &dev->physical_device->memory_properties
+                                       .memoryTypes[mem_vk->memory_type_index];
+diff --git a/src/virtio/vulkan/vn_feedback.c b/src/virtio/vulkan/vn_feedback.c
+index 76865e79c5ddaef7f9bb083eec17f6a6a9004923..824f5d2c7d96205a2093fa300d92bd07bc414d6f 100644
+--- a/src/virtio/vulkan/vn_feedback.c
++++ b/src/virtio/vulkan/vn_feedback.c
+@@ -586,6 +586,7 @@ vn_sync_feedback_command(struct vn_device *dev,
+    if (!list_is_empty(&sfb->free_cmds)) {
+       sfb_cmd =
+          list_first_entry(&sfb->free_cmds, struct vn_sync_feedback_cmd, head);
++      vn_feedback_set_counter(sfb_cmd->src_slot, counter);
+       list_move_to(&sfb_cmd->head, &sfb->pending_cmds);
+       sfb->free_cmd_count--;
+    }
+@@ -596,13 +597,13 @@ vn_sync_feedback_command(struct vn_device *dev,
+       if (!sfb_cmd)
+          return VK_NULL_HANDLE;
+ 
++      vn_feedback_set_counter(sfb_cmd->src_slot, counter);
++
+       simple_mtx_lock(&sfb->cmd_mtx);
+       list_add(&sfb_cmd->head, &sfb->pending_cmds);
+       simple_mtx_unlock(&sfb->cmd_mtx);
+    }
+ 
+-   vn_feedback_set_counter(sfb_cmd->src_slot, counter);
+-
+    VkCommandBuffer sfb_cmd_handle = VK_NULL_HANDLE;
+    for (uint32_t i = 0; i < dev->queue_family_count; i++) {
+       if (dev->queue_families[i] == qfi) {
+diff --git a/src/virtio/vulkan/vn_instance.c b/src/virtio/vulkan/vn_instance.c
+index b05edbfd1aa8a5db61b8ce7ec47939c690e3783e..948c59b270986239a3e7dafe5283ff551509b1e7 100644
+--- a/src/virtio/vulkan/vn_instance.c
++++ b/src/virtio/vulkan/vn_instance.c
+@@ -119,6 +119,7 @@ vn_instance_fini_ring(struct vn_instance *instance)
+    list_for_each_entry_safe(struct vn_tls_ring, tls_ring,
+                             &instance->ring.tls_rings, vk_head)
+       vn_tls_destroy_ring(tls_ring);
++   simple_mtx_destroy(&instance->ring.tls_rings_mutex);
+ 
+    vn_ring_destroy(instance->ring.ring);
+ }
+@@ -143,6 +144,7 @@ vn_instance_init_ring(struct vn_instance *instance)
+    if (!instance->ring.ring)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+ 
++   simple_mtx_init(&instance->ring.tls_rings_mutex, mtx_plain);
+    list_inithead(&instance->ring.tls_rings);
+ 
+    vn_watchdog_init(&instance->ring.watchdog);
+diff --git a/src/virtio/vulkan/vn_instance.h b/src/virtio/vulkan/vn_instance.h
+index 7003dc8581c8740f3e9f0f7c32da4c8b2212cf8c..7efc1dfa361e50e755ebfb6a41c6272591acaf37 100644
+--- a/src/virtio/vulkan/vn_instance.h
++++ b/src/virtio/vulkan/vn_instance.h
+@@ -46,6 +46,7 @@ struct vn_instance {
+ 
+    struct {
+       struct vn_ring *ring;
++      simple_mtx_t tls_rings_mutex;
+       struct list_head tls_rings;
+ 
+       struct vn_watchdog watchdog;
+diff --git a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physical_device.c
+index 82f0c4b0e928554a517ffe49a712b4cf8dd9cfee..faebfe72c31111337f71068fe9eb05152d8ec548 100644
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -2011,19 +2011,30 @@ vn_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
+    const struct vn_layered_api_properties *layered_props =
+       &physical_dev->layered_properties;
+ 
+-   vk_common_GetPhysicalDeviceProperties2(physicalDevice, pProperties);
+-
+-   /* Properly fill maint7 layered api properties. */
+    VkPhysicalDeviceLayeredApiPropertiesListKHR *layered_props_list =
+       vk_find_struct(pProperties->pNext,
+                      PHYSICAL_DEVICE_LAYERED_API_PROPERTIES_LIST_KHR);
++
++   /* track app passed count before common helper overrides it */
++   const uint32_t layered_api_count =
++      layered_props_list ? layered_props_list->layeredApiCount : 0;
++
++   vk_common_GetPhysicalDeviceProperties2(physicalDevice, pProperties);
++
++   /* Properly fill maint7 layered api properties. */
+    if (!layered_props_list)
+       return;
+ 
+-   layered_props_list->layeredApiCount = 1;
+-   if (!layered_props_list->pLayeredApis)
++   if (!layered_props_list->pLayeredApis) {
++      layered_props_list->layeredApiCount = 1;
++      return;
++   }
++
++   if (!layered_api_count)
+       return;
+ 
++   layered_props_list->layeredApiCount = 1;
++
+    VN_COPY_STRUCT_GUTS(layered_props_list->pLayeredApis, &layered_props->api,
+                        sizeof(layered_props->api));
+ 
+@@ -2712,10 +2723,11 @@ vn_GetPhysicalDeviceImageFormatProperties2(
+    const VkPhysicalDeviceExternalImageFormatInfo *external_info =
+       vk_find_struct_const(pImageFormatInfo->pNext,
+                            PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
++   if (external_info && !external_info->handleType)
++      external_info = NULL;
++
+    if (external_info) {
+-      if (!external_info->handleType) {
+-         external_info = NULL;
+-      } else if (!(external_info->handleType & supported_handle_types)) {
++      if (!(external_info->handleType & supported_handle_types)) {
+          return vn_error(physical_dev->instance,
+                          VK_ERROR_FORMAT_NOT_SUPPORTED);
+       }
+diff --git a/src/virtio/vulkan/vn_physical_device.h b/src/virtio/vulkan/vn_physical_device.h
+index 2c2f4a9197c35cda21062c923227af6169976082..d812f4d54d50d6eb6523e2f11cf4a12ef026ce79 100644
+--- a/src/virtio/vulkan/vn_physical_device.h
++++ b/src/virtio/vulkan/vn_physical_device.h
+@@ -129,7 +129,7 @@ struct vn_physical_device {
+ 
+    struct vn_image_format_properties_cache image_format_cache;
+ 
+-   bool descriptor_sizes_initialized;
++   atomic_bool descriptor_sizes_initialized;
+    VkDeviceSize descriptor_sizes[VN_NUM_DESCRIPTOR_TYPES];
+ };
+ VK_DEFINE_HANDLE_CASTS(vn_physical_device,
+diff --git a/src/virtio/vulkan/vn_pipeline.c b/src/virtio/vulkan/vn_pipeline.c
+index c84b78ee8133dd2b0377fd49da82dfbdb49aff3b..9a019f0c8e4eaae7e733771d4aa62321419fcd20 100644
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -506,6 +506,8 @@ vn_GetPipelineCacheData(VkDevice device,
+    struct vn_device *dev = vn_device_from_handle(device);
+    struct vn_physical_device *physical_dev = dev->physical_device;
+    struct vn_ring *target_ring = vn_get_target_ring(dev);
++   if (!target_ring)
++      return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+    struct vk_pipeline_cache_header *header = pData;
+    VkResult result;
+@@ -1477,6 +1479,8 @@ vn_fix_graphics_pipeline_create_info_self(
+       fix_tmp->infos[index].pColorBlendState = NULL;
+    if (ignore->pipeline_layout)
+       fix_tmp->infos[index].layout = VK_NULL_HANDLE;
++   if (ignore->render_pass)
++      fix_tmp->infos[index].renderPass = VK_NULL_HANDLE;
+    if (ignore->base_pipeline_handle)
+       fix_tmp->infos[index].basePipelineHandle = VK_NULL_HANDLE;
+ 
+diff --git a/src/virtio/vulkan/vn_renderer_sim_syncobj.c b/src/virtio/vulkan/vn_renderer_sim_syncobj.c
+index 56efbc07c4e40c83c6f8a12d7b9dbf2b8f9999c1..aba2082e259915518d43cc4ddcd7a22c99dd8e97 100644
+--- a/src/virtio/vulkan/vn_renderer_sim_syncobj.c
++++ b/src/virtio/vulkan/vn_renderer_sim_syncobj.c
+@@ -208,7 +208,8 @@ sim_syncobj_wait(struct util_sync_provider *p,
+             continue;
+          }
+          mtx_unlock(&syncobj->mutex);
+-         return -ETIME;
++         errno = ETIME;
++         return -errno;
+       }
+       mtx_unlock(&syncobj->mutex);
+ 
+diff --git a/src/virtio/vulkan/vn_renderer_virtgpu.c b/src/virtio/vulkan/vn_renderer_virtgpu.c
+index 3ac1c5868178716df19831d8ee5c78d592441675..fcccb33d1eba19dcb49523aef1353c514ecb9186 100644
+--- a/src/virtio/vulkan/vn_renderer_virtgpu.c
++++ b/src/virtio/vulkan/vn_renderer_virtgpu.c
+@@ -333,7 +333,14 @@ virtgpu_sync_read(struct vn_renderer *renderer,
+ {
+    struct virtgpu *gpu = (struct virtgpu *)renderer;
+ 
+-   int ret = gpu->sync->query(gpu->sync, &sync->syncobj_handle, val, 1, 0);
++   int ret;
++   if (renderer->info.has_timeline_sync) {
++      ret = gpu->sync->query(gpu->sync, &sync->syncobj_handle, val, 1, 0);
++   } else {
++      ret = gpu->sync->wait(gpu->sync, &sync->syncobj_handle, 1, 0, 0, NULL);
++      *val = !ret;
++      ret = 0;
++   }
+ 
+    return ret ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_SUCCESS;
+ }
+@@ -506,9 +513,11 @@ virtgpu_bo_destroy(struct vn_renderer *renderer, struct vn_renderer_bo *_bo)
+    mtx_lock(&gpu->dma_buf_import_mutex);
+ 
+    /* Check the refcount again after the import lock is grabbed.  Yes, we use
+-    * the double-checked locking anti-pattern.
++    * the double-checked locking anti-pattern. bo->gem_handle can be zero if
++    * another thread has imported and unref to destroy the bo first before the
++    * bo_destroy wakes up on this thread.
+     */
+-   if (vn_refcount_is_valid(&bo->base.refcount)) {
++   if (vn_refcount_is_valid(&bo->base.refcount) || !bo->gem_handle) {
+       mtx_unlock(&gpu->dma_buf_import_mutex);
+       return false;
+    }
+diff --git a/src/virtio/vulkan/vn_sync.c b/src/virtio/vulkan/vn_sync.c
+index f41b124c9538062b3df19f9804440a0aac78c407..cadcd51c8c4a333c724b48f1f115d55eafe7b1d9 100644
+--- a/src/virtio/vulkan/vn_sync.c
++++ b/src/virtio/vulkan/vn_sync.c
+@@ -26,7 +26,7 @@ vn_sync_payload_release_internal(struct vn_device *dev,
+       vn_renderer_sync_destroy(dev->renderer, payload->sync);
+       break;
+    case VN_SYNC_TYPE_TIMELINE_SYNC:
+-      for (uint32_t i = 0; i < dev->queue_count; i++)
++      for (uint32_t i = 0; i < dev->queue_count + 1; i++)
+          vn_renderer_sync_destroy(dev->renderer, payload->syncs[i]);
+       vk_free2(&dev->base.vk.alloc, alloc, payload->syncs);
+       break;
+@@ -214,7 +214,7 @@ vn_WaitForFences(VkDevice device,
+       if (payload->type == VN_SYNC_TYPE_IMPORTED_SYNC_FD) {
+          const int poll_timeout = vn_timeout_to_poll_timeout(timeout);
+          if (payload->fd >= 0 && sync_wait(payload->fd, poll_timeout)) {
+-            result = errno == ETIME ? VK_NOT_READY : VK_ERROR_DEVICE_LOST;
++            result = errno == ETIME ? VK_TIMEOUT : VK_ERROR_DEVICE_LOST;
+             goto out_stack_arr_fini;
+          } else if (waitAll == VK_FALSE) {
+             goto out_stack_arr_fini;
+@@ -615,8 +615,10 @@ vn_SignalSemaphore(VkDevice device, const VkSemaphoreSignalInfo *pSignalInfo)
+    vn_async_vkSignalSemaphore(dev->primary_ring, device, pSignalInfo);
+ 
+    if (payload->type != VN_SYNC_TYPE_TIMELINE_SYNC) {
+-      if (vn_sync_feedback_enabled(&sem->feedback))
++      if (vn_sync_feedback_enabled(&sem->feedback)) {
+          vn_sync_feedback_write(&sem->feedback, pSignalInfo->value);
++         vn_sync_feedback_cmd_recycle(dev, &sem->feedback);
++      }
+       return VK_SUCCESS;
+    }
+ 
+@@ -656,8 +658,11 @@ vn_remove_signaled_semaphores(VkDevice device,
+                                                        relax_state, &val);
+       if (result != VK_SUCCESS)
+          return result;
+-      if (val < values[i])
+-         semaphores[cur++] = semaphores[i];
++      if (val < values[i]) {
++         semaphores[cur] = semaphores[i];
++         values[cur] = values[i];
++         cur++;
++      }
+    }
+ 
+    *count = cur;
+@@ -725,7 +730,7 @@ vn_WaitSemaphores(VkDevice device,
+       return vn_wait_semaphores_legacy(device, pWaitInfo, timeout);
+ 
+    const uint32_t sem_sync_count = dev->queue_count + 1;
+-   VkResult result;
++   VkResult result = VK_SUCCESS;
+ 
+    if (pWaitInfo->flags & VK_SEMAPHORE_WAIT_ANY_BIT) {
+       const uint32_t total_count = sem_sync_count * pWaitInfo->semaphoreCount;
+@@ -740,8 +745,10 @@ vn_WaitSemaphores(VkDevice device,
+          VK_FROM_HANDLE(vn_semaphore, sem, pWaitInfo->pSemaphores[i]);
+ 
+          /* skip wait for zero since syncobj api doesn't like it */
+-         if (!pWaitInfo->pValues[i])
+-            continue;
++         if (!pWaitInfo->pValues[i]) {
++            sync_count = 0;
++            break;
++         }
+ 
+          typed_memcpy(dst_syncs, sem->payload->syncs, sem_sync_count);
+          dst_syncs += sem_sync_count;
+@@ -752,14 +759,16 @@ vn_WaitSemaphores(VkDevice device,
+          sync_count += sem_sync_count;
+       }
+ 
+-      const struct vn_renderer_wait wait = {
+-         .wait_any = true,
+-         .timeout = timeout,
+-         .syncs = syncs,
+-         .sync_values = sync_vals,
+-         .sync_count = sync_count,
+-      };
+-      result = vn_renderer_wait(dev->renderer, &wait);
++      if (sync_count) {
++         const struct vn_renderer_wait wait = {
++            .wait_any = true,
++            .timeout = timeout,
++            .syncs = syncs,
++            .sync_values = sync_vals,
++            .sync_count = sync_count,
++         };
++         result = vn_renderer_wait(dev->renderer, &wait);
++      }
+ 
+       STACK_ARRAY_FINISH(sync_vals);
+       STACK_ARRAY_FINISH(syncs);
+diff --git a/src/virtio/vulkan/vn_wsi.c b/src/virtio/vulkan/vn_wsi.c
+index 93e21e6cdc261cfd2c2b4e9a7444dc1678554f7b..2339297f19942303547ba0c094886f88f37f970a 100644
+--- a/src/virtio/vulkan/vn_wsi.c
++++ b/src/virtio/vulkan/vn_wsi.c
+@@ -793,8 +793,12 @@ vn_wsi_present_async(struct vn_device *dev,
+       cnd_init(&queue->async_present.cond);
+ 
+       if (u_thread_create(&queue->async_present.thread, vn_wsi_present_thread,
+-                          queue) != thrd_success)
++                          queue) != thrd_success) {
++         cnd_destroy(&queue->async_present.cond);
++         mtx_destroy(&queue->async_present.mutex);
++         simple_mtx_destroy(&queue->async_present.queue_mutex);
+          return VK_ERROR_OUT_OF_HOST_MEMORY;
++      }
+    }
+ 
+    mtx_lock(&queue->async_present.mutex);
+@@ -803,8 +807,12 @@ vn_wsi_present_async(struct vn_device *dev,
+    result = queue->async_present.result;
+    if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) {
+       queue->async_present.info = vn_wsi_clone_present_info(dev, pi);
+-      queue->async_present.pending = true;
+-      cnd_signal(&queue->async_present.cond);
++      if (queue->async_present.info) {
++         queue->async_present.pending = true;
++         cnd_signal(&queue->async_present.cond);
++      } else {
++         result = VK_ERROR_OUT_OF_HOST_MEMORY;
++      }
+    }
+    queue->async_present.result = VK_SUCCESS;
+    mtx_unlock(&queue->async_present.mutex);

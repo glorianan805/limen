@@ -1,0 +1,28 @@
+# Metal AIR retains its real source path even with Clang's prefix maps. Build
+# copied, unchanged sources outside personal directories. A digest-derived path
+# is repeatable across machines; mkdir also excludes concurrent users of it.
+# Caller owns the EXIT trap and calls limen_remove_neutral_workspace.
+limen_prepare_neutral_workspace() {
+    limen_component=$1
+    limen_identity=$2
+    limen_original=$3
+    case "$limen_component" in angle|dxmt) ;; *) return 2 ;; esac
+    test "${#limen_identity}" = 64 || return 2
+    case "$limen_identity" in *[!a-f0-9]*) return 2 ;; esac
+    limen_neutral_candidate="/tmp/limen-$limen_component-$limen_identity"
+    mkdir -m 700 "$limen_neutral_candidate" || {
+        echo 'A native graphics build is already using its temporary workspace' >&2
+        return 1
+    }
+    limen_neutral_workspace=$limen_neutral_candidate
+    git clone --shared --no-checkout "$limen_original" "$limen_neutral_workspace/source"
+    # Preserve the pinned Git identity for upstream version generators, but
+    # never copy a previous build or replace the new repository's Git metadata.
+    rsync -a --exclude=.git --exclude=build-limen --exclude='*.xcarchive' \
+        --exclude=WebKitBuild --exclude=DerivedData \
+        "$limen_original/" "$limen_neutral_workspace/source/"
+}
+
+limen_remove_neutral_workspace() {
+    test -z "${limen_neutral_workspace:-}" || rm -rf "$limen_neutral_workspace"
+}

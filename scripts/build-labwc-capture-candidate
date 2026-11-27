@@ -1,0 +1,22 @@
+#!/bin/sh
+# Compile/export only. No default selection, guest disk edit, or runtime package.
+set -eu
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd -P)
+output="$project_dir/build/runtime/labwc-capture-unqualified"
+docker build --platform linux/arm64 --target labwc-build \
+    -t limen-labwc-build-base:0.9.8 -f "$project_dir/tools/runtime-arm64.Dockerfile" "$project_dir/tools"
+docker build --platform linux/arm64 -t limen-labwc-capture:unqualified \
+    -f "$project_dir/tools/labwc-capture-candidate.Dockerfile" "$project_dir/tools"
+container=$(docker create --platform linux/arm64 limen-labwc-capture:unqualified)
+trap 'docker rm "$container" >/dev/null 2>&1 || true' EXIT HUP INT TERM
+mkdir -p "$output/root/opt/limen"
+docker cp "$container:/opt/limen/labwc-capture-unqualified" "$output/root/opt/limen/"
+{
+    printf 'qualification=unqualified\nlabwc_commit=6ab9d3fe464b31eed25fe2126d6b0dfb6cd0bff4\nlabwc_version=0.20.2\nwlroots_version=0.20.1\nwayland_version=1.24.0\nwayland_protocols_version=1.47\nlibdrm_version=2.4.129\nxkbcommon_version=1.8.0\ncursor_disable_fix=not-applied\n'
+    docker inspect --format 'builder_image={{.Id}}' limen-labwc-capture:unqualified
+    shasum -a 256 "$project_dir/tools/runtime-arm64.Dockerfile" "$project_dir/tools/labwc-capture-candidate.Dockerfile"
+    printf 'pixman_version=0.46.0\n'
+    cat "$output/root/opt/limen/labwc-capture-unqualified/share/doc/limen-build/source.sha256"
+} > "$output/build.lock"
+(cd "$output/root" && find opt -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256) > "$output/artifacts.sha256"
+printf '%s\n' "$output"

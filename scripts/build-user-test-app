@@ -1,0 +1,110 @@
+#!/bin/sh
+# Build only. The resulting signed app points at the supplied isolated state.
+set -eu
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+python3 "$project_dir/tools/build_checkout.py" "$project_dir"
+usage() {
+    echo 'usage: scripts/build-user-test-app --data-root ABS --output-root ABS --app ABS --neptune-root ABS [--resume-package | --resume-app]'
+}
+data_root= output_root= app= neptune=
+resume_package=0
+resume_app=0
+while test "$#" -gt 0; do
+    case "$1" in
+        --data-root) data_root=$2; shift 2 ;;
+        --output-root) output_root=$2; shift 2 ;;
+        --app) app=$2; shift 2 ;;
+        --neptune-root) neptune=$2; shift 2 ;;
+        --resume-package) resume_package=1; shift ;;
+        --resume-app) resume_package=1; resume_app=1; shift ;;
+        --help|-h) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
+for path in "$data_root" "$output_root" "$app" "$neptune"; do
+    case "$path" in /*) ;; *) usage >&2; exit 2 ;; esac
+done
+test ! -e "$app" || { echo "app already exists: $app" >&2; exit 1; }
+if test "$resume_package" = 0; then
+    test ! -e "$output_root" || { echo "output root must be fresh: $output_root" >&2; exit 1; }
+else
+    if test "$resume_app" = 1; then resume_input="$output_root/LimenRuntime-5.tar.zst";
+    else resume_input="$output_root/runtime/guest/runtime-root.ext4"; fi
+    test -s "$output_root/source-commit" && test -s "$resume_input" || {
+        echo 'Resume requires the completed guest/package input from this recipe' >&2; exit 1;
+    }
+    # An unused developer harness image isn't part of a user package.
+    rm -f "$output_root/runtime/guest/runtime-dev.ext4"
+fi
+space() {
+    df -h /System/Volumes/Data
+    python3 -c 'import shutil; assert shutil.disk_usage("/System/Volumes/Data").free >= 100 * 1024**3, "Less than 100 GiB free; refusing large build"'
+}
+space
+mkdir -p "$output_root"
+cd "$project_dir"
+if test "$resume_package" = 0; then
+    git rev-parse HEAD > "$output_root/source-commit"
+else
+    git rev-parse HEAD > "$output_root/package-source-commit"
+fi
+export LIMEN_BUILD_JOBS=${LIMEN_BUILD_JOBS:-2}
+export LIMEN_RUNTIME_MANIFEST_PUBLIC_KEY_PATH=${LIMEN_RUNTIME_MANIFEST_PUBLIC_KEY_PATH:-"$project_dir/build/keys/runtime-manifest-development.pub"}
+export LIMEN_RUNTIME_MANIFEST_KEY_ID=${LIMEN_RUNTIME_MANIFEST_KEY_ID:-development}
+export LIMEN_MOLTENVK_SOURCE_DIR="$output_root/moltenvk-source"
+export LIMEN_MOLTENVK_OUTPUT_DIR="$output_root/moltenvk"
+export LIMEN_MOLTENVK_WRAPPER_DIR="$output_root/moltenvk-wrapper"
+export LIMEN_KOSMICKRISP_OUTPUT_DIR="$output_root/kosmickrisp"
+export LIMEN_KOSMICKRISP_SOURCE_DIR="$output_root/kosmickrisp-source"
+export LIMEN_VENUS_HOST_SOURCE_DIR="$output_root/virglrenderer-source"
+export LIMEN_HOST_VIRGL_BUILD_ROOT="$LIMEN_VENUS_HOST_SOURCE_DIR/build-limen"
+export LIMEN_VIRGL_LIB_DIR="$LIMEN_HOST_VIRGL_BUILD_ROOT/src"
+export LIMEN_CGL_RENDERER_SOURCE_DIR="$output_root/virgl-cgl-source"
+export LIMEN_CGL_RENDERER_BUILD_DIR="$output_root/virgl-cgl-build"
+export LIMEN_CGL_RENDERER_OUTPUT_DIR="$output_root/virgl-cgl"
+step() {
+    name=$1; shift
+    space >> "$output_root/$name.log"
+    echo "$(date '+%F %T') $name"
+    nice -n 15 "$@" >> "$output_root/$name.log" 2>&1
+}
+if test "$resume_package" = 0; then
+step host scripts/build-venus-host
+step kosmickrisp scripts/build-kosmickrisp-host
+step cgl scripts/build-virgl-cgl-host
+step venus /usr/bin/env LIMEN_VENUS_VARIANT=mesa-26.2-stable LIMEN_VENUS_DESKTOP_WSI=1 \
+    LIMEN_VENUS_EXPERIMENTAL_BUILD_ROOT="$output_root/venus" scripts/build-venus-guest
+step zink /usr/bin/env LIMEN_ZINK_MESA_VARIANT=mesa-26.2-stable LIMEN_ZINK_DESKTOP=1 \
+    LIMEN_ZINK_DESKTOP_SHADOW=1 LIMEN_ZINK_EXPERIMENTAL_BUILD_ROOT="$output_root/zink" scripts/build-zink-guest
+fi
+export LIMEN_RUNTIME_VENUS_ROOT="$output_root/venus/runtime"
+export LIMEN_RUNTIME_ZINK_ROOT="$output_root/zink/runtime"
+export LIMEN_RUNTIME_REUSE_MESA=1
+export LIMEN_RUNTIME_GUEST_VARIANT=mesa-26.2-stable
+export LIMEN_RUNTIME_DESKTOP_ZINK=1 LIMEN_RUNTIME_LABWC_CURSOR_DISABLE_FIX=1
+export LIMEN_RUNTIME_OUTPUT_ROOT="$output_root/runtime"
+export LIMEN_RUNTIME_NEPTUNE_ROOT="$neptune"
+if test "$resume_package" = 0; then
+    step kernel scripts/build-linux-4k
+    step guest scripts/build-runtime-guest
+fi
+# the player bundle only needs the player seed. Retire the developer seed before
+# package staging so it cannot consume the next step's storage reserve.
+rm -f "$output_root/runtime/guest/runtime-dev.ext4"
+step provenance python3 tools/graphics_provenance.py host \
+    --virgl "$LIMEN_HOST_VIRGL_BUILD_ROOT" --kosmickrisp "$LIMEN_KOSMICKRISP_OUTPUT_DIR" \
+    --moltenvk "$LIMEN_MOLTENVK_OUTPUT_DIR" --cgl "$LIMEN_CGL_RENDERER_OUTPUT_DIR" \
+    --output "$output_root/current-host-graphics.json"
+export LIMEN_GUEST_SEED="$output_root/runtime/guest/runtime-root.ext4"
+export LIMEN_RUNTIME_PACKAGE="$output_root/LimenRuntime-5.tar.zst"
+if test "$resume_app" = 0; then
+step package scripts/build-runtime-package "$LIMEN_RUNTIME_PACKAGE"
+# They are reproducible intermediates, never booted disks or saved user state.
+rm -f "$output_root/runtime/guest/runtime-root.ext4" "$output_root/runtime/guest/runtime-dev.ext4"
+fi
+export LIMEN_TEST_APPLICATION_SUPPORT_ROOT="$data_root/data"
+export LIMEN_TEST_CACHE_ROOT="$data_root/cache"
+export LIMEN_PRERELEASE_SETTINGS_POLICY="$project_dir/config/prerelease-settings-test-all.json"
+export LIMEN_EMBED_RUNTIME_PACKAGE=1 LIMEN_BUNDLE_CGL=1
+step app scripts/build-macos-app "$app"
+echo "Built $app (not launched)"

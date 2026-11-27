@@ -1,0 +1,73 @@
+#!/bin/sh
+# Additional LGPL demuxers for Proton's exact GStreamer 1.22 ABI.
+set -eu
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+source_dir="$project_dir/build/upstream/proton/gstreamer"
+proton_build="$project_dir/build/build/proton-arm64"
+output_dir="$project_dir/build/runtime/proton-media-plugins"
+build_dir="$project_dir/build/build/proton-media-plugins"
+revision=bf6ce1d64a0697e7910826147b48f8f658366a5a
+sdk=registry.gitlab.steamos.cloud/proton/steamrt4/sdk/arm64-llvm@sha256:99db33ac7a587feb12e91150787b5e7ca5380d5506ae019574b44d3c7b611f7a
+test "$(git -C "$source_dir" rev-parse HEAD)" = "$revision"
+test -z "$(git -C "$source_dir" status --porcelain --untracked-files=no)"
+# These headers are outputs of the pinned Proton builder, not Debian 1.26.
+# CI's prepared-component path restores the finished plugin artifact instead.
+test -f "$proton_build/dst-gstreamer-aarch64/include/gstreamer-1.0/gst/gst.h"
+test -f "$proton_build/dst-gst_base-aarch64/include/gstreamer-1.0/gst/rtsp/gstrtspextension.h"
+mkdir -p "$output_dir/lib" "$output_dir/core" "$output_dir/source" "$build_dir"
+build_source=$(mktemp -d "$build_dir/source.XXXXXX")
+trap 'rm -rf "$build_source"' EXIT
+git -C "$source_dir" archive "$revision" | tar -xf - -C "$build_source"
+for patch in "$project_dir"/patches/gstreamer/*.patch; do
+    GIT_CEILING_DIRECTORIES="$build_dir" git -C "$build_source" apply "$patch"
+done
+docker run --rm --platform linux/arm64 --network none --memory 2g --cpus 2 \
+    -v "$build_source:/source:ro" -v "$proton_build:/build/proton:ro" \
+    -v "$output_dir:/out" "$sdk" sh -ec '
+    export PKG_CONFIG_PATH=/build/proton/dst-gstreamer-aarch64/lib/aarch64-linux-gnu/pkgconfig:/build/proton/dst-gst_base-aarch64/lib/aarch64-linux-gnu/pkgconfig:/build/proton/dst-gst_orc-aarch64/lib/aarch64-linux-gnu/pkgconfig
+    test "$(pkg-config --modversion gstreamer-1.0)" = 1.22.5
+    cat > /out/source/config.h <<EOF
+#define VERSION "1.22.5"
+#define PACKAGE "limen-proton-media-plugins"
+#define GETTEXT_PACKAGE "gst-plugins-ugly-1.0"
+#define GST_PACKAGE_NAME "Limen Proton media plugins"
+#define GST_PACKAGE_ORIGIN "https://gstreamer.freedesktop.org/"
+#define GST_LICENSE "LGPL"
+#define GST_LICENSE_UNKNOWN "LGPL"
+EOF
+    cc -shared -fPIC -O2 -DHAVE_CONFIG_H -DBUILDING_GST_RIFF -I/out/source \
+      -ffile-prefix-map=/source=. -ffile-prefix-map=/build/proton=. \
+      $(pkg-config --cflags gstreamer-audio-1.0 gstreamer-tag-1.0) \
+      /source/subprojects/gst-plugins-base/gst-libs/gst/riff/riff.c \
+      /source/subprojects/gst-plugins-base/gst-libs/gst/riff/riff-media.c \
+      /source/subprojects/gst-plugins-base/gst-libs/gst/riff/riff-read.c \
+      -Wl,-soname,libgstriff-1.0.so.0 -o /out/core/libgstriff-1.0.so.0.2205.0 \
+      $(pkg-config --libs gstreamer-audio-1.0 gstreamer-tag-1.0)
+    ln -sf libgstriff-1.0.so.0.2205.0 /out/core/libgstriff-1.0.so.0
+    cc -shared -fPIC -O2 -DHAVE_CONFIG_H -I/out/source \
+      -ffile-prefix-map=/source=. -ffile-prefix-map=/build/proton=. \
+      $(pkg-config --cflags gstreamer-base-1.0 gstreamer-tag-1.0 gstreamer-pbutils-1.0) \
+      /source/subprojects/gst-plugins-bad/gst/mpegdemux/*.c \
+      -o /out/lib/libgstmpegpsdemux.so \
+      $(pkg-config --libs gstreamer-base-1.0 gstreamer-tag-1.0 gstreamer-pbutils-1.0)
+    cc -shared -fPIC -O2 -DHAVE_CONFIG_H -I/out/source \
+      -ffile-prefix-map=/source=. -ffile-prefix-map=/build/proton=. \
+      $(pkg-config --cflags gstreamer-base-1.0 gstreamer-rtp-1.0 gstreamer-video-1.0 gstreamer-audio-1.0 gstreamer-tag-1.0 gstreamer-riff-1.0 gstreamer-rtsp-1.0 gstreamer-sdp-1.0) \
+      /source/subprojects/gst-plugins-ugly/gst/asfdemux/*.c \
+      -o /out/lib/libgstasf.so \
+      $(pkg-config --libs gstreamer-base-1.0 gstreamer-rtp-1.0 gstreamer-video-1.0 gstreamer-audio-1.0 gstreamer-tag-1.0 gstreamer-riff-1.0 gstreamer-rtsp-1.0 gstreamer-sdp-1.0)
+    cc -shared -fPIC -O2 -DHAVE_CONFIG_H -I/out/source \
+      -ffile-prefix-map=/source=. -ffile-prefix-map=/build/proton=. \
+      $(pkg-config --cflags gstreamer-audio-1.0 gstreamer-base-1.0) \
+      /source/subprojects/gst-plugins-bad/gst/adpcmdec/*.c \
+      -o /out/lib/libgstadpcmdec.so \
+      $(pkg-config --libs gstreamer-audio-1.0 gstreamer-base-1.0)
+    for f in /out/lib/*.so; do readelf -h "$f" | grep "Machine:.*AArch64"; done
+    ' > "$output_dir/build.log" 2>&1 || { tail -50 "$output_dir/build.log" >&2; exit 1; }
+# Complete corresponding sources, including the exact generated config/recipe.
+git -C "$source_dir" archive --format=tar --prefix=gstreamer/ "$revision" | gzip -n > "$output_dir/source/gstreamer.tar.gz"
+cp "$0" "$output_dir/source/build-proton-media-plugins"
+cp "$project_dir"/patches/gstreamer/*.patch "$output_dir/source/"
+printf 'gstreamer_revision=%s\nsdk=%s\nbuilder_sha256=%s\n' "$revision" "$sdk" \
+    "$(shasum -a 256 "$0" | awk '{print $1}')" > "$output_dir/build.lock"
+(cd "$output_dir" && find lib core source -type f -exec shasum -a 256 {} \; > artifacts.sha256)

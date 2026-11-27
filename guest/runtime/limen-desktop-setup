@@ -1,0 +1,287 @@
+#!/usr/bin/python3
+"""Install first-use desktop defaults as the desktop user, never as host UID.
+
+Does not replace an existing user's settings or Steam data. Runtime-derived
+panel dimensions live under the session cache, separate from preferences.
+"""
+from __future__ import annotations
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+
+
+OPENBOX_NS_URI = "http://openbox.org/3.4/rc"
+OPENBOX_NS = {"o": OPENBOX_NS_URI}
+
+
+def openbox_tag(name: str) -> str:
+    return f"{{{OPENBOX_NS_URI}}}{name}"
+
+
+def ensure_openbox_limen_keybinds(tree: ET.ElementTree) -> bool:
+    """Bind the keys Limen's window-bar Home, Windows and Close buttons send.
+
+    Openbox's default rc.xml already has W-d and A-F4; older or edited
+    configurations may not, and none binds the window list to a key.
+    """
+    root = tree.getroot()
+    keyboard = root.find("o:keyboard", OPENBOX_NS)
+    if keyboard is None:
+        keyboard = ET.SubElement(root, openbox_tag("keyboard"))
+    existing = {bind.get("key") for bind in keyboard.findall("o:keybind", OPENBOX_NS)}
+    changed = False
+    for key, action, menu in (("W-d", "ToggleShowDesktop", None),
+                              ("W-w", "ShowMenu", "client-list-combined-menu"),
+                              ("A-F4", "Close", None)):
+        if key in existing:
+            continue
+        bind = ET.SubElement(keyboard, openbox_tag("keybind"), {"key": key})
+        node = ET.SubElement(bind, openbox_tag("action"), {"name": action})
+        if menu:
+            ET.SubElement(node, openbox_tag("menu")).text = menu
+        changed = True
+    return changed
+
+
+def ensure_openbox_window_safety(tree: ET.ElementTree, scale: int) -> bool:
+    """Keep ordinary app windows inside the usable desktop.
+
+    Some clients (notably Steam's CEF login window) use enormous sentinel X/Y
+    coordinates and expect the window manager to place them. Openbox otherwise
+    honors those coordinates, leaving a correctly running app millions of
+    pixels off-screen. Do not solve that by forcing every normal application to
+    the centre: doing so destroys normal placement and remembered positions.
+    Only Steam gets a forced initial placement rule; all other clients keep
+    Openbox's ordinary smart placement and remain freely draggable.
+
+    Plank owns the bottom edge and its own work-area behavior; do not add an
+    Openbox bottom margin as well, because that makes the dock float above a
+    second reserved strip.
+    """
+    changed = False
+    root = tree.getroot()
+
+    applications = root.find("o:applications", OPENBOX_NS)
+    if applications is None:
+        applications = ET.SubElement(root, openbox_tag("applications"))
+        changed = True
+    # Remove the old broad rule from earlier Limen desktop revisions.
+    for app in list(applications.findall("o:application", OPENBOX_NS)):
+        if app.get("name") == "*" and app.get("class") == "*" and app.get("type") == "normal":
+            applications.remove(app)
+            changed = True
+
+    rule = next(
+        (
+            app
+            for app in applications.findall("o:application", OPENBOX_NS)
+            if app.get("class") == "steam*"
+            and app.get("type") == "normal"
+        ),
+        None,
+    )
+    if rule is None:
+        rule = ET.SubElement(
+            applications,
+            openbox_tag("application"),
+            {"class": "steam*", "type": "normal"},
+        )
+        changed = True
+    position = rule.find("o:position", OPENBOX_NS)
+    if position is None:
+        position = ET.SubElement(rule, openbox_tag("position"))
+        changed = True
+    if position.get("force") != "yes":
+        position.set("force", "yes")
+        changed = True
+    for name, value in (("x", "center"), ("y", "center"), ("monitor", "1")):
+        node = position.find(f"o:{name}", OPENBOX_NS)
+        if node is None:
+            node = ET.SubElement(position, openbox_tag(name))
+            changed = True
+        if node.text != value:
+            node.text = value
+            changed = True
+    return changed
+
+
+def scaled_status_panel(template: str, scale: int, compact: bool = False) -> str:
+    """Scale tint2's own pixel/Pango metrics once from the immutable template.
+
+    Unlike Xft clients, this panel does not inherit the session's Xft.dpi.
+    Keep its clock, padding and tray at the same logical size at 1x and 2x.
+    Never feed an already generated session file back through this function.
+    """
+    if scale not in (1, 2):
+        raise ValueError("Desktop scale must be 1 or 2")
+    height = 22 if compact else 30
+    font = 9 if compact else 10
+    icon = 14 if compact else 16
+    exec_padding, icon_gap = (5, 3) if compact else (8, 4)
+    replacements = {
+        "panel_size = 100% 30": f"panel_size = 100% {height * scale}",
+        "panel_padding = 8 3 6": (f"panel_padding = {6 * scale} {2 * scale} {4 * scale}"
+                                   if compact else f"panel_padding = {8 * scale} {3 * scale} {6 * scale}"),
+        "systray_icon_size = 18": f"systray_icon_size = {(14 if compact else 18) * scale}",
+        "systray_padding = 6 1 5": (f"systray_padding = {(4 if compact else 6) * scale} "
+                                       f"{scale} {(3 if compact else 5) * scale}"),
+        "execp_font = DejaVu Sans 10": f"execp_font = DejaVu Sans {font * scale}",
+        "execp_icon_w = 16": f"execp_icon_w = {icon * scale}",
+        "execp_icon_h = 16": f"execp_icon_h = {icon * scale}",
+        "execp_padding = 8 0 4": f"execp_padding = {exec_padding * scale} 0 {icon_gap * scale}",
+        "button_max_icon_size = 18": f"button_max_icon_size = {(14 if compact else 18) * scale}",
+        "button_padding = 11 0 0": f"button_padding = {(6 if compact else 11) * scale} 0 0",
+        "time1_format = %a  %b %d     %H:%M": ("time1_format = %a %H:%M" if compact
+                                                else "time1_format = %a  %b %d     %H:%M"),
+        "time1_font = DejaVu Sans 10": f"time1_font = DejaVu Sans {font * scale}",
+        "tooltip_font = DejaVu Sans 10": f"tooltip_font = DejaVu Sans {font * scale}",
+        "clock_padding = 10 0": f"clock_padding = {(6 if compact else 10) * scale} 0",
+        "tooltip_padding = 8 5": f"tooltip_padding = {(6 if compact else 8) * scale} {(4 if compact else 5) * scale}",
+    }
+    return "\n".join(replacements.get(line, line) for line in template.split("\n"))
+
+
+def status_panel_for_mode(template: str, scale: int, mode: str) -> str:
+    if scale not in (1, 2):
+        raise ValueError("Desktop scale must be 1 or 2")
+    match = re.fullmatch(r"(\d+)x(\d+)", mode)
+    if match is None:
+        raise ValueError(f"Invalid desktop mode: {mode}")
+    width, height = (int(value) // scale for value in match.groups())
+    return scaled_status_panel(template, scale, compact=width < 800 or height < 500)
+
+
+def write_status_panel(cache: Path, scale: int, mode: str) -> bool:
+    template = Path("/etc/xdg/tint2/limen.tint2rc").read_text(encoding="utf-8")
+    content = status_panel_for_mode(template, scale, mode)
+    target = cache / "status-panel.tint2rc"
+    if target.exists() and target.read_text(encoding="utf-8") == content:
+        return False
+    temporary = target.with_suffix(".tmp")
+    temporary.write_text(content, encoding="utf-8")
+    temporary.replace(target)
+    return True
+
+
+def install(home: Path, scale: int) -> None:
+    if scale not in (1, 2):
+        raise ValueError("Desktop scale must be 1 or 2")
+    config = Path(os.environ.get("XDG_CONFIG_HOME", str(home / ".config")))
+    cache = Path(os.environ.get("XDG_CACHE_HOME", str(home / ".cache"))) / "limen"
+    cache.mkdir(parents=True, exist_ok=True)
+    for relative in ("picom/picom.conf", "pcmanfm/limen/desktop-items-0.conf"):
+        dest = config / relative
+        if not dest.exists():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(Path("/etc/skel/.config") / relative, dest)
+    gtk = config / "gtk-3.0/settings.ini"
+    if not gtk.exists():
+        gtk.parent.mkdir(parents=True, exist_ok=True)
+        gtk.write_text("[Settings]\ngtk-theme-name=Adwaita\ngtk-application-prefer-dark-theme=1\n"
+                       "gtk-icon-theme-name=Papirus-Dark\ngtk-font-name=DejaVu Sans 10\n"
+                       "gtk-cursor-theme-name=Adwaita\ngtk-cursor-theme-size=24\n", encoding="utf-8")
+    gtk2 = home / ".gtkrc-2.0"
+    if not gtk2.exists():
+        gtk2.write_text('gtk-theme-name="Adwaita-dark"\ngtk-icon-theme-name="Papirus-Dark"\n'
+                        'gtk-font-name="DejaVu Sans 10"\n', encoding="utf-8")
+    rc = config / "openbox/rc.xml"
+    rc_changed = False
+    if not rc.exists():
+        rc.parent.mkdir(parents=True, exist_ok=True)
+        tree = ET.parse("/etc/xdg/openbox/rc.xml")
+        ET.register_namespace("", OPENBOX_NS_URI)
+        for path, value in (("o:theme/o:name", "Limen-Retina" if scale == 2 else "Limen"),
+                            ("o:theme/o:titleLayout", "LIMC"),
+                            ("o:desktops/o:number", "1"),
+                            ("o:placement/o:policy", "Smart"),
+                            ("o:placement/o:center", "yes")):
+            node = tree.find(path, OPENBOX_NS)
+            if node is not None:
+                node.text = value
+        for font in tree.findall("o:theme/o:font", OPENBOX_NS):
+            name, size = font.find("o:name", OPENBOX_NS), font.find("o:size", OPENBOX_NS)
+            if name is not None:
+                name.text = "DejaVu Sans"
+            if size is not None:
+                size.text = "10"
+            weight = font.find("o:weight", OPENBOX_NS)
+            if weight is not None:
+                weight.text = "Normal"
+        menu = tree.find("o:menu", OPENBOX_NS)
+        if menu is not None:
+            for file in list(menu):
+                if file.text == "/var/lib/openbox/debian-menu.xml":
+                    menu.remove(file)
+        rc_changed = True
+    else:
+        tree = ET.parse(rc)
+        ET.register_namespace("", OPENBOX_NS_URI)
+        theme_name = tree.find("o:theme/o:name", OPENBOX_NS)
+        if theme_name is not None and theme_name.text in ("Limen", "Limen-Retina"):
+            wanted = "Limen-Retina" if scale == 2 else "Limen"
+            if theme_name.text != wanted:
+                theme_name.text = wanted
+                rc_changed = True
+    if ensure_openbox_window_safety(tree, scale):
+        rc_changed = True
+    if ensure_openbox_limen_keybinds(tree):
+        rc_changed = True
+    if rc_changed:
+        tree.write(rc, encoding="utf-8", xml_declaration=True)
+    menu = config / "openbox/menu.xml"
+    if not menu.exists():
+        shutil.copyfile("/etc/xdg/openbox/limen-menu.xml", menu)
+
+    # These files must be real INI, with real newline bytes, and writable by
+    # Plank. Generating them here also avoids macOS ownership entering ext4.
+    launchers = config / "plank/dock1/launchers"
+    launchers.mkdir(parents=True, exist_ok=True)
+    for index, name in enumerate(("steam", "browser", "files", "downloads", "terminal")):
+        dest = launchers / f"{index:02d}-limen-{name}.dockitem"
+        if not dest.exists():
+            # Use Plank's current group name. Its legacy-name migration
+            # rewrites every launcher while the dock is starting, which can
+            # drop an item from the first boot's saved order.
+            dest.write_text("[PlankDockItemPreferences]\n"
+                            f"Launcher=file:///usr/share/applications/limen-{name}.desktop\n",
+                            encoding="utf-8")
+            dest.chmod(0o600)
+    marker = config / "limen/dock-defaults-v1"
+    if not marker.exists():
+        schema = "net.launchpad.plank.dock.settings:/net/launchpad/plank/docks/dock1/"
+        for key, value in (("position", "bottom"), ("alignment", "center"),
+                           ("hide-mode", "window-dodge"), ("icon-size", "48"),
+                           ("theme", "Matte"), ("show-dock-item", "false"),
+                           ("zoom-enabled", "false")):
+            subprocess.run(["gsettings", "set", schema, key, value], check=True)
+        dock_items = [f"{index:02d}-limen-{name}.dockitem" for index, name in
+                      enumerate(("steam", "browser", "files", "downloads", "terminal"))]
+        subprocess.run(["gsettings", "set", schema, "dock-items", str(dock_items)], check=True)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("1\n", encoding="ascii")
+    # Let tint2 reserve only a small top status bar. Plank alone owns the
+    # bottom dock/work-area strut; there is no competing bottom taskbar.
+    panel = Path("/etc/xdg/tint2/limen.tint2rc").read_text(encoding="utf-8")
+    (cache / "status-panel.tint2rc").write_text(
+        scaled_status_panel(panel, scale), encoding="utf-8"
+    )
+
+
+if __name__ == "__main__":
+    if os.getuid() == 0:
+        raise SystemExit("Desktop defaults must be installed by the unprivileged desktop user")
+    try:
+        scale = int(os.environ.get("LIMEN_DESKTOP_SCALE", "1"))
+        if len(sys.argv) == 3 and sys.argv[1] == "--status-panel-mode":
+            cache = Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "limen"
+            print("UPDATED" if write_status_panel(cache, scale, sys.argv[2]) else "UNCHANGED")
+        elif len(sys.argv) == 1:
+            install(Path(os.environ["HOME"]), scale)
+        else:
+            raise ValueError("usage: limen-desktop-setup [--status-panel-mode WxH]")
+    except (OSError, ValueError, ET.ParseError, subprocess.CalledProcessError) as exc:
+        raise SystemExit(f"Could not prepare the desktop: {exc}") from exc

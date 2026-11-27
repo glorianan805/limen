@@ -1,0 +1,292 @@
+From: Limen contributors
+Subject: [PATCH] kk: share MSC buffer-address lookups per base pointer
+
+Local patch. Applies after 0187.
+
+0084 resolves each global load, store or atomic through a binary search of
+the submission's address directory before the access. VKD3D-Proton reads
+root descriptors and raw buffers at many constant offsets from one base
+address, so DX12 shaders repeated the search per access: Warframe DX12's
+hot shaders ran 9,000-25,000 instructions per invocation, limited by integer
+and control-flow throughput (Xcode counters, 2026-11-11). Resolve a base
+address once where it is defined and give each base+constant access a fast
+path when the found record covers it; anything else keeps the exact
+per-access search. LIMEN_KK_MSC_ADDRESS_SHARE=0 restores the old lowering,
+and the MSC cache identity records the choice.
+
+Assisted-by: LLM
+---
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+index 20fc662..8cdcf3f 100644
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -55,6 +55,7 @@ struct msc_allocation { uint32_t base, count; };
+ 
+ DEBUG_GET_ONCE_BOOL_OPTION(msc_vertex_log, "LIMEN_KK_MSC_VERTEX_LOG", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(msc_address_log, "LIMEN_KK_MSC_ADDRESS_LOG", false)
++DEBUG_GET_ONCE_BOOL_OPTION(msc_address_share, "LIMEN_KK_MSC_ADDRESS_SHARE", true)
+ 
+ /* Per-draw tables (dynamic buffers, push descriptors, vertex metadata) take
+  * slots from blocks owned by the command buffer. Allocating each table from
+@@ -455,6 +456,7 @@ msc_cache_log(const char *kind, const char *result, const uint8_t key[32])
+    blob_init(&b);
+    const char abi[] = "limen-msc-cache-v6-sm66-val18-root32-runtime256-metal3-bounds-minlod-bias-naninf-pullv2-bdav1-coherentv1-sparsestatusv1-minlodv3-samplerorder-texelmirrorv2-customborderv2";
+    blob_write_bytes(&b, abi, sizeof(abi));
++   blob_write_uint32(&b, debug_get_option_msc_address_share() ? 2u : 1u);
+    /* The identical NIR has different lowering when mutable sampler features
+     * are enabled. Use the same bounded profile as the isolated worker. */
+    blob_write_uint32(&b, msc_compile_features(&dev->vk.enabled_features));
+diff --git a/src/kosmickrisp/vulkan/kk_msc_address_nir.h b/src/kosmickrisp/vulkan/kk_msc_address_nir.h
+index 41e58f3..a472aae 100644
+--- a/src/kosmickrisp/vulkan/kk_msc_address_nir.h
++++ b/src/kosmickrisp/vulkan/kk_msc_address_nir.h
+@@ -31,7 +31,7 @@ msc_address_u64(nir_builder *b, nir_def *words, unsigned component)
+ 
+ static nir_def *
+ msc_address_lookup(nir_builder *b, nir_def *address, unsigned bytes,
+-                      nir_def **offset)
++                      nir_def **offset, nir_def **avail)
+ {
+    nir_def *runtime_index = nir_vulkan_resource_index(b, 2, 32,
+       nir_imm_int(b, 0), .desc_set = 31, .binding = 0,
+@@ -53,10 +53,12 @@ msc_address_lookup(nir_builder *b, nir_def *address, unsigned bytes,
+    nir_variable *hi = nir_local_variable_create(b->impl, glsl_uint_type(), "bda_hi");
+    nir_variable *result = nir_local_variable_create(b->impl, glsl_uint_type(), "bda_heap");
+    nir_variable *result_offset = nir_local_variable_create(b->impl, glsl_uint_type(), "bda_offset");
++   nir_variable *result_avail = nir_local_variable_create(b->impl, glsl_uint_type(), "bda_avail");
+    nir_store_var(b, lo, nir_imm_int(b, 0), 1);
+    nir_store_var(b, hi, count, 1);
+    nir_store_var(b, result, nir_imm_int(b, 0), 1);
+    nir_store_var(b, result_offset, nir_imm_int(b, 0), 1);
++   nir_store_var(b, result_avail, nir_imm_int(b, 0), 1);
+    nir_push_loop(b);
+    nir_def *low = nir_load_var(b, lo), *high = nir_load_var(b, hi);
+    nir_push_if(b, nir_uge(b, low, high));
+@@ -82,17 +84,104 @@ msc_address_lookup(nir_builder *b, nir_def *address, unsigned bytes,
+    tail = msc_address_record_load(b, directory, index, 16);
+    nir_store_var(b, result, nir_channel(b, tail, 2), 1);
+    nir_store_var(b, result_offset, nir_u2u32(b, nir_isub(b, address, base)), 1);
++   nir_store_var(b, result_avail, nir_u2u32(b, nir_umin(b, nir_isub(b, end, address),
++      nir_imm_int64(b, UINT32_MAX))), 1);
+    nir_pop_if(b, NULL);
+    nir_pop_if(b, NULL);
+    *offset = nir_load_var(b, result_offset);
++   if (avail) *avail = nir_load_var(b, result_avail);
+    return msc_address_heap_descriptor(b, nir_load_var(b, result),
+       nir_descriptor_type_storage_buffer);
+ }
+ 
++struct msc_address_state {
++   unsigned lookups, shared;
++   struct hash_table *bases;
++};
++
++struct msc_address_base {
++   nir_def *descriptor, *offset, *avail;
++};
++
++static nir_def *
++msc_address_split(nir_def *address, uint64_t *constant)
++{
++   *constant = 0;
++   if (address->num_components != 1) return address;
++   nir_scalar s = nir_get_scalar(address, 0);
++   for (unsigned i = 0; i < 8 && nir_scalar_is_alu(s) &&
++        nir_scalar_alu_op(s) == nir_op_iadd; i++) {
++      nir_scalar x = nir_scalar_chase_alu_src(s, 0);
++      nir_scalar y = nir_scalar_chase_alu_src(s, 1);
++      if (nir_scalar_is_const(x)) {
++         nir_scalar t = x;
++         x = y;
++         y = t;
++      }
++      if (!nir_scalar_is_const(y)) break;
++      uint64_t k = *constant + nir_scalar_as_uint(y);
++      if (k > (UINT64_C(1) << 30)) break;
++      *constant = k;
++      s = x;
++   }
++   if (s.def->num_components != 1 || s.comp != 0 || s.def == address) {
++      *constant = 0;
++      return address;
++   }
++   return s.def;
++}
++
++static struct msc_address_base *
++msc_address_base_lookup(nir_builder *b, struct msc_address_state *state,
++                        nir_def *base)
++{
++   struct hash_entry *entry = _mesa_hash_table_search(state->bases, base);
++   if (entry) return entry->data;
++   struct msc_address_base *result = ralloc(state->bases, struct msc_address_base);
++   nir_instr *parent = nir_def_instr(base);
++   b->cursor = parent->type == nir_instr_type_phi ?
++      nir_after_phis(parent->block) : nir_after_instr(parent);
++   ++state->lookups;
++   result->descriptor = msc_address_lookup(b, base, 1, &result->offset,
++                                           &result->avail);
++   _mesa_hash_table_insert(state->bases, base, result);
++   return result;
++}
++
++static nir_def *
++msc_address_emit(nir_builder *b, nir_intrinsic_instr *intr, nir_def *descriptor,
++                 nir_def *offset, enum gl_access_qualifier access)
++{
++   switch (intr->intrinsic) {
++   case nir_intrinsic_load_global:
++   case nir_intrinsic_load_global_constant:
++      return nir_load_ssbo(b, intr->def.num_components, intr->def.bit_size,
++         descriptor, offset, .access = access,
++         .align_mul = nir_intrinsic_align_mul(intr),
++         .align_offset = nir_intrinsic_align_offset(intr));
++   case nir_intrinsic_store_global:
++      nir_store_ssbo(b, intr->src[0].ssa, descriptor, offset, .access = access,
++         .align_mul = nir_intrinsic_align_mul(intr),
++         .align_offset = nir_intrinsic_align_offset(intr),
++         .write_mask = nir_intrinsic_write_mask(intr));
++      return NULL;
++   case nir_intrinsic_global_atomic:
++      return nir_ssbo_atomic(b, intr->def.bit_size, descriptor, offset,
++         intr->src[1].ssa, .access = access,
++         .atomic_op = nir_intrinsic_atomic_op(intr));
++   case nir_intrinsic_global_atomic_swap:
++      return nir_ssbo_atomic_swap(b, intr->def.bit_size, descriptor, offset,
++         intr->src[1].ssa, intr->src[2].ssa, .access = access,
++         .atomic_op = nir_intrinsic_atomic_op(intr));
++   default:
++      UNREACHABLE("global address operation");
++   }
++}
++
+ static bool
+-msc_lower_global_address(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++msc_lower_global_address(nir_builder *b, nir_intrinsic_instr *intr,
++                         struct msc_address_state *state)
+ {
+-   unsigned *lookup_count = data;
+    if (intr->intrinsic == nir_intrinsic_barrier) {
+       nir_variable_mode modes = nir_intrinsic_memory_modes(intr);
+       if (!(modes & nir_var_mem_global)) return false;
+@@ -120,41 +209,35 @@ msc_lower_global_address(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+       return false;
+    }
+    assert(bytes <= MSC_ADDRESS_CHUNK_OVERLAP);
+-   ++*lookup_count;
+-   b->cursor = nir_before_instr(&intr->instr);
+-   nir_def *offset;
+-   nir_def *descriptor = msc_address_lookup(b, intr->src[addr_src].ssa,
+-      bytes, &offset);
+    enum gl_access_qualifier access = ACCESS_NON_UNIFORM;
+    if (nir_intrinsic_has_access(intr)) access |= nir_intrinsic_access(intr);
+    if (access & ACCESS_VOLATILE) access |= ACCESS_COHERENT;
+-   nir_def *replacement = NULL;
+-   switch (intr->intrinsic) {
+-   case nir_intrinsic_load_global:
+-   case nir_intrinsic_load_global_constant:
+-      replacement = nir_load_ssbo(b, intr->def.num_components, intr->def.bit_size,
+-         descriptor, offset, .access = access,
+-         .align_mul = nir_intrinsic_align_mul(intr),
+-         .align_offset = nir_intrinsic_align_offset(intr));
+-      break;
+-   case nir_intrinsic_store_global:
+-      nir_store_ssbo(b, intr->src[0].ssa, descriptor, offset, .access = access,
+-         .align_mul = nir_intrinsic_align_mul(intr),
+-         .align_offset = nir_intrinsic_align_offset(intr),
+-         .write_mask = nir_intrinsic_write_mask(intr));
+-      break;
+-   case nir_intrinsic_global_atomic:
+-      replacement = nir_ssbo_atomic(b, intr->def.bit_size, descriptor, offset,
+-         intr->src[1].ssa, .access = access,
+-         .atomic_op = nir_intrinsic_atomic_op(intr));
+-      break;
+-   case nir_intrinsic_global_atomic_swap:
+-      replacement = nir_ssbo_atomic_swap(b, intr->def.bit_size, descriptor, offset,
+-         intr->src[1].ssa, intr->src[2].ssa, .access = access,
+-         .atomic_op = nir_intrinsic_atomic_op(intr));
+-      break;
+-   default:
+-      UNREACHABLE("global address operation");
++   nir_def *address = intr->src[addr_src].ssa;
++   uint64_t constant;
++   nir_def *base = state->bases ? msc_address_split(address, &constant) : address;
++   nir_def *replacement;
++   if (base != address) {
++      struct msc_address_base *shared = msc_address_base_lookup(b, state, base);
++      ++state->shared;
++      b->cursor = nir_before_instr(&intr->instr);
++      nir_def *fits = nir_uge(b, shared->avail,
++         nir_imm_int(b, (uint32_t)(constant + bytes)));
++      nir_push_if(b, fits);
++      nir_def *fast = msc_address_emit(b, intr, shared->descriptor,
++         nir_iadd_imm(b, shared->offset, constant), access);
++      nir_push_else(b, NULL);
++      nir_def *offset;
++      ++state->lookups;
++      nir_def *descriptor = msc_address_lookup(b, address, bytes, &offset, NULL);
++      nir_def *slow = msc_address_emit(b, intr, descriptor, offset, access);
++      nir_pop_if(b, NULL);
++      replacement = fast ? nir_if_phi(b, fast, slow) : NULL;
++   } else {
++      b->cursor = nir_before_instr(&intr->instr);
++      nir_def *offset;
++      ++state->lookups;
++      nir_def *descriptor = msc_address_lookup(b, address, bytes, &offset, NULL);
++      replacement = msc_address_emit(b, intr, descriptor, offset, access);
+    }
+    if (replacement) nir_def_rewrite_uses(&intr->def, replacement);
+    nir_instr_remove(&intr->instr);
+@@ -179,13 +262,46 @@ msc_lower_buffer_addresses(nir_shader *nir)
+       nir_address_format_64bit_global);
+    NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_mem_global,
+       msc_scalarize_global_store, NULL);
+-   unsigned lookup_count = 0;
+-   progress |= nir_shader_intrinsics_pass(nir, msc_lower_global_address,
+-      nir_metadata_none, &lookup_count);
++   if (debug_get_option_msc_address_share()) {
++      NIR_PASS(_, nir, nir_opt_constant_folding);
++      NIR_PASS(_, nir, nir_opt_algebraic);
++      NIR_PASS(_, nir, nir_opt_cse);
++   }
++   struct msc_address_state state = {0};
++   if (debug_get_option_msc_address_share())
++      state.bases = _mesa_pointer_hash_table_create(NULL);
++   nir_foreach_function_impl(impl, nir) {
++      struct util_dynarray accesses;
++      util_dynarray_init(&accesses, NULL);
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type == nir_instr_type_intrinsic)
++               util_dynarray_append_typed(&accesses, nir_intrinsic_instr *,
++                                    nir_instr_as_intrinsic(instr));
++         }
++      }
++      nir_builder b = nir_builder_create(impl);
++      bool impl_progress = false;
++      util_dynarray_foreach(&accesses, nir_intrinsic_instr *, intr)
++         impl_progress |= msc_lower_global_address(&b, *intr, &state);
++      util_dynarray_fini(&accesses);
++      if (state.bases) _mesa_hash_table_clear(state.bases, NULL);
++      nir_progress(impl_progress, impl, nir_metadata_none);
++      progress |= impl_progress;
++   }
++   if (state.bases) _mesa_hash_table_destroy(state.bases, NULL);
+    if (debug_get_option_msc_address_log())
+-      fprintf(stderr, "LIMEN_KK_MSC_ADDRESS stage=%s lookups=%u\n",
+-         _mesa_shader_stage_to_string(nir->info.stage), lookup_count);
+-   if (!lookup_count) return progress;
++      fprintf(stderr, "LIMEN_KK_MSC_ADDRESS stage=%s lookups=%u shared=%u\n",
++         _mesa_shader_stage_to_string(nir->info.stage), state.lookups, state.shared);
++   static uint64_t total_shaders, total_lookups, total_shared;
++   uint64_t shaders = p_atomic_inc_return(&total_shaders);
++   uint64_t lookups = p_atomic_add_return(&total_lookups, state.lookups);
++   uint64_t shared = p_atomic_add_return(&total_shared, state.shared);
++   if (state.lookups && !(shaders % 256))
++      fprintf(stderr, "LIMEN_KK_MSC_ADDRESS_TOTAL shaders=%llu lookups=%llu shared=%llu\n",
++         (unsigned long long)shaders, (unsigned long long)lookups,
++         (unsigned long long)shared);
++   if (!state.lookups) return progress;
+    bool runtime_declared = false;
+    nir_foreach_variable_with_modes(var, nir, nir_var_mem_ubo)
+       runtime_declared |= var->data.descriptor_set == 31 && var->data.binding == 0;

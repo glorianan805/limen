@@ -1,0 +1,260 @@
+From: Limen contributors
+Subject: [PATCH] kk: predicate indirect counts in a raster-disabled vertex draw
+
+Local experiment following Mesa !43697 in-pass vertex-stage direction.
+Keep source reads at the Vulkan draw, write private indirect arguments, then
+use an intra-encoder vertex barrier before consuming them. No game shader
+code, ABI, compiler flags or cache identity change. Emulation, extra
+predicates, pipeline-statistics and unroll draws retain compute predication.
+
+Generated-by: LLM
+Assisted-by: LLM
+---
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index ae6b7ca..683bbe0 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -26,6 +26,7 @@
+ #include "poly/tessellator.h"
+ 
+ #include "vulkan/runtime/vk_render_pass.h"
++#include "vulkan/runtime/vk_instance.h"
+ #include "vulkan/util/vk_format.h"
+ 
+ static void
+@@ -2080,6 +2081,120 @@ kk_convert_to_indirect_draw(struct kk_cmd_buffer *cmd,
+    return true;
+ }
+ 
++/* Returns true if the call succeeds. */
++static bool requires_unroll(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
++                            bool count_stats);
++
++static void
++kk_init_count_vertex(const void *data)
++{
++   struct kk_device *dev = (struct kk_device *)data;
++   const char *source =
++      "#include <metal_stdlib>\nusing namespace metal;\n"
++      "struct Args { device uint *out; const device uint *in; "
++      "const device uint *count; uint stride; uint words; };\n"
++      "vertex void count_vertex(constant Args &p [[buffer(0)]], "
++      "uint i [[vertex_id]]) { "
++      "bool enabled = i < *p.count; "
++      "for(uint j=0;j<p.words;j++) p.out[i*p.words+j] = "
++      "enabled ? p.in[ulong(i)*p.stride+j] : 0u; }\n";
++   mtl_library *lib = mtl_new_library(
++      dev->mtl_compiler_handle, source, kk_device_physical(dev)->info.msl_version,
++      MTL_MATH_MODE_SAFE, MTL_MATH_FLOATING_POINT_FUNCTIONS_PRECISE);
++   if (!lib)
++      return;
++   mtl_function_descriptor *fn =
++      mtl_new_library_function_descriptor(lib, "count_vertex");
++   mtl_render_pipeline_descriptor *desc = mtl_new_render_pipeline_descriptor();
++   mtl_render_pipeline_descriptor_set_vertex_shader(desc, fn);
++   mtl_render_pipeline_descriptor_set_rasterization_enabled(desc, false);
++   dev->count_vertex_pipeline = mtl_new_render_pipeline(dev->mtl_compiler_handle, desc);
++   mtl_release(desc);
++   mtl_release(fn);
++   mtl_release(lib);
++}
++
++static bool
++kk_count_vertex_enabled(struct kk_cmd_buffer *cmd)
++{
++   const char *enabled = getenv("LIMEN_KK_INDIRECT_COUNT_VERTEX");
++   bool value = !enabled || strcmp(enabled, "0");
++   const char *name = kk_cmd_buffer_device(cmd)->vk.physical->instance->app_info.app_name;
++   if (!name)
++      return value;
++   uint64_t hash = 14695981039346656037ull;
++   for (const unsigned char *p = (const unsigned char *)name; *p; ++p)
++      hash = (hash ^ *p) * 1099511628211ull;
++   char key[20];
++   snprintf(key, sizeof(key), "%016" PRIx64 "=", hash);
++   const char *overrides = getenv("LIMEN_KK_INDIRECT_COUNT_VERTEX_APPS");
++   for (const char *p = overrides; p && *p; p = strchr(p, ',')) {
++      if (*p == ',')
++         ++p;
++      if (!strncmp(p, key, 17) && (p[17] == '0' || p[17] == '1') &&
++          (p[18] == ',' || !p[18]))
++         return p[17] == '1';
++   }
++   return value;
++}
++
++static bool
++kk_predicate_count_vertex(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
++{
++   if (!data->indirect || !data->predicate_count ||
++       data->predicate_op[0] != KK_PREDICATE_GT_DRAW_ID)
++      return false;
++   if (!kk_count_vertex_enabled(cmd)) {
++      kk_es_add(KK_ES_COUNT_FALLBACK_OFF);
++      return false;
++   }
++   struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
++   if (cmd->state.shaders[MESA_SHADER_TESS_EVAL] || kk_effective_gs_info(cmd) ||
++       (vs && vs->info.vs.polygon_point)) {
++      kk_es_add(KK_ES_COUNT_FALLBACK_EMULATION);
++      return false;
++   }
++   if (data->predicate_count != 1 || cmd->state.gfx.pipeline_statistics ||
++       cmd->state.gfx.render.view_mask ||
++       requires_unroll(cmd, data, false) || mesa_prim_has_adjacency(data->prim)) {
++      kk_es_add(KK_ES_COUNT_FALLBACK_STATE);
++      return false;
++   }
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   util_call_once_data(&dev->count_vertex_once, kk_init_count_vertex, dev);
++   if (!dev->count_vertex_pipeline) {
++      kk_es_add(KK_ES_COUNT_FALLBACK_PIPELINE);
++      return false;
++   }
++   uint32_t words = data->indexed ? 5 : 4;
++   struct kk_ptr patched = kk_pool_alloc(cmd, (size_t)words * 4 * data->draw_count, 4);
++   struct {
++      uint64_t out, in, count;
++      uint32_t stride, words;
++   } args = {patched.gpu, data->indirect_command.addr, data->predicate_addr[0],
++             data->indirect_command.stride / 4, words};
++   struct kk_ptr params = kk_pool_upload(cmd, &args, sizeof(args), 8);
++   if (!patched.gpu || !params.gpu)
++      return false;
++   mtl_render_encoder *enc = cs_get_render(cmd);
++   mtl_set_address(cmd->argument_table, params.gpu, 0);
++   mtl_render_set_pipeline_state(enc, dev->count_vertex_pipeline);
++   mtl_barrier_after_encoder_stages(enc, MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT,
++                                    MTL_STAGE_VERTEX);
++   mtl_draw_primitives(enc, MTL_PRIMITIVE_TYPE_POINT, 0, data->draw_count, 1, 0);
++   mtl_barrier_after_encoder_stages(enc, MTL_STAGE_VERTEX, MTL_STAGE_VERTEX);
++   mtl_set_address(cmd->argument_table, cmd->state.root_addr, 0);
++   kk_cmd_buffer_dirty_all_gfx(cmd);
++   kk_flush_gfx_state(cmd);
++   data->indirect_command.addr = patched.gpu;
++   data->indirect_command.stride = words * 4;
++   data->predicate_count = 0;
++   kk_es_add(KK_ES_COUNT_VERTEX);
++   for (uint32_t i = 0; i < data->draw_count; ++i)
++      kk_es_add(KK_ES_COUNT_VERTEX_DRAWS);
++   return true;
++}
++
+ /* Returns true if the call succeeds. */
+ static bool
+ kk_predicate_draws(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+@@ -2592,7 +2707,8 @@ requires_unroll_flatshade(struct kk_cmd_buffer *cmd,
+ }
+ 
+ static bool
+-requires_unroll(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
++requires_unroll(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
++                 bool count_stats)
+ {
+    /* No need to unroll for tessellation. Robustness is handled by tessellator,
+     * restart is not supported for patch lists, and flat-shading does not have a
+@@ -2606,24 +2722,29 @@ requires_unroll(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+ 
+    /* Metal does not support triangle fans */
+    if (data->prim == MESA_PRIM_TRIANGLE_FAN) {
+-      kk_es_add(KK_ES_UNROLL_FAN);
++      if (count_stats)
++         kk_es_add(KK_ES_UNROLL_FAN);
+       return true;
+    }
+ 
+    if (requires_unroll_index_promotion(data)) {
+-      kk_es_add(KK_ES_UNROLL_PROMOTE);
++      if (count_stats)
++         kk_es_add(KK_ES_UNROLL_PROMOTE);
+       return true;
+    }
+    if (requires_unroll_robustness(cmd, data)) {
+-      kk_es_add(KK_ES_UNROLL_ROBUST);
++      if (count_stats)
++         kk_es_add(KK_ES_UNROLL_ROBUST);
+       return true;
+    }
+    if (requires_unroll_restart(cmd, data)) {
+-      kk_es_add(KK_ES_UNROLL_RESTART);
++      if (count_stats)
++         kk_es_add(KK_ES_UNROLL_RESTART);
+       return true;
+    }
+    if (requires_unroll_flatshade(cmd, data)) {
+-      kk_es_add(KK_ES_UNROLL_FLATSHADE);
++      if (count_stats)
++         kk_es_add(KK_ES_UNROLL_FLATSHADE);
+       return true;
+    }
+    return false;
+@@ -3195,7 +3316,8 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+       dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT;
+ 
+    /* Convert to indirect and process predicates. Skip draw if we fail. */
+-   if (data->predicate_count > 0 && !kk_predicate_draws(cmd, data))
++   if (data->predicate_count > 0 && !kk_predicate_count_vertex(cmd, data) &&
++       !kk_predicate_draws(cmd, data))
+       return;
+ 
+    bool tess = cmd->state.shaders[MESA_SHADER_TESS_EVAL];
+@@ -3211,7 +3333,7 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+       return;
+ 
+    /* Unroll geometry. Skip draw if we fail. */
+-   if (requires_unroll(cmd, data) && !kk_unroll_geometry(cmd, data))
++   if (requires_unroll(cmd, data, true) && !kk_unroll_geometry(cmd, data))
+       return;
+ 
+    if (!geom && mesa_prim_has_adjacency(data->prim) &&
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index f31dc4d..3e2c626 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -105,6 +105,8 @@ struct kk_device {
+    /* Geomtry heap */
+    struct kk_bo *heap;
+    util_once_flag heap_init_once;
++   util_once_flag count_vertex_once;
++   mtl_render_pipeline_state *count_vertex_pipeline;
+ };
+ 
+ VK_DEFINE_HANDLE_CASTS(kk_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
+diff --git a/src/kosmickrisp/vulkan/kk_device_lib.c b/src/kosmickrisp/vulkan/kk_device_lib.c
+index 502099e..0e0e23b 100644
+--- a/src/kosmickrisp/vulkan/kk_device_lib.c
++++ b/src/kosmickrisp/vulkan/kk_device_lib.c
+@@ -82,6 +82,7 @@ kk_device_init_lib(struct kk_device *dev)
+ void
+ kk_device_finish_lib(struct kk_device *dev)
+ {
++   mtl_release(dev->count_vertex_pipeline);
+    for (uint32_t i = 0; i < LIBKK_NUM_PROGRAMS; ++i)
+       mtl_release(dev->precompiled_cache.shaders[i].pipeline);
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_encoder_stats.h b/src/kosmickrisp/vulkan/kk_encoder_stats.h
+index e81e54c..81562d6 100644
+--- a/src/kosmickrisp/vulkan/kk_encoder_stats.h
++++ b/src/kosmickrisp/vulkan/kk_encoder_stats.h
+@@ -61,6 +61,12 @@ enum kk_es {
+    KK_ES_PREDICATE_CALLS,
+    KK_ES_PREDICATE_COUNT_KERNELS,
+    KK_ES_PREDICATE_CONDITIONAL_KERNELS,
++   KK_ES_COUNT_VERTEX,
++   KK_ES_COUNT_VERTEX_DRAWS,
++   KK_ES_COUNT_FALLBACK_OFF,
++   KK_ES_COUNT_FALLBACK_EMULATION,
++   KK_ES_COUNT_FALLBACK_STATE,
++   KK_ES_COUNT_FALLBACK_PIPELINE,
+    KK_ES_COUNT
+ };
+ 
+@@ -175,6 +181,8 @@ kk_es_maybe_print(void)
+       "robust_indirect_skipped", "tess_batches", "tess_batched_draws",
+       "heap_peak_kb", "heap_samples", "heap_samples_dropped",
+       "predicate_calls", "predicate_count_kernels", "predicate_conditional_kernels",
++      "count_vertex", "count_vertex_draws", "count_fallback_off",
++      "count_fallback_emulation", "count_fallback_state", "count_fallback_pipeline",
+    };
+    if (!kk_es_enabled())
+       return;

@@ -1,0 +1,8 @@
+schema_version = 1
+title_id = "steam-480"
+
+[graphics]
+stack = "dxmt"
+
+[graphics.option_values]
+graphics-debug = true

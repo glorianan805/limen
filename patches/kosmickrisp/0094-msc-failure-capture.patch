@@ -1,0 +1,335 @@
+Subject: msc failure capture
+
+Assisted-by: LLM
+
+diff --git a/src/compiler/nir/nir.h b/src/compiler/nir/nir.h
+--- a/src/compiler/nir/nir.h
++++ b/src/compiler/nir/nir.h
+@@ -4353,6 +4353,9 @@
+    /** Size of the constant data associated with the shader, in bytes */
+    unsigned constant_data_size;
+ 
++   void *limen_msc_source;
++   unsigned limen_msc_source_size;
++
+    nir_xfb_info *xfb_info;
+ 
+    unsigned printf_info_count;
+diff --git a/src/compiler/nir/nir_clone.c b/src/compiler/nir/nir_clone.c
+--- a/src/compiler/nir/nir_clone.c
++++ b/src/compiler/nir/nir_clone.c
+@@ -862,6 +862,10 @@
+    ns->scratch_size = s->scratch_size;
+ 
+    ns->constant_data_size = s->constant_data_size;
++   ns->limen_msc_source_size = s->limen_msc_source_size;
++   if (s->limen_msc_source_size)
++      ns->limen_msc_source = ralloc_memdup(ns, s->limen_msc_source,
++                                         s->limen_msc_source_size);
+    if (s->constant_data_size > 0) {
+       ns->constant_data = ralloc_memdup(ns, s->constant_data,
+                                         s->constant_data_size);
+diff --git a/src/compiler/nir/nir_serialize.c b/src/compiler/nir/nir_serialize.c
+--- a/src/compiler/nir/nir_serialize.c
++++ b/src/compiler/nir/nir_serialize.c
+@@ -2261,6 +2261,10 @@
+    if (nir->constant_data_size > 0)
+       blob_write_bytes(blob, nir->constant_data, nir->constant_data_size);
+ 
++   blob_write_uint32(blob, nir->limen_msc_source_size);
++   if (nir->limen_msc_source_size)
++      blob_write_bytes(blob, nir->limen_msc_source, nir->limen_msc_source_size);
++
+    write_xfb_info(&ctx, nir->xfb_info);
+ 
+    if (nir->info.uses_printf)
+@@ -2340,6 +2344,12 @@
+                       ctx.nir->constant_data_size);
+    }
+ 
++   ctx.nir->limen_msc_source_size = blob_read_uint32(blob);
++   if (ctx.nir->limen_msc_source_size) {
++      ctx.nir->limen_msc_source = ralloc_size(ctx.nir, ctx.nir->limen_msc_source_size);
++      blob_copy_bytes(blob, ctx.nir->limen_msc_source, ctx.nir->limen_msc_source_size);
++   }
++
+    ctx.nir->xfb_info = read_xfb_info(&ctx);
+ 
+    if (ctx.nir->info.uses_printf) {
+diff --git a/src/vulkan/runtime/vk_nir.c b/src/vulkan/runtime/vk_nir.c
+--- a/src/vulkan/runtime/vk_nir.c
++++ b/src/vulkan/runtime/vk_nir.c
+@@ -167,6 +167,31 @@
+ 
+    nir->info.internal = internal;
+ 
++   const char *dump_dir = getenv("LIMEN_KK_MSC_DUMP_DIR");
++   if (dump_dir && dump_dir[0] == '/' && spirv_size_B <= UINT32_MAX) {
++      struct blob source;
++      blob_init(&source);
++      blob_write_uint32(&source, spirv_size_B);
++      blob_write_bytes(&source, spirv_data, spirv_size_B);
++      blob_write_string(&source, entrypoint_name);
++      blob_write_uint32(&source, spec_info ? spec_info->mapEntryCount : 0);
++      if (spec_info) {
++         for (unsigned i = 0; i < spec_info->mapEntryCount; i++) {
++            blob_write_uint32(&source, spec_info->pMapEntries[i].constantID);
++            blob_write_uint32(&source, spec_info->pMapEntries[i].offset);
++            blob_write_uint64(&source, spec_info->pMapEntries[i].size);
++         }
++         blob_write_uint64(&source, spec_info->dataSize);
++         blob_write_bytes(&source, spec_info->pData, spec_info->dataSize);
++      }
++      if (!source.out_of_memory && source.size <= UINT32_MAX) {
++         nir->limen_msc_source_size = source.size;
++         nir->limen_msc_source = ralloc_memdup(nir, source.data, source.size);
++         if (!nir->limen_msc_source) nir->limen_msc_source_size = 0;
++      }
++      blob_finish(&source);
++   }
++
+    /* We have to lower away local constant initializers right before we
+     * inline functions.  That way they get properly initialized at the top
+     * of the function and not at the top of its caller.
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -310,6 +310,8 @@
+    return ok;
+ }
+ 
++#include "kk_msc_dump.h"
++
+ static void
+ msc_cache_kind_key(const uint8_t key[32], uint32_t kind, uint8_t result[32])
+ {
+@@ -874,6 +876,7 @@
+ msc_log(void *ctx, const char *message)
+ {
+    (void)ctx;
++   snprintf(msc_dump_diagnostic, sizeof(msc_dump_diagnostic), "%s", message);
+    fprintf(stderr, "LIMEN_KK_MSC dxil=%s\n", message);
+ }
+ 
+@@ -1264,6 +1267,8 @@
+          if (code == IRErrorCodeFP64Usage) *rejection = KK_MSC_CACHE_REJECT_FP64;
+       }
+       fprintf(stderr, "LIMEN_KK_MSC error=%u payload=%s\n", code, (const char *)p_IRErrorGetPayload(error));
++      snprintf(msc_dump_diagnostic, sizeof(msc_dump_diagnostic), "error=%u payload=%s",
++               code, (const char *)p_IRErrorGetPayload(error));
+       p_IRErrorDestroy(error);
+    }
+    *reason = "MSC conversion failed";
+@@ -1361,8 +1366,8 @@
+ }
+ 
+ 
+-bool
+-kk_msc_compile_stage(struct kk_device *dev, struct vk_shader_compile_info *info,
++static bool
++msc_compile_stage(struct kk_device *dev, struct vk_shader_compile_info *info,
+                       const struct vk_graphics_pipeline_state *state,
+                       const VkAllocationCallbacks *alloc, struct vk_shader **out,
+                       const char **reason)
+@@ -1411,6 +1416,21 @@
+       }
+ finished:
+       if (keyed) [cache end:key];
++      return ok;
++   }
++}
++
++bool
++kk_msc_compile_stage(struct kk_device *dev, struct vk_shader_compile_info *info,
++                     const struct vk_graphics_pipeline_state *state,
++                     const VkAllocationCallbacks *alloc, struct vk_shader **out,
++                     const char **reason)
++{
++   @autoreleasepool {
++      msc_dump_diagnostic[0] = 0;
++      NSString *dump = msc_dump_begin(dev, info, state);
++      bool ok = msc_compile_stage(dev, info, state, alloc, out, reason);
++      msc_dump_end(dump, ok, *reason);
+       return ok;
+    }
+ }
+@@ -1507,8 +1527,8 @@
+    }
+ }
+ 
+-bool
+-kk_msc_compile(struct kk_device *dev, uint32_t count,
++static bool
++msc_compile(struct kk_device *dev, uint32_t count,
+                struct vk_shader_compile_info *infos,
+                const struct vk_graphics_pipeline_state *state,
+                const VkAllocationCallbacks *alloc, struct vk_shader **out,
+@@ -1535,6 +1555,23 @@
+       out[i] = NULL;
+    }
+    return false;
++}
++
++bool
++kk_msc_compile(struct kk_device *dev, uint32_t count,
++               struct vk_shader_compile_info *infos,
++               const struct vk_graphics_pipeline_state *state,
++               const VkAllocationCallbacks *alloc, struct vk_shader **out,
++               const char **reason)
++{
++   @autoreleasepool {
++      bool ok = msc_compile(dev, count, infos, state, alloc, out, reason);
++      if (!ok) {
++         for (unsigned i = 0; i < count; i++)
++            msc_dump_end(msc_dump_begin(dev, &infos[i], state), false, *reason);
++      }
++      return ok;
++   }
+ }
+ 
+ void
+diff --git a/src/kosmickrisp/vulkan/kk_msc_dump.h b/src/kosmickrisp/vulkan/kk_msc_dump.h
+new file mode 100644
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_msc_dump.h
+@@ -0,0 +1,140 @@
++#ifndef KK_MSC_DUMP_H
++#define KK_MSC_DUMP_H
++
++static _Thread_local char msc_dump_diagnostic[4096];
++
++static NSString *
++msc_dump_begin(struct kk_device *dev, const struct vk_shader_compile_info *info,
++               const struct vk_graphics_pipeline_state *state)
++{
++   const char *directory = getenv("LIMEN_KK_MSC_DUMP_DIR");
++   if (!directory || directory[0] != '/') return nil;
++   NSString *root = [@(directory) stringByResolvingSymlinksInPath];
++   if (![root containsString:@"/limen-diagnostics/"]) {
++      fprintf(stderr, "LIMEN_KK_MSC dump refused: directory must be under limen-diagnostics/\n");
++      return nil;
++   }
++   uint8_t key[32];
++   if (!dev->msc || !msc_cache_key(dev->msc->cache, info, state, key)) {
++      struct blob blob;
++      blob_init(&blob);
++      nir_serialize(&blob, info->nir, true);
++      if (blob.out_of_memory || blob.size > UINT32_MAX) {
++         blob_finish(&blob);
++         return nil;
++      }
++      CC_SHA256(blob.data, (CC_LONG)blob.size, key);
++      blob_finish(&blob);
++   }
++   NSString *path = [[root stringByAppendingPathComponent:msc_key_string(key)]
++      stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
++   NSError *error = nil;
++   if (![[NSFileManager defaultManager] createDirectoryAtPath:path
++         withIntermediateDirectories:YES
++         attributes:@{NSFilePosixPermissions:@0700} error:&error]) {
++      fprintf(stderr, "LIMEN_KK_MSC dump directory failed: %s\n", error.description.UTF8String);
++      return nil;
++   }
++   NSMutableDictionary *record = [NSMutableDictionary dictionaryWithDictionary:@{
++      @"schema":@1, @"cache_key":msc_key_string(key), @"stage":@(info->stage),
++      @"reason":@"compilation in progress; abnormal termination if never completed",
++      @"strict":@(kk_msc_strict()), @"graphics":@(state != NULL),
++      @"shader_flags":@(info->flags), @"next_stage_mask":@(info->next_stage_mask),
++      @"converter_sha256":msc_key_string(msc_hash),
++   }];
++   struct blob_reader source;
++   blob_reader_init(&source, info->nir->limen_msc_source, info->nir->limen_msc_source_size);
++   if (info->nir->limen_msc_source_size) {
++      uint32_t bytes = blob_read_uint32(&source);
++      const void *spirv = blob_read_bytes(&source, bytes);
++      const char *entry = blob_read_string(&source);
++      if (!source.overrun && spirv && entry) {
++         [[NSData dataWithBytes:spirv length:bytes] writeToFile:
++            [path stringByAppendingPathComponent:@"shader.spv"] atomically:YES];
++         record[@"entry_point"] = @(entry);
++      }
++      [[NSData dataWithBytes:info->nir->limen_msc_source length:info->nir->limen_msc_source_size]
++         writeToFile:[path stringByAppendingPathComponent:@"source.bin"] atomically:YES];
++   }
++   record[@"source_available"] = @(info->nir->limen_msc_source_size != 0);
++   NSMutableArray *ranges = [NSMutableArray array];
++   for (unsigned i = 0; i < info->push_constant_range_count; i++) {
++      const VkPushConstantRange *r = &info->push_constant_ranges[i];
++      [ranges addObject:@{@"stages":@(r->stageFlags), @"offset":@(r->offset), @"size":@(r->size)}];
++   }
++   record[@"push_constant_ranges"] = ranges;
++   NSMutableArray *sets = [NSMutableArray array];
++   for (unsigned s = 0; s < info->set_layout_count; s++) {
++      if (!info->set_layouts[s]) continue;
++      const struct kk_descriptor_set_layout *set = vk_to_kk_descriptor_set_layout(info->set_layouts[s]);
++      NSMutableArray *bindings = [NSMutableArray array];
++      for (unsigned b = 0; b < set->binding_count; b++) {
++         const struct kk_descriptor_set_binding_layout *binding = &set->binding[b];
++         [bindings addObject:@{@"binding":@(b), @"type":@(binding->type),
++            @"array_size":@(binding->array_size), @"offset":@(binding->offset),
++            @"stride":@(binding->stride), @"dynamic_index":@(binding->dynamic_buffer_index),
++            @"immutable_samplers":@(binding->immutable_samplers != NULL)}];
++      }
++      [sets addObject:@{@"set":@(s), @"flags":@(set->flags), @"bindings":bindings}];
++   }
++   record[@"descriptor_sets"] = sets;
++   const struct vk_features *f = &dev->vk.enabled_features;
++   record[@"features"] = @{
++      @"minLod":@(f->minLod), @"customBorderColors":@(f->customBorderColors),
++      @"samplerFilterMinmax":@(f->samplerFilterMinmax), @"nullDescriptor":@(f->nullDescriptor),
++      @"robustBufferAccess":@(f->robustBufferAccess), @"robustBufferAccess2":@(f->robustBufferAccess2),
++      @"robustImageAccess":@(f->robustImageAccess), @"robustImageAccess2":@(f->robustImageAccess2),
++      @"sparseBinding":@(f->sparseBinding), @"sparseResidencyBuffer":@(f->sparseResidencyBuffer),
++      @"sparseResidencyImage2D":@(f->sparseResidencyImage2D),
++      @"shaderResourceResidency":@(f->shaderResourceResidency),
++      @"vulkanMemoryModel":@(f->vulkanMemoryModel), @"multiview":@(f->multiview),
++      @"gpu_apple_family":@(kk_device_physical(dev)->info.gpu_apple_family),
++   };
++   if (info->robustness) {
++      record[@"robustness"] = @{
++         @"storage_buffers":@(info->robustness->storage_buffers),
++         @"uniform_buffers":@(info->robustness->uniform_buffers),
++         @"vertex_inputs":@(info->robustness->vertex_inputs),
++         @"images":@(info->robustness->images),
++      };
++   }
++   struct blob nir;
++   blob_init(&nir);
++   nir_serialize(&nir, info->nir, true);
++   if (!nir.out_of_memory)
++      [[NSData dataWithBytes:nir.data length:nir.size]
++         writeToFile:[path stringByAppendingPathComponent:@"shader.nir"] atomically:YES];
++   blob_finish(&nir);
++   NSData *json = [NSJSONSerialization dataWithJSONObject:record options:NSJSONWritingPrettyPrinted error:&error];
++   if (!json || ![json writeToFile:[path stringByAppendingPathComponent:@"failure.json"] atomically:YES])
++      fprintf(stderr, "LIMEN_KK_MSC dump metadata failed\n");
++   return path;
++}
++
++static void
++msc_dump_end(NSString *path, bool ok, const char *reason)
++{
++   if (!path) return;
++   if (ok) {
++      [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
++      NSString *parent = path.stringByDeletingLastPathComponent;
++      if ([[[NSFileManager defaultManager] contentsOfDirectoryAtPath:parent error:nil] count] == 0)
++         [[NSFileManager defaultManager] removeItemAtPath:parent error:nil];
++      return;
++   }
++   NSString *json_path = [path stringByAppendingPathComponent:@"failure.json"];
++   NSData *json = [NSData dataWithContentsOfFile:json_path];
++   NSMutableDictionary *record = json ? [[NSJSONSerialization JSONObjectWithData:
++      json options:NSJSONReadingMutableContainers error:nil] mutableCopy] : nil;
++   if (record) {
++      record[@"reason"] = reason ? @(reason) : @"unknown compiler failure";
++      record[@"diagnostic"] = @(msc_dump_diagnostic);
++      record[@"completed"] = @YES;
++      [[NSJSONSerialization dataWithJSONObject:record options:NSJSONWritingPrettyPrinted error:nil]
++         writeToFile:json_path atomically:YES];
++      [record release];
++   }
++   fprintf(stderr, "LIMEN_KK_MSC failure_dump=%s reason=%s\n", path.UTF8String, reason ? reason : "unknown");
++}
++
++#endif

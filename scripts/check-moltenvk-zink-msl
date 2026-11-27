@@ -1,0 +1,31 @@
+#!/bin/sh
+# Native compiler checks; no windows, VM, focus changes or timing baseline.
+set -eu
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+component=${LIMEN_MOLTENVK_OUTPUT_DIR:-"$project_dir/build/runtime/moltenvk"}
+result_dir=${1:?usage: check-moltenvk-zink-msl NEW_RESULT_DIRECTORY}
+test ! -e "$result_dir" || { echo 'choose a new result directory' >&2; exit 2; }
+mkdir -p "$result_dir"
+result_dir=$(CDPATH='' cd -- "$result_dir" && pwd)
+test -f "$component/compiler/include/spirv_msl.hpp"
+test -f "$component/compiler/libSPIRVCross.a"
+(cd "$component/compiler" && shasum -a 256 libSPIRVCross.a include/*) > "$result_dir/compiler.sha256"
+cp "$component/build.lock" "$result_dir/build.lock"
+for fixture in msl_reserved_types mesh_uniform_array; do
+    clang++ -std=c++17 -arch arm64 -DSPIRV_CROSS_NAMESPACE_OVERRIDE=MVK_spirv_cross \
+        -I "$component/compiler/include" "$project_dir/tools/tests/$fixture.cpp" \
+        "$component/compiler/libSPIRVCross.a" -o "$result_dir/$fixture"
+done
+spirv-as --target-env vulkan1.0 "$project_dir/tools/tests/msl_reserved_types.asm.frag" -o "$result_dir/reserved.spv"
+"$result_dir/msl_reserved_types" "$result_dir/reserved.spv" "$result_dir/reserved"
+glslangValidator -V "$project_dir/tools/tests/mesh_uniform_array.vert" -o "$result_dir/one.spv"
+glslangValidator -V -DDESCRIPTOR_COUNT=2 "$project_dir/tools/tests/mesh_uniform_array.vert" -o "$result_dir/two.spv"
+glslangValidator -V "$project_dir/tools/tests/mesh_uniform_array.geom" -o "$result_dir/geometry.spv"
+for fixture in one two geometry; do
+    "$result_dir/mesh_uniform_array" "$result_dir/$fixture.spv" "$result_dir/$fixture.metal"
+done
+for fixture in reserved-direct reserved-argument one two geometry; do
+    xcrun -sdk macosx metal -c "$result_dir/$fixture.metal" -o "$result_dir/$fixture.air" \
+        > "$result_dir/$fixture.log" 2>&1
+done
+echo 'Five native Metal compiler checks passed (robustness remains a separate open regression).'

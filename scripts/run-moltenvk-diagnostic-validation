@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""Run the existing validation harness with one explicit diagnostic MoltenVK."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+import sys
+
+
+ROOT = Path(__file__).resolve().parents[1]
+TOOLS = ROOT / "tools"
+sys.path.insert(0, str(TOOLS))
+
+import run_proton_validation as validation  # noqa: E402
+
+
+def main() -> int:
+    library = Path(
+        os.environ.get(
+            "LIMEN_MOLTENVK_DIAGNOSTIC_LIBRARY",
+            ROOT / "build/runtime/moltenvk-semaphore-debug/libMoltenVK.dylib",
+        )
+    ).expanduser().resolve()
+    if not library.is_file():
+        raise SystemExit(f"diagnostic MoltenVK does not exist: {library}")
+
+    original = validation.configure_host_vulkan_environment
+
+    def configure(environment: dict[str, str], root: Path, name: str):
+        lane = original(environment, root, name)
+        if name != "moltenvk":
+            raise RuntimeError(
+                "run-moltenvk-diagnostic-validation requires the MoltenVK host lane"
+            )
+        environment["VIRGL_VULKAN_LIBRARY"] = str(library)
+        return lane
+
+    validation.configure_host_vulkan_environment = configure
+    digest = hashlib.sha256(library.read_bytes()).hexdigest()
+    print(f"LIMEN_MOLTENVK_DIAGNOSTIC_LIBRARY:{library}", flush=True)
+    print(f"LIMEN_MOLTENVK_DIAGNOSTIC_SHA256:{digest}", flush=True)
+    return validation.main()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

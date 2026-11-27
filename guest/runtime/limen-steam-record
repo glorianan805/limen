@@ -1,0 +1,11 @@
+#!/bin/sh
+# A prepared, opt-in recording shortcut. Never starts a game.
+set -eu
+launcher=/mnt/mac/Shared/LimenSettings/msc-capture/start-steam-capture.sh
+if ! test -r "$launcher"; then
+    echo 'LIMEN_RECORDING_UNAVAILABLE:prepared launcher missing' >&2
+    /usr/local/bin/limen-quick-settings --error 'Recording Isn’t Ready' \
+        'Prepare recording again, then open Record With Steam.' || true
+    exit 1
+fi
+exec /bin/sh "$launcher"

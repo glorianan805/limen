@@ -1,0 +1,53 @@
+#!/bin/sh
+# Build the canonical encoder for the native Linux ARM64 release job. macOS
+# uses its separately reviewed ARM64 zstd 1.5.7 bottle. Not a shipping VMM tool.
+set -eu
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+version=1.5.7
+source_sha=eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
+sdk=limen-fex-builder:debian-trixie-arm64
+archive="$project_dir/build/upstream/zstd-$version.tar.gz"
+work="$project_dir/build/build/zstd-host"
+output="$project_dir/build/runtime/zstd-host"
+case "$(uname -s):$(uname -m)" in
+    Linux:aarch64|Linux:arm64) ;;
+    *) test "${LIMEN_ZSTD_BUILD_ONLY:-0}" = 1 || { echo 'The release encoder requires native Linux ARM64' >&2; exit 2; } ;;
+esac
+mkdir -p "$(dirname -- "$archive")" "$work" "$output/bin"
+if ! test -f "$archive"; then
+    curl --fail --location --output "$archive.download" \
+        "https://github.com/facebook/zstd/releases/download/v$version/zstd-$version.tar.gz"
+    mv "$archive.download" "$archive"
+fi
+test "$(shasum -a 256 "$archive" | awk '{print $1}')" = "$source_sha" || { echo 'zstd source checksum mismatch' >&2; exit 1; }
+# A verified archive must also determine the sources of a repeated build.
+# This exact generated directory never contains user files.
+rm -rf "$work/source"
+mkdir "$work/source"
+tar -xf "$archive" -C "$work/source" --strip-components=1
+# Reuse the pinned Debian snapshot and LLVM 19 SDK already used by native FEX.
+# Static libc keeps this build helper independent of Ubuntu's host libc ABI.
+docker build --platform linux/arm64 --tag "$sdk" \
+    --file "$project_dir/tools/fex-builder.Dockerfile" "$project_dir/tools"
+docker run --rm --platform linux/arm64 \
+    --volume "$work/source:/usr/src/zstd:ro" --volume "$work/build:/build" \
+    --volume "$output:/output" "$sdk" sh -ec '
+        cmake -G Ninja -S /usr/src/zstd/build/cmake -B /build \
+          -DCMAKE_C_COMPILER=clang-19 -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_EXE_LINKER_FLAGS=-static -DZSTD_BUILD_STATIC=ON \
+          -DZSTD_BUILD_SHARED=OFF -DZSTD_BUILD_TESTS=OFF \
+          -DZSTD_ZLIB_SUPPORT=OFF -DZSTD_LZMA_SUPPORT=OFF -DZSTD_LZ4_SUPPORT=OFF
+        cmake --build /build --target zstd --parallel 2
+        install -m 0755 /build/programs/zstd /output/bin/zstd
+        /output/bin/zstd --version
+    '
+python3 - "$output" "$archive" "$source_sha" "$project_dir" <<'PY'
+import hashlib,json,sys
+from pathlib import Path
+out,archive,digest,root=Path(sys.argv[1]),Path(sys.argv[2]),sys.argv[3],Path(sys.argv[4])
+sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
+(out/'build.lock').write_text(json.dumps({'version':'1.5.7','source_sha256':digest,
+    'sdk_recipe_sha256':sha(root/'tools/fex-builder.Dockerfile'),
+    'snapshot_sha256':sha(root/'tools/debian-trixie.sources'),
+    'builder_sha256':sha(root/'scripts/build-zstd-host'),'binary_sha256':sha(out/'bin/zstd')},sort_keys=True)+'\n')
+PY

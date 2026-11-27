@@ -1,0 +1,754 @@
+Subject: [PATCH 0209] kk: guard independent compute to render overlap, opt in
+
+Track conservative descriptor and attachment access by whole VkDeviceMemory
+allocation, retain pending compute accesses across an independent render
+encoder, and restore full ordering before a conflicting or unknown draw.
+Default OFF. This is an experimental runtime path, not a game acceptance claim.
+
+LIMEN_KK_COMPUTE_OVERLAP=1 enables eligible skips. =verify classifies the same
+resources while retaining the original producer barrier; it is a synchronized
+control, not an independent pixel oracle. STATS=1 and TRACE=1 use the full
+LIMEN_KK_COMPUTE_OVERLAP_ prefix. STATS prints device features at creation and
+aggregate candidates/rejections/guards at destruction. TRACE is bounded.
+
+Reject BDA, descriptor-buffer and sparse-enabled devices, imports, unknown
+resources, mutable/texel/push/update-after-bind descriptors, unsupported
+bindings, indirect/internal compute and unsafe graphics/meta state. Track all
+bound descriptor array elements, vertex and index ranges, indirect-usage
+allocations, and every render/resolve attachment. Shared read-only resources
+may overlap; storage descriptors conservatively read and write. Dynamic
+bindings scan every maintained flat dynamic-buffer entry as writable, avoiding
+obsolete per-set offset metadata; retained entries only add conflicts. Explicit
+compute-source dependencies and query/timestamp operations retain ordering.
+
+Prototype tests (before final dynamic-table hardening): 48 same-binary OFF/ON/verify diagnostic arms and 36 paired timing arms
+have exact readback checksums. Real same-allocation alias and later-binding
+fixtures trigger known allocation guards; BDA/sparse reject every candidate.
+A synchronized later-consumer fixture passes after an independent first pass.
+Partial atlas CLEAR still uses meta fallback; partial LOAD can overlap.
+
+Current upstream checked 2026-11-24: main
+https://gitlab.freedesktop.org/mesa/mesa/-/commit/afcfe21a2b90a78192e944777e0c9d3797d0af31
+and open !46247 at 44f2f8021cd3dad4290cf5feec0a46401e141366:
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46247
+The current MR retains ordering for partial-framebuffer consumers. This
+candidate is a separate local runtime experiment and has not been submitted.
+Apply after 0207 and 0208. Shader bytes, pipeline keys and converter identity
+are unchanged; classify this runtime-only input as diagnostic in the builder.
+
+Generated-by: LLM
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_buffer.c b/src/kosmickrisp/vulkan/kk_buffer.c
+--- a/src/kosmickrisp/vulkan/kk_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_buffer.c
+@@ -102,6 +102,7 @@
+    if (!buffer)
+       return;
+ 
++   kk_overlap_unregister_buffer(dev, buffer);
+    kk_msc_unregister_buffer(dev, buffer);
+    if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
+       kk_device_remove_allocation_from_residency_set(dev, buffer->metal.handle);
+@@ -243,6 +244,8 @@
+    /* We need Metal to give us a CPU mapping so it correctly captures the
+     * data in the GPU debugger... */
+    mtl_get_contents(buffer->metal.handle);
++   buffer->overlap_memory = mem;
++   kk_overlap_register_buffer(dev, buffer);
+    kk_msc_register_buffer(dev, buffer);
+ 
+    return VK_SUCCESS;
+diff --git a/src/kosmickrisp/vulkan/kk_buffer.h b/src/kosmickrisp/vulkan/kk_buffer.h
+--- a/src/kosmickrisp/vulkan/kk_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_buffer.h
+@@ -18,6 +18,9 @@
+ 
+ struct kk_buffer {
+    struct vk_buffer vk;
++   struct kk_device_memory *overlap_memory;
++   struct kk_buffer *overlap_next;
++   bool overlap_registered;
+ 
+    struct {
+       mtl_buffer *handle;
+@@ -71,5 +74,7 @@
+ }
+ 
+ void kk_buffer_set_label(struct kk_buffer *buf, const char *label);
++void kk_overlap_register_buffer(struct kk_device *dev, struct kk_buffer *buffer);
++void kk_overlap_unregister_buffer(struct kk_device *dev, struct kk_buffer *buffer);
+ 
+ #endif // KK_BUFFER_H
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -28,6 +28,7 @@
+ #include "vk_common_entrypoints.h"
+ #include "vk_format.h"
+ #include "vk_pipeline_layout.h"
++#include "kk_compute_overlap_runtime.h"
+ 
+ static void
+ kk_descriptor_state_fini(struct kk_cmd_buffer *cmd,
+@@ -210,6 +211,7 @@
+ 
+    memset(&cmd->state, 0, sizeof(cmd->state));
+    memset(&cmd->unroll_cache, 0, sizeof(cmd->unroll_cache));
++   memset(&cmd->overlap, 0, sizeof(cmd->overlap));
+    cmd->uses_heap = false;
+ }
+ 
+@@ -330,8 +332,22 @@
+    uint32_t view_mask = state->render.view_mask;
+    assert(state->render_pass_descriptor);
+ 
+-   /* Ensure no other active encoder, aka compute */
++   if (kk_cmd_buffer_device(cmd)->overlap_mode && cmd->metal.compute) {
++      cmd->overlap.skip_end = kk_overlap_can_start_render(cmd);
++      uint64_t *counter = cmd->overlap.skip_end ?
++         &kk_cmd_buffer_device(cmd)->overlap_candidates :
++         &kk_cmd_buffer_device(cmd)->overlap_rejected;
++      uint64_t count = __atomic_add_fetch(counter, 1, __ATOMIC_RELAXED);
++      if (count <= 4 && debug_get_bool_option("LIMEN_KK_COMPUTE_OVERLAP_TRACE", false))
++         fprintf(stderr, "LIMEN_KK_COMPUTE_OVERLAP start skip=%u dispatched=%u unknown=%u resources=%u heap=%u cond=%u resolves=%zu writes=%zu adds=%zu\n",
++                 cmd->overlap.skip_end, cmd->overlap.dispatched,
++                 cmd->overlap.unknown, cmd->overlap.count, cmd->uses_heap,
++                 cmd->state.cond_render.enabled, (size_t)cmd->ts_resolves.size,
++                 (size_t)cmd->post_render_writes.size,
++                 (size_t)cmd->post_render_adds.size);
++   }
+    cs_end(cmd);
++   cmd->overlap.skip_end = false;
+ 
+    cmd->metal.render = mtl_new_render_command_encoder_with_descriptor(
+       cmd->metal.cmd_buf, state->render_pass_descriptor);
+@@ -383,11 +399,12 @@
+       cs_start_render(cmd);
+    }
+ 
++   kk_overlap_guard_render(cmd);
+    return cmd->metal.render;
+ }
+ 
+ mtl_compute_encoder *
+-cs_get_compute_at(struct kk_cmd_buffer *cmd, const char *site)
++cs_get_compute_at(struct kk_cmd_buffer *cmd, const char *site, bool direct)
+ {
+    bool interrupted = cmd->metal.render != NULL;
+    /* If we are inside render, we need to force a restart later */
+@@ -404,6 +421,8 @@
+    if (!interrupted)
+       cmd->es_between |= KK_ES_BETWEEN_COMPUTE;
+    if (cmd->metal.compute == NULL) {
++      if (kk_cmd_buffer_device(cmd)->overlap_mode)
++         memset(&cmd->overlap, 0, sizeof(cmd->overlap));
+       kk_es_add(KK_ES_COMPUTE_ENCODERS);
+       cmd->metal.compute = mtl_new_compute_command_encoder(cmd->metal.cmd_buf);
+       mtl_compute_set_argument_table(cmd->metal.compute, cmd->argument_table);
+@@ -411,14 +430,21 @@
+       kk_encoder_wait_for_sparse_binds(cmd, cmd->metal.compute);
+    }
+ 
++   if (kk_cmd_buffer_device(cmd)->overlap_mode && !direct)
++      cmd->overlap.unknown = true;
+    return cmd->metal.compute;
+ }
+ 
+ static void
+ end_encoder(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
+ {
+-   /* TODO_KOSMICKRISP This is probably overkill */
+-   mtl_barrier_after_stages(encoder, MTL_STAGE_ALL, MTL_STAGE_ALL);
++   bool skip = encoder == cmd->metal.compute && cmd->overlap.skip_end;
++   if (!skip || kk_cmd_buffer_device(cmd)->overlap_mode != 1)
++      mtl_barrier_after_stages(encoder, MTL_STAGE_ALL, MTL_STAGE_ALL);
++   if (skip)
++      cmd->overlap.pending = true;
++   else if (kk_cmd_buffer_device(cmd)->overlap_mode)
++      memset(&cmd->overlap, 0, sizeof(cmd->overlap));
+    mtl_end_encoding(encoder);
+    mtl_release(encoder);
+ 
+@@ -598,6 +624,7 @@
+ {
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+    cmd->unroll_cache.epoch++;
++   kk_overlap_flush(cmd);
+ 
+    /* TODO_KOSMICKRISP Lighten barriers according to the actual requested
+     * barrier. To take advantage of this we need to remove the chaining of
+@@ -633,6 +660,9 @@
+       mtl_barrier_after_encoder_stages(cmd->metal.compute,
+                                        MTL_STAGE_DISPATCH | MTL_STAGE_BLIT,
+                                        MTL_STAGE_DISPATCH | MTL_STAGE_BLIT);
++      if (kk_overlap_supported(kk_cmd_buffer_device(cmd)) &&
++          kk_overlap_barrier_orders_compute(pDependencyInfo))
++         cs_end(cmd);
+    }
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -278,8 +278,23 @@
+    uint32_t index;
+ };
+ 
++struct kk_overlap_access {
++   struct kk_device_memory *memory;
++   bool write;
++};
++
++struct kk_compute_overlap {
++   bool unknown, dispatched, skip_end, pending;
++   uint32_t count;
++   struct kk_overlap_access access[128];
++};
++
++void kk_overlap_track_dispatch(struct kk_cmd_buffer *cmd);
++void kk_overlap_flush(struct kk_cmd_buffer *cmd);
++
+ struct kk_cmd_buffer {
+    struct vk_command_buffer vk;
++   struct kk_compute_overlap overlap;
+ 
+    struct {
+       mtl_command_allocator *allocator;
+@@ -435,10 +450,11 @@
+ void cs_start_render(struct kk_cmd_buffer *cmd);
+ mtl_render_encoder *cs_get_render(struct kk_cmd_buffer *cmd);
+ mtl_compute_encoder *cs_get_compute_at(struct kk_cmd_buffer *cmd,
+-                                       const char *site);
++                                       const char *site, bool direct);
+ #define KK_ES_STR2(x) #x
+ #define KK_ES_STR(x) KK_ES_STR2(x)
+-#define cs_get_compute(cmd) cs_get_compute_at((cmd), __FILE__ ":" KK_ES_STR(__LINE__))
++#define cs_get_compute(cmd) cs_get_compute_at((cmd), __FILE__ ":" KK_ES_STR(__LINE__), false)
++#define cs_get_compute_direct(cmd) cs_get_compute_at((cmd), __FILE__ ":" KK_ES_STR(__LINE__), true)
+ void cs_end(struct kk_cmd_buffer *cmd);
+ int kk_arg_shadow_mode(void);
+ bool kk_arg_shadow_enabled(void);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
+@@ -20,7 +20,7 @@
+ static void
+ kk_flush_compute_state(struct kk_cmd_buffer *cmd, uint64_t groups)
+ {
+-   mtl_compute_encoder *encoder = cs_get_compute(cmd);
++   mtl_compute_encoder *encoder = cs_get_compute_direct(cmd);
+ 
+    // Fill Metal argument buffer with descriptor set addresses
+    struct kk_descriptor_state *desc = &cmd->state.cs.descriptors;
+@@ -107,7 +107,7 @@
+    struct kk_shader *cs = cmd->state.shaders[MESA_SHADER_COMPUTE];
+    struct mtl_size local_size = cs->info.cs.local_size;
+ 
+-   mtl_compute_encoder *encoder = cs_get_compute(cmd);
++   mtl_compute_encoder *encoder = cs_get_compute_direct(cmd);
+    if (cmd->state.cond_render.enabled) {
+       /* Convert to indirect for predication */
+       VkDispatchIndirectCommand indirect = {
+@@ -141,6 +141,7 @@
+          if (!groups) return;
+       }
+       kk_flush_compute_state(cmd, groups);
++      kk_overlap_track_dispatch(cmd);
+       mtl_dispatch_threads(encoder, grid_size, local_size);
+    }
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_compute_overlap_runtime.h b/src/kosmickrisp/vulkan/kk_compute_overlap_runtime.h
+new file mode 100644
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_compute_overlap_runtime.h
+@@ -0,0 +1,360 @@
++#ifndef KK_COMPUTE_OVERLAP_RUNTIME_H
++#define KK_COMPUTE_OVERLAP_RUNTIME_H
++
++static bool
++kk_overlap_supported(const struct kk_device *dev)
++{
++   return dev->overlap_mode && dev->msc &&
++          !dev->vk.enabled_features.bufferDeviceAddress &&
++          !dev->vk.enabled_features.descriptorBuffer &&
++          !dev->vk.enabled_features.sparseBinding;
++}
++
++void
++kk_overlap_register_buffer(struct kk_device *dev, struct kk_buffer *buffer)
++{
++   if (!kk_overlap_supported(dev) || buffer->overlap_registered)
++      return;
++   simple_mtx_lock(&dev->msc->lock);
++   buffer->overlap_next = dev->overlap_buffers;
++   dev->overlap_buffers = buffer;
++   buffer->overlap_registered = true;
++   simple_mtx_unlock(&dev->msc->lock);
++}
++
++void
++kk_overlap_unregister_buffer(struct kk_device *dev, struct kk_buffer *buffer)
++{
++   if (!buffer->overlap_registered)
++      return;
++   simple_mtx_lock(&dev->msc->lock);
++   struct kk_buffer **p = &dev->overlap_buffers;
++   while (*p && *p != buffer)
++      p = &(*p)->overlap_next;
++   if (*p)
++      *p = buffer->overlap_next;
++   buffer->overlap_registered = false;
++   simple_mtx_unlock(&dev->msc->lock);
++}
++
++void
++kk_overlap_register_view(struct kk_device *dev, struct kk_image_view *view)
++{
++   if (!kk_overlap_supported(dev))
++      return;
++   simple_mtx_lock(&dev->msc->lock);
++   view->overlap_next = dev->overlap_views;
++   dev->overlap_views = view;
++   view->overlap_registered = true;
++   simple_mtx_unlock(&dev->msc->lock);
++}
++
++void
++kk_overlap_unregister_view(struct kk_device *dev, struct kk_image_view *view)
++{
++   if (!view->overlap_registered)
++      return;
++   simple_mtx_lock(&dev->msc->lock);
++   struct kk_image_view **p = &dev->overlap_views;
++   while (*p && *p != view)
++      p = &(*p)->overlap_next;
++   if (*p)
++      *p = view->overlap_next;
++   view->overlap_registered = false;
++   simple_mtx_unlock(&dev->msc->lock);
++}
++
++static bool
++kk_overlap_add(struct kk_compute_overlap *state,
++               struct kk_device_memory *memory, bool write)
++{
++   if (!memory || memory->vk.import_handle_type || !memory->bo ||
++       !memory->bo->mtl_handle) {
++      state->unknown = true;
++      return false;
++   }
++   for (uint32_t i = 0; i < state->count; i++) {
++      if (state->access[i].memory == memory) {
++         state->access[i].write |= write;
++         return true;
++      }
++   }
++   if (state->count == ARRAY_SIZE(state->access)) {
++      state->unknown = true;
++      return false;
++   }
++   state->access[state->count++] =
++      (struct kk_overlap_access){memory, write};
++   return true;
++}
++
++static bool
++kk_overlap_add_image(struct kk_compute_overlap *state,
++                     const struct kk_image *image, bool write)
++{
++   if (!image || image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)
++      return state->unknown = true, false;
++   for (unsigned i = 0; i < image->plane_count; i++)
++      if (!kk_overlap_add(state, image->planes[i].mem, write))
++         return false;
++   return true;
++}
++
++static bool
++kk_overlap_texture(struct kk_device *dev, struct kk_compute_overlap *state,
++                    uint64_t id, bool write)
++{
++   if (!id)
++      return true;
++   for (struct kk_image_view *v = dev->overlap_views; v; v = v->overlap_next) {
++      for (unsigned i = 0; i < v->plane_count; i++) {
++         if (id == v->planes[i].sampled_gpu_resource_id ||
++             id == v->planes[i].storage_gpu_resource_id ||
++             id == v->planes[i].input_gpu_resource_id) {
++            const struct kk_image *image =
++               container_of(v->vk.image, struct kk_image, vk);
++            return kk_overlap_add_image(state, image, write);
++         }
++      }
++   }
++   state->unknown = true;
++   return false;
++}
++
++static bool
++kk_overlap_buffer(struct kk_device *dev, struct kk_compute_overlap *state,
++                   uint64_t address, uint64_t size, bool write)
++{
++   if (!address || !size)
++      return true;
++   bool found = false;
++   for (struct kk_buffer *b = dev->overlap_buffers; b; b = b->overlap_next) {
++      if (address < b->vk.device_address ||
++          address - b->vk.device_address >= b->vk.size)
++         continue;
++      if (size > b->vk.size - (address - b->vk.device_address) ||
++          b->sparse || !kk_overlap_add(state, b->overlap_memory, write)) {
++         state->unknown = true;
++         return false;
++      }
++      found = true;
++   }
++   state->unknown |= !found;
++   return found;
++}
++
++static void
++kk_overlap_descriptors(struct kk_device *dev, struct kk_compute_overlap *out,
++                        const struct kk_descriptor_state *desc)
++{
++   if (desc->msc_push_active || desc->push_dirty) {
++      out->unknown = true;
++      return;
++   }
++   bool scanned_dynamic = false;
++   for (unsigned s = 0; s < KK_MAX_SETS && !out->unknown; s++) {
++      const struct kk_descriptor_set *set = desc->sets[s];
++      if (!set)
++         continue;
++      const struct kk_descriptor_set_layout *layout = set->layout;
++      if (layout->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT) {
++         out->unknown = true;
++         break;
++      }
++      for (unsigned b = 0; b < layout->binding_count && !out->unknown; b++) {
++         const struct kk_descriptor_set_binding_layout *bind = &layout->binding[b];
++         if (!bind->array_size)
++            continue;
++         if (bind->flags) {
++            out->unknown = true;
++            break;
++         }
++         if (bind->type == VK_DESCRIPTOR_TYPE_SAMPLER ||
++             bind->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
++            continue;
++         bool dynamic = bind->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
++                        bind->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
++         for (unsigned i = 0; i < bind->array_size && !out->unknown; i++) {
++            if (!dynamic &&
++                ((uint64_t)bind->offset + (uint64_t)i * bind->stride +
++                 bind->stride > set->size || !bind->stride)) {
++               out->unknown = true;
++               break;
++            }
++            const void *data = dynamic ? NULL : (const char *)set->mapped_ptr +
++                                               bind->offset + i * bind->stride;
++            switch (bind->type) {
++            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
++            case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: {
++               struct kk_buffer_address a;
++               memcpy(&a, data, sizeof(a));
++               kk_overlap_buffer(dev, out, a.base_addr, a.size,
++                                  bind->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
++               break;
++            }
++            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
++            case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
++               if (scanned_dynamic)
++                  break;
++               scanned_dynamic = true;
++               for (unsigned d = 0; d < KK_MAX_DYNAMIC_BUFFERS && !out->unknown; d++) {
++                  struct kk_buffer_address a = desc->root.dynamic_buffers[d];
++                  kk_overlap_buffer(dev, out, a.base_addr, a.size, true);
++               }
++               break;
++            case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
++            case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
++            case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
++            case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: {
++               uint64_t id;
++               memcpy(&id, data, sizeof(id));
++               kk_overlap_texture(dev, out, id,
++                                   bind->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
++               break;
++            }
++            default:
++               out->unknown = true;
++               break;
++            }
++         }
++      }
++   }
++}
++
++static void
++kk_overlap_attachment(struct kk_compute_overlap *state,
++                       const struct kk_attachment *attachment)
++{
++   if (attachment->iview)
++      kk_overlap_add_image(state,
++         container_of(attachment->iview->vk.image, struct kk_image, vk), true);
++   if (attachment->resolve_iview)
++      kk_overlap_add_image(state,
++         container_of(attachment->resolve_iview->vk.image, struct kk_image, vk), true);
++}
++
++static void
++kk_overlap_attachments(struct kk_cmd_buffer *cmd,
++                        struct kk_compute_overlap *state)
++{
++   const struct kk_rendering_state *r = &cmd->state.gfx.render;
++   for (unsigned i = 0; i < r->color_att_count; i++)
++      kk_overlap_attachment(state, &r->color_att[i]);
++   kk_overlap_attachment(state, &r->depth_att);
++   kk_overlap_attachment(state, &r->stencil_att);
++   kk_overlap_attachment(state, &r->fsr_att);
++}
++
++static bool
++kk_overlap_conflict(const struct kk_compute_overlap *a,
++                     const struct kk_compute_overlap *b)
++{
++   if (a->unknown || b->unknown)
++      return true;
++   for (unsigned i = 0; i < a->count; i++)
++      for (unsigned j = 0; j < b->count; j++)
++         if (a->access[i].memory == b->access[j].memory &&
++             (a->access[i].write || b->access[j].write))
++            return true;
++   return false;
++}
++
++void
++kk_overlap_track_dispatch(struct kk_cmd_buffer *cmd)
++{
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   if (!kk_overlap_supported(dev))
++      return;
++   cmd->overlap.dispatched = true;
++   if (cmd->overlap.unknown)
++      return;
++   if (cmd->msc_meta_depth || cmd->uses_heap || cmd->state.cond_render.enabled ||
++       cmd->state.cs.descriptors.root.cs.stat_query_address) {
++      cmd->overlap.unknown = true;
++      return;
++   }
++   simple_mtx_lock(&dev->msc->lock);
++   kk_overlap_descriptors(dev, &cmd->overlap, &cmd->state.cs.descriptors);
++   simple_mtx_unlock(&dev->msc->lock);
++}
++
++static bool
++kk_overlap_barrier_orders_compute(const VkDependencyInfo *dependency)
++{
++   VkPipelineStageFlags2 stages = 0;
++   for (uint32_t i = 0; i < dependency->memoryBarrierCount; i++)
++      stages |= dependency->pMemoryBarriers[i].srcStageMask;
++   for (uint32_t i = 0; i < dependency->bufferMemoryBarrierCount; i++)
++      stages |= dependency->pBufferMemoryBarriers[i].srcStageMask;
++   for (uint32_t i = 0; i < dependency->imageMemoryBarrierCount; i++)
++      stages |= dependency->pImageMemoryBarriers[i].srcStageMask;
++   return stages & (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
++                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
++                    VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
++}
++
++static bool
++kk_overlap_can_start_render(struct kk_cmd_buffer *cmd)
++{
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   if (!kk_overlap_supported(dev) || !cmd->metal.compute ||
++       !cmd->overlap.dispatched || cmd->overlap.unknown ||
++       cmd->uses_heap || cmd->state.cond_render.enabled ||
++       cmd->ts_resolves.size || cmd->post_render_writes.size ||
++       cmd->post_render_adds.size)
++      return false;
++   struct kk_compute_overlap render = {0};
++   kk_overlap_attachments(cmd, &render);
++   return !kk_overlap_conflict(&cmd->overlap, &render);
++}
++
++void
++kk_overlap_flush(struct kk_cmd_buffer *cmd)
++{
++   if (!cmd->overlap.pending)
++      return;
++   assert(cmd->metal.render);
++   if (kk_cmd_buffer_device(cmd)->overlap_mode == 1)
++      mtl_barrier_after_queue_stages(cmd->metal.render, MTL_STAGE_ALL,
++                                     MTL_STAGE_ALL);
++   cmd->overlap.pending = false;
++   __atomic_add_fetch(&kk_cmd_buffer_device(cmd)->overlap_guarded, 1,
++                      __ATOMIC_RELAXED);
++}
++
++static void
++kk_overlap_guard_render(struct kk_cmd_buffer *cmd)
++{
++   if (!cmd->overlap.pending)
++      return;
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   struct kk_graphics_state *g = &cmd->state.gfx;
++   struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
++   if (!vs || !vs->uses_msc || vs->future || cmd->msc_meta_depth ||
++       cmd->uses_heap || g->pipeline_statistics || g->xfb.enabled ||
++       cmd->state.cond_render.enabled) {
++      kk_overlap_flush(cmd);
++      return;
++   }
++   struct kk_compute_overlap render = {0};
++   kk_overlap_attachments(cmd, &render);
++   simple_mtx_lock(&dev->msc->lock);
++   kk_overlap_descriptors(dev, &render, &g->descriptors);
++   for (unsigned i = 0; i < KK_MAX_VBUFS && !render.unknown; i++)
++      kk_overlap_buffer(dev, &render, g->vb.addr_range[i].addr,
++                         g->vb.addr_range[i].range, false);
++   kk_overlap_buffer(dev, &render, g->index.gpu.addr, g->index.gpu.range, false);
++   for (struct kk_buffer *b = dev->overlap_buffers; b; b = b->overlap_next)
++      if (b->vk.usage & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT)
++         kk_overlap_add(&render, b->overlap_memory, false);
++   simple_mtx_unlock(&dev->msc->lock);
++   if (kk_overlap_conflict(&cmd->overlap, &render)) {
++      if (__atomic_load_n(&dev->overlap_guarded, __ATOMIC_RELAXED) < 4 &&
++          debug_get_bool_option("LIMEN_KK_COMPUTE_OVERLAP_TRACE", false))
++         fprintf(stderr, "LIMEN_KK_COMPUTE_OVERLAP guard compute_resources=%u render_resources=%u render_unknown=%u\n",
++                 cmd->overlap.count, render.count, render.unknown);
++      kk_overlap_flush(cmd);
++   }
++}
++
++#endif
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -434,6 +434,15 @@
+    if (result != VK_SUCCESS)
+       goto fail_sampler_heap;
+ 
++   const char *overlap = debug_get_option("LIMEN_KK_COMPUTE_OVERLAP", "0");
++   dev->overlap_mode = !strcmp(overlap, "1") ? 1 :
++                       !strcmp(overlap, "verify") ? 2 : 0;
++   if (dev->overlap_mode && debug_get_bool_option("LIMEN_KK_COMPUTE_OVERLAP_STATS", false))
++      fprintf(stderr, "LIMEN_KK_COMPUTE_OVERLAP device mode=%u bda=%u sparse=%u descriptor_buffer=%u msc=%u\n",
++              dev->overlap_mode, dev->vk.enabled_features.bufferDeviceAddress,
++              dev->vk.enabled_features.sparseBinding,
++              dev->vk.enabled_features.descriptorBuffer, dev->msc != NULL);
++
+    result = kk_device_init_lib(dev);
+    if (result != VK_SUCCESS)
+       goto fail_sampler_heap;
+@@ -484,6 +493,14 @@
+ 
+    if (!dev)
+       return;
++
++   if (dev->overlap_mode && debug_get_bool_option("LIMEN_KK_COMPUTE_OVERLAP_STATS", false))
++      fprintf(stderr, "LIMEN_KK_COMPUTE_OVERLAP mode=%u bda=%u sparse=%u candidates=%llu rejected=%llu guarded=%llu\n",
++              dev->overlap_mode, dev->vk.enabled_features.bufferDeviceAddress,
++              dev->vk.enabled_features.sparseBinding,
++              (unsigned long long)dev->overlap_candidates,
++              (unsigned long long)dev->overlap_rejected,
++              (unsigned long long)dev->overlap_guarded);
+ 
+    /* End capture before we start releasing resources. Otherwise, Metal capture
+     * may run into issues. */
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -83,6 +83,10 @@
+ struct kk_device {
+    struct vk_device vk;
+    struct kk_msc_device *msc;
++   unsigned overlap_mode;
++   struct kk_buffer *overlap_buffers;
++   struct kk_image_view *overlap_views;
++   uint64_t overlap_candidates, overlap_rejected, overlap_guarded;
+ 
+    mtl_device *mtl_handle;
+    mtl_compiler *mtl_compiler_handle;
+diff --git a/src/kosmickrisp/vulkan/kk_image_view.c b/src/kosmickrisp/vulkan/kk_image_view.c
+--- a/src/kosmickrisp/vulkan/kk_image_view.c
++++ b/src/kosmickrisp/vulkan/kk_image_view.c
+@@ -287,12 +287,14 @@
+       }
+    }
+ 
++   kk_overlap_register_view(dev, view);
+    return VK_SUCCESS;
+ }
+ 
+ void
+ kk_image_view_finish(struct kk_device *dev, struct kk_image_view *view)
+ {
++   kk_overlap_unregister_view(dev, view);
+    for (uint8_t plane = 0; plane < view->plane_count; plane++) {
+       if (view->planes[plane].mtl_handle_sampled) {
+          if (view->vk.image->samples > VK_SAMPLE_COUNT_1_BIT) {
+diff --git a/src/kosmickrisp/vulkan/kk_image_view.h b/src/kosmickrisp/vulkan/kk_image_view.h
+--- a/src/kosmickrisp/vulkan/kk_image_view.h
++++ b/src/kosmickrisp/vulkan/kk_image_view.h
+@@ -20,6 +20,8 @@
+ 
+ struct kk_image_view {
+    struct vk_image_view vk;
++   struct kk_image_view *overlap_next;
++   bool overlap_registered;
+ 
+    uint32_t draw_skip_epoch, draw_skip_frames;
+    uint8_t plane_count;
+@@ -68,5 +70,7 @@
+ void kk_image_view_finish(struct kk_device *dev, struct kk_image_view *view);
+ 
+ void kk_image_view_set_label(struct kk_image_view *iview, const char *label);
++void kk_overlap_register_view(struct kk_device *dev, struct kk_image_view *view);
++void kk_overlap_unregister_view(struct kk_device *dev, struct kk_image_view *view);
+ 
+ #endif /* KK_IMAGE_VIEW_H */
+diff --git a/src/kosmickrisp/vulkan/kk_query_pool.c b/src/kosmickrisp/vulkan/kk_query_pool.c
+--- a/src/kosmickrisp/vulkan/kk_query_pool.c
++++ b/src/kosmickrisp/vulkan/kk_query_pool.c
+@@ -448,6 +448,7 @@
+                      uint32_t firstQuery, uint32_t queryCount)
+ {
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
++   kk_overlap_flush(cmd);
+    VK_FROM_HANDLE(kk_query_pool, pool, queryPool);
+ 
+    assert(cmd->metal.render == NULL);
+@@ -522,6 +523,7 @@
+                       uint32_t query)
+ {
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
++   kk_overlap_flush(cmd);
+    VK_FROM_HANDLE(kk_query_pool, pool, queryPool);
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+    assert(kk_pool_is_ts(pool));
+@@ -610,6 +612,7 @@
+                            uint32_t index)
+ {
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
++   kk_overlap_flush(cmd);
+    VK_FROM_HANDLE(kk_query_pool, pool, queryPool);
+    struct kk_graphics_state *gfx = &cmd->state.gfx;
+    if (kk_msc_query_audit_enabled())
+@@ -655,6 +658,7 @@
+                          uint32_t query, uint32_t index)
+ {
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
++   kk_overlap_flush(cmd);
+    VK_FROM_HANDLE(kk_query_pool, pool, queryPool);
+    struct kk_graphics_state *gfx = &cmd->state.gfx;
+    if (kk_msc_query_audit_enabled())
+@@ -808,6 +812,7 @@
+    VkAddressCommandFlagsKHR dstFlags, VkQueryResultFlags flags)
+ {
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
++   kk_overlap_flush(cmd);
+    VK_FROM_HANDLE(kk_query_pool, pool, queryPool);
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+ 

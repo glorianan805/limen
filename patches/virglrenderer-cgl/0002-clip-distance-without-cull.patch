@@ -1,0 +1,34 @@
+From: Limen local integration
+Subject: [PATCH] Declare vertex clip-distance temporary without cull support
+
+Apply after 0001-cgl-core-context.patch.
+Upstream checked 2026-10-02: vrend_shader.c at
+aafa9bd234a43c31004ec768ce000b21cf7b99ca has the same condition.
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/blob/aafa9bd234a43c31004ec768ce000b21cf7b99ca/src/vrend/vrend_shader.c
+MR search "clip distance" found !981 (varying limits), a different defect.
+CGL GL 4.1 supports clip distances, but not ARB_cull_distance. UZDoom's
+vertex shader writes the temporary and failed with five undeclared-identifier
+errors. The declaration must also cover explicit clip output in this case.
+Keep local for human review; no upstream submission.
+
+Assisted-by: LLM
+---
+diff --git a/src/vrend/vrend_shader.c b/src/vrend/vrend_shader.c
+--- a/src/vrend/vrend_shader.c
++++ b/src/vrend/vrend_shader.c
+@@ -7328,8 +7328,13 @@
+          emit_hdrf(glsl_strbufs, "%s%s", clip_buf, cull_buf);
+       }
+ 
+-      emit_hdr(glsl_strbufs, "vec4 clip_dist_temp[2];\n");      
+-   }
++   }
++
++   /* Clip distance predates cull distance (GL 3.0 versus 4.5). The temporary
++    * is also needed when an explicit clip-distance output has no cull support. */
++   if (ctx->num_out_clip_dist ||
++       (ctx->cfg->has_cull_distance && ctx->is_last_vertex_stage))
++      emit_hdr(glsl_strbufs, "vec4 clip_dist_temp[2];\n");
+ 
+    const char *psize_buf = ctx->has_pointsize_output ? "out float gl_PointSize;\n" : "";
+ 

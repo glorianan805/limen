@@ -1,0 +1,185 @@
+Opt-in prerequisite for ordered TES capture. Rebased PR #2820 prerequisite diff at
+7e5c9b443e22ebff7b7182f1b4d0b346ccdebd7a, checked 2026-10-11 (open, no reviews).
+Commits 3dbe1bca0516c87076fa0ff5a9ee5b9a73f965c0 and
+f0fff496170ec265a8be8f96a7b80e1be5a0ba0b; logic retained; contexts rebased onto our fork.
+https://github.com/KhronosGroup/MoltenVK/pull/2820
+Discard incomplete patches per instance, preserve complete-patch vertex input,
+use 256-byte conversion-record stride and bound index copies. This supplies
+no domain/TES XFB adapter; 0044's rejection remains active.
+Two upstream uint8-conversion hunks omitted: our pin has no convertUint8IndexBuffer helper.
+No translated shader/archive layout change.
+
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+@@ -257,11 +257,14 @@
+ 		uint32_t inControlPointCount = 0;
+ 		uint32_t patchCount = 0;
+ 	} tessParams;
++    uint32_t tessVertexCount = 0;
+     uint32_t outControlPointCount = 0;
+     if (pipeline->isTessellationPipeline()) {
+         tessParams.inControlPointCount = cmdEncoder->getVkGraphics().getPatchControlPoints();
+         outControlPointCount = pipeline->getOutputControlPointCount();
+-        tessParams.patchCount = mvkCeilingDivide(_vertexCount, tessParams.inControlPointCount) * _instanceCount;
++        tessVertexCount = _vertexCount / tessParams.inControlPointCount * tessParams.inControlPointCount;
++        tessParams.patchCount = tessVertexCount / tessParams.inControlPointCount * _instanceCount;
++        if (!tessParams.patchCount) { return; }
+     }
+     for (uint32_t s : stages) {
+         auto stage = MVKGraphicsStage(s);
+@@ -280,16 +283,16 @@
+                                           offset: vtxOutBuff->_offset
+                                          atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::Output]];
+                 }
+-				[mtlTessCtlEncoder setStageInRegion: MTLRegionMake2D(_firstVertex, _firstInstance, _vertexCount, _instanceCount)];
++				[mtlTessCtlEncoder setStageInRegion: MTLRegionMake2D(_firstVertex, _firstInstance, tessVertexCount, _instanceCount)];
+ 				// If there are vertex bindings with a zero vertex divisor, I need to offset them by
+ 				// _firstInstance * stride, since that is the expected behaviour for a divisor of 0.
+                 cmdEncoder->getState().offsetZeroDivisorVertexBuffers(*cmdEncoder, stage, pipeline, _firstInstance);
+ 				id<MTLComputePipelineState> vtxState = pipeline->getTessVertexStageState();
+ 				if (mtlFeats.nonUniformThreadgroups) {
+-					[mtlTessCtlEncoder dispatchThreads: MTLSizeMake(_vertexCount, _instanceCount, 1)
++					[mtlTessCtlEncoder dispatchThreads: MTLSizeMake(tessVertexCount, _instanceCount, 1)
+ 					             threadsPerThreadgroup: MTLSizeMake(vtxState.threadExecutionWidth, 1, 1)];
+ 				} else {
+-					[mtlTessCtlEncoder dispatchThreadgroups: MTLSizeMake(mvkCeilingDivide(_vertexCount, vtxState.threadExecutionWidth), _instanceCount, 1)
++					[mtlTessCtlEncoder dispatchThreadgroups: MTLSizeMake(mvkCeilingDivide(tessVertexCount, vtxState.threadExecutionWidth), _instanceCount, 1)
+                                       threadsPerThreadgroup: MTLSizeMake(vtxState.threadExecutionWidth, 1, 1)];
+ 				}
+                 break;
+@@ -535,11 +538,14 @@
+ 		uint32_t inControlPointCount = 0;
+ 		uint32_t patchCount = 0;
+ 	} tessParams;
++    uint32_t tessVertexCount = 0;
+     uint32_t outControlPointCount = 0;
+     if (pipeline->isTessellationPipeline()) {
+         tessParams.inControlPointCount = cmdEncoder->getVkGraphics().getPatchControlPoints();
+         outControlPointCount = pipeline->getOutputControlPointCount();
+-        tessParams.patchCount = mvkCeilingDivide(_indexCount, tessParams.inControlPointCount) * _instanceCount;
++        tessVertexCount = _indexCount / tessParams.inControlPointCount * tessParams.inControlPointCount;
++        tessParams.patchCount = tessVertexCount / tessParams.inControlPointCount * _instanceCount;
++        if (!tessParams.patchCount) { return; }
+     }
+     for (uint32_t s : stages) {
+         auto stage = MVKGraphicsStage(s);
+@@ -560,16 +566,16 @@
+ 				[mtlTessCtlEncoder setBuffer: ibb.mtlBuffer
+                                       offset: idxBuffOffset
+                                      atIndex: pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::Index]];
+-				[mtlTessCtlEncoder setStageInRegion: MTLRegionMake2D(_vertexOffset, _firstInstance, _indexCount, _instanceCount)];
++				[mtlTessCtlEncoder setStageInRegion: MTLRegionMake2D(_vertexOffset, _firstInstance, tessVertexCount, _instanceCount)];
+ 				// If there are vertex bindings with a zero vertex divisor, I need to offset them by
+ 				// _firstInstance * stride, since that is the expected behaviour for a divisor of 0.
+                 cmdEncoder->getState().offsetZeroDivisorVertexBuffers(*cmdEncoder, stage, pipeline, _firstInstance);
+ 				id<MTLComputePipelineState> vtxState = ibb.mtlIndexType == MTLIndexTypeUInt16 ? pipeline->getTessVertexStageIndex16State() : pipeline->getTessVertexStageIndex32State();
+ 				if (mtlFeats.nonUniformThreadgroups) {
+-					[mtlTessCtlEncoder dispatchThreads: MTLSizeMake(_indexCount, _instanceCount, 1)
++					[mtlTessCtlEncoder dispatchThreads: MTLSizeMake(tessVertexCount, _instanceCount, 1)
+ 					             threadsPerThreadgroup: MTLSizeMake(vtxState.threadExecutionWidth, 1, 1)];
+ 				} else {
+-					[mtlTessCtlEncoder dispatchThreadgroups: MTLSizeMake(mvkCeilingDivide(_indexCount, vtxState.threadExecutionWidth), _instanceCount, 1)
++					[mtlTessCtlEncoder dispatchThreadgroups: MTLSizeMake(mvkCeilingDivide(tessVertexCount, vtxState.threadExecutionWidth), _instanceCount, 1)
+                                       threadsPerThreadgroup: MTLSizeMake(vtxState.threadExecutionWidth, 1, 1)];
+ 				}
+                 break;
+@@ -846,7 +852,7 @@
+         vertexCount = kMVKMaxDrawIndirectVertexCount;
+         patchCount = mvkCeilingDivide(vertexCount, inControlPointCount);
+         VkDeviceSize indirectSize = (2 * sizeof(MTLDispatchThreadgroupsIndirectArguments) + sizeof(MTLDrawPatchIndirectArguments) + sizeof(MTLStageInRegionIndirectArguments)) * _drawCount;
+-		paramsIncr = std::max((size_t)dvcLimits.minUniformBufferOffsetAlignment, sizeof(uint32_t) * 2);
++		paramsIncr = 256;
+ 		VkDeviceSize paramsSize = paramsIncr * _drawCount;
+         tempIndirectBuff = cmdEncoder->getTempMTLBuffer(indirectSize, true);
+         mtlIndBuff = tempIndirectBuff->_mtlBuffer;
+@@ -1149,8 +1155,8 @@
+         outControlPointCount = pipeline->getOutputControlPointCount();
+         vertexCount = kMVKMaxDrawIndirectVertexCount;
+         patchCount = mvkCeilingDivide(vertexCount, inControlPointCount);
+-        VkDeviceSize indirectSize = (sizeof(MTLDispatchThreadgroupsIndirectArguments) + sizeof(MTLDrawPatchIndirectArguments) + sizeof(MTLStageInRegionIndirectArguments)) * _drawCount;
+-		paramsIncr = std::max((size_t)dvcLimits.minUniformBufferOffsetAlignment, sizeof(uint32_t) * 2);
++        VkDeviceSize indirectSize = (2 * sizeof(MTLDispatchThreadgroupsIndirectArguments) + sizeof(MTLDrawPatchIndirectArguments) + sizeof(MTLStageInRegionIndirectArguments)) * _drawCount;
++		paramsIncr = 256;
+ 		VkDeviceSize paramsSize = paramsIncr * _drawCount;
+         tempIndirectBuff = cmdEncoder->getTempMTLBuffer(indirectSize, true);
+         mtlIndBuff = tempIndirectBuff->_mtlBuffer;
+@@ -1232,7 +1238,7 @@
+                 [mtlTessCtlEncoder dispatchThreadgroupsWithIndirectBuffer: mtlIndBuff
+ 													 indirectBufferOffset: mtlTempIndBuffOfst
+                                                     threadsPerThreadgroup: MTLSizeMake(vtxThreadExecWidth, 1, 1)];
+-				mtlIndBuffOfst += sizeof(MTLDrawIndexedPrimitivesIndirectArguments);
++				mtlIndBuffOfst += indirectBufferStride;
+             } else if (drawIdx == 0 && vtxAdjmts.needsAdjustment()) {
+                 // Similarly, for multiview, we need to adjust the instance count now.
+                 // Unfortunately, this requires switching to compute. Luckily, we don't also
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h b/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h
+@@ -351,10 +351,11 @@
+ 	device auto& destVtx = *(device MTLDispatchThreadgroupsIndirectArguments*)dest;
+ 	device auto& destTC = *(device MTLDispatchThreadgroupsIndirectArguments*)(dest + sizeof(MTLDispatchThreadgroupsIndirectArguments));
+ 	device auto& destTE = *(device MTLDrawPatchIndirectArguments*)(dest + sizeof(MTLDispatchThreadgroupsIndirectArguments) * 2);
+-	uint32_t patchCount = (src.vertexCount * src.instanceCount + inControlPointCount - 1) / inControlPointCount;
++	uint32_t vertexCount = src.vertexCount / inControlPointCount * inControlPointCount;
++	uint32_t patchCount = vertexCount / inControlPointCount * src.instanceCount;
+ 	params[0] = inControlPointCount;
+ 	params[1] = patchCount;
+-	destVtx.threadgroupsPerGrid[0] = (src.vertexCount + vtxThreadExecWidth - 1) / vtxThreadExecWidth;
++	destVtx.threadgroupsPerGrid[0] = (vertexCount + vtxThreadExecWidth - 1) / vtxThreadExecWidth;
+ 	destVtx.threadgroupsPerGrid[1] = src.instanceCount;
+ 	destVtx.threadgroupsPerGrid[2] = 1;
+ 	destTC.threadgroupsPerGrid[0] = (patchCount * outControlPointCount + tcWorkgroupSize - 1) / tcWorkgroupSize;
+@@ -365,7 +366,7 @@
+ 	destSI.stageInOrigin[0] = src.vertexStart;
+ 	destSI.stageInOrigin[1] = src.baseInstance;
+ 	destSI.stageInOrigin[2] = 0;
+-	destSI.stageInSize[0] = src.vertexCount;
++	destSI.stageInSize[0] = vertexCount;
+ 	destSI.stageInSize[1] = src.instanceCount;
+ 	destSI.stageInSize[2] = 1;
+ }
+@@ -390,10 +391,11 @@
+ 	device auto& destVtx = *(device MTLDispatchThreadgroupsIndirectArguments*)dest;
+ 	device auto& destTC = *(device MTLDispatchThreadgroupsIndirectArguments*)(dest + sizeof(MTLDispatchThreadgroupsIndirectArguments));
+ 	device auto& destTE = *(device MTLDrawPatchIndirectArguments*)(dest + sizeof(MTLDispatchThreadgroupsIndirectArguments) * 2);
+-	uint32_t patchCount = (src.indexCount * src.instanceCount + inControlPointCount - 1) / inControlPointCount;
++	uint32_t vertexCount = src.indexCount / inControlPointCount * inControlPointCount;
++	uint32_t patchCount = vertexCount / inControlPointCount * src.instanceCount;
+ 	params[0] = inControlPointCount;
+ 	params[1] = patchCount;
+-	destVtx.threadgroupsPerGrid[0] = (src.indexCount + vtxThreadExecWidth - 1) / vtxThreadExecWidth;
++	destVtx.threadgroupsPerGrid[0] = (vertexCount + vtxThreadExecWidth - 1) / vtxThreadExecWidth;
+ 	destVtx.threadgroupsPerGrid[1] = src.instanceCount;
+ 	destVtx.threadgroupsPerGrid[2] = 1;
+ 	destTC.threadgroupsPerGrid[0] = (patchCount * outControlPointCount + tcWorkgroupSize - 1) / tcWorkgroupSize;
+@@ -404,7 +406,7 @@
+ 	destSI.stageInOrigin[0] = src.baseVertex;
+ 	destSI.stageInOrigin[1] = src.baseInstance;
+ 	destSI.stageInOrigin[2] = 0;
+-	destSI.stageInSize[0] = src.indexCount;
++	destSI.stageInSize[0] = vertexCount;
+ 	destSI.stageInSize[1] = src.instanceCount;
+ 	destSI.stageInSize[2] = 1;
+ }
+@@ -412,14 +414,18 @@
+ kernel void cmdDrawIndexedCopyIndex16Buffer(const device uint16_t* srcBuff [[buffer(0)]],
+                                             device uint16_t* destBuff [[buffer(1)]],
+                                             const device MTLDrawIndexedPrimitivesIndirectArguments& params [[buffer(2)]],
+-                                            uint i [[thread_position_in_grid]]) {
++                                            uint2 pos [[thread_position_in_grid]]) {
++	uint i = pos.x;
++	if (i >= params.indexCount || pos.y != 0) { return; }
+ 	destBuff[i] = srcBuff[params.indexStart + i];
+ }
+ 
+ kernel void cmdDrawIndexedCopyIndex32Buffer(const device uint32_t* srcBuff [[buffer(0)]],
+                                             device uint32_t* destBuff [[buffer(1)]],
+                                             const device MTLDrawIndexedPrimitivesIndirectArguments& params [[buffer(2)]],
+-                                            uint i [[thread_position_in_grid]]) {
++                                            uint2 pos [[thread_position_in_grid]]) {
++	uint i = pos.x;
++	if (i >= params.indexCount || pos.y != 0) { return; }
+ 	destBuff[i] = srcBuff[params.indexStart + i];
+ }
+ 

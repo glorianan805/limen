@@ -1,0 +1,38 @@
+From: Yiwei Zhang <zzyiwei@chromium.org>
+Date: Sat, 26 Sep 2026 21:30:20 -0700
+Subject: [PATCH] vrend/shader: validate num_outputs in emit_fragment_logicop
+
+Part-of: <https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1686>
+
+Limen backport of an upstream virglrenderer hardening commit.
+Upstream MR: https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1686 (merged 2026-10-05)
+Upstream commit: https://gitlab.freedesktop.org/virgl/virglrenderer/-/commit/e6143f4f3ade175c35bc2f639616691b12544baf
+Checked 2026-11-02: merged on main (head e0a1caf3b147); no revert, follow-up or
+objection in the MR discussion.
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e plus
+patches 0001-0047.
+Adaptation: none; the upstream diff applies unchanged on top of 0047
+(upstream a9b8ddcb), whose context it needs.
+Assisted-by: LLM (backport integration)
+---
+ src/vrend/vrend_shader.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/vrend/vrend_shader.c b/src/vrend/vrend_shader.c
+index 35b0a885..a48d5836 100644
+--- a/src/vrend/vrend_shader.c
++++ b/src/vrend/vrend_shader.c
+@@ -2570,6 +2570,13 @@ static void emit_fragment_logicop(const struct dump_ctx *ctx,
+    double scale[PIPE_MAX_COLOR_BUFS];
+    int mask[PIPE_MAX_COLOR_BUFS];
+ 
++   if (ctx->num_outputs > PIPE_MAX_COLOR_BUFS) {
++      virgl_error("Num outputs exceeded for fragment logicop: %u, max is %d\n",
++                  ctx->num_outputs, PIPE_MAX_COLOR_BUFS);
++      set_buf_error(glsl_strbufs);
++      return;
++   }
++
+    struct vrend_strbuf full_op_buf[PIPE_MAX_COLOR_BUFS];
+    for (int i = 0; i < PIPE_MAX_COLOR_BUFS; ++i) {
+       if (!strbuf_alloc(&full_op_buf[i], 134)) {

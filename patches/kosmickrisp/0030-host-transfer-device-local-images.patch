@@ -1,0 +1,33 @@
+Tracks-upstream: none (no matching KosmicKrisp host-image-copy memory-type fix found; checked 2026-09-29)
+Upstream-head: 0866ae7085c1c873b7fecdf4df9207cf5e16b93f
+Generated-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_image.c
++++ b/src/kosmickrisp/vulkan/kk_image.c
+@@ -673,10 +673,15 @@
+    struct kk_physical_device *pdev = kk_device_physical(dev);
+    uint32_t memory_types = (1 << pdev->mem_type_count) - 1;
+ 
++   bool has_nonlinear_plane = false;
++   for (unsigned plane = 0; plane < image->plane_count; plane++)
++      has_nonlinear_plane |= !image->planes[plane].layout.linear;
++
+    /* Remove non host visible heaps from the types for host image copy in case
+     * of potential issues. This should be removed when we get ReBAR.
+     */
+-   if (image->vk.usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT) {
++   if ((image->vk.usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT) &&
++       !has_nonlinear_plane) {
+       for (uint32_t i = 0; i < pdev->mem_type_count; i++) {
+          if (!(pdev->mem_types[i].propertyFlags &
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+@@ -684,9 +689,6 @@
+       }
+    }
+ 
+-   bool has_nonlinear_plane = false;
+-   for (unsigned plane = 0; plane < image->plane_count; plane++)
+-      has_nonlinear_plane |= !image->planes[plane].layout.linear;
+    if (has_nonlinear_plane)
+       memory_types &= BITFIELD_BIT(KK_MEMORY_TYPE_DEVICE_LOCAL);
+ 

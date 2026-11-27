@@ -1,0 +1,361 @@
+From: Limen local development
+Subject: [PATCH] kk: fold a pipeline's vertex layout into the MSC vertex body
+
+Private local patch, not for publication. Applies after 0199.
+
+0082 made converted vertex bodies read formats, offsets, strides, divisors
+and bindings from a buffer at run time. KosmicKrisp does not advertise
+VK_EXT_vertex_input_dynamic_state, so every pipeline supplies its layout when
+the body is compiled; only the binding stride can be dynamic. Use the
+pipeline's layout as constants: no layout loads, no divide by the divisor, no
+per-channel format selects. Buffer addresses, ranges and the range check stay
+run-time data, and msc_vertex_metadata() is unchanged, so a load whose
+location is not constant, a dynamic layout, or a body compiled without
+pipeline state keeps the run-time path. The layout joins the converter key
+and the worker request (protocol 7).
+
+LIMEN_KK_MSC_STATIC_VERTEX=0 restores run-time layouts.
+
+Measured 2026-11-19, M5 Max, Heaven Direct3D 9 at 30 fps, one build with the
+switch on and off: GPU 0.94 W against 1.12 W; passes with 100+ draws 638 us
+against 832 us. tools/tests/test_msc_vertex_input.py and
+test_msc_vertex_edges.py pass in both modes.
+
+Upstream checked 2026-11-19: Mesa main's kk_nir_lower_vbo (MSL path) already
+uses the static layout; draft !45831 adds VK_EXT_vertex_input_dynamic_state,
+which this patch leaves on the run-time path (MESA_VK_DYNAMIC_VI).
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45831
+
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+index 23cc1bb..f325b2c 100644
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -55,6 +55,7 @@ struct msc_allocation { uint32_t base, count; };
+ #include "util/u_debug.h"
+ 
+ DEBUG_GET_ONCE_BOOL_OPTION(msc_vertex_log, "LIMEN_KK_MSC_VERTEX_LOG", false)
++DEBUG_GET_ONCE_BOOL_OPTION(msc_static_vertex, "LIMEN_KK_MSC_STATIC_VERTEX", true)
+ DEBUG_GET_ONCE_BOOL_OPTION(msc_address_log, "LIMEN_KK_MSC_ADDRESS_LOG", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(msc_address_share, "LIMEN_KK_MSC_ADDRESS_SHARE", true)
+ DEBUG_GET_ONCE_OPTION(msc_coherent, "LIMEN_KK_MSC_COHERENT", "auto")
+@@ -662,6 +663,11 @@ msc_cache_key(KKMSCCache *cache, const struct vk_shader_compile_info *info,
+       blob_write_uint32(&b, info->robustness->null_uniform_buffer_descriptor);
+       blob_write_uint32(&b, info->robustness->null_storage_buffer_descriptor);
+    }
++   struct msc_vertex_static vertex_static;
++   bool vertex_is_static = msc_vertex_static_layout(info->nir, state, &vertex_static);
++   blob_write_uint32(&b, vertex_is_static);
++   if (vertex_is_static)
++      blob_write_bytes(&b, &vertex_static, sizeof(vertex_static));
+    const char *nonce = getenv("LIMEN_KK_MSC_COMPILE_NONCE");
+    if (!nonce) nonce = "";
+    if (strnlen(nonce, 81) > 80) { blob_finish(&b); return false; }
+@@ -2259,7 +2265,9 @@ msc_compile_stage_uncached(struct kk_device *dev, struct vk_shader_compile_info
+       *reason = "long vertex SSBO loop requires MSL";
+       goto done;
+    }
+-   msc_lower_vertex_inputs(nir);
++   struct msc_vertex_static vertex_static;
++   msc_lower_vertex_inputs(nir, msc_vertex_static_layout(info->nir, state, &vertex_static) ?
++                                &vertex_static : NULL);
+    if (dev->vk.enabled_features.depthClipControl)
+       msc_lower_depth_clip_control(nir);
+    msc_lower_buffer_addresses(nir);
+diff --git a/src/kosmickrisp/vulkan/kk_msc_vertex.h b/src/kosmickrisp/vulkan/kk_msc_vertex.h
+index bcbea88..3a46533 100644
+--- a/src/kosmickrisp/vulkan/kk_msc_vertex.h
++++ b/src/kosmickrisp/vulkan/kk_msc_vertex.h
+@@ -117,6 +117,57 @@ msc_vertex_format_channels(VkFormat format, struct msc_vertex_attribute *out)
+    return out->format_size != 0;
+ }
+ 
++/* A pipeline's own vertex layout, folded into the vertex body when it is
++ * compiled.  Buffer addresses and ranges stay run-time data. */
++struct msc_vertex_static {
++   uint32_t attributes, stride_dynamic;
++   struct msc_vertex_attribute attribute[KK_MAX_ATTRIBS];
++};
++
++static bool
++msc_vertex_static_layout(const nir_shader *nir,
++                         const struct vk_graphics_pipeline_state *state,
++                         struct msc_vertex_static *out)
++{
++   if (!debug_get_option_msc_static_vertex() || !state || !state->vi ||
++       nir->info.stage != MESA_SHADER_VERTEX ||
++       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_VI))
++      return false;
++   const struct vk_vertex_input_state *vi = state->vi;
++   memset(out, 0, sizeof(*out));
++   out->attributes = nir->info.inputs_read >> VERT_ATTRIB_GENERIC0;
++   out->stride_dynamic =
++      BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_VI_BINDING_STRIDES);
++   uint32_t used_bindings = 0;
++   u_foreach_bit(location, out->attributes) {
++      struct msc_vertex_attribute *a = &out->attribute[location];
++      for (unsigned c = 0; c < 4; c++) {
++         a->channel[c].encoding = MSC_VERTEX_CONSTANT << 16;
++         a->channel[c].constant = c == 3;
++      }
++      if (!(vi->attributes_valid & BITFIELD_BIT(location)))
++         continue;
++      const struct vk_vertex_attribute_state *s = &vi->attributes[location];
++      if (s->binding >= KK_MAX_VBUFS ||
++          !(vi->bindings_valid & BITFIELD_BIT(s->binding)) ||
++          !msc_vertex_format_channels(s->format, a))
++         return false;
++      used_bindings |= BITFIELD_BIT(s->binding);
++   }
++   /* The same dense numbering as msc_vertex_metadata(). */
++   u_foreach_bit(location, out->attributes & vi->attributes_valid) {
++      const struct vk_vertex_attribute_state *s = &vi->attributes[location];
++      const struct vk_vertex_binding_state *b = &vi->bindings[s->binding];
++      struct msc_vertex_attribute *a = &out->attribute[location];
++      a->binding = 1 + util_bitcount(used_bindings & BITFIELD_MASK(s->binding));
++      a->offset = s->offset;
++      a->stride = out->stride_dynamic ? 0 : b->stride;
++      a->divisor = b->divisor;
++      a->instanced = b->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE;
++   }
++   return true;
++}
++
+ /* Layout and binding state have separate lifetimes.  Old heap entries and
+  * uploaded layouts stay owned by the command buffer until reset.  A later bind
+  * must never rewrite data referenced by an earlier recorded draw.
+@@ -337,8 +388,49 @@ msc_vertex_convert(nir_builder *b, nir_def *raw, nir_def *channel,
+       nir_i2iN(b, value, bit_size) : nir_u2uN(b, value, bit_size);
+ }
+ 
++static nir_def *
++msc_vertex_convert_static(nir_builder *b, nir_def *raw,
++                           const struct msc_vertex_channel *channel,
++                           nir_def *word_shift, nir_alu_type type, unsigned bit_size)
++{
++   const unsigned width = channel->encoding & 255;
++   const unsigned bit = (channel->encoding >> 8) & 255;
++   const enum msc_vertex_kind kind = channel->encoding >> 16;
++   const nir_alu_type base = nir_alu_type_get_base_type(type);
++   if (kind == MSC_VERTEX_CONSTANT)
++      return base == nir_type_float ?
++         nir_imm_floatN_t(b, channel->constant, bit_size) :
++         nir_imm_intN_t(b, channel->constant, bit_size);
++   nir_def *u = raw, *s = raw;
++   if (width != 32) {
++      nir_def *shift = nir_iadd_imm(b, word_shift, bit);
++      u = nir_ubitfield_extract(b, raw, shift, nir_imm_int(b, width));
++      s = nir_ibitfield_extract(b, raw, shift, nir_imm_int(b, width));
++   }
++   if (base != nir_type_float)
++      return base == nir_type_int ? nir_i2iN(b, s, bit_size) : nir_u2uN(b, u, bit_size);
++   nir_def *value;
++   switch (kind) {
++   case MSC_VERTEX_FLOAT32: value = u; break;
++   case MSC_VERTEX_FLOAT16: value = nir_f2f32(b, nir_u2u16(b, u)); break;
++   case MSC_VERTEX_UFLOAT:
++      value = nir_f2f32(b, nir_u2u16(b, nir_ishl_imm(b, u, 15 - width)));
++      break;
++   case MSC_VERTEX_UNORM:
++      value = nir_fmul_imm(b, nir_u2f32(b, u), channel->scale);
++      break;
++   case MSC_VERTEX_SNORM:
++      value = nir_fmax(b, nir_fmul_imm(b, nir_i2f32(b, s), channel->scale),
++                       nir_imm_float(b, -1.0));
++      break;
++   case MSC_VERTEX_SINT: value = nir_i2f32(b, s); break;
++   default: value = nir_u2f32(b, u); break;
++   }
++   return nir_f2fN(b, value, bit_size);
++}
++
+ static bool
+-msc_lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *unused)
++msc_lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+ {
+    if (intr->intrinsic != nir_intrinsic_load_input)
+       return false;
+@@ -348,6 +440,15 @@ msc_lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *unused)
+                                       nir_intrinsic_base(intr));
+    nir_def *location_valid = nir_ult_imm(b, location, KK_MAX_ATTRIBS);
+    location = nir_bcsel(b, location_valid, location, nir_imm_int(b, 0));
++   const struct msc_vertex_static *layout_static = data;
++   const struct msc_vertex_attribute *known = NULL;
++   if (layout_static && nir_src_is_const(*nir_get_io_offset_src(intr))) {
++      uint64_t constant_location =
++         nir_src_as_uint(*nir_get_io_offset_src(intr)) + nir_intrinsic_base(intr);
++      if (constant_location < KK_MAX_ATTRIBS &&
++          (layout_static->attributes & BITFIELD_BIT(constant_location)))
++         known = &layout_static->attribute[constant_location];
++   }
+ 
+    nir_def *runtime_index = nir_vulkan_resource_index(b, 2, 32, nir_imm_int(b, 0),
+       .desc_set = 31, .binding = 0, .desc_type = nir_descriptor_type_uniform_buffer);
+@@ -360,27 +461,49 @@ msc_lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *unused)
+       nir_vec2(b, metadata_index, nir_imm_int(b, 0)),
+       .desc_type = nir_descriptor_type_uniform_buffer);
+    nir_def *draw_cbv = nir_channel(b, metadata, 0);
+-   nir_def *layout_index = nir_load_ubo(b, 1, 32, draw_cbv, nir_imm_int(b, 0),
+-      .align_mul = 16, .range = sizeof(uint32_t));
+-   nir_def *layout = nir_load_vulkan_descriptor(b, 2, 32,
+-      nir_vec2(b, layout_index, nir_imm_int(b, 0)),
+-      .desc_type = nir_descriptor_type_uniform_buffer);
+-   nir_def *cbv = nir_channel(b, layout, 0);
+-   nir_def *h0 = msc_vertex_load_metadata(b, cbv, location, 0);
+-   nir_def *h1 = msc_vertex_load_metadata(b, cbv, location, 16);
++   nir_def *cbv = NULL, *h0, *h1;
++   if (!known || layout_static->stride_dynamic) {
++      nir_def *layout_index = nir_load_ubo(b, 1, 32, draw_cbv, nir_imm_int(b, 0),
++         .align_mul = 16, .range = sizeof(uint32_t));
++      nir_def *layout = nir_load_vulkan_descriptor(b, 2, 32,
++         nir_vec2(b, layout_index, nir_imm_int(b, 0)),
++         .desc_type = nir_descriptor_type_uniform_buffer);
++      cbv = nir_channel(b, layout, 0);
++   }
++   if (known) {
++      nir_def *stride = layout_static->stride_dynamic ?
++         nir_channel(b, msc_vertex_load_metadata(b, cbv, location, 0), 2) :
++         nir_imm_int(b, known->stride);
++      h0 = nir_vec4(b, nir_imm_int(b, known->binding), nir_imm_int(b, known->offset),
++                    stride, nir_imm_int(b, known->divisor));
++      h1 = nir_imm_ivec4(b, 0, 0, known->format_size, known->instanced);
++   } else {
++      h0 = msc_vertex_load_metadata(b, cbv, location, 0);
++      h1 = msc_vertex_load_metadata(b, cbv, location, 16);
++   }
+    nir_def *binding_offset = nir_iadd_imm(b,
+       nir_imul_imm(b, nir_channel(b, h0, 0), sizeof(struct msc_vertex_binding)),
+       sizeof(struct msc_vertex_draw));
+    nir_def *binding = nir_load_ubo(b, 4, 32, draw_cbv, binding_offset,
+       .align_mul = 16, .range = sizeof(struct msc_vertex_draw) +
+          (KK_MAX_VBUFS + 1) * sizeof(struct msc_vertex_binding));
+-   nir_def *divisor = nir_channel(b, h0, 3);
+-   nir_def *instance = nir_udiv(b, nir_load_instance_id(b),
+-      nir_umax(b, divisor, nir_imm_int(b, 1)));
+-   instance = nir_bcsel(b, nir_ieq_imm(b, divisor, 0), nir_imm_int(b, 0), instance);
+-   instance = nir_iadd(b, instance, nir_load_base_instance(b));
+-   nir_def *element = nir_bcsel(b, nir_ine_imm(b, nir_channel(b, h1, 3), 0),
+-      instance, nir_load_vertex_id(b));
++   nir_def *element;
++   if (known && !known->instanced) {
++      element = nir_load_vertex_id(b);
++   } else if (known) {
++      nir_def *instance = known->divisor == 0 ? nir_imm_int(b, 0) :
++         known->divisor == 1 ? nir_load_instance_id(b) :
++         nir_udiv_imm(b, nir_load_instance_id(b), known->divisor);
++      element = nir_iadd(b, instance, nir_load_base_instance(b));
++   } else {
++      nir_def *divisor = nir_channel(b, h0, 3);
++      nir_def *instance = nir_udiv(b, nir_load_instance_id(b),
++         nir_umax(b, divisor, nir_imm_int(b, 1)));
++      instance = nir_bcsel(b, nir_ieq_imm(b, divisor, 0), nir_imm_int(b, 0), instance);
++      instance = nir_iadd(b, instance, nir_load_base_instance(b));
++      element = nir_bcsel(b, nir_ine_imm(b, nir_channel(b, h1, 3), 0),
++         instance, nir_load_vertex_id(b));
++   }
+    nir_def *offset = nir_iadd(b,
+       nir_imul(b, nir_u2u64(b, element), nir_u2u64(b, nir_channel(b, h0, 2))),
+       nir_iadd(b, nir_u2u64(b, nir_channel(b, h0, 1)),
+@@ -395,8 +518,11 @@ msc_lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *unused)
+    for (unsigned i = 0; i < intr->num_components; i++) {
+       unsigned c = nir_intrinsic_component(intr) + i;
+       assert(c < 4);
+-      channels[i] = msc_vertex_load_metadata(b, cbv, location,
+-         offsetof(struct msc_vertex_attribute, channel) + c * sizeof(struct msc_vertex_channel));
++      channels[i] = known ?
++         nir_imm_ivec4(b, known->channel[c].offset, known->channel[c].encoding,
++                       fui(known->channel[c].scale), known->channel[c].constant) :
++         msc_vertex_load_metadata(b, cbv, location,
++            offsetof(struct msc_vertex_attribute, channel) + c * sizeof(struct msc_vertex_channel));
+    }
+    nir_push_if(b, valid);
+    for (unsigned i = 0; i < intr->num_components; i++) {
+@@ -431,8 +557,12 @@ msc_lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *unused)
+    }
+    nir_def *values[4];
+    for (unsigned i = 0; i < intr->num_components; i++)
+-      values[i] = msc_vertex_convert(b, raw[i], channels[i], word_shift[i],
+-         nir_intrinsic_dest_type(intr), intr->def.bit_size);
++      values[i] = known ?
++         msc_vertex_convert_static(b, raw[i],
++            &known->channel[nir_intrinsic_component(intr) + i], word_shift[i],
++            nir_intrinsic_dest_type(intr), intr->def.bit_size) :
++         msc_vertex_convert(b, raw[i], channels[i], word_shift[i],
++            nir_intrinsic_dest_type(intr), intr->def.bit_size);
+    nir_def_rewrite_uses(&intr->def, nir_vec(b, values, intr->num_components));
+    nir_instr_remove(&intr->instr);
+    return true;
+@@ -445,7 +575,7 @@ msc_vertex_attribute_slots(const struct glsl_type *type, bool bindless)
+ }
+ 
+ static void
+-msc_lower_vertex_inputs(nir_shader *nir)
++msc_lower_vertex_inputs(nir_shader *nir, const struct msc_vertex_static *layout)
+ {
+    if (nir->info.stage != MESA_SHADER_VERTEX)
+       return;
+@@ -456,7 +586,7 @@ msc_lower_vertex_inputs(nir_shader *nir)
+    nir_lower_io(nir, nir_var_shader_in, msc_vertex_attribute_slots, 0);
+    nir_opt_constant_folding(nir);
+    bool progress = nir_shader_intrinsics_pass(nir, msc_lower_vertex_input,
+-                                               nir_metadata_none, NULL);
++                                               nir_metadata_none, (void *)layout);
+    if (!progress) return;
+    nir_remove_dead_derefs(nir);
+    nir_remove_dead_variables(nir, nir_var_shader_in, NULL);
+diff --git a/src/kosmickrisp/vulkan/kk_msc_worker.h b/src/kosmickrisp/vulkan/kk_msc_worker.h
+index fcf7246..3c02648 100644
+--- a/src/kosmickrisp/vulkan/kk_msc_worker.h
++++ b/src/kosmickrisp/vulkan/kk_msc_worker.h
+@@ -388,7 +388,7 @@ msc_compile_isolated(struct kk_device *dev, struct vk_shader_compile_info *info,
+    uint32_t response_size = 0;
+    struct blob request;
+    blob_init(&request);
+-   blob_write_uint32(&request, 6);
++   blob_write_uint32(&request, 7);
+    size_t priority_offset = request.size;
+    uint64_t request_sequence = 0;
+    uint32_t request_urgent = 0;
+@@ -400,6 +400,13 @@ msc_compile_isolated(struct kk_device *dev, struct vk_shader_compile_info *info,
+    blob_write_uint32(&request, state != NULL);
+    blob_write_uint32(&request, state && state->ms ? state->ms->rasterization_samples : 1);
+    blob_write_uint32(&request, state && state->ms && state->ms->sample_shading_enable);
++   struct msc_vertex_static vertex_static;
++   bool vertex_is_static = msc_vertex_static_layout(info->nir, state, &vertex_static);
++   blob_write_uint32(&request, vertex_is_static);
++   if (vertex_is_static) {
++      blob_write_bytes(&request, state->vi, sizeof(*state->vi));
++      blob_write_uint32(&request, vertex_static.stride_dynamic);
++   }
+    blob_write_uint32(&request, info->set_layout_count);
+    for (unsigned s = 0; s < info->set_layout_count; s++) {
+       blob_write_uint32(&request, info->set_layouts[s] != NULL);
+@@ -537,7 +544,7 @@ kk_msc_worker_run(int input, int output)
+       @autoreleasepool {
+          struct blob_reader r;
+          blob_reader_init(&r, request, size);
+-         if (blob_read_uint32(&r) != 6) { free(request); return 2; }
++         if (blob_read_uint32(&r) != 7) { free(request); return 2; }
+          uint64_t request_sequence;
+          const void *sequence_bytes = blob_read_bytes(&r, sizeof(request_sequence));
+          if (r.overrun) { free(request); return 2; }
+@@ -560,6 +567,18 @@ kk_msc_worker_run(int input, int output)
+          ms.rasterization_samples = blob_read_uint32(&r);
+          ms.sample_shading_enable = blob_read_uint32(&r);
+          struct vk_graphics_pipeline_state state = {.ms = &ms};
++         struct vk_vertex_input_state vi;
++         uint32_t vertex_is_static = blob_read_uint32(&r);
++         if (r.overrun || vertex_is_static > 1) { free(request); return 2; }
++         if (vertex_is_static) {
++            const void *vi_bytes = blob_read_bytes(&r, sizeof(vi));
++            uint32_t stride_dynamic = blob_read_uint32(&r);
++            if (r.overrun || stride_dynamic > 1) { free(request); return 2; }
++            memcpy(&vi, vi_bytes, sizeof(vi));
++            state.vi = &vi;
++            if (stride_dynamic)
++               BITSET_SET(state.dynamic, MESA_VK_DYNAMIC_VI_BINDING_STRIDES);
++         }
+          info.set_layout_count = blob_read_uint32(&r);
+          void *ctx = ralloc_context(NULL);
+          if (!ctx || info.set_layout_count > 30 || info.stage >= MESA_SHADER_STAGES) {

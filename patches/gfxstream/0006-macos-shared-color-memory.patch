@@ -1,0 +1,163 @@
+Gfxstream Darwin shared host allocations
+
+Base: google/gfxstream 07ee40efb0e7037a9a9b7fe59071e7c4997e7cbe
+Upstream checked 2026-10-02: PR 168 keeps IOSurface/IPC as follow-up;
+main since previous pin only changes descriptor templates and logging.
+Local experimental patch: allocate shared pages and import their host
+pointer, retain a real SHM descriptor for cross-worker export. Select a
+memory type from actual pointer and image requirements, never mask bits.
+No CPU staging copy. Reject unsupported pointer alignment explicitly.
+Assisted-by: LLM
+
+diff --git a/host/virtio_gpu_frontend.cpp b/host/virtio_gpu_frontend.cpp
+index 3b5eaaf1..fff5b4ed 100644
+--- a/host/virtio_gpu_frontend.cpp
++++ b/host/virtio_gpu_frontend.cpp
+@@ -667,6 +667,9 @@ void VirtioGpuFrontend::fillCaps(uint32_t set, void* caps) {
+ #if GFXSTREAM_UNSTABLE_VULKAN_BLOB_COLOR_BUFFER
+             capset->alwaysBlob = 1;
+ #endif
++#ifdef __APPLE__
++            capset->alwaysBlob = 1;
++#endif
+ 
+ #if GFXSTREAM_UNSTABLE_VULKAN_EXTERNAL_SYNC
+             capset->externalSync = 1;
+diff --git a/host/vulkan/external_memory.cpp b/host/vulkan/external_memory.cpp
+index 356f624e..d8c1b210 100644
+--- a/host/vulkan/external_memory.cpp
++++ b/host/vulkan/external_memory.cpp
+@@ -62,11 +62,13 @@ bool ExternalMemory::modeSupported(const ExternalMemory::Mode mode,
+         // if there is only a single type of memory. Some drivers may still report
+         // invalid memory indices due to bugs in the extension's implementation, but
+         // this check ensures that we can safely keep using the memory in such cases.
++#ifndef __APPLE__
+         if (memoryProps.memoryHeapCount != 1 || memoryProps.memoryTypeCount != 1) {
+             GFXSTREAM_INFO(
+                 "Cannot use external memory mode HostAllocation with multiple memory types");
+             return false;
+         }
++#endif
+     }
+ 
+     return vk_util::extensionsSupported(deviceExts, extRequired);
+@@ -113,7 +115,8 @@ ExternalMemory::Mode ExternalMemory::calculateMode(
+         Mode::OpaqueFd,
+     };
+ #elif defined(__APPLE__)
+-    std::array<Mode, 2> supportedModes = {
++    std::array<Mode, 3> supportedModes = {
++        Mode::HostAllocation,
+         Mode::Metal,
+         Mode::OpaqueFd,
+     };
+@@ -202,4 +205,4 @@ void ExternalMemory::getDeviceExtensionsForMode(const ExternalMemory::Mode mode,
+ 
+ }  // namespace vk
+ }  // namespace host
+-}  // namespace gfxstream
+\ No newline at end of file
++}  // namespace gfxstream
+diff --git a/host/vulkan/vk_common_operations.cpp b/host/vulkan/vk_common_operations.cpp
+index 50de4f4a..01faf4db 100644
+--- a/host/vulkan/vk_common_operations.cpp
++++ b/host/vulkan/vk_common_operations.cpp
+@@ -2267,6 +2267,19 @@ bool VkEmulation::allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalM
+             VkDeviceSize alignedSize = ALIGN(allocInfo.allocationSize, alignment);
+ #ifdef _WIN32
+         void* hostAllocation = _aligned_malloc(alignedSize, alignment);
++#elif defined(__APPLE__)
++        static std::atomic<uint64_t> allocationId{0};
++        auto shared = std::make_shared<gfxstream::base::SharedMemory>(
++            "gsc-" + std::to_string(getpid()) + "-" + std::to_string(allocationId++),
++            alignedSize);
++        if (shared->create(0600)) return false;
++        void* hostAllocation = shared->get();
++        if (reinterpret_cast<uintptr_t>(hostAllocation) % alignment) return false;
++        info->sharedAllocation = shared;
++        info->handleInfo = ExternalHandleInfo{
++            .handle = shared->getFd(),
++            .streamHandleType = STREAM_HANDLE_TYPE_MEM_SHM,
++        };
+ #else
+         void* hostAllocation = aligned_alloc(alignment, alignedSize);
+ #endif
+@@ -2290,11 +2303,27 @@ bool VkEmulation::allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalM
+             (gfxstream::base::getEnvironmentVariable("ANDROID_EMU_VK_ICD").compare("swiftshader") ==
+              0);
+         if (!swiftshader) {
+-            vk->vkGetMemoryHostPointerPropertiesEXT(
++            const VkResult pointerResult = vk->vkGetMemoryHostPointerPropertiesEXT(
+                 mDevice, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, hostAllocation,
+                 &memoryHostPointerProperties);
++            if (pointerResult != VK_SUCCESS) return false;
+             uint32_t requestedBits = (1u << allocInfo.memoryTypeIndex);
+             if ((requestedBits & memoryHostPointerProperties.memoryTypeBits) == 0) {
++#ifdef __APPLE__
++                if (!colorBufferInfo) return false;
++                uint32_t compatible = memoryHostPointerProperties.memoryTypeBits &
++                    (*colorBufferInfo)->imageMemReqs.memoryTypeBits;
++                const VkMemoryPropertyFlags required = (*colorBufferInfo)->memoryProperty;
++                for (uint32_t i = 0; i < mDeviceInfo.memProps.memoryTypeCount; ++i) {
++                    if ((mDeviceInfo.memProps.memoryTypes[i].propertyFlags & required) != required) {
++                        compatible &= ~(1u << i);
++                    }
++                }
++                if (!compatible) return false;
++                info->typeIndex = getValidMemoryTypeIndex(compatible, (*colorBufferInfo)->memoryProperty);
++                if (info->typeIndex == UINT32_MAX) return false;
++                allocInfo.memoryTypeIndex = info->typeIndex;
++#else
+                 static bool errorReported = false;
+                 if (!errorReported) {
+                     GFXSTREAM_ERROR(
+@@ -2303,6 +2332,7 @@ bool VkEmulation::allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalM
+                         __func__, requestedBits, memoryHostPointerProperties.memoryTypeBits);
+                         errorReported = true;
+                 }
++#endif
+             }
+         }
+ 
+@@ -2741,6 +2771,9 @@ void VkEmulation::freeExternalMemoryLocked(VulkanDispatch* vk,
+     if (info->hostAllocationPtr) {
+ #ifdef _WIN32
+         _aligned_free(info->hostAllocationPtr);
++#elif defined(__APPLE__)
++        if (info->sharedAllocation) info->sharedAllocation.reset();
++        else free(info->hostAllocationPtr);
+ #else
+         free(info->hostAllocationPtr);
+ #endif
+@@ -3135,6 +3168,11 @@ bool VkEmulation::createVkColorBufferLocked(uint32_t width, uint32_t height,
+     res.height = height;
+     res.format = format;
+     res.internalFormat = internalFormat;
++#ifdef __APPLE__
++    if (getExternalMemoryMode() == ExternalMemory::Mode::HostAllocation) {
++        memoryProperty |= VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
++    }
++#endif
+     res.memoryProperty = memoryProperty;
+ 
+     if (vulkanOnly) {
+diff --git a/host/vulkan/vk_common_operations.h b/host/vulkan/vk_common_operations.h
+index 6b60ac1a..d3de33b9 100644
+--- a/host/vulkan/vk_common_operations.h
++++ b/host/vulkan/vk_common_operations.h
+@@ -46,6 +46,7 @@
+ #include "gfxstream/host/global_state.h"
+ #include "gfxstream/host/vk_enums.h"
+ #include "gfxstream/memory/UdmabufCreator.h"
++#include "gfxstream/memory/SharedMemory.h"
+ #include "goldfish_vk_private_defs.h"
+ #include "render-utils/Renderer.h"
+ #include "vk_format_support.h"
+@@ -298,6 +299,7 @@ class VkEmulation {
+ #ifdef __APPLE__
+         // This is used as an external handle with ExternalMemory::Mode::Metal
+         MTLResource_id externalMetalHandle = nullptr;
++        std::shared_ptr<gfxstream::base::SharedMemory> sharedAllocation;
+ #endif
+ #if defined(__QNX__)
+         // Note: The stream handle is the parent of the buffer handle

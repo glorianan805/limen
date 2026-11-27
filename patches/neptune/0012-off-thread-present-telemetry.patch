@@ -1,0 +1,459 @@
+From: Limen contributors
+Subject: [PATCH] neptune: collect local Unix WSI dispatch timings off thread
+
+Limen's title launcher provides a fresh LIMEN_NPT_TELEMETRY_PREFIX for
+local session records. Collect bounded call-cadence and dispatch-duration
+histograms at npt_do_wsi_present, not at DXGI or display completion.
+Use the existing acquired WSI-session lifetime: initialize before publish,
+and stop/join after detach has waited for users. Present updates use
+native lock-free atomics and clocks only. The first 16 WSI sessions per
+process publish at most every two seconds from sleeping workers.
+
+Without the typed absolute prefix there is no collector allocation, timer,
+worker or file I/O. Output filenames have an npt namespace distinct from
+Venus. No XCB options, fences, result/ownership semantics, PE ABI, ring or
+host protocol change. Unix WSI has no proven executable name; leave that
+field empty so the host cannot turn a launcher's identity into a false
+foreground-hang observation.
+
+Upstream checked 2026-10-23:
+https://github.com/osy/virtio-win-mesa/tree/bf536bba65454900d782fa7417bc95c1608d7483
+https://github.com/osy/virtio-win-mesa/pull/1
+https://github.com/osy/virtio-win-mesa/pull/4
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1627
+
+Read the current branch, open/recent PRs and issues, PR 1/4 discussion and
+review comments and virglrenderer !1627 discussions. No matching telemetry
+producer was found. PR 1 is closed/absorbed into the rewrite; PR 4 remains
+open for COM parent lifetime. !1627 is draft/open, with no objection to a
+useful new context, not a telemetry direction. Current upstream's singleton
+Unix WSI does not replace Limen's already-carried per-session lifetime.
+Apply after local 0001-0011 at 9af316b3d8690c6f8a3026e4e88bd8035362d0b1.
+
+Assisted-by: LLM
+---
+diff --git a/src/virtio/neptune/nptunix/npt_unix_wsi.c b/src/virtio/neptune/nptunix/npt_unix_wsi.c
+--- a/src/virtio/neptune/nptunix/npt_unix_wsi.c
++++ b/src/virtio/neptune/nptunix/npt_unix_wsi.c
+@@ -44,11 +44,13 @@
+ 
+ #include "npt_unix_internal.h"
+ #include "npt_unixlib.h"
++#include "npt_present_telemetry.h"
+ 
+ struct npt_wsi_session {
+    struct npt_wsi_session *next;
+    uint64_t id;
+    uint32_t users;
++   struct npt_present_telemetry *telemetry;
+    xcb_connection_t *conn;
+    xcb_window_t window;
+    uint32_t width, height;
+@@ -157,6 +159,10 @@
+    if (!session)
+       return;
+ 
++   /* A published session is detached and has no remaining present users.
++    * Initialization failures also reach here before it becomes reachable. */
++   npt_present_telemetry_destroy(session->telemetry);
++   session->telemetry = NULL;
+    if (session->conn) {
+       for (uint32_t i = 0; i < session->num_images; i++) {
+ #ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
+@@ -431,6 +437,9 @@
+       goto fail;
+    }
+ 
++   /* Create before publication; present callers only observe a fixed pointer.
++    * An invalid/missing prefix is a null collector with no worker or sampling. */
++   session->telemetry = npt_present_telemetry_create();
+    if (!npt_wsi_publish(session)) {
+       fprintf(stderr,
+               "neptune unixlib wsi: duplicate session id 0x%llx\n",
+@@ -552,6 +561,10 @@
+    if (!session)
+       return STATUS_SUCCESS;
+ 
++   /* This measures the presenter dispatch after queueing and session lookup,
++    * including its existing fallback wait, never the application's DXGI call. */
++   const uint64_t telemetry_begin =
++      npt_present_telemetry_begin(session->telemetry);
+    if (!session->conn || p->image_index >= session->num_images)
+       goto out;
+ 
+@@ -670,6 +683,7 @@
+ 
+    p->result = 0;
+ out:
++   npt_present_telemetry_end(session->telemetry, telemetry_begin, p->result == 0);
+    npt_wsi_release(session);
+    return STATUS_SUCCESS;
+ }
+diff --git a/src/virtio/neptune/nptunix/meson.build b/src/virtio/neptune/nptunix/meson.build
+--- a/src/virtio/neptune/nptunix/meson.build
++++ b/src/virtio/neptune/nptunix/meson.build
+@@ -71,6 +71,7 @@
+ npt_nptunix_deps = [
+   npt_dep_xcb, npt_dep_xcb_dri3, npt_dep_xcb_present,
+   dependency('libdrm', native : true),
++  dependency('threads', native : true),
+ ]
+ npt_nptunix_c_args = []
+ 
+@@ -81,7 +82,8 @@
+ libnptunix = shared_library(
+   'nptunix',
+   files('npt_unix.c', 'npt_unix_lowva.c', 'npt_unix_wow64.c',
+-        'npt_unix_wsi.c', 'npt_unix_virtgpu.c', 'npt_display_drm.c'),
++        'npt_unix_wsi.c', 'npt_present_telemetry.c',
++        'npt_unix_virtgpu.c', 'npt_display_drm.c'),
+   name_prefix : '',
+   native : true,
+   include_directories : inc_include,
+diff --git a/src/virtio/neptune/nptunix/npt_present_telemetry.c b/src/virtio/neptune/nptunix/npt_present_telemetry.c
+new file mode 100644
+--- /dev/null
++++ b/src/virtio/neptune/nptunix/npt_present_telemetry.c
+@@ -0,0 +1,323 @@
++/* SPDX-License-Identifier: MIT
++ *
++ * Limen-local, launch-scoped Neptune Unix WSI dispatch counters.
++ * Present paths read a monotonic clock and update lock-free counters only.
++ * A WSI-session-owned worker publishes snapshots every two seconds.
++ * It owns all file I/O, including final publication. No XCB operation,
++ * fence, ring, renderer, or swapchain lifetime is changed.
++ */
++#include "npt_present_telemetry.h"
++
++#if defined(__linux__) || defined(LIMEN_PRESENT_TELEMETRY_TEST)
++#include <errno.h>
++#include <fcntl.h>
++#include <inttypes.h>
++#include <limits.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++
++#define NPT_PRESENT_BINS 1024
++
++struct npt_present_histogram {
++   atomic_uint_fast64_t bins[NPT_PRESENT_BINS];
++   atomic_uint_fast64_t total_us;
++   atomic_uint_fast64_t maximum_us;
++};
++
++struct npt_present_telemetry {
++   char path[PATH_MAX];
++   char session_id[65];
++   char app_name[257];
++   uint64_t serial;
++   uint64_t sequence;
++   atomic_uint_fast64_t calls;
++   atomic_uint_fast64_t successes;
++   atomic_uint_fast64_t errors;
++   atomic_uint_fast64_t first_ns;
++   atomic_uint_fast64_t last_ns;
++   struct npt_present_histogram intervals;
++   struct npt_present_histogram durations;
++   atomic_bool stop;
++   pthread_t worker;
++   pthread_mutex_t mutex;
++   pthread_cond_t cond;
++};
++
++static atomic_uint_fast64_t npt_present_serial;
++
++static uint64_t
++npt_present_now_ns(void)
++{
++   struct timespec now;
++   if (clock_gettime(CLOCK_MONOTONIC, &now))
++      return 0;
++   return (uint64_t)now.tv_sec * 1000000000u + now.tv_nsec;
++}
++
++static void
++npt_present_atomic_max(atomic_uint_fast64_t *target, uint64_t value)
++{
++   uint_fast64_t previous = atomic_load_explicit(target, memory_order_relaxed);
++   while (previous < value &&
++          !atomic_compare_exchange_weak_explicit(target, &previous, value,
++             memory_order_relaxed, memory_order_relaxed))
++      ;
++}
++
++static void
++npt_present_histogram_add(struct npt_present_histogram *hist, uint64_t ns)
++{
++   const uint64_t us = ns / 1000u ? ns / 1000u : 1;
++   const uint32_t bounded = us > UINT32_MAX ? UINT32_MAX : (uint32_t)us;
++   unsigned index;
++   if (bounded < 32) {
++      index = bounded;
++   } else {
++      const unsigned power = 31u - (unsigned)__builtin_clz(bounded);
++      const uint64_t base = (uint64_t)1 << power;
++      index = power * 32u + (unsigned)(((bounded - base) * 32u) / base);
++   }
++   atomic_fetch_add_explicit(&hist->bins[index], 1, memory_order_relaxed);
++   atomic_fetch_add_explicit(&hist->total_us, us, memory_order_relaxed);
++   npt_present_atomic_max(&hist->maximum_us, us);
++}
++
++static void
++npt_present_write_histogram(FILE *file, const char *name,
++                          const struct npt_present_histogram *hist)
++{
++   fprintf(file, ",\"%s\":{\"total_us\":%" PRIuFAST64
++                 ",\"maximum_us\":%" PRIuFAST64 ",\"bins\":[",
++           name, atomic_load_explicit(&hist->total_us, memory_order_relaxed),
++           atomic_load_explicit(&hist->maximum_us, memory_order_relaxed));
++   for (unsigned i = 0; i < NPT_PRESENT_BINS; i++)
++      fprintf(file, "%s%" PRIuFAST64, i ? "," : "",
++              atomic_load_explicit(&hist->bins[i], memory_order_relaxed));
++   fputs("]}", file);
++}
++
++static void
++npt_present_publish(struct npt_present_telemetry *stats, bool completed)
++{
++   char temporary[PATH_MAX];
++   if (snprintf(temporary, sizeof(temporary), "%s.tmp", stats->path) >=
++       (int)sizeof(temporary))
++      return;
++   const int fd = open(temporary, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC |
++                                  O_NOFOLLOW, 0600);
++   if (fd < 0)
++      return;
++   FILE *file = fdopen(fd, "w");
++   if (!file) {
++      close(fd);
++      unlink(temporary);
++      return;
++   }
++   fprintf(file, "{\"schema_version\":1,\"producer\":\"neptune-wsi-present-call\","
++                 "\"session_id\":\"%s\",\"pid\":%ld,\"device\":%" PRIu64
++                 ",\"sequence\":%" PRIu64
++                 ",\"completed\":%s,\"app_name\":\"%s\""
++                 ",\"present_calls\":%" PRIuFAST64
++                 ",\"present_successes\":%" PRIuFAST64
++                 ",\"present_errors\":%" PRIuFAST64
++                 ",\"first_present_ns\":%" PRIuFAST64
++                 ",\"last_present_ns\":%" PRIuFAST64,
++           stats->session_id, (long)getpid(), stats->serial, ++stats->sequence,
++           completed ? "true" : "false", stats->app_name,
++           atomic_load_explicit(&stats->calls, memory_order_relaxed),
++           atomic_load_explicit(&stats->successes, memory_order_relaxed),
++           atomic_load_explicit(&stats->errors, memory_order_relaxed),
++           atomic_load_explicit(&stats->first_ns, memory_order_relaxed),
++           atomic_load_explicit(&stats->last_ns, memory_order_relaxed));
++   npt_present_write_histogram(file, "intervals", &stats->intervals);
++   npt_present_write_histogram(file, "durations", &stats->durations);
++   fprintf(file, ",\"sample_monotonic_ns\":%" PRIu64 "}\n",
++           npt_present_now_ns());
++   const bool failed = ferror(file);
++   const int closed = fclose(file);
++   if (failed || closed || rename(temporary, stats->path))
++      unlink(temporary);
++}
++
++static void *
++npt_present_worker(void *data)
++{
++   struct npt_present_telemetry *stats = data;
++   for (;;) {
++      pthread_mutex_lock(&stats->mutex);
++      struct timespec deadline;
++      /* The Linux condition variable uses CLOCK_MONOTONIC. The portable CPU
++       * test uses the platform's default realtime condition clock on macOS. */
++#ifdef __linux__
++      clock_gettime(CLOCK_MONOTONIC, &deadline);
++#else
++      clock_gettime(CLOCK_REALTIME, &deadline);
++#endif
++      deadline.tv_sec += 2;
++      while (!atomic_load_explicit(&stats->stop, memory_order_relaxed)) {
++         const int result = pthread_cond_timedwait(&stats->cond, &stats->mutex,
++                                                   &deadline);
++         if (result == ETIMEDOUT)
++            break;
++         if (result)
++            atomic_store_explicit(&stats->stop, true, memory_order_relaxed);
++      }
++      const bool stopped = atomic_load_explicit(&stats->stop, memory_order_relaxed);
++      pthread_mutex_unlock(&stats->mutex);
++      npt_present_publish(stats, stopped);
++      if (stopped)
++         return NULL;
++   }
++}
++
++struct npt_present_telemetry *
++npt_present_telemetry_create(void)
++{
++   const char *prefix = getenv("LIMEN_NPT_TELEMETRY_PREFIX");
++   if (!prefix || prefix[0] != '/' || strlen(prefix) > PATH_MAX - 128)
++      return NULL;
++   const char *id = strrchr(prefix, '/');
++   id = id ? id + 1 : prefix;
++   const size_t length = strlen(id);
++   if (length < 32 || length > 64 ||
++       strspn(id, "0123456789abcdefABCDEF") != length)
++      return NULL;
++   /* Bound worker count and files even for applications repeatedly creating
++    * WSI sessions. Extra sessions have unavailable telemetry. */
++   const uint64_t serial = atomic_fetch_add_explicit(&npt_present_serial, 1,
++                                                      memory_order_relaxed);
++   if (serial >= 16)
++      return NULL;
++   struct npt_present_telemetry *stats = calloc(1, sizeof(*stats));
++   if (!stats)
++      return NULL;
++   atomic_init(&stats->calls, 0);
++   atomic_init(&stats->successes, 0);
++   atomic_init(&stats->errors, 0);
++   atomic_init(&stats->first_ns, 0);
++   atomic_init(&stats->last_ns, 0);
++   atomic_init(&stats->stop, false);
++   atomic_init(&stats->intervals.total_us, 0);
++   atomic_init(&stats->intervals.maximum_us, 0);
++   atomic_init(&stats->durations.total_us, 0);
++   atomic_init(&stats->durations.maximum_us, 0);
++   for (unsigned i = 0; i < NPT_PRESENT_BINS; i++) {
++      atomic_init(&stats->intervals.bins[i], 0);
++      atomic_init(&stats->durations.bins[i], 0);
++   }
++   /* ARM64 uses native 64-bit atomics. Never put a libatomic lock on present. */
++   if (!atomic_is_lock_free(&stats->calls)) {
++      free(stats);
++      return NULL;
++   }
++   stats->serial = serial;
++   snprintf(stats->path, sizeof(stats->path), "%s.%ld.npt.%" PRIu64 ".present.json",
++            prefix, (long)getpid(), stats->serial);
++   memcpy(stats->session_id, id, length + 1);
++   /* Unix WSI has no proven PE executable basename. Leave app_name empty
++    * rather than treating an inherited launcher's name as a child identity.
++    * The launch UUID still associates these counters with the title; the
++    * host watchdog must not infer foreground status from this empty name. */
++   if (pthread_mutex_init(&stats->mutex, NULL)) {
++      free(stats);
++      return NULL;
++   }
++   pthread_condattr_t attributes;
++   if (pthread_condattr_init(&attributes)) {
++      pthread_mutex_destroy(&stats->mutex);
++      free(stats);
++      return NULL;
++   }
++#ifdef __linux__
++   if (pthread_condattr_setclock(&attributes, CLOCK_MONOTONIC)) {
++      pthread_condattr_destroy(&attributes);
++      pthread_mutex_destroy(&stats->mutex);
++      free(stats);
++      return NULL;
++   }
++#endif
++   const int cond_result = pthread_cond_init(&stats->cond, &attributes);
++   pthread_condattr_destroy(&attributes);
++   if (cond_result) {
++      pthread_mutex_destroy(&stats->mutex);
++      free(stats);
++      return NULL;
++   }
++   if (pthread_create(&stats->worker, NULL, npt_present_worker, stats)) {
++      pthread_cond_destroy(&stats->cond);
++      pthread_mutex_destroy(&stats->mutex);
++      free(stats);
++      return NULL;
++   }
++   return stats;
++}
++
++uint64_t
++npt_present_telemetry_begin(struct npt_present_telemetry *stats)
++{
++   if (!stats)
++      return 0;
++   const uint64_t now = npt_present_now_ns();
++   if (!now)
++      return 0;
++   atomic_fetch_add_explicit(&stats->calls, 1, memory_order_relaxed);
++   uint_fast64_t first = 0;
++   atomic_compare_exchange_strong_explicit(&stats->first_ns, &first, now,
++                                           memory_order_relaxed,
++                                           memory_order_relaxed);
++   uint_fast64_t previous = atomic_load_explicit(&stats->last_ns,
++                                                 memory_order_relaxed);
++   while (previous < now &&
++          !atomic_compare_exchange_weak_explicit(&stats->last_ns, &previous,
++             now, memory_order_relaxed, memory_order_relaxed))
++      ;
++   if (previous && now > previous)
++      npt_present_histogram_add(&stats->intervals, now - previous);
++   return now;
++}
++
++void
++npt_present_telemetry_end(struct npt_present_telemetry *stats,
++                         uint64_t begin_ns, bool success)
++{
++   if (!stats || !begin_ns)
++      return;
++   const uint64_t end = npt_present_now_ns();
++   atomic_fetch_add_explicit(success ? &stats->successes : &stats->errors,
++                              1, memory_order_relaxed);
++   if (end >= begin_ns)
++      npt_present_histogram_add(&stats->durations, end - begin_ns);
++}
++
++void
++npt_present_telemetry_destroy(struct npt_present_telemetry *stats)
++{
++   if (!stats)
++      return;
++   pthread_mutex_lock(&stats->mutex);
++   atomic_store_explicit(&stats->stop, true, memory_order_relaxed);
++   pthread_cond_signal(&stats->cond);
++   pthread_mutex_unlock(&stats->mutex);
++   /* WSI detach waits for every acquired user. Joining keeps the worker
++    * from outliving this unixlib's dlclose; final file I/O stays on the worker. */
++   pthread_join(stats->worker, NULL);
++   pthread_cond_destroy(&stats->cond);
++   pthread_mutex_destroy(&stats->mutex);
++   free(stats);
++}
++#else
++struct npt_present_telemetry *
++npt_present_telemetry_create(void) { return 0; }
++uint64_t
++npt_present_telemetry_begin(struct npt_present_telemetry *stats) { (void)stats; return 0; }
++void
++npt_present_telemetry_end(struct npt_present_telemetry *stats, uint64_t begin_ns,
++                          bool success) { (void)stats; (void)begin_ns; (void)success; }
++void
++npt_present_telemetry_destroy(struct npt_present_telemetry *stats) { (void)stats; }
++#endif
+diff --git a/src/virtio/neptune/nptunix/npt_present_telemetry.h b/src/virtio/neptune/nptunix/npt_present_telemetry.h
+new file mode 100644
+--- /dev/null
++++ b/src/virtio/neptune/nptunix/npt_present_telemetry.h
+@@ -0,0 +1,14 @@
++/* SPDX-License-Identifier: MIT
++ * Local Limen session counters. WSI dispatch is not DXGI call or scanout.
++ */
++#ifndef NPT_PRESENT_TELEMETRY_H
++#define NPT_PRESENT_TELEMETRY_H
++#include <stdbool.h>
++#include <stdint.h>
++struct npt_present_telemetry;
++struct npt_present_telemetry *npt_present_telemetry_create(void);
++uint64_t npt_present_telemetry_begin(struct npt_present_telemetry *stats);
++void npt_present_telemetry_end(struct npt_present_telemetry *stats,
++                              uint64_t begin_ns, bool success);
++void npt_present_telemetry_destroy(struct npt_present_telemetry *stats);
++#endif

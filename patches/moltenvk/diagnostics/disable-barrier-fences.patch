@@ -1,0 +1,74 @@
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
+index 7915564..9e87a45 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
+@@ -26,10 +26,15 @@
+ #include "MVKCmdDraw.h"
+ #include "MVKCmdRendering.h"
+ #include <sys/mman.h>
++#include <stdlib.h>
+ 
+ using namespace std;
+ 
+ 
++static bool mvkLimenDisableBarrierFences() {
++	return getenv("LIMEN_MVK_DISABLE_BARRIER_FENCES") != nullptr;
++}
++
+ #pragma mark -
+ #pragma mark MVKCommandEncodingContext
+ 
+@@ -52,6 +57,7 @@ void MVKCommandEncodingContext::setRenderingContext(MVKRenderPass* renderPass, M
+ }
+ 
+ void MVKCommandEncodingContext::syncFences(MVKDevice *device, id<MTLCommandBuffer> mtlCommandBuffer) {
++	if (mvkLimenDisableBarrierFences()) return;
+ 	if (!device->hasResidencySet()) return;
+ 
+ 	// Synchronize all stages to their fences at index 0, which will be waited on in the next command buffer.
+@@ -644,6 +650,7 @@ static MVKBarrierStage commandUseToBarrierStage(MVKCommandUse use) {
+ 
+ 
+ void MVKCommandEncoder::barrierWait(MVKBarrierStage stage, id<MTLRenderCommandEncoder> mtlEncoder, MTLRenderStages beforeStages) {
++	if (mvkLimenDisableBarrierFences()) return;
+ 	if (!isUsingMetalArgumentBuffers() || !getDevice()->hasResidencySet()) return;
+ 	for (int i = 0; i < kMVKBarrierStageCount; ++i) {
+ 		auto fenceIndex = _pEncodingContext->fenceSlots.wait[stage][i];
+@@ -653,6 +660,7 @@ void MVKCommandEncoder::barrierWait(MVKBarrierStage stage, id<MTLRenderCommandEn
+ }
+ 
+ void MVKCommandEncoder::barrierWait(MVKBarrierStage stage, id<MTLBlitCommandEncoder> mtlEncoder) {
++	if (mvkLimenDisableBarrierFences()) return;
+ 	if (!isUsingMetalArgumentBuffers() || !getDevice()->hasResidencySet()) return;
+ 	for (int i = 0; i < kMVKBarrierStageCount; ++i) {
+ 		auto fenceIndex = _pEncodingContext->fenceSlots.wait[stage][i];
+@@ -662,6 +670,7 @@ void MVKCommandEncoder::barrierWait(MVKBarrierStage stage, id<MTLBlitCommandEnco
+ }
+ 
+ void MVKCommandEncoder::barrierWait(MVKBarrierStage stage, id<MTLComputeCommandEncoder> mtlEncoder) {
++	if (mvkLimenDisableBarrierFences()) return;
+ 	if (!isUsingMetalArgumentBuffers() || !getDevice()->hasResidencySet()) return;
+ 	for (int i = 0; i < kMVKBarrierStageCount; ++i) {
+ 		auto fenceIndex = _pEncodingContext->fenceSlots.wait[stage][i];
+@@ -671,18 +680,21 @@ void MVKCommandEncoder::barrierWait(MVKBarrierStage stage, id<MTLComputeCommandE
+ }
+ 
+ void MVKCommandEncoder::barrierUpdate(MVKBarrierStage stage, id<MTLRenderCommandEncoder> mtlEncoder, MTLRenderStages afterStages) {
++	if (mvkLimenDisableBarrierFences()) return;
+ 	if (!isUsingMetalArgumentBuffers() || !getDevice()->hasResidencySet()) return;
+ 	auto fence = getBarrierStageFence(stage);
+ 	[mtlEncoder updateFence:fence afterStages:afterStages];
+ }
+ 
+ void MVKCommandEncoder::barrierUpdate(MVKBarrierStage stage, id<MTLBlitCommandEncoder> mtlEncoder) {
++	if (mvkLimenDisableBarrierFences()) return;
+ 	if (!isUsingMetalArgumentBuffers() || !getDevice()->hasResidencySet()) return;
+ 	auto fence = getBarrierStageFence(stage);
+ 	[mtlEncoder updateFence:fence];
+ }
+ 
+ void MVKCommandEncoder::barrierUpdate(MVKBarrierStage stage, id<MTLComputeCommandEncoder> mtlEncoder) {
++	if (mvkLimenDisableBarrierFences()) return;
+ 	if (!isUsingMetalArgumentBuffers() || !getDevice()->hasResidencySet()) return;
+ 	auto fence = getBarrierStageFence(stage);
+ 	[mtlEncoder updateFence:fence];

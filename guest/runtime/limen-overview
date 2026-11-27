@@ -1,0 +1,429 @@
+#!/usr/bin/python3
+"""Unqualified capture-lane overview. Never installed by the shipping builder.
+
+Protocol wire layouts: wlr layer-shell/foreign-toplevel-management v1 and
+wayland-protocols 1.47 ext-foreign-toplevel-list, image-capture-source and
+image-copy-capture v1. The capture-lane identity protocol associates each
+session/serial management ID with its exact ext identifier. Titles are labels,
+never capture keys. Missing identity shows a placeholder. No output screenshots
+are used; shipping compositor selection is unchanged.
+"""
+import array
+import ctypes as C
+import fcntl
+import importlib.machinery
+import importlib.util
+import math
+import mmap
+import os
+from pathlib import Path
+import select
+import socket
+import struct
+import sys
+import time
+
+loader = importlib.machinery.SourceFileLoader(
+    'limen_windows', str(Path(__file__).with_name('limen-window-control')))
+bridge = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+loader.exec_module(bridge)
+uint, string, read_string = bridge.uint, bridge.string, bridge.read_string
+
+
+class Canvas:
+    """Small libcairo binding; no GTK surface, output capture or GPU import."""
+    lib = C.CDLL('libcairo.so.2')
+    signatures = {
+        'image_surface_create_for_data': (C.c_void_p, [C.c_void_p, C.c_int, C.c_int, C.c_int, C.c_int]),
+        'create': (C.c_void_p, [C.c_void_p]),
+        'destroy': (None, [C.c_void_p]), 'surface_destroy': (None, [C.c_void_p]),
+        'set_source_rgba': (None, [C.c_void_p] + [C.c_double] * 4),
+        'rectangle': (None, [C.c_void_p] + [C.c_double] * 4),
+        'fill': (None, [C.c_void_p]), 'paint': (None, [C.c_void_p]),
+        'clip': (None, [C.c_void_p]), 'save': (None, [C.c_void_p]),
+        'restore': (None, [C.c_void_p]),
+        'translate': (None, [C.c_void_p, C.c_double, C.c_double]),
+        'scale': (None, [C.c_void_p, C.c_double, C.c_double]),
+        'set_source_surface': (None, [C.c_void_p, C.c_void_p, C.c_double, C.c_double]),
+        'select_font_face': (None, [C.c_void_p, C.c_char_p, C.c_int, C.c_int]),
+        'set_font_size': (None, [C.c_void_p, C.c_double]),
+        'move_to': (None, [C.c_void_p, C.c_double, C.c_double]),
+        'show_text': (None, [C.c_void_p, C.c_char_p]),
+        'surface_write_to_png': (C.c_int, [C.c_void_p, C.c_char_p]),
+    }
+    for name, (restype, args) in signatures.items():
+        fn = getattr(lib, 'cairo_' + name)
+        fn.restype, fn.argtypes = restype, args
+
+    def __init__(self, memory, width, height, alpha=True):
+        self.memory = memory
+        self.surface = self.lib.cairo_image_surface_create_for_data(
+            C.addressof(C.c_char.from_buffer(memory)), 0 if alpha else 1, width, height, width * 4)
+        self.ctx = self.lib.cairo_create(self.surface)
+
+    def call(self, name, *args):
+        return getattr(self.lib, 'cairo_' + name)(self.ctx, *args)
+
+    def rect(self, x, y, w, h, color):
+        self.call('set_source_rgba', *color)
+        self.call('rectangle', x, y, w, h)
+        self.call('fill')
+
+    def text(self, x, y, text, size=16, color=(.91, .92, .95, 1)):
+        self.call('set_source_rgba', *color)
+        self.call('select_font_face', b'DejaVu Sans', 0, 0)
+        self.call('set_font_size', size)
+        self.call('move_to', x, y)
+        self.call('show_text', text.encode())
+
+    def close(self):
+        self.lib.cairo_destroy(self.ctx)
+        self.lib.cairo_surface_destroy(self.surface)
+
+
+class Overview(bridge.Bridge):
+    def __init__(self):
+        self.globals = {}
+        self.ext = {}
+        self.capture_ids = {}
+        self.captures = {}
+        self.frames = {}
+        self.buffers = {}
+        self.dirty = True
+        self.running = True
+        self.width = self.height = 0
+        self.selected = self.page = 0
+        self.pointer_xy = (0, 0)
+        self.cards = []
+        self.columns = 1
+        self.total_bytes = 0
+        super().__init__()
+        required = ('wl_compositor', 'wl_shm', 'zwlr_layer_shell_v1',
+                    'limen_toplevel_capture_manager_v1',
+                    'ext_foreign_toplevel_list_v1',
+                    'ext_foreign_toplevel_image_capture_source_manager_v1',
+                    'ext_image_copy_capture_manager_v1')
+        missing = [name for name in required if name not in self.globals]
+        if missing:
+            raise RuntimeError('Overview requires the unqualified capture lane: ' + ', '.join(missing))
+        self.surface = self.alloc('overview-surface')
+        self.send(self.globals['wl_compositor'], 0, uint(self.surface))
+        self.layer = self.alloc('overview-layer')
+        self.send(self.globals['zwlr_layer_shell_v1'], 0,
+                  uint(self.layer) + uint(self.surface) + uint(0) + uint(3) + string('limen-overview'))
+        self.send(self.layer, 0, uint(0) + uint(0))
+        self.send(self.layer, 1, uint(15))
+        self.send(self.layer, 2, struct.pack('=i', -1))
+        self.send(self.layer, 4, uint(1))  # exclusive keyboard while visible
+        self.send(self.surface, 6)
+        self.roundtrip()
+
+    def memory_buffer(self, width, height, kind, fmt=0):
+        size = width * height * 4
+        if width < 1 or height < 1 or width > 8192 or height > 8192 or self.total_bytes + size > 192 * 1024**2:
+            raise ValueError('Overview buffer budget exceeded')
+        fd = os.memfd_create('limen-overview', os.MFD_CLOEXEC)
+        try:
+            os.ftruncate(fd, size)
+            memory = mmap.mmap(fd, size)
+            pool = self.alloc('pool')
+            message = uint(self.globals['wl_shm']) + uint((16 << 16) | 0) + uint(pool) + uint(size)
+            self.sock.sendmsg([message], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [fd]))])
+        finally:
+            os.close(fd)
+        buffer = self.alloc(kind)
+        self.send(pool, 0, uint(buffer) + uint(0) + uint(width) + uint(height) + uint(width * 4) + uint(fmt))
+        self.send(pool, 1)
+        self.buffers[buffer] = (memory, size)
+        self.total_bytes += size
+        return buffer, memory
+
+    def free_buffer(self, buffer):
+        if buffer in self.buffers:
+            memory, size = self.buffers.pop(buffer)
+            self.send(buffer, 0)
+            memory.close()
+            self.total_bytes -= size
+
+    def capture(self, handle):
+        source = self.alloc('capture-source')
+        self.send(self.globals['ext_foreign_toplevel_image_capture_source_manager_v1'], 0, uint(source) + uint(handle))
+        session = self.alloc('capture-session')
+        self.send(self.globals['ext_image_copy_capture_manager_v1'], 0, uint(session) + uint(source) + uint(0))
+        self.send(source, 0)
+        self.captures[session] = {'handle': handle, 'formats': set(), 'width': 0, 'height': 0}
+
+    def dispatch(self, obj, opcode, data):
+        kind = self.objects.get(obj)
+        if kind == 'registry' and opcode == 0:
+            name, = struct.unpack_from('=I', data)
+            interface, offset = read_string(data, 4)
+            if interface in ('wl_compositor', 'wl_shm', 'zwlr_layer_shell_v1',
+                             'limen_toplevel_capture_manager_v1',
+                             'ext_foreign_toplevel_list_v1',
+                             'ext_foreign_toplevel_image_capture_source_manager_v1',
+                             'ext_image_copy_capture_manager_v1'):
+                handle = self.alloc(interface)
+                self.globals[interface] = handle
+                self.send(2, 0, uint(name) + string(interface) + uint(1) + uint(handle))
+        elif kind == 'limen_toplevel_capture_manager_v1' and opcode == 0:
+            handle, = struct.unpack_from('=I', data)
+            identifier = read_string(data, 4)[0]
+            if handle in self.windows:
+                self.capture_ids[self.windows[handle]['id']] = identifier
+                self.dirty = True
+        elif kind == 'wl_seat' and opcode == 0:
+            caps, = struct.unpack('=I', data)
+            for bit, method, name in [(1, 0, 'pointer'), (2, 1, 'keyboard')]:
+                if caps & bit and name not in self.globals:
+                    handle = self.alloc(name)
+                    self.globals[name] = handle
+                    self.send(obj, method, uint(handle))
+        elif kind == 'ext_foreign_toplevel_list_v1' and opcode == 0:
+            handle, = struct.unpack('=I', data)
+            self.objects[handle] = 'ext-handle'
+            self.ext[handle] = {'title': '', 'app_id': ''}
+            self.capture(handle)
+        elif kind == 'ext-handle':
+            if opcode == 0:
+                self.ext.pop(obj, None)
+                for session, cap in list(self.captures.items()):
+                    if cap['handle'] == obj:
+                        self.drop_capture(session)
+                self.send(obj, 0)
+            elif opcode in (2, 3):
+                self.ext[obj]['title' if opcode == 2 else 'app_id'] = read_string(data)[0]
+            elif opcode == 4:
+                self.ext[obj]['identifier'] = read_string(data)[0]
+            self.dirty = True
+        elif kind == 'capture-session' and obj in self.captures:
+            cap = self.captures[obj]
+            if opcode == 0:
+                cap['width'], cap['height'] = struct.unpack('=II', data)
+            elif opcode == 1:
+                cap['formats'].add(struct.unpack('=I', data)[0])
+            elif opcode == 4 and 'frame' not in cap:
+                print('OVERVIEW_CONSTRAINTS', cap['handle'], cap['width'],
+                      cap['height'], sorted(cap['formats']), flush=True)
+                formats = cap['formats'] & {0, 1, 0x34324258, 0x34324241}
+                if formats:
+                    try:
+                        fmt = min(formats)
+                        buffer, memory = self.memory_buffer(cap['width'], cap['height'], 'thumbnail', fmt)
+                        cap.update(buffer=buffer, memory=memory, format=fmt)
+                        frame = self.alloc('capture-frame')
+                        cap['frame'] = frame
+                        self.frames[frame] = obj
+                        self.send(obj, 0, uint(frame))
+                        self.send(frame, 1, uint(buffer))
+                        self.send(frame, 2, uint(0) + uint(0) + uint(cap['width']) + uint(cap['height']))
+                        self.send(frame, 3)
+                    except ValueError:
+                        cap['failed'] = True
+            elif opcode == 5:
+                self.drop_capture(obj)
+        elif kind == 'capture-frame' and opcode in (0, 3, 4):
+            session = self.frames.get(obj)
+            if session in self.captures:
+                cap = self.captures[session]
+                if opcode == 0:
+                    cap['transform'] = struct.unpack('=I', data)[0]
+                else:
+                    cap['ready'] = opcode == 3 and cap.get('transform', 0) == 0
+                    if cap['ready'] and cap['format'] in (0x34324258, 0x34324241):
+                        # GLES readback commonly offers XBGR/ABGR. Cairo's
+                        # little-endian image surfaces expect B,G,R,(A/X).
+                        # This is a completed, single-shot capture: no further
+                        # frame request can write this buffer while we convert.
+                        pixels = memoryview(cap['memory'])
+                        red = pixels[0::4].tobytes()
+                        pixels[0::4] = pixels[2::4].tobytes()
+                        pixels[2::4] = red
+                        pixels.release()
+                        cap['format'] = 0 if cap['format'] == 0x34324241 else 1
+                    print('OVERVIEW_CAPTURE', cap['handle'], 'ready' if cap['ready'] else 'unavailable', flush=True)
+                    self.send(obj, 0)
+                    self.frames.pop(obj, None)
+                    self.dirty = True
+        elif kind == 'overview-layer':
+            if opcode == 0:
+                serial, width, height = struct.unpack('=III', data)
+                self.width, self.height = width, height
+                self.send(obj, 6, uint(serial))
+                self.dirty = True
+            elif opcode == 1:
+                self.running = False
+        elif kind == 'overview-buffer' and opcode == 0:
+            self.free_buffer(obj)
+        elif kind == 'keyboard' and opcode == 3:
+            _, _, key, pressed = struct.unpack('=IIII', data)
+            if pressed:
+                if key == 1:
+                    self.running = False
+                elif key == 28:
+                    self.activate(self.selected)
+                elif key in (105, 103, 106, 108, 15):
+                    step = {105: -1, 103: -self.columns, 106: 1,
+                            108: self.columns, 15: 1}[key]
+                    self.selected = (self.selected + step) % max(1, len(self.windows))
+                    self.page = self.selected // 12
+                    self.dirty = True
+        elif kind == 'pointer':
+            if opcode == 0:
+                self.pointer_xy = tuple(v / 256 for v in struct.unpack_from('=ii', data, 8))
+            elif opcode == 2:
+                self.pointer_xy = tuple(v / 256 for v in struct.unpack_from('=ii', data, 4))
+                for index, _, rect in self.cards:
+                    x, y, width, height = rect
+                    if x <= self.pointer_xy[0] < x + width and y <= self.pointer_xy[1] < y + height and self.selected != index:
+                        self.selected = index
+                        self.dirty = True
+            elif opcode == 3 and struct.unpack('=IIII', data)[2:] == (272, 1):
+                for index, _, (x, y, width, height) in self.cards:
+                    if x <= self.pointer_xy[0] < x + width and y <= self.pointer_xy[1] < y + height:
+                        self.activate(index)
+                        break
+                else:
+                    self.running = False
+        if kind == 'toplevel' and obj in self.windows and opcode == 6:
+            self.capture_ids.pop(self.windows[obj]['id'], None)
+        result = super().dispatch(obj, opcode, data)
+        if kind == 'toplevel' and obj in self.windows and opcode == 5:
+            manager = self.globals.get('limen_toplevel_capture_manager_v1')
+            if manager is not None:
+                self.send(manager, 0, uint(obj))
+        if kind == 'toplevel':
+            self.dirty = True
+        return result
+
+    def drop_capture(self, session):
+        cap = self.captures.pop(session)
+        frame = cap.get('frame')
+        if frame in self.frames:
+            self.send(frame, 0)
+            self.frames.pop(frame)
+        self.send(session, 1)
+        if 'buffer' in cap:
+            self.free_buffer(cap['buffer'])
+        self.dirty = True
+
+    def activate(self, index):
+        # A close event between drawing and clicking must not retarget the
+        # old card's ordinal to whichever window moved into that position.
+        card = next((window for i, window, _ in self.cards if i == index), None)
+        handle = next((h for h, w in self.windows.items()
+                       if card is not None and w['id'] == card['id']), None)
+        if handle is not None:
+            # labwc keeps an exclusive layer's focus until it is unmapped.
+            # Release that grab before requesting focus for the chosen view.
+            self.send(self.surface, 1, uint(0) + uint(0) + uint(0))
+            self.send(self.surface, 6)
+            self.roundtrip()
+            if handle not in self.windows:
+                self.running = False
+                return
+            self.send(handle, 3)
+            self.send(handle, 4, uint(self.seat))
+            print('OVERVIEW_ACTIVATE', self.windows[handle]['id'], flush=True)
+            self.roundtrip()
+            self.running = False
+
+    def thumbnail(self, window):
+        if not any(w['id'] == window['id'] for w in self.windows.values()):
+            return None
+        identifier = self.capture_ids.get(window['id'])
+        if not identifier:
+            return None
+        matches = [h for h, w in self.ext.items() if w.get('identifier') == identifier]
+        if len(matches) != 1:
+            return None
+        return next((cap for cap in self.captures.values() if cap['handle'] == matches[0] and cap.get('ready')), None)
+
+    def draw(self):
+        if (not self.width or not self.height or
+                sum(self.objects.get(b) == 'overview-buffer' for b in self.buffers) >= 2):
+            return
+        self.dirty = False
+        buffer, memory = self.memory_buffer(self.width, self.height, 'overview-buffer')
+        c = Canvas(memory, self.width, self.height)
+        c.rect(0, 0, self.width, self.height, (.055, .063, .08, .97))
+        margin = max(24, min(64, self.width * .05))
+        c.text(margin, 57, 'Windows', 28)
+        c.text(margin, 83, 'Choose a window', 14, (.62, .66, .73, 1))
+        c.text(margin, self.height - 24, 'Arrow keys or Tab to choose  ·  Return to open  ·  Esc to close', 13, (.62, .66, .73, 1))
+        items = list(self.windows.items())
+        self.selected = min(self.selected, max(0, len(items) - 1))
+        self.page = self.selected // 12
+        visible = items[self.page * 12:self.page * 12 + 12]
+        self.cards = []
+        if not items:
+            c.text(margin, self.height / 2, 'No open windows', 22)
+        columns = max(1, math.ceil(math.sqrt(len(visible) * self.width / max(1, self.height) / 1.55)))
+        self.columns = columns
+        if len(items) > 12:
+            c.text(self.width - margin - 100, self.height - 24,
+                   f'{self.page + 1} / {math.ceil(len(items) / 12)}', 13)
+        rows = max(1, math.ceil(len(visible) / columns))
+        gap = 24
+        cw = (self.width - 2 * margin - (columns - 1) * gap) / columns
+        ch = (self.height - 160 - (rows - 1) * gap) / rows
+        for local, (_, window) in enumerate(visible):
+            index = self.page * 12 + local
+            x, y = margin + local % columns * (cw + gap), 110 + local // columns * (ch + gap)
+            self.cards.append((index, window, (x, y, cw, ch)))
+            c.rect(x - 2, y - 2, cw + 4, ch + 4, (.47, .64, .87, 1) if index == self.selected else (.18, .20, .25, 1))
+            c.rect(x, y, cw, ch, (.095, .107, .133, 1))
+            cap = self.thumbnail(window)
+            ih = max(1, ch - 59)
+            if cap:
+                image = Canvas(cap['memory'], cap['width'], cap['height'], cap['format'] == 0)
+                scale = min((cw - 20) / cap['width'], (ih - 12) / cap['height'])
+                c.call('save')
+                c.call('translate', x + (cw - cap['width'] * scale) / 2, y + 6 + (ih - 12 - cap['height'] * scale) / 2)
+                c.call('scale', scale, scale)
+                c.call('set_source_surface', image.surface, 0, 0)
+                c.call('paint')
+                c.call('restore')
+                image.close()
+            else:
+                c.text(x + 16, y + ih / 2, 'Preview unavailable', 14, (.55, .59, .66, 1))
+            # Clip labels, including wide/non-Latin text, within each card.
+            c.call('save')
+            c.call('rectangle', x + 14, y + ih, cw - 28, 59)
+            c.call('clip')
+            c.text(x + 14, y + ih + 22, window['title'] or 'Untitled window', 16)
+            c.text(x + 14, y + ih + 43, window['app_id'] or 'Application', 12, (.62, .66, .73, 1))
+            c.call('restore')
+        snapshot = os.environ.get('LIMEN_OVERVIEW_SNAPSHOT')
+        if snapshot:
+            c.lib.cairo_surface_write_to_png(c.surface, os.fsencode(snapshot))
+        c.close()
+        self.send(self.surface, 1, uint(buffer) + uint(0) + uint(0))
+        self.send(self.surface, 2, uint(0) + uint(0) + uint(self.width) + uint(self.height))
+        self.send(self.surface, 6)
+
+    def run(self):
+        while self.running:
+            if self.dirty:
+                self.draw()
+            if select.select([self.sock], [], [], .25)[0]:
+                self.event()
+        self.sock.close()  # compositor unmaps overlay and restores focus
+
+
+def main():
+    runtime = Path(os.environ['XDG_RUNTIME_DIR'])
+    with (runtime / 'limen-overview.lock').open('w') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return  # repeated control requests cannot stack focus-grabbing overlays
+        Overview().run()
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError) as error:
+        print('OVERVIEW_UNAVAILABLE:', error, file=sys.stderr)
+        sys.exit(1)

@@ -1,0 +1,18 @@
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+layout(local_size_x=1) in;
+layout(std430,binding=0) readonly buffer Inputs { uint words[]; } input_data;
+layout(std430,binding=1) writeonly buffer Outputs { uint words[]; } output_data;
+void main() {
+ int a=int(input_data.words[0]), b=int(input_data.words[1]);
+ int n=int(input_data.words[2]), two=int(input_data.words[3]);
+ output_data.words[0]=uint((a+a)==0);
+ output_data.words[1]=uint(b+1);
+ output_data.words[2]=uint(a-1);
+ output_data.words[3]=uint(a*n);
+ output_data.words[4]=uint(-a);
+ int64_t wide=int64_t(uint64_t(input_data.words[0])<<32);
+ output_data.words[5]=uint((wide+wide)==0);
+ output_data.words[6]=uint((wide*int64_t(two))==0);
+ output_data.words[7]=uint((-wide)==wide);
+}

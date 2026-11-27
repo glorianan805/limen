@@ -1,0 +1,146 @@
+Reference-commit: 3923c34547dc1fe0d46ed01fe6234833b40c56b7
+
+Assisted-by: LLM
+
+Rebased 2026-10-18 alongside fxgl/steamac sparse series (see comparison report).
+
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index b6ff8ecf..235bf1d1 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -40,6 +40,13 @@ kk_get_vk_version()
+    return VK_MAKE_VERSION(1, 4, VK_HEADER_VERSION);
+ }
+ 
++static bool
++kk_gpl_enabled(void)
++{
++   const char *value = getenv("LIMEN_KK_GPL");
++   return value && strcmp(value, "1") == 0;
++}
++
+ static void
+ kk_get_device_extensions(const struct kk_instance *instance,
+                          const struct kk_physical_device *pdev,
+@@ -185,6 +192,8 @@ kk_get_device_extensions(const struct kk_instance *instance,
+       .EXT_external_memory_host = true,
+       .EXT_metal_objects = true,
+       .EXT_hdr_metadata = true,
++      .EXT_graphics_pipeline_library = kk_gpl_enabled(),
++      .KHR_pipeline_library = kk_gpl_enabled(),
+       .EXT_image_2d_view_of_3d = true,
+       .EXT_image_view_min_lod = true,
+       .EXT_load_store_op_none = true,
+@@ -227,6 +236,7 @@ kk_get_device_features(
+    struct vk_features *features)
+ {
+    *features = (struct vk_features){
++      .graphicsPipelineLibrary = supported_extensions->EXT_graphics_pipeline_library,
+       /* Vulkan 1.0 */
+       .alphaToOne = true,
+       .depthBiasClamp = true,
+@@ -817,8 +827,8 @@ kk_get_device_properties(
+       .minImportedHostPointerAlignment = os_page_size,
+ 
+       /* VK_EXT_graphics_pipeline_library */
+-      .graphicsPipelineLibraryFastLinking = true,
+-      .graphicsPipelineLibraryIndependentInterpolationDecoration = true,
++      .graphicsPipelineLibraryFastLinking = false,
++      .graphicsPipelineLibraryIndependentInterpolationDecoration = false,
+ 
+       /* VK_KHR_line_rasterization */
+       .lineSubPixelPrecisionBits = 8,
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index b33e3f60..c63cb2ea 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -2752,6 +2752,7 @@ static const struct vk_shader_ops kk_shader_ops = {
+ };
+ 
+ const struct vk_device_shader_ops kk_device_shader_ops = {
++   .graphics_requires_complete_state = true,
+    .get_nir_options = kk_get_nir_options,
+    .get_spirv_options = kk_get_spirv_options,
+    .preprocess_nir = kk_preprocess_nir,
+diff --git a/src/vulkan/runtime/vk_pipeline.c b/src/vulkan/runtime/vk_pipeline.c
+index d134e226..cd6c9aaf 100644
+--- a/src/vulkan/runtime/vk_pipeline.c
++++ b/src/vulkan/runtime/vk_pipeline.c
+@@ -1115,6 +1115,7 @@ struct vk_graphics_pipeline {
+       struct {
+          struct vk_graphics_pipeline_all_state all_state;
+          struct vk_graphics_pipeline_state state;
++         void *state_alloc;
+       } lib;
+ 
+       struct {
+@@ -1147,6 +1148,9 @@ vk_graphics_pipeline_destroy(struct vk_device *device,
+          vk_descriptor_set_layout_unref(device, gfx_pipeline->set_layouts[i]);
+    }
+ 
++   if (pipeline->flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR)
++      vk_free2(&device->alloc, pAllocator, gfx_pipeline->lib.state_alloc);
++
+    vk_pipeline_free(device, pAllocator, pipeline);
+ }
+ 
+@@ -1471,6 +1475,12 @@ vk_get_graphics_pipeline_compile_info(struct vk_graphics_pipeline_compile_info *
+    for (uint32_t s = 0; s < info->stage_count; s++)
+       info->stage_to_index[info->stages[s].stage] = s;
+ 
++   if (device->shader_ops->graphics_requires_complete_state &&
++       (pipeline_flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR)) {
++      info->retain_precomp = true;
++      return;
++   }
++
+    /* Decide whether we should apply link-time optimizations. The spec says:
+     *
+     *    VK_PIPELINE_CREATE_2_LINK_TIME_OPTIMIZATION_BIT_EXT specifies that
+@@ -1506,9 +1516,10 @@ vk_get_graphics_pipeline_compile_info(struct vk_graphics_pipeline_compile_info *
+     * GPL optimized link.)
+     */
+    info->optimize =
+-      !device->disable_lto &&
+-      (libs_info == NULL ||
+-       (pipeline_flags & VK_PIPELINE_CREATE_2_LINK_TIME_OPTIMIZATION_BIT_EXT));
++      (device->shader_ops->graphics_requires_complete_state && libs_info != NULL) ||
++      (!device->disable_lto &&
++       (libs_info == NULL ||
++        (pipeline_flags & VK_PIPELINE_CREATE_2_LINK_TIME_OPTIMIZATION_BIT_EXT)));
+ 
+    /* Partition the shaders. Whenever pipelines are used,
+     * vertex/geometry/fragment stages are always specified together, so should
+@@ -2059,6 +2070,16 @@ vk_create_graphics_pipeline(struct vk_device *device,
+       is_library ? &pipeline->lib.all_state : &all_state_tmp,
+       pCreateInfo);
+ 
++   if (is_library && device->shader_ops->graphics_requires_complete_state) {
++      const struct vk_graphics_pipeline_state merged = pipeline->lib.state;
++      result = vk_graphics_pipeline_state_copy(device, &pipeline->lib.state,
++                                               &merged, pAllocator,
++                                               VK_SYSTEM_ALLOCATION_SCOPE_OBJECT,
++                                               &pipeline->lib.state_alloc);
++      if (result != VK_SUCCESS)
++         goto fail_stages;
++   }
++
+    /* For pipeline libraries, the state is stored in the pipeline */
+    if (!(pipeline->base.flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR)) {
+       pipeline->linked.dynamic.vi = &pipeline->linked._dynamic_vi;
+diff --git a/src/vulkan/runtime/vk_shader.h b/src/vulkan/runtime/vk_shader.h
+index bdf57681..0dbb1ea4 100644
+--- a/src/vulkan/runtime/vk_shader.h
++++ b/src/vulkan/runtime/vk_shader.h
+@@ -222,6 +222,11 @@ vk_shader_destroy(struct vk_device *device,
+ }
+ 
+ struct vk_device_shader_ops {
++   /* Retain preprocessed NIR in libraries and compile only complete pipelines.
++    * Drivers using this path must not advertise fast linking.
++    */
++   bool graphics_requires_complete_state;
++
+    /** Retrieves a NIR compiler options struct
+     *
+     * NIR compiler options are only allowed to vary based on physical device,

@@ -1,0 +1,151 @@
+From: Limen contributors
+Subject: [PATCH] venus: block guest-implemented WSI extensions without swapchain
+
+vn_device_fix_create_info() removes the WSI extensions Venus implements in
+the guest from the device creation it forwards to the renderer, but it did
+so only inside `if (app_exts->KHR_swapchain)`. An application may enable one
+of those extensions on its own.
+
+ANGLE's Vulkan backend does exactly that: it enables
+VK_KHR_incremental_present whenever the physical device advertises it, and
+it does not enable VK_KHR_swapchain, so neither the has_wsi condition nor
+the swapchain condition held and the name was forwarded. The renderer's
+physical device does not implement VK_KHR_incremental_present, so
+vkCreateDevice returned VK_ERROR_EXTENSION_NOT_PRESENT.
+
+On Limen this stopped Chromium 153 from using ANGLE's Vulkan backend at all:
+EGL initialization failed in createDeviceAndQueue() and the browser fell
+back to software rendering. Zink is unaffected because it enables
+VK_KHR_swapchain alongside incremental present, which is why the bug went
+unnoticed. Measured on a pinned KosmicKrisp host: a synthetic device
+creation asking only for VK_KHR_incremental_present returns -7, the same
+request with no device extensions returns VK_SUCCESS, and the guest
+advertises all 41 extensions ANGLE asked for.
+
+Block each of those extensions when the application enabled it, in the same
+style as the guest-native extensions handled further down the function, and
+independently of VK_KHR_swapchain. Blocking is a no-op for an extension the
+application did not enable, and the early-out above merge_extension_names()
+is left intact because block_count still only grows for enabled extensions.
+
+Upstream: Mesa head 4b0f64ceac6a86af38c1e69cd38cf29f84ba611d (2026-10-19)
+still has the swapchain-dependent filtering; our guest pin is
+7b5c29eef7a7508d368153b5cc187ac9f73e5f7b (26.2.4). Merged MR !42528 fixes
+rectangle copying during presentation, not extension enablement, and no
+open MR or issue covers the no-swapchain case. ANGLE at Chromium's pin
+ed04c8113c6538f3e1264042da8cb4afd100369b enables supportsIncrementalPresent
+from advertised presence alone and current ANGLE main keeps that logic.
+
+
+
+Written against the guest pin this bundle ships,
+the stable Mesa source at 7b5c29eef7a7 (26.2.4), where it
+applies at --fuzz=0 and the virtio Vulkan driver compiles clean. Not yet
+wired into tools/runtime-arm64.Dockerfile or scripts/build-venus-guest, and
+no guest has run with it.
+
+Generated-by: LLM
+---
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -275,25 +275,6 @@
+             VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME;
+       }
+ 
+-      if (app_exts->KHR_swapchain) {
+-         /* see vn_physical_device_get_native_extensions */
+-         block_exts[block_count++] = VK_KHR_PRESENT_ID_EXTENSION_NAME;
+-         block_exts[block_count++] = VK_KHR_PRESENT_ID_2_EXTENSION_NAME;
+-         block_exts[block_count++] = VK_KHR_PRESENT_WAIT_EXTENSION_NAME;
+-         block_exts[block_count++] = VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME;
+-         block_exts[block_count++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+-         block_exts[block_count++] =
+-            VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME;
+-         block_exts[block_count++] =
+-            VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME;
+-         block_exts[block_count++] =
+-            VK_KHR_INCREMENTAL_PRESENT_EXTENSION_NAME;
+-         block_exts[block_count++] =
+-            VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME;
+-         block_exts[block_count++] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
+-         block_exts[block_count++] = VK_EXT_DISPLAY_CONTROL_EXTENSION_NAME;
+-      }
+-
+       if (app_exts->ANDROID_native_buffer) {
+          block_exts[block_count++] = VK_ANDROID_NATIVE_BUFFER_EXTENSION_NAME;
+       }
+@@ -337,6 +318,74 @@
+       block_exts[block_count++] = VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME;
+    }
+ 
++   /* The WSI extensions below are implemented in the guest, so they must
++    * never be forwarded to the renderer. They used to be blocked only when
++    * the app enabled VK_KHR_swapchain, but an app may enable one of them on
++    * its own: ANGLE's Vulkan backend enables VK_KHR_incremental_present from
++    * advertised presence alone and never enables VK_KHR_swapchain, so the
++    * name reached the renderer and vkCreateDevice failed with
++    * VK_ERROR_EXTENSION_NOT_PRESENT against a renderer physical device that
++    * does not implement it. Block each one the app actually enabled, the way
++    * the other guest-native extensions below are handled.
++    */
++   if (app_exts->KHR_present_id) {
++      /* see vn_physical_device_get_native_extensions */
++      block_exts[block_count++] = VK_KHR_PRESENT_ID_EXTENSION_NAME;
++   }
++
++   if (app_exts->KHR_present_id2) {
++      /* see vn_physical_device_get_native_extensions */
++      block_exts[block_count++] = VK_KHR_PRESENT_ID_2_EXTENSION_NAME;
++   }
++
++   if (app_exts->KHR_present_wait) {
++      /* see vn_physical_device_get_native_extensions */
++      block_exts[block_count++] = VK_KHR_PRESENT_WAIT_EXTENSION_NAME;
++   }
++
++   if (app_exts->KHR_present_wait2) {
++      /* see vn_physical_device_get_native_extensions */
++      block_exts[block_count++] = VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME;
++   }
++
++   if (app_exts->KHR_swapchain) {
++      /* see vn_physical_device_get_native_extensions */
++      block_exts[block_count++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
++   }
++
++   if (app_exts->KHR_swapchain_maintenance1) {
++      /* see vn_physical_device_get_native_extensions */
++      block_exts[block_count++] =
++         VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME;
++   }
++
++   if (app_exts->KHR_swapchain_mutable_format) {
++      /* see vn_physical_device_get_native_extensions */
++      block_exts[block_count++] =
++         VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME;
++   }
++
++   if (app_exts->KHR_incremental_present) {
++      /* see vn_physical_device_get_native_extensions */
++      block_exts[block_count++] = VK_KHR_INCREMENTAL_PRESENT_EXTENSION_NAME;
++   }
++
++   if (app_exts->EXT_swapchain_maintenance1) {
++      /* see vn_physical_device_get_native_extensions */
++      block_exts[block_count++] =
++         VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME;
++   }
++
++   if (app_exts->EXT_hdr_metadata) {
++      /* see vn_physical_device_get_native_extensions */
++      block_exts[block_count++] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
++   }
++
++   if (app_exts->EXT_display_control) {
++      /* see vn_physical_device_get_native_extensions */
++      block_exts[block_count++] = VK_EXT_DISPLAY_CONTROL_EXTENSION_NAME;
++   }
++
+    if (app_exts->KHR_map_memory2) {
+       /* see vn_physical_device_get_native_extensions */
+       block_exts[block_count++] = VK_KHR_MAP_MEMORY_2_EXTENSION_NAME;

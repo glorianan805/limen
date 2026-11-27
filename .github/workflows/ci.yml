@@ -1,0 +1,101 @@
+name: Source checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: source-checks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONPATH: tools:.
+  CARGO_BUILD_JOBS: "2"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  rust-and-native:
+    # Apple-silicon host APIs compile here; no guest/runtime or driver is built.
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install host link prerequisites
+        run: brew install pkgconf libslirp
+      - name: Load the repository Rust toolchain
+        run: rustup show active-toolchain
+      - name: Prepare CPU-only probe trust
+        run: |
+          python3 - <<'PY'
+          import base64
+          import os
+          from pathlib import Path
+
+          # RFC 8032 section 7.1 test-1 public key; never a release trust input.
+          key = Path(os.environ["RUNNER_TEMP"]) / "limen-cpu-test-public-key.b64"
+          key.write_text(base64.b64encode(bytes.fromhex(
+              "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+          )).decode("ascii") + "\n", encoding="ascii")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
+              output.write(f"LIMEN_RUNTIME_MANIFEST_PUBLIC_KEY_PATH={key}\n")
+              output.write("LIMEN_RUNTIME_MANIFEST_KEY_ID=source-checks-only\n")
+          PY
+      - name: Formatting
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Workspace CPU tests
+        # This one test submits real Metal work and belongs to Quiet GPU qualification.
+        run: >-
+          cargo test --workspace --locked --no-fail-fast --
+          --skip embedded_presentation::tests::embedded_gpu_read_wait_requires_signal_and_survives_owner_drop
+      - name: Compile native view checks
+        run: cargo build --locked -p limen-app --bin Limen --features developer-tools
+      - name: Native views with inert temporary resources
+        run: python3 tools/check_native_views.py --binary target/debug/Limen
+
+  guest-policy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: CPU boundary regressions
+        run: |
+          python3 -m unittest \
+            tools.tests.test_graphics_catalogue \
+            tools.tests.test_graphics_profile_env \
+            tools.tests.test_title_routes \
+            tools.tests.test_composed_routes \
+            tools.tests.test_pe_api_hints \
+            tools.tests.test_steam_compat_routing \
+            tools.tests.test_steam_session_shutdown \
+            tools.tests.test_steam_quit \
+            tools.tests.test_library_launch \
+            tools.tests.test_window_control \
+            tools.tests.test_guest_controls \
+            tools.tests.test_desktop_catalog_controls \
+            tools.tests.test_zink_desktop_routes \
+            tools.tests.test_build_checkout \
+            tools.tests.test_check_native_views \
+            tools.tests.test_github_builds
+
+  advisories:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Cargo advisory scanner
+        run: cargo install cargo-audit --version 0.22.2 --locked
+      - name: Scan the committed lockfile
+        run: cargo audit --deny warnings

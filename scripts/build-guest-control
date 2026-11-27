@@ -1,0 +1,38 @@
+#!/bin/sh
+# Build the two small ARM64 guest-control executables shared by the bootstrap
+# and production runtime images. Keeping this in one place avoids images that
+# expose the host protocol without carrying a compatible guest endpoint.
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+. "$project_dir/scripts/lib/cargo-cache-env"
+
+if ! rustup target list --installed | grep -qx aarch64-unknown-linux-musl; then
+    rustup target add aarch64-unknown-linux-musl
+fi
+
+host_triple=$(rustc -vV | sed -n 's/^host: //p')
+linker="$(rustc --print sysroot)/lib/rustlib/$host_triple/bin/rust-lld"
+key_settings=$("$project_dir/scripts/runtime-manifest-key")
+IFS='|' read -r signing_key public_key key_id <<EOF
+$key_settings
+EOF
+test -r "$public_key" || {
+    printf '%s\n' "runtime-manifest public key is unreadable: $public_key" >&2
+    exit 1
+}
+# A release secret remains in the caller's environment. Development keys live
+# only under .cache and are exported for this one compilation/signing flow.
+if test "$signing_key" != environment; then
+    LIMEN_RUNTIME_MANIFEST_SIGNING_KEY=$(cat "$signing_key")
+    export LIMEN_RUNTIME_MANIFEST_SIGNING_KEY
+fi
+for guest_binary in limen-agent limen-probe; do
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$linker" \
+    LIMEN_RUNTIME_MANIFEST_PUBLIC_KEY_PATH="$public_key" \
+    LIMEN_RUNTIME_MANIFEST_KEY_ID="$key_id" \
+    cargo rustc --quiet --manifest-path "$project_dir/Cargo.toml" \
+    -p "$guest_binary" --release \
+    --target aarch64-unknown-linux-musl -- \
+    -C link-arg=--build-id=sha1 -C debuginfo=1 -C strip=none
+done

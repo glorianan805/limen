@@ -1,0 +1,16 @@
+Tracks-upstream: none (Mesa blend/dual/nir_lower_blend MRs and main checked 2026-10-02)
+Upstream-head: f5cb8ee032adabef599ae892ec4e42d796b84da9
+Generated-by: LLM
+
+diff --git a/src/compiler/nir/nir_lower_blend.c b/src/compiler/nir/nir_lower_blend.c
+--- a/src/compiler/nir/nir_lower_blend.c
++++ b/src/compiler/nir/nir_lower_blend.c
+@@ -918,6 +918,8 @@ nir_color_blend(nir_builder *b, nir_def *src, nir_def *src1, nir_def *dst,
+     */
+    if (!src1)
+       src1 = nir_imm_zero(b, 4, src->bit_size);
++   else
++      src1 = nir_pad_vector(b, src1, 4);
+ 
+    /* Grab the blend constant ahead of time */
+    nir_def *bconst;

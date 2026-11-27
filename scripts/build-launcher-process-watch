@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+. "$project_dir/scripts/lib/ensure-pinned-container-image"
+output_dir=${LIMEN_LAUNCHER_WATCH_OUTPUT_DIR:-"$project_dir/build/runtime/launcher-watch"}
+sdk=registry.gitlab.steamos.cloud/proton/steamrt4/sdk/arm64-llvm@sha256:99db33ac7a587feb12e91150787b5e7ca5380d5506ae019574b44d3c7b611f7a
+mkdir -p "$output_dir"
+ensure_pinned_container_image "$sdk"
+docker run --rm --platform linux/arm64 --cpus 2 --memory 1g \
+    --env SOURCE_DATE_EPOCH=1788504814 \
+    --volume "$project_dir/guest/runtime:/source:ro" --volume "$output_dir:/out" \
+    "$sdk" aarch64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -static \
+    -o /out/launcher-process-watch.exe /source/launcher-process-watch.c -luser32
+printf 'sdk=%s\n' "$sdk" > "$output_dir/build.lock"
+printf 'source_sha256=%s\n' "$(shasum -a 256 "$project_dir/guest/runtime/launcher-process-watch.c" | awk '{print $1}')" >> "$output_dir/build.lock"
+printf 'artifact_sha256=%s\n' "$(shasum -a 256 "$output_dir/launcher-process-watch.exe" | awk '{print $1}')" >> "$output_dir/build.lock"
+file "$output_dir/launcher-process-watch.exe"

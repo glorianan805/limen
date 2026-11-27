@@ -1,0 +1,170 @@
+Opt-in recursive XFB aggregate layout, after 0038. Scalar-aligned leaves and matching masks.
+Archive schema 4c4d0011; count masking is a separate patch.
+Upstream MoltenVK PR 1943/2786 and KK !44928 rechecked 2026-10-10.
+Assisted-by: LLM
+
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -12126,22 +12126,80 @@
+         if (get_execution_model() == ExecutionModelGeometry && xfb_buffer_id && xfb_counter_buffer_id && xfb_capacity_buffer_id && xfb_base_buffer_id) {
+             struct Record { uint32_t buffer, stride, offset; SPIRType type; string expression; };
+             vector<Record> records;
++            // XFB packs aggregates by scalar alignment, not MSL float3 alignment.
++            // Flatten to scalar/vector leaves so both the write and byte mask use
++            // the same layout. Bound expansion by the maximum supported stride.
++            std::function<uint32_t(const Record&, uint32_t)> flatten;
++            std::function<uint32_t(const SPIRType&, uint32_t)> alignment;
++            alignment = [&](const SPIRType& type, uint32_t depth) -> uint32_t {
++                if (depth > 32) SPIRV_CROSS_THROW("Ordered XFB aggregate nesting too deep");
++                if (!type.array.empty()) return alignment(get<SPIRType>(type.parent_type), depth + 1);
++                uint32_t result = 4;
++                if (type.basetype == SPIRType::Struct) {
++                    for (auto member : type.member_types) result = max(result, alignment(get<SPIRType>(member), depth + 1));
++                } else result = max(result, type.width / 8);
++                return result;
++            };
++            flatten = [&](const Record& r, uint32_t depth) -> uint32_t {
++                if (depth > 32 || r.buffer >= 4 || !r.stride || r.stride > 512)
++                    SPIRV_CROSS_THROW("Unsupported ordered XFB aggregate layout");
++                auto type = r.type;
++                if (!type.array.empty()) {
++                    if (!type.array_size_literal.back() || !type.array.back() || type.array.back() > 512)
++                        SPIRV_CROSS_THROW("Unbounded ordered XFB array");
++                    uint32_t count = type.array.back();
++                    auto element = get<SPIRType>(type.parent_type);
++                    uint32_t align = alignment(element, depth + 1);
++                    uint32_t offset = (r.offset + align - 1) / align * align;
++                    for (uint32_t i = 0; i < count; ++i) {
++                        offset = flatten({r.buffer, r.stride, offset, element, r.expression + "[" + std::to_string(i) + "]"}, depth + 1);
++                        offset = (offset + align - 1) / align * align;
++                    }
++                    return offset;
++                } else if (type.basetype == SPIRType::Struct) {
++                    uint32_t align = alignment(type, depth);
++                    uint32_t offset = (r.offset + align - 1) / align * align;
++                    for (uint32_t m = 0; m < type.member_types.size(); ++m) {
++                        offset = flatten({r.buffer, r.stride, offset, get<SPIRType>(type.member_types[m]),
++                            r.expression + "." + to_member_name(type, m)}, depth + 1);
++                    }
++                    return (offset + align - 1) / align * align;
++                } else if (type.columns > 1) {
++                    auto column = type; column.columns = 1;
++                    for (uint32_t c = 0; c < type.columns; ++c)
++                        flatten({r.buffer, r.stride, r.offset + c * type.width / 8 * type.vecsize, column,
++                            r.expression + "[" + std::to_string(c) + "]"}, depth + 1);
++                    return r.offset + type.columns * type.width / 8 * type.vecsize;
++                } else {
++                    uint32_t align = type.width / 8;
++                    if ((align != 4 && align != 8) || type.vecsize > 4)
++                        SPIRV_CROSS_THROW("Unsupported ordered XFB leaf");
++                    uint32_t offset = (r.offset + align - 1) / align * align;
++                    if (offset > r.stride || align * type.vecsize > r.stride - offset)
++                        SPIRV_CROSS_THROW("Ordered XFB aggregate exceeds stride");
++                    records.push_back({r.buffer, r.stride, offset, type, r.expression});
++                    return offset + align * type.vecsize;
++                }
++            };
+             ir.for_each_typed_id<SPIRVariable>([&](uint32_t id, SPIRVariable& var) {
+                 if (var.storage != StorageClassOutput) return;
+                 auto& type = get_variable_data_type(var);
+-                if (type.basetype == SPIRType::Struct) {
++                if (!type.array.empty() && has_decoration(id, DecorationXfbBuffer) && has_decoration(id, DecorationOffset)) {
++                    flatten({get_decoration(id, DecorationXfbBuffer), get_decoration(id, DecorationXfbStride),
++                        get_decoration(id, DecorationOffset), type, to_expression(id)}, 0);
++                } else if (type.basetype == SPIRType::Struct) {
+                     for (uint32_t m = 0; m < type.member_types.size(); ++m) {
+                         if (!has_member_decoration(type.self, m, DecorationOffset)) continue;
+                         uint32_t b = has_member_decoration(type.self, m, DecorationXfbBuffer)
+                             ? get_member_decoration(type.self, m, DecorationXfbBuffer) : get_decoration(id, DecorationXfbBuffer);
+                         uint32_t stride = has_member_decoration(type.self, m, DecorationXfbStride)
+                             ? get_member_decoration(type.self, m, DecorationXfbStride) : get_decoration(id, DecorationXfbStride);
+-                        records.push_back({b, stride, get_member_decoration(type.self, m, DecorationOffset),
+-                            get<SPIRType>(type.member_types[m]), to_expression(id) + "." + to_member_name(type, m)});
++                        flatten({b, stride, get_member_decoration(type.self, m, DecorationOffset),
++                            get<SPIRType>(type.member_types[m]), to_expression(id) + "." + to_member_name(type, m)}, 0);
+                     }
+                 } else if (has_decoration(id, DecorationXfbBuffer) && has_decoration(id, DecorationOffset))
+-                    records.push_back({get_decoration(id, DecorationXfbBuffer), get_decoration(id, DecorationXfbStride),
+-                        get_decoration(id, DecorationOffset), type, to_expression(id)});
++                    flatten({get_decoration(id, DecorationXfbBuffer), get_decoration(id, DecorationXfbStride),
++                        get_decoration(id, DecorationOffset), type, to_expression(id)}, 0);
+             });
+             uint32_t strides[4] = {};
+             for (auto& r : records) {
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -3802,17 +3802,59 @@
+         modes.get(spv::ExecutionModeOutputLineStrip) ? 2 : 1;
+     bool found = false;
+ 
+-    auto add = [&](uint32_t b, uint32_t stride, uint32_t offset, const SPIRType& type) {
+-        if (b >= 4 || !stride || stride > 512 || type.basetype == SPIRType::Struct || !type.array.empty()) return false;
++    std::function<bool(uint32_t, uint32_t, uint32_t&, const SPIRType&, uint32_t)> walk;
++    std::function<uint32_t(const SPIRType&, uint32_t)> alignment;
++    alignment = [&](const SPIRType& type, uint32_t depth) -> uint32_t {
++        if (depth > 32) return 0;
++        if (!type.array.empty()) return alignment(compiler.get_type(type.parent_type), depth + 1);
++        uint32_t result = 4;
++        if (type.basetype == SPIRType::Struct) {
++            for (auto member : type.member_types) {
++                uint32_t a = alignment(compiler.get_type(member), depth + 1);
++                if (!a) return 0;
++                result = std::max(result, a);
++            }
++        } else result = std::max(result, type.width / 8);
++        return result;
++    };
++    walk = [&](uint32_t b, uint32_t stride, uint32_t& offset, const SPIRType& type, uint32_t depth) {
++        if (depth > 32 || b >= 4 || !stride || stride > 512) return false;
++        uint32_t align = alignment(type, depth);
++        if (!align || align > 8) return false;
++        offset = (offset + align - 1) / align * align;
++        if (!type.array.empty()) {
++            if (!type.array_size_literal.back() || !type.array.back() || type.array.back() > 512) return false;
++            for (uint32_t i = 0; i < type.array.back(); ++i)
++                if (!walk(b, stride, offset, compiler.get_type(type.parent_type), depth + 1)) return false;
++                else offset = (offset + align - 1) / align * align;
++            return true;
++        }
++        if (type.basetype == SPIRType::Struct) {
++            for (auto member : type.member_types)
++                if (!walk(b, stride, offset, compiler.get_type(member), depth + 1)) return false;
++            offset = (offset + align - 1) / align * align;
++            return true;
++        }
++        uint32_t alignment = type.width / 8;
++        if ((alignment != 4 && alignment != 8) || type.vecsize > 4) return false;
++        offset = (offset + alignment - 1) / alignment * alignment;
+         uint32_t bytes = type.width / 8 * type.vecsize * type.columns;
+         if (offset > stride || bytes > stride - offset) return false;
++        if (strides[b] && strides[b] != stride) return false;
+         strides[b] = stride;
+         for (uint32_t byte = offset; byte < offset + bytes; ++byte) masks[b * 16 + byte / 32] |= 1u << (byte % 32);
++        offset += bytes;
+         found = true; return true;
+     };
++    auto add = [&](uint32_t b, uint32_t stride, uint32_t offset, const SPIRType& type) {
++        return walk(b, stride, offset, type, 0);
++    };
+     for (auto& r : compiler.get_shader_resources().stage_outputs) {
+-        auto& type = compiler.get_type(r.base_type_id);
+-        if (type.basetype == SPIRType::Struct) {
++        auto& type = compiler.get_type(r.type_id);
++        if (!type.array.empty() && compiler.has_decoration(r.id, spv::DecorationXfbBuffer) && compiler.has_decoration(r.id, spv::DecorationOffset)) {
++            if (!add(compiler.get_decoration(r.id, spv::DecorationXfbBuffer), compiler.get_decoration(r.id, spv::DecorationXfbStride),
++                compiler.get_decoration(r.id, spv::DecorationOffset), type)) return false;
++        } else if (type.basetype == SPIRType::Struct) {
+             for (uint32_t m = 0; m < type.member_types.size(); ++m) {
+                 if (!compiler.has_member_decoration(type.self, m, spv::DecorationOffset)) continue;
+                 uint32_t b = compiler.has_member_decoration(type.self, m, spv::DecorationXfbBuffer)
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -3299,7 +3299,7 @@
+ 	uuidComponentOffset += sizeof(mtlFeatures);
+ 
+ 	// Limen archive schema: reject caches missing fork/depth-clip options.
+-	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d0010);
++	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d0011);
+ }
+ 
+ // Combine OS major (8 bits), OS minor (8 bits), Mac GPU family (8 bits), and

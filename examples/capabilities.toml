@@ -1,0 +1,61 @@
+schema_version = 1
+runtime_bundle = "baseline-2026-09"
+
+[guest]
+architecture = "aarch64"
+kernel_release = "example"
+ntsync_available = true
+
+[guest.fex]
+version = "2609"
+gpr_tso_strategy = "Hardware TSO"
+
+[backends.neptune-dxmt]
+available = true
+implementation_version = "example"
+translators = ["dxmt"]
+features = ["d3d11"]
+
+[backends.venus-molten-vk]
+available = true
+implementation_version = "example"
+translators = ["dxvk", "native-vulkan"]
+features = ["hardware-device"]
+
+[backends.venus-molten-vk.vulkan]
+api_version = "1.3.0"
+device_name = "Virtio-GPU Venus"
+device_type = "VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU"
+driver_name = "Mesa Venus"
+features = ["timelineSemaphore"]
+extensions = ["VK_EXT_robustness2"]
+
+[backends.venus-molten-vk.vulkan.limits]
+maxPerStageDescriptorSamplers = 16
+
+# The following lanes are accepted schema identifiers, not installed paths in
+# this example runtime. Keeping them explicitly unavailable demonstrates that
+# the selector rejects rather than silently substitutes a different backend.
+[backends.venus-kosmickrisp]
+available = false
+diagnostics = ["KosmicKrisp is not integrated in this runtime bundle"]
+
+[backends.virgl-angle]
+available = false
+diagnostics = ["VirGL/ANGLE is a desktop path, not a qualified game profile"]
+
+[backends.zink-venus-molten-vk]
+available = false
+diagnostics = ["Zink is not integrated in this runtime bundle"]
+
+[backends.zink-venus-kosmickrisp]
+available = false
+diagnostics = ["Zink and KosmicKrisp are not integrated in this runtime bundle"]
+
+[backends.llvmpipe]
+available = false
+diagnostics = ["LLVMpipe diagnostic display path is not integrated"]
+
+[backends.lavapipe]
+available = false
+diagnostics = ["Lavapipe diagnostic display path is not integrated"]

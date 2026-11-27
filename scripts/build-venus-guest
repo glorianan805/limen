@@ -1,0 +1,504 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+variant=${LIMEN_VENUS_VARIANT:-baseline}
+case "$variant" in
+    mesa-26.2-stable)
+        . "$project_dir/config/guest-mesa-stable.env"
+        source_dir="$project_dir/build/upstream/mesa-guest-stable-20261009"
+        build_root="$project_dir/build/build/mesa-venus-guest-stable"
+        output_dir="$project_dir/build/runtime/venus-guest-stable"
+        mesa_revision=$guest_mesa_stable_revision
+        patches="$project_dir/patches/mesa/0003-venus-26.2.3-disable-unreliable-x11-present-wait.patch"
+        expected_changed_files="src/virtio/vulkan/vn_physical_device.c"
+        wsi_fence_strategy=upstream-renderer-sync
+        ;;
+    baseline)
+        source_dir="$project_dir/build/upstream/mesa-venus-guest-26.2.3"
+        build_root="$project_dir/build/build/mesa-venus-guest"
+        output_dir="$project_dir/build/runtime/venus-guest"
+        mesa_revision=31e9a6b2e95e30d84bf3177d1f497d063e59b6b2
+        patches="$project_dir/patches/mesa/0003-venus-26.2.3-disable-unreliable-x11-present-wait.patch"
+        expected_changed_files="src/virtio/vulkan/vn_physical_device.c"
+        # Includes upstream Mesa !42853; use renderer sync instead of the
+        # retired 26.1.2 feedback-cache fence workaround.
+        wsi_fence_strategy=upstream-renderer-sync
+        ;;
+    mesa-26.2.3)
+        source_dir="$project_dir/build/upstream/mesa-venus-guest-26.2.3"
+        build_root="$project_dir/build/build/mesa-venus-guest-26.2.3"
+        output_dir="$project_dir/build/runtime/venus-guest-26.2.3"
+        mesa_revision=31e9a6b2e95e30d84bf3177d1f497d063e59b6b2
+        patches="$project_dir/patches/mesa/0003-venus-26.2.3-disable-unreliable-x11-present-wait.patch"
+        expected_changed_files="src/virtio/vulkan/vn_physical_device.c"
+        # Mesa 26.2.3 waits through renderer-backed sync objects; the old
+        # feedback-cache fence workaround is intentionally not carried over.
+        wsi_fence_strategy=upstream-renderer-sync
+        ;;
+    *)
+        printf '%s\n' "unsupported LIMEN_VENUS_VARIANT: $variant" >&2
+        printf '%s\n' 'supported values: baseline, mesa-26.2.3, mesa-26.2-stable' >&2
+        exit 2
+        ;;
+esac
+tls_patch="$project_dir/patches/mesa/0010-upstream-venus-tls-unload.patch"
+if test "$variant" = mesa-26.2-stable; then
+    tls_patch="$project_dir/patches/mesa/0011-upstream-venus-sync-fd-signal-payload.patch"
+    test "$(shasum -a 256 "$tls_patch" | awk '{print $1}')" = \
+        65bb458635a5fed07862636052609abac3d5dc2da6c52060ba1b9f79cf54e55d || {
+        echo 'Venus SYNC_FD patch hash mismatch' >&2; exit 1
+    }
+    expected_changed_files=$(printf '%s\n' "$expected_changed_files" src/virtio/vulkan/vn_queue.c src/virtio/vulkan/vn_sync.h | LC_ALL=C sort)
+else
+    test "$(shasum -a 256 "$tls_patch" | awk '{print $1}')" = \
+        75565f756b1494471c53c96e60bc9552aae7adcb6c67602062cc0ec0a1242d98 || {
+        echo 'Venus TLS unload patch hash mismatch' >&2; exit 1
+    }
+    expected_changed_files=$(printf '%s\n' "$expected_changed_files" src/virtio/vulkan/vn_common.c | LC_ALL=C sort)
+fi
+patches="$patches $tls_patch"
+# a process may name its host driver lane.
+lane_patch="$project_dir/patches/mesa/0015-venus-limen-context-lane.patch"
+test "$(shasum -a 256 "$lane_patch" | awk '{print $1}')" = \
+    7462c454179423b22c61728e2109c2b01c1857e115566fee77d546de16ee97e4 || {
+    echo 'Venus context-lane patch hash mismatch' >&2; exit 1
+}
+patches="$patches $lane_patch"
+process_name_patch="$project_dir/patches/mesa/0016-venus-context-process-name.patch"
+test "$(shasum -a 256 "$process_name_patch" | awk '{print $1}')" = \
+    ccd5e6a5a81a0efb5d122df1777bc7a4071977dc80c2c56c258d7e0767a08eda || {
+    echo 'Venus context process-name patch hash mismatch' >&2; exit 1
+}
+patches="$patches $process_name_patch"
+expected_changed_files=$(printf '%s\n' "$expected_changed_files" src/virtio/vulkan/vn_renderer_virtgpu.c | LC_ALL=C sort -u)
+pipeline_patch="$project_dir/patches/mesa/0013-venus-pipeline-creation-errors.patch"
+case "${LIMEN_VENUS_SYNC_PIPELINES:-1}" in
+    0) ;;
+    1)
+        test "$(shasum -a 256 "$pipeline_patch" | awk '{print $1}')" = \
+            169ed7417b7e2f73cdbe7959b4623ba9b689ba3ada68b10b7343cd0dcee4ae51 || exit 1
+        patches="$patches $pipeline_patch"
+        expected_changed_files=$(printf '%s\n' "$expected_changed_files" src/virtio/vulkan/vn_pipeline.c | LC_ALL=C sort)
+        ;;
+    *) echo 'LIMEN_VENUS_SYNC_PIPELINES must be 0 or 1' >&2; exit 2 ;;
+esac
+desktop_wsi=${LIMEN_VENUS_DESKTOP_WSI:-0}
+resource_error_patch="$project_dir/patches/mesa/0017-venus-resource-creation-errors.patch"
+test "$(shasum -a 256 "$resource_error_patch" | awk '{print $1}')" = \
+    b9f1593d986077fbe9b13a1cb67d6ad167dd7e9d6902621c36248e8eac40274d || exit 1
+patches="$patches $resource_error_patch"
+expected_changed_files=$(printf '%s\n' "$expected_changed_files" \
+    src/virtio/vulkan/vn_buffer.c src/virtio/vulkan/vn_image.c \
+    src/virtio/vulkan/vn_device_memory.c | LC_ALL=C sort -u)
+constructor_error_patch="$project_dir/patches/mesa/0018-venus-constructor-errors.patch"
+test "$(shasum -a 256 "$constructor_error_patch" | awk '{print $1}')" = \
+    97f88da33ed729300dd562a7eb28a3a41347507aa151783637ecc6f464b3ff33 || exit 1
+patches="$patches $constructor_error_patch"
+expected_changed_files=$(printf '%s\n' "$expected_changed_files" \
+    src/virtio/vulkan/vn_acceleration_structure.c \
+    src/virtio/vulkan/vn_command_buffer.c src/virtio/vulkan/vn_descriptor_set.c \
+    src/virtio/vulkan/vn_pipeline.c src/virtio/vulkan/vn_query_pool.c \
+    src/virtio/vulkan/vn_render_pass.c src/virtio/vulkan/vn_sync.c | LC_ALL=C sort -u)
+# Async present re-takes acquire_mutex after waiting for rendering; don't
+# hold it across an unbounded acquire (Wolfenstein II X11 deadlock).
+acquire_patch="$project_dir/patches/mesa/0019-venus-acquire-without-blocking-async-present.patch"
+test "$(shasum -a 256 "$acquire_patch" | awk '{print $1}')" = \
+    3ba2917e7801282c6df36f68c77546719820f834676cb398bb6c9f80daae648a || {
+    echo 'Venus acquire patch hash mismatch' >&2; exit 1
+}
+patches="$patches $acquire_patch"
+expected_changed_files=$(printf '%s\n' "$expected_changed_files" \
+    src/virtio/vulkan/vn_wsi.c | LC_ALL=C sort -u)
+case "$desktop_wsi" in
+    0) ;;
+    1)
+        desktop_patch="$project_dir/patches/mesa/0007-venus-wsi-renderable-modifiers.patch"
+        test "$(shasum -a 256 "$desktop_patch" | awk '{print $1}')" = \
+            e696f062c2781e62d3c46feeb41a960ce94573bd76f55890094551e1d412c1f9 || {
+            printf '%s\n' 'desktop WSI patch hash mismatch' >&2
+            exit 1
+        }
+        patches="$patches $desktop_patch"
+        pitch_patch="$project_dir/patches/mesa/0008-venus-wsi-prime-native-linear-pitch.patch"
+        test "$(shasum -a 256 "$pitch_patch" | awk '{print $1}')" = \
+            a174624cb60650da1ea2353769a67a1c9812a4cea0fe7a9e68dab5e2e072cad4 || {
+            printf '%s\n' 'desktop PRIME pitch patch hash mismatch' >&2
+            exit 1
+        }
+        patches="$patches $pitch_patch"
+        expected_changed_files=$(printf '%s\n' "$expected_changed_files" \
+            src/vulkan/wsi/wsi_common.c src/vulkan/wsi/wsi_common_drm.c \
+            src/vulkan/wsi/wsi_common_private.h | LC_ALL=C sort)
+        ;;
+    *) printf '%s\n' 'LIMEN_VENUS_DESKTOP_WSI must be 0 or 1' >&2; exit 2 ;;
+esac
+feedback_tls_patch="$project_dir/patches/mesa/0021-venus-feedback-tls-fixes.patch"
+test "$(shasum -a 256 "$feedback_tls_patch" | awk '{print $1}')" = \
+    280c033eefbec7e8cfc80e8da8f0c0119150f42c2528b42e7ec710e42f3528c9 || {
+    echo 'Venus upstream !45415 backport hash mismatch' >&2; exit 1
+}
+ring_wait_patch="$project_dir/patches/mesa/0022-venus-ring-wait-fixes.patch"
+test "$(shasum -a 256 "$ring_wait_patch" | awk '{print $1}')" = \
+    b2de39531cac37433b9efc40125c86afc17509226ad64deeea4fc02ff5b2bd23 || {
+    echo 'Venus upstream !45503 backport hash mismatch' >&2; exit 1
+}
+async_descriptors_patch="$project_dir/patches/mesa/0023-venus-async-descriptor-sets-and-buffer-views.patch"
+test "$(shasum -a 256 "$async_descriptors_patch" | awk '{print $1}')" = \
+    cd1a4dd42fcccd4d504c5df5011244a536cb51c52ebf202e9f92a09b4403013e || {
+    echo 'Venus asynchronous descriptor patch hash mismatch' >&2; exit 1
+}
+present_telemetry_patch="$project_dir/patches/mesa/0024-venus-off-thread-present-telemetry.patch"
+test "$(shasum -a 256 "$present_telemetry_patch" | awk '{print $1}')" = \
+    57f21d751a4be35a7f7035e10f86ca89a2ba41e83c8a65dade947199aebc3b2f || {
+    echo 'Venus present telemetry patch hash mismatch' >&2; exit 1
+}
+patches="$patches $feedback_tls_patch $ring_wait_patch $async_descriptors_patch $present_telemetry_patch"
+pipeline_status_patch="$project_dir/patches/mesa/0025-venus-deferred-pipeline-status.patch"
+test "$(shasum -a 256 "$pipeline_status_patch" | awk '{print $1}')" = \
+    60139f957206a7d550e1bad16206e51b3a9da2979753655828509fca62a78595 || {
+    echo 'Venus deferred pipeline status patch hash mismatch' >&2; exit 1
+}
+patches="$patches $pipeline_status_patch"
+draw_frame_patch="$project_dir/patches/mesa/0027-venus-draw-frame-marker.patch"
+test "$(shasum -a 256 "$draw_frame_patch" | awk '{print $1}')" = \
+    b2592d58ea6cd4d31d4c9099cef211bcda44c6de2ecdc5409602168bef446de0 || {
+    echo 'Venus draw-frame marker patch hash mismatch' >&2; exit 1
+}
+if test "${LIMEN_VENUS_SYNC_PIPELINES:-1}" = 1; then
+    pipeline_modes_patch="$project_dir/patches/mesa/0026-venus-pipeline-creation-modes.patch"
+    test "$(shasum -a 256 "$pipeline_modes_patch" | awk '{print $1}')" = \
+        1b536894f35bd2b709d3bece07ac724bda1fbe57f63e75bcdd29fd33f48c8a1d || {
+        echo 'Venus pipeline creation modes patch hash mismatch' >&2; exit 1
+    }
+    patches="$patches $pipeline_modes_patch"
+    expected_changed_files=$(printf '%s\n' "$expected_changed_files" \
+        src/virtio/vulkan/vn_pipeline.h \
+        src/virtio/vulkan/vn_ring.h \
+        src/virtio/vulkan/vn_pipeline_dependency.h | LC_ALL=C sort -u)
+fi
+expected_changed_files=$(printf '%s\n' "$expected_changed_files" \
+    src/virtio/vulkan/vn_wsi.h \
+    src/virtio/vulkan/meson.build \
+    src/virtio/vulkan/vn_device.h \
+    src/virtio/vulkan/vn_present_telemetry.c \
+    src/virtio/vulkan/vn_present_telemetry.h \
+    src/virtio/vulkan/vn_buffer.c \
+    src/virtio/vulkan/vn_command_buffer.c \
+    src/virtio/vulkan/vn_common.c \
+    src/virtio/vulkan/vn_device.c \
+    src/virtio/vulkan/vn_device_memory.c \
+    src/virtio/vulkan/vn_feedback.c \
+    src/virtio/vulkan/vn_host_copy.c \
+    src/virtio/vulkan/vn_image.c \
+    src/virtio/vulkan/vn_instance.c \
+    src/virtio/vulkan/vn_instance.h \
+    src/virtio/vulkan/vn_physical_device.c \
+    src/virtio/vulkan/vn_physical_device.h \
+    src/virtio/vulkan/vn_pipeline.c \
+    src/virtio/vulkan/vn_queue.c \
+    src/virtio/vulkan/vn_renderer_sim_syncobj.c \
+    src/virtio/vulkan/vn_renderer_virtgpu.c \
+    src/virtio/vulkan/vn_ring.c \
+    src/virtio/vulkan/vn_sync.c \
+    src/virtio/vulkan/vn_sync.h \
+    src/virtio/vulkan/vn_wsi.c | LC_ALL=C sort -u)
+patches="$patches $draw_frame_patch"
+compute_trace_patch="$project_dir/patches/mesa/0028-venus-compute-pipeline-trace.patch"
+test "$(shasum -a 256 "$compute_trace_patch" | awk '{print $1}')" = \
+    abf33516400bb3d26183769b24c531ac8000773ea8e0d99662cd65dc84f60a2d || exit 1
+patches="$patches $compute_trace_patch"
+compilation_policy_patch="$project_dir/patches/mesa/0029-venus-app-compilation-policy.patch"
+compilation_policy_header="$project_dir/tools/limen_compilation_policy.h"
+test "$(shasum -a 256 "$compilation_policy_patch" | awk '{print $1}')" = \
+    08b4ae1fde088b7ed217d63c18e6b2fe2d29feafd530f1441cc9289887b14903 || exit 1
+test "$(shasum -a 256 "$compilation_policy_header" | awk '{print $1}')" = \
+    4b32a8a3241ad765e909b525f6a1feb6cd9e260d4c62e55d08156b0a4cbe0f35 || exit 1
+patches="$patches $compilation_policy_patch"
+submit_serialization_patch="$project_dir/patches/mesa/0030-venus-title-submit-serialization.patch"
+test "$(shasum -a 256 "$submit_serialization_patch" | awk '{print $1}')" = \
+    189e470c0fc8906fba167762a2ef41cf151f9c382a224cd00139fe2eedf8b7c0 || exit 1
+patches="$patches $submit_serialization_patch"
+expected_changed_files=$(printf '%s\n' "$expected_changed_files" \
+    src/virtio/vulkan/limen_compilation_policy.h \
+    src/virtio/vulkan/vn_queue.h | LC_ALL=C sort -u)
+timeline_patch="$project_dir/patches/mesa/0031-venus-frame-timeline.patch"
+timeline_header="$project_dir/tools/limen_frame_timeline.h"
+test "$(shasum -a 256 "$timeline_patch" | awk '{print $1}')" = b97ab50d329391b14ec86bb7a6826d5281608ce4c2204c6d6df714b57ad0bf86 || exit 1
+test "$(shasum -a 256 "$timeline_header" | awk '{print $1}')" = 50bf2905a9ec210cd42b4cc27753365f396cece5a743b72652e39663629eb126 || exit 1
+patches="$patches $timeline_patch"
+expected_changed_files=$(printf '%s\n' "$expected_changed_files" \
+    src/virtio/vulkan/vn_frame_timeline.c src/virtio/vulkan/vn_frame_timeline.h \
+    src/virtio/vulkan/limen_frame_timeline.h src/virtio/vulkan/vn_device.h | LC_ALL=C sort -u)
+experimental_root=${LIMEN_VENUS_EXPERIMENTAL_BUILD_ROOT:-}
+present_wait_patch="$project_dir/patches/mesa/0032-venus-opt-in-present-wait.patch"
+test "$(shasum -a 256 "$present_wait_patch" | awk '{print $1}')" = f38e47e32e321edf80e015b26198287706d911f29e1c2792b8793999d1f09b74 || exit 1
+patches="$patches $present_wait_patch"
+zero_area_patch="$project_dir/patches/mesa/0033-wsi-reject-zero-area-swapchains.patch"
+test "$(shasum -a 256 "$zero_area_patch" | awk '{print $1}')" = 1f2fa106350c40fc8e5c3452cc0500dab1d9c23d184882076964f08a7ba519c7 || exit 1
+patches="$patches $zero_area_patch"
+expected_changed_files=$(printf '%s\n' "$expected_changed_files" src/vulkan/wsi/wsi_common.c | LC_ALL=C sort -u)
+deferred_descriptor_patch="$project_dir/patches/mesa/0034-venus-deferred-descriptor-updates.patch"
+test "$(shasum -a 256 "$deferred_descriptor_patch" | awk '{print $1}')" = cb8505cddbbfd8ffce563bc4097dd18421356d712ae8ff9f1f6398b72b6ecb4b || {
+    echo 'Venus deferred descriptor patch hash mismatch' >&2; exit 1
+}
+patches="$patches $deferred_descriptor_patch"
+expected_changed_files=$(printf '%s\n' "$expected_changed_files" \
+    src/virtio/vulkan/vn_common.c src/virtio/vulkan/vn_common.h \
+    src/virtio/vulkan/vn_descriptor_set.c src/virtio/vulkan/vn_instance.c \
+    src/virtio/vulkan/vn_ring.c src/virtio/vulkan/vn_ring.h | LC_ALL=C sort -u)
+# Heaps follow Settings > Graphics memory (kernel limen.graphics_memory_mib):
+# Linux RAM and graphics memory share the Mac's unified memory.
+graphics_memory_patch="$project_dir/patches/mesa/0035-venus-limen-graphics-memory-budget.patch"
+test "$(shasum -a 256 "$graphics_memory_patch" | awk '{print $1}')" = 0462ffb988641209e32a14e6b374b4fbb15dc0ba2031a4299c93116a396fe28a || {
+    echo 'Venus graphics memory patch hash mismatch' >&2; exit 1
+}
+patches="$patches $graphics_memory_patch"
+if test -n "$experimental_root"; then
+    experimental_root=$(python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve())' "$experimental_root")
+    case "$experimental_root" in
+        "$project_dir/build/results/"*) ;;
+        *) echo 'experimental Venus build must be under owned build/results' >&2; exit 2 ;;
+    esac
+    test ! -e "$experimental_root" || { echo 'experimental Venus build root must be fresh' >&2; exit 2; }
+    build_root="$experimental_root/build"
+    output_dir="$experimental_root/runtime"
+fi
+patched_source_dir="$build_root/source"
+meson_build_dir="$build_root/meson"
+lock_dir="$build_root.lock"
+base_digest=sha256:a99cfc517144bc59b1978475ec53b46ecabec7e43635402ee5b77cc54cd1b20a
+builder_image=limen-venus-builder:debian-trixie-arm64
+builder_dockerfile="$project_dir/tools/venus-guest-builder.Dockerfile"
+jobs=${LIMEN_BUILD_JOBS:-2}
+
+for command in docker git shasum file python3 cmp; do
+    command -v "$command" >/dev/null 2>&1 || {
+        printf '%s\n' "missing required command: $command" >&2
+        exit 1
+    }
+done
+case "$jobs" in
+    ''|*[!0-9]*|0)
+        printf '%s\n' 'LIMEN_BUILD_JOBS must be a positive integer' >&2
+        exit 2
+        ;;
+esac
+
+mkdir -p "$project_dir/build/upstream" "$project_dir/build/build" "$project_dir/build/runtime"
+mkdir -p "$(dirname "$lock_dir")"
+mkdir "$lock_dir" 2>/dev/null || {
+    printf '%s\n' "Venus guest build already active: $lock_dir" >&2
+    exit 1
+}
+expected_inputs=
+patch_index=
+cleanup() {
+    test -z "$expected_inputs" || rm -f "$expected_inputs"
+    test -z "$patch_index" || rm -f "$patch_index"
+    rmdir "$lock_dir" 2>/dev/null || true
+}
+trap cleanup EXIT HUP INT TERM
+
+if test ! -d "$source_dir/.git"; then
+    mkdir -p "$source_dir"
+    git -C "$source_dir" init -q
+    git -C "$source_dir" remote add origin https://gitlab.freedesktop.org/mesa/mesa.git
+    git -C "$source_dir" fetch --depth 1 origin "$mesa_revision"
+    git -C "$source_dir" -c advice.detachedHead=false checkout --detach FETCH_HEAD
+fi
+actual_revision=$(git -C "$source_dir" rev-parse HEAD)
+test "$actual_revision" = "$mesa_revision" || {
+    printf '%s\n' "Mesa Venus source is at $actual_revision, expected $mesa_revision" >&2
+    exit 1
+}
+test -z "$(git -C "$source_dir" status --short)" || {
+    printf '%s\n' "modified Mesa Venus source: $source_dir" >&2
+    exit 1
+}
+for patch in $patches; do
+    test -f "$patch" || {
+        printf '%s\n' "missing Venus patch: $patch" >&2
+        exit 1
+    }
+done
+patch_index=$(mktemp /tmp/limen-venus-index.XXXXXX)
+rm -f "$patch_index"
+GIT_INDEX_FILE="$patch_index" git -C "$source_dir" read-tree HEAD
+for patch in $patches; do
+    GIT_INDEX_FILE="$patch_index" git -C "$source_dir" apply --cached "$patch"
+done
+rm -f "$patch_index"
+patch_index=
+
+docker build --platform linux/arm64 \
+    --tag "$builder_image" \
+    --file "$builder_dockerfile" \
+    "$project_dir/tools" >/dev/null
+builder_id=$(docker image inspect --format '{{.Id}}' "$builder_image")
+
+expected_inputs=$(mktemp /tmp/limen-venus-inputs.XXXXXX)
+{
+    printf 'schema=2\n'
+    printf 'variant=%s\n' "$variant"
+    printf 'desktop_wsi_experiment=%s\n' "$desktop_wsi"
+    printf 'mesa_revision=%s\n' "$mesa_revision"
+    printf 'base_image=%s\n' "$base_digest"
+    printf 'builder_image_id=%s\n' "$builder_id"
+    printf '%s\n' \
+        'buildtype=release' \
+        'vulkan-drivers=virtio' \
+        'platforms=x11,wayland' \
+        'gallium-drivers=' \
+        'opengl=false' \
+        'present_wait=process-opt-in-default-off' \
+        "wsi_throttle_fence=$wsi_fence_strategy"
+    shasum -a 256 "$0" "$builder_dockerfile" "$compilation_policy_header" "$timeline_header" $patches
+} >"$expected_inputs"
+
+if test -d "$build_root" && {
+    test ! -f "$build_root/.limen-inputs" ||
+    ! cmp -s "$expected_inputs" "$build_root/.limen-inputs"
+}; then
+    if test -e "$patched_source_dir/.git"; then
+        git -C "$source_dir" worktree remove --force "$patched_source_dir" || \
+            find "$patched_source_dir" -depth -delete
+    fi
+    find "$build_root" -depth -delete
+fi
+mkdir -p "$build_root" "$output_dir"
+cp "$expected_inputs" "$build_root/.limen-inputs"
+if test ! -e "$patched_source_dir/.git"; then
+    git -C "$source_dir" worktree add --detach "$patched_source_dir" "$mesa_revision" >/dev/null
+    for patch in $patches; do
+        git -C "$patched_source_dir" apply "$patch"
+    done
+fi
+cp "$compilation_policy_header" "$patched_source_dir/src/virtio/vulkan/limen_compilation_policy.h"
+cp "$timeline_header" "$patched_source_dir/src/virtio/vulkan/limen_frame_timeline.h"
+git -C "$patched_source_dir" diff --check
+actual_changed_files=$(
+    {
+        git -C "$patched_source_dir" diff --name-only
+        git -C "$patched_source_dir" ls-files --others --exclude-standard
+    } | LC_ALL=C sort -u
+)
+test "$actual_changed_files" = "$expected_changed_files" || {
+    printf '%s\n' 'patched Venus source contains undeclared changes' >&2
+    git -C "$patched_source_dir" status --short >&2
+    exit 1
+}
+# Later patches can refine earlier ones (context lane -> process suffix).
+# Unapply the complete stack in reverse order in a temporary index; checking
+# every reverse patch against the final tree incorrectly rejects that case.
+patch_index=$(mktemp /tmp/limen-venus-index.XXXXXX)
+rm -f "$patch_index"
+GIT_INDEX_FILE="$patch_index" git -C "$patched_source_dir" read-tree HEAD
+GIT_INDEX_FILE="$patch_index" git -C "$patched_source_dir" add -- $expected_changed_files
+reverse_patches=
+for patch in $patches; do reverse_patches="$patch $reverse_patches"; done
+for patch in $reverse_patches; do
+    GIT_INDEX_FILE="$patch_index" git -C "$patched_source_dir" apply --cached --reverse "$patch"
+done
+GIT_INDEX_FILE="$patch_index" git -C "$patched_source_dir" update-index --force-remove src/virtio/vulkan/limen_compilation_policy.h
+GIT_INDEX_FILE="$patch_index" git -C "$patched_source_dir" update-index --force-remove src/virtio/vulkan/limen_frame_timeline.h
+GIT_INDEX_FILE="$patch_index" git -C "$patched_source_dir" diff --cached --quiet HEAD
+rm -f "$patch_index"
+patch_index=
+
+# Optional Linux game builds share precisely this checked source/patch stack,
+# but cross-compile it with ARM64 tools. No native runtime output is replaced.
+if test "${LIMEN_VENUS_PREPARE_ONLY:-0}" = 1; then
+    cp "$expected_inputs" "$output_dir/source.inputs"
+    printf '%s\n' "$patched_source_dir"
+    exit 0
+fi
+mkdir -p "$output_dir/lib" "$output_dir/icd.d"
+docker run --rm --platform linux/arm64 \
+    --volume "$patched_source_dir:/src:ro" \
+    --volume "$meson_build_dir:/build" \
+    --volume "$output_dir:/out" \
+    "$builder_image" sh -ec '
+        # The Docker daemon sees this bind mount through Colima. Create the
+        # artifact subdirectories inside the mounted namespace as well as on
+        # the host so a VM/socket restart cannot leave the container with only
+        # the mount root visible.
+        mkdir -p /out/lib /out/icd.d
+        if test -f /build/build.ninja; then
+            meson setup --reconfigure /build /src \
+                -Dc_args="$CFLAGS" -Dcpp_args="$CXXFLAGS" \
+                --buildtype=release --prefix=/usr \
+                -Dvulkan-drivers=virtio -Dgallium-drivers= -Dplatforms=x11,wayland \
+                -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dllvm=disabled \
+                -Dshared-glapi=disabled -Dopengl=false \
+                -Dgles1=disabled -Dgles2=disabled -Dvideo-codecs= \
+                -Dbuild-tests=false -Db_lto=false
+        else
+            meson setup /build /src \
+                -Dc_args="$CFLAGS" -Dcpp_args="$CXXFLAGS" \
+                --buildtype=release --prefix=/usr \
+                -Dvulkan-drivers=virtio -Dgallium-drivers= -Dplatforms=x11,wayland \
+                -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dllvm=disabled \
+                -Dshared-glapi=disabled -Dopengl=false \
+                -Dgles1=disabled -Dgles2=disabled -Dvideo-codecs= \
+                -Dbuild-tests=false -Db_lto=false
+        fi
+        meson compile -C /build -j "$1"
+        install -m 0755 /build/src/virtio/vulkan/libvulkan_virtio.so \
+            /out/lib/libvulkan_virtio.so
+        strip --strip-unneeded /out/lib/libvulkan_virtio.so
+        python3 - /build/src/virtio/vulkan/virtio_icd.aarch64.json \
+            /out/icd.d/virtio_icd.json <<"PY"
+import json
+import sys
+source, destination = sys.argv[1:]
+data = json.load(open(source, encoding="utf-8"))
+data["ICD"]["library_path"] = "libvulkan_virtio.so"
+with open(destination, "w", encoding="utf-8") as stream:
+    json.dump(data, stream, indent=4, sort_keys=True)
+    stream.write("\n")
+PY
+        readelf -d /out/lib/libvulkan_virtio.so |
+            awk "/NEEDED/ { gsub(/[][]/, \"\", \$5); print \$5 }" |
+            LC_ALL=C sort > /out/needed.lock
+        dpkg-query -W -f="\${Package}\t\${Version}\n" |
+            LC_ALL=C sort > /out/builder-packages.lock
+    ' sh "$jobs"
+
+artifact="$output_dir/lib/libvulkan_virtio.so"
+manifest="$output_dir/icd.d/virtio_icd.json"
+test -s "$artifact" || { printf '%s\n' "missing Venus guest artifact: $artifact" >&2; exit 1; }
+description=$(file -b "$artifact")
+case "$description" in
+    *ELF*64-bit*ARM*aarch64*|*ELF*64-bit*AArch64*) ;;
+    *) printf '%s\n' "Venus guest ICD is not AArch64 ELF: $description" >&2; exit 1;;
+esac
+python3 - "$manifest" <<'PY'
+import json
+import sys
+manifest = json.load(open(sys.argv[1], encoding="utf-8"))
+path = manifest.get("ICD", {}).get("library_path")
+if path != "libvulkan_virtio.so":
+    raise SystemExit(f"unexpected Venus ICD library_path: {path!r}")
+PY
+
+{
+    printf 'schema=2\n'
+    printf 'variant=%s\n' "$variant"
+    printf 'desktop_wsi_experiment=%s\n' "$desktop_wsi"
+    shasum -a 256 "$compilation_policy_header" "$timeline_header" $patches
+    printf 'mesa_revision=%s\n' "$actual_revision"
+    printf 'builder_image_id=%s\n' "$builder_id"
+    printf 'architecture=aarch64-linux-gnu\n'
+    printf 'platforms=x11,wayland\n'
+    printf 'present_wait=process-opt-in-default-off\n'
+    printf 'wsi_throttle_fence=%s\n' "$wsi_fence_strategy"
+    printf 'driver=%s\n' "$description"
+} >"$output_dir/build.lock"
+(
+    cd "$output_dir"
+    shasum -a 256 lib/libvulkan_virtio.so icd.d/virtio_icd.json > artifacts.sha256
+)
+
+cat "$output_dir/build.lock"
+cat "$output_dir/artifacts.sha256"

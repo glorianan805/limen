@@ -1,0 +1,63 @@
+#!/bin/sh
+# Non-shipping generation tools; shipping FFmpeg stays LGPL in build-proton-media.
+set -eu
+test "$#" -eq 3 || { echo 'usage: build-media-fixtures OUTPUT FFMPEG FFMPEG_SHA256' >&2; exit 2; }
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+output=$(python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve())' "$1")
+ffmpeg=$2
+ffmpeg_sha256=$3
+source_dir="$project_dir/build/upstream/ffmpeg-4.4.8"
+revision=209fceb8783e7996d04f35503d62fae0c42f2575
+sdk=registry.gitlab.steamos.cloud/proton/steamrt4/sdk/arm64-llvm@sha256:99db33ac7a587feb12e91150787b5e7ca5380d5506ae019574b44d3c7b611f7a
+test "$(git -C "$source_dir" rev-parse HEAD)" = "$revision"
+mkdir -p "$output" "$project_dir/build/build/media-fixture-tool"
+lock="$project_dir/build/build/media-fixture-tool/generation.lock"
+mkdir "$lock" 2>/dev/null || { echo 'another fixture generation is using the tool build' >&2; exit 1; }
+trap 'rmdir "$lock"' EXIT
+test ! -e "$output/manifest.json" || { echo 'refusing to overwrite an existing fixture set' >&2; exit 1; }
+"$project_dir/scripts/build-proton-media" >/dev/null
+mkdir -p "$project_dir/build/build/media-wma-tool"
+docker run --rm --platform linux/arm64 --network none --memory 1g --cpus 2 \
+    -v "$source_dir:/ffmpeg-source:ro" \
+    -v "$project_dir/build/build/proton-media-4.4.8:/media-build:ro" \
+    -v "$project_dir/build/runtime/proton-media-4.4.8:/media:ro" \
+    -v "$project_dir/tools/tests/wma_packet_bits.c:/packet-bits.c:ro" \
+    -v "$project_dir/build/build/media-wma-tool:/tools" "$sdk" sh -ec '
+    cc -O2 -Wall -Wextra -Werror -isystem /media-build -isystem /ffmpeg-source /packet-bits.c \
+      -L/media/lib -lavformat -lavcodec -lavutil -Wl,-rpath,/media/lib -o /tools/wma-packet-bits
+    '
+docker run --rm --platform linux/arm64 --network none --memory 2g --cpus 2 \
+    -v "$source_dir:/source:ro" -v "$project_dir/build/build/media-fixture-tool:/build" \
+    -v "$output:/out" "$sdk" sh -ec '
+    cd /build
+    /source/configure --disable-everything --disable-autodetect --disable-gpl \
+        --disable-nonfree --disable-version3 --disable-doc --enable-ffmpeg \
+        --enable-protocol=file --enable-indev=lavfi \
+        --enable-filter=testsrc2,sine,format,aformat,aresample,anull,null \
+        --enable-encoder=libtheora,libvorbis --enable-libtheora --enable-libvorbis \
+        --enable-muxer=ogg --enable-decoder=rawvideo,pcm_s16le > /out/theora-build.log
+    make -j2 ffmpeg >> /out/theora-build.log 2>&1
+    ./ffmpeg -hide_banner -loglevel error -y -fflags +bitexact \
+        -f lavfi -i testsrc2=size=128x96:rate=25:duration=2 \
+        -f lavfi -i sine=frequency=1000:sample_rate=44100:duration=2 \
+        -c:v libtheora -flags:v +bitexact -threads:v 1 \
+        -c:a libvorbis -flags:a +bitexact -threads:a 1 -t 2 -map_metadata -1 -fflags +bitexact /out/theora.ogv
+    sha256sum ffmpeg > /out/theora-tool.sha256
+    dpkg-query -W libtheora-dev libvorbis-dev > /out/theora-dependencies.lock
+    '
+python3 - "$output" "$revision" "$sdk" <<'PY'
+from pathlib import Path
+import hashlib, json, sys
+root=Path(sys.argv[1])
+receipt=dict(sha256=hashlib.sha256((root/'theora.ogv').read_bytes()).hexdigest(),
+    generator='FFmpeg 4.4.8 LGPL libtheora/libvorbis', revision=sys.argv[2], sdk=sys.argv[3],
+    generator_sha256=(root/'theora-tool.sha256').read_text().split()[0],
+    dependencies=(root/'theora-dependencies.lock').read_text(),
+    command=['-fflags','+bitexact','-f','lavfi','-i','testsrc2=size=128x96:rate=25:duration=2',
+        '-f','lavfi','-i','sine=frequency=1000:sample_rate=44100:duration=2',
+        '-c:v','libtheora','-flags:v','+bitexact','-threads:v','1',
+        '-c:a','libvorbis','-flags:a','+bitexact','-threads:a','1','-t','2','-map_metadata','-1'])
+(root/'theora-receipt.json').write_text(json.dumps(receipt,indent=2)+'\n')
+PY
+python3 "$project_dir/tools/media_fixtures.py" "$output" --ffmpeg "$ffmpeg" \
+    --sha256 "$ffmpeg_sha256" --theora-receipt "$output/theora-receipt.json"

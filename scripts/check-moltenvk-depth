@@ -1,0 +1,30 @@
+#!/bin/sh
+# Native depth-image capability/allocation consistency; no windows or timing.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$root"
+out=${1:?supply a fresh result directory}
+runtime=${LIMEN_MOLTENVK_RUNTIME_DIR:?supply the candidate runtime directory}
+mkdir -p "$out"
+test ! -e "$out/probe"
+xcrun clang -std=c11 -Wall -Wextra -Werror \
+  -Ibuild/upstream/moltenvk-utm/External/Vulkan-Headers/include \
+  tools/vulkan_depth_probe.c -o "$out/probe"
+python3 - "$out" "$runtime" <<'PY'
+import json, os, pathlib, subprocess, sys
+out, runtime = (pathlib.Path(s).resolve() for s in sys.argv[1:])
+library = runtime / 'libMoltenVK.dylib'
+(out/'icd.json').write_text(json.dumps({'file_format_version':'1.0.0',
+    'ICD':{'library_path':str(library),'api_version':'1.4.0'}}))
+env = dict(os.environ, VK_DRIVER_FILES=str(out/'icd.json'),
+           DYLD_LIBRARY_PATH=str(runtime), DYLD_PRINT_LIBRARIES='1')
+with (out/'stdout').open('w') as stdout, (out/'dyld').open('w') as trace:
+    result = subprocess.run([str(out/'probe'), str(library)], env=env,
+                            stdout=stdout, stderr=trace, timeout=120)
+loaded = [line for line in (out/'dyld').read_text().splitlines()
+          if line.startswith('dyld[') and 'libMoltenVK.dylib' in line]
+assert loaded and all(str(library) in line for line in loaded), loaded
+(out/'result.json').write_text(json.dumps({'exit':result.returncode,
+    'loaded':loaded}, indent=2)+'\n')
+raise SystemExit(result.returncode)
+PY

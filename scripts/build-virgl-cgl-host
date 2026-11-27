@@ -1,0 +1,160 @@
+#!/bin/sh
+set -eu
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+revision=a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e
+epoxy_revision=5014658f79e4d6872a1ad6754da9098ccd9d4fc5
+. "$project_dir/scripts/lib/public-build-env"
+source_dir=${LIMEN_CGL_RENDERER_SOURCE_DIR:-"$project_dir/build/upstream/virglrenderer-cgl"}
+build_dir=${LIMEN_CGL_RENDERER_BUILD_DIR:-"$project_dir/build/build/virgl-cgl"}
+output_dir=${LIMEN_CGL_RENDERER_OUTPUT_DIR:-"$project_dir/build/runtime/virgl-cgl"}
+epoxy_source="$project_dir/build/upstream/libepoxy-utm"
+epoxy_build="$project_dir/build/build/epoxy-cgl"
+epoxy_output="$project_dir/build/runtime/epoxy-cgl"
+patch="$project_dir/patches/virglrenderer-cgl/0001-cgl-core-context.patch"
+patch_sha256=15cad90ff9fcb6740eb3dec52ca65f350a095ca252f2602612ce498bd95a7c3d
+meson="$project_dir/build/tools/meson/bin/meson"
+clip_patch="$project_dir/patches/virglrenderer-cgl/0002-clip-distance-without-cull.patch"
+clip_patch_sha256=793be5a5cc1193d9bc63739de580afa209efe50f9be0e2726262b115f1c78ff6
+instance_patch="$project_dir/patches/virglrenderer-cgl/0003-core-instance-id.patch"
+instance_patch_sha256=e9b8a6b235e6ba0ebb30761d1048e4da633c832e8ddd00a2b2777ce755a50088
+tess_patch="$project_dir/patches/virglrenderer-cgl/0004-tessellation-limits-without-atomics.patch"
+tess_patch_sha256=996ab17fc194cba5f37a4940aa5b907babcfd9f800fa0494fe2c20612f0cd529
+shm_import_patch="$project_dir/patches/virglrenderer-cgl/0005-import-shm-frames.patch"
+shm_import_patch_sha256=c5c70598fe0dbeb8ca30106fbe44970d7502ac3a60882ce6463c7d471ab272b0
+rgba_import_patch="$project_dir/patches/virglrenderer-cgl/0006-import-rgba-shm-frames.patch"
+rgba_import_patch_sha256=24675bee8d2156a0406167cf5937281ef03c4d9dfc4c97211c6fc05efd58dcec
+context_health_patch="$project_dir/patches/virglrenderer/0020-context-worker-health.patch"
+context_health_patch_sha256=38eefcf12332420a322b076be784f81d4e3edb621ffad7193ffec813bb17a10d
+test "$(uname -m)" = arm64 || { echo 'CGL host requires native ARM64' >&2; exit 1; }
+test "$(xcrun --show-sdk-version)" = 27.0 || { echo 'CGL host requires SDK 27.0' >&2; exit 1; }
+test "$("$meson" --version)" = 1.12.0 || exit 1
+test "$(shasum -a 256 "$patch" | awk '{print $1}')" = "$patch_sha256" || exit 1
+test "$(shasum -a 256 "$clip_patch" | awk '{print $1}')" = "$clip_patch_sha256" || exit 1
+test "$(shasum -a 256 "$instance_patch" | awk '{print $1}')" = "$instance_patch_sha256" || exit 1
+test "$(shasum -a 256 "$tess_patch" | awk '{print $1}')" = "$tess_patch_sha256" || exit 1
+test "$(shasum -a 256 "$context_health_patch" | awk '{print $1}')" = "$context_health_patch_sha256" || exit 1
+test "$(shasum -a 256 "$shm_import_patch" | awk '{print $1}')" = "$shm_import_patch_sha256" || exit 1
+test "$(shasum -a 256 "$rgba_import_patch" | awk '{print $1}')" = "$rgba_import_patch_sha256" || exit 1
+mkdir -p "$output_dir" "$epoxy_output" "$project_dir/build/build" "$project_dir/build/upstream"
+mkdir "$build_dir.lock" 2>/dev/null || { echo 'CGL host build already active' >&2; exit 1; }
+trap 'rmdir "$build_dir.lock"' EXIT HUP INT TERM
+if test ! -d "$epoxy_source/.git"; then
+    git init -q "$epoxy_source"
+    git -C "$epoxy_source" remote add origin https://github.com/utmapp/libepoxy.git
+    git -C "$epoxy_source" fetch --depth 1 origin "$epoxy_revision"
+    git -C "$epoxy_source" checkout --detach FETCH_HEAD
+fi
+test "$(git -C "$epoxy_source" rev-parse HEAD)" = "$epoxy_revision" || exit 1
+test -z "$(git -C "$epoxy_source" status --porcelain)" || { echo 'epoxy source has local changes' >&2; exit 1; }
+export PATH="$project_dir/build/tools/meson/bin:$PATH"
+if test -f "$epoxy_build/build.ninja"; then reconfigure=--reconfigure; else reconfigure=; fi
+"$meson" setup $reconfigure "$epoxy_build" "$epoxy_source" -Dc_args="$CFLAGS" --buildtype=release \
+    --prefix="$epoxy_output" -Degl=no -Dglx=no -Dx11=false -Dtests=false >"$output_dir/epoxy-configure.log" 2>&1
+"$meson" compile -C "$epoxy_build" -j "${LIMEN_BUILD_JOBS:-4}" >"$output_dir/epoxy-build.log" 2>&1
+"$meson" install -C "$epoxy_build" >"$output_dir/epoxy-install.log" 2>&1
+export PKG_CONFIG_PATH="$epoxy_output/lib/pkgconfig"
+if test ! -d "$source_dir/.git"; then
+    git init -q "$source_dir"
+    git -C "$source_dir" remote add origin https://github.com/utmapp/virglrenderer.git
+    git -C "$source_dir" fetch --depth 1 origin "$revision"
+    git -C "$source_dir" checkout --detach FETCH_HEAD
+fi
+test "$(git -C "$source_dir" rev-parse HEAD)" = "$revision" || exit 1
+fresh_source=0
+if ! git -C "$source_dir" apply --reverse --check "$patch" 2>/dev/null; then
+    test -z "$(git -C "$source_dir" status --porcelain)" || { echo 'unrecorded CGL source changes' >&2; exit 1; }
+    fresh_source=1
+    for prerequisite in $(git -C "$project_dir" ls-files 'patches/virglrenderer/*.patch'); do
+        git -C "$source_dir" apply "$project_dir/$prerequisite"
+    done
+    # Patch 0019 includes this header; build-venus-host copies it the same way.
+    cp "$project_dir/tools/limen_device_loss.h" "$source_dir/src/venus/limen_device_loss.h"
+    git -C "$source_dir" apply "$patch"
+fi
+# Keep existing CGL checkouts current with Venus pipeline prerequisites too.
+# A fresh checkout already has the whole series, and later patches (0033)
+# move code whose marker this check looks for, so skip it there.
+test "$fresh_source" = 1 || for record in \
+    '0025-pipeline-activity-and-failed-objects.patch|LIMEN_PIPELINE_EVENT' \
+    '0026-reject-null-pipeline-bind.patch|LIMEN_VKR_INVALID_PIPELINE' \
+    '0027-persistent-pipeline-cache.patch|limen_cache_init' \
+    '0030-bound-large-cache-checkpoint-frequency.patch|limen_cache_checkpoint_due'; do
+    prerequisite=${record%%|*}
+    marker=${record#*|}
+    case "$prerequisite" in
+        0025-*|0030-*) check_file=src/venus/vkr_pipeline.c ;;
+        0026-*) check_file=src/venus/vkr_command_buffer.c ;;
+        *) check_file=src/venus/vkr_device.c ;;
+    esac
+    if ! grep -q "$marker" "$source_dir/$check_file"; then
+        git -C "$source_dir" apply --check "$project_dir/patches/virglrenderer/$prerequisite"
+        git -C "$source_dir" apply "$project_dir/patches/virglrenderer/$prerequisite"
+    fi
+done
+cp "$project_dir/tools/limen_pipeline_cache.h" "$source_dir/src/venus/limen_pipeline_cache.h"
+# Shared Venus patches (0038, 0039, 0053) include these, as in build-venus-host.
+for header in limen_frame_timeline.h limen_compilation_policy.h limen_host_compilation_policy.h limen_vkr_decode.h; do
+    cp "$project_dir/tools/$header" "$source_dir/src/venus/$header"
+done
+if ! git -C "$source_dir" apply --reverse --check "$clip_patch" 2>/dev/null; then
+    git -C "$source_dir" apply "$clip_patch"
+fi
+if ! git -C "$source_dir" apply --reverse --check "$instance_patch" 2>/dev/null; then
+    git -C "$source_dir" apply "$instance_patch"
+fi
+if ! git -C "$source_dir" apply --reverse --check "$tess_patch" 2>/dev/null; then
+    git -C "$source_dir" apply "$tess_patch"
+fi
+# Existing CGL checkouts already have the CGL patch, so their initial
+# prerequisite loop doesn't run when a new private renderer API is added.
+if ! git -C "$source_dir" apply --reverse --check "$context_health_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --check "$context_health_patch"
+    git -C "$source_dir" apply "$context_health_patch"
+fi
+# Venus/Neptune shared-memory frames in the CGL desktop.
+if ! git -C "$source_dir" apply --reverse --check "$shm_import_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --check "$shm_import_patch"
+    git -C "$source_dir" apply "$shm_import_patch"
+fi
+# DXMT exports RGBA; convert it into the BGRA IOSurface on the GPU.
+if ! git -C "$source_dir" apply --reverse --check "$rgba_import_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --check "$rgba_import_patch"
+    git -C "$source_dir" apply "$rgba_import_patch"
+fi
+git -C "$source_dir" add -N src/vrend/vrend_cgl.h src/vrend/vrend_cgl.m
+inputs="$output_dir/inputs.next"
+{
+    printf 'revision=%s\nepoxy_revision=%s\nsdk=27.0\nmeson=1.12.0\nplatforms=cgl\nbuildtype=release\n' "$revision" "$epoxy_revision"
+    shasum -a 256 "$0" "$patch" "$clip_patch" "$instance_patch" "$tess_patch" "$shm_import_patch" "$rgba_import_patch" "$project_dir/tools/limen_device_loss.h" "$project_dir/tools/limen_pipeline_cache.h" \
+        "$project_dir/tools/limen_frame_timeline.h" "$project_dir/tools/limen_compilation_policy.h" \
+        "$project_dir/tools/limen_host_compilation_policy.h" "$project_dir/tools/limen_vkr_decode.h"
+    git -C "$project_dir" ls-files 'patches/virglrenderer/*.patch' | while IFS= read -r prerequisite; do
+        shasum -a 256 "$project_dir/$prerequisite"
+    done
+    git -C "$source_dir" diff HEAD | shasum -a 256
+    xcrun clang --version
+} >"$inputs"
+if test -f "$output_dir/build.inputs"; then
+    cmp "$inputs" "$output_dir/build.inputs" || { echo 'CGL inputs changed; use a new named build for review' >&2; exit 1; }
+fi
+if test -f "$build_dir/build.ninja"; then reconfigure=--reconfigure; else reconfigure=; fi
+"$meson" setup $reconfigure "$build_dir" "$source_dir" --buildtype=release \
+    -Dc_args="$CFLAGS" -Dobjc_args="$OBJCFLAGS" \
+    -Dtests=false -Dvtest=false -Dcheck-gl-errors=false -Dvenus=true -Dneptune=true \
+    -Dvulkan-dload=true -Drender-server-mode=process -Dplatforms=[] >"$output_dir/configure.log" 2>&1
+"$meson" compile -C "$build_dir" -j "${LIMEN_BUILD_JOBS:-4}" >"$output_dir/build.log" 2>&1
+for artifact in "$build_dir/src/libvirglrenderer.1.dylib" "$build_dir/server/virgl_render_server" "$epoxy_output/lib/libepoxy.0.dylib"; do
+    test "$(lipo -archs "$artifact")" = arm64 || exit 1
+done
+# The VMM's health ABI must be present in the built library, not merely in
+# the patched checkout. A stale CGL build previously reached a null import.
+for entry in virgl_renderer_is_context_alive virgl_renderer_is_render_server_alive; do
+    nm -gU "$build_dir/src/libvirglrenderer.1.dylib" | awk '{print $NF}' | grep -qx "_$entry" || {
+        echo "CGL renderer is missing required health entry point $entry" >&2
+        exit 1
+    }
+done
+cp "$inputs" "$output_dir/build.inputs"
+cp "$inputs" "$output_dir/build.lock"
+shasum -a 256 "$build_dir/src/libvirglrenderer.1.dylib" "$build_dir/server/virgl_render_server" "$epoxy_output/lib/libepoxy.0.dylib" >"$output_dir/artifacts.sha256"
+cat "$output_dir/build.lock" "$output_dir/artifacts.sha256"

@@ -1,0 +1,37 @@
+# Limen-owned host ext4 tooling.  Update only after reviewing a new stable
+# upstream release and its macOS/ARM64 build behavior.
+schema_version = 1
+inspection_date = "2026-10-15"
+
+[upstream]
+repository = "https://git.kernel.org/pub/scm/fs/ext2/e2fsprogs.git"
+version = "1.47.4"
+tag = "v1.47.4"
+commit = "7ee1d505ef3b37831215f490411f346fe57e9053"
+archive_url = "https://www.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.4/e2fsprogs-1.47.4.tar.xz"
+archive_sha256 = "fd5bf388cbdbe006a3d3b318d983b2948382440acc85a87f1e7d108653e8db0b"
+
+[build]
+target_arch = "arm64"
+macos_deployment_target = "26.0"
+configure_args = [
+  "--prefix=/",
+  "--disable-nls",
+  "--disable-uuidd",
+  "--disable-fuse2fs",
+  "--without-libarchive",
+  "--disable-rpath",
+  "--disable-defrag",
+]
+
+[tools]
+# Shipping tools run on user disks from the app bundle. debugfs stays staged
+# in dev-bin/, but scripts/build-macos-app bundles it at bin/debugfs for
+# offline runtime-file updates.
+shipping = ["e2fsck", "e2image", "debugfs"]
+development = ["mke2fs", "resize2fs"]
+
+[layout]
+runtime = "build/runtime/ext4-tools"
+app_resource = "Contents/Resources/ext4-tools"
+shipping_e2fsck = "bin/e2fsck"

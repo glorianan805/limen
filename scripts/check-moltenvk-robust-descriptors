@@ -1,0 +1,32 @@
+#!/bin/sh
+# Focused offscreen compiler/GPU regression. This does not qualify robustness2
+# or a Zink desktop; wider CTS and real desktop checks remain separate gates.
+set -eu
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+component=${LIMEN_MOLTENVK_OUTPUT_DIR:-"$project_dir/build/runtime/moltenvk"}
+result_dir=${1:?usage: check-moltenvk-robust-descriptors NEW_RESULT_DIRECTORY}
+test ! -e "$result_dir" || { echo 'choose a new result directory' >&2; exit 2; }
+mkdir -p "$result_dir"
+result_dir=$(CDPATH='' cd -- "$result_dir" && pwd)
+(cd "$component/compiler" && shasum -a 256 libSPIRVCross.a include/*) > "$result_dir/compiler.sha256"
+cp "$component/build.lock" "$result_dir/build.lock"
+clang++ -std=c++17 -arch arm64 -DSPIRV_CROSS_NAMESPACE_OVERRIDE=MVK_spirv_cross \
+    -I "$component/compiler/include" "$project_dir/tools/tests/mesh_uniform_array.cpp" \
+    "$component/compiler/libSPIRVCross.a" -o "$result_dir/compiler-probe"
+glslangValidator -V "$project_dir/tools/tests/msl_robust_descriptor_array.comp" -o "$result_dir/compute.spv"
+for count in 1 2; do
+    glslangValidator -V -DDESCRIPTOR_COUNT="$count" \
+        "$project_dir/tools/tests/mesh_uniform_array.vert" -o "$result_dir/vertex-$count.spv"
+done
+for fixture in compute vertex-1 vertex-2; do
+    "$result_dir/compiler-probe" "$result_dir/$fixture.spv" "$result_dir/$fixture.metal" --robust
+    xcrun -sdk macosx metal -c "$result_dir/$fixture.metal" -o "$result_dir/$fixture.air" \
+        > "$result_dir/$fixture.log" 2>&1
+done
+clang -arch arm64 -Wall -Wextra -Werror -fobjc-arc -framework Foundation -framework Metal \
+    "$project_dir/tools/tests/msl_robust_descriptor_array.m" -o "$result_dir/gpu-probe"
+pmset -g > "$result_dir/power.txt"
+pmset -g batt > "$result_dir/power-source.txt"
+DYLD_PRINT_LIBRARIES=1 "$result_dir/gpu-probe" "$result_dir/compute.metal" \
+    > "$result_dir/gpu.stdout" 2> "$result_dir/gpu.dyld"
+cat "$result_dir/gpu.stdout"

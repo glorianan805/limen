@@ -1,0 +1,167 @@
+Implement VK_EXT_transform_feedback counter-buffer semantics for the mesh
+translation path. The emitted geometry shader atomically reserves each record
+from an internal byte counter. vkCmdBeginTransformFeedbackEXT initializes that
+counter from its optional source buffer (or zero), and
+vkCmdEndTransformFeedbackEXT copies the resulting byte offset to its optional,
+independently selected destination buffer.
+
+diff --git a/External/SPIRV-Cross/spirv_msl.hpp b/External/SPIRV-Cross/spirv_msl.hpp
+--- a/External/SPIRV-Cross/spirv_msl.hpp
++++ b/External/SPIRV-Cross/spirv_msl.hpp
+@@ -340,3 +340,4 @@
+ 		uint32_t draw_info_index = 20;
+ 		uint32_t xfb_buffer_index = 19;
++		uint32_t xfb_counter_buffer_index = 17;
+ 		uint32_t texture_offset_buffer_index = 18;
+@@ -1273,3 +1274,4 @@
+ 	uint32_t dynamic_offsets_buffer_id = 0;
+ 	uint32_t xfb_buffer_id = 0;
++	uint32_t xfb_counter_buffer_id = 0;
+ 	uint32_t uint_type_id = 0;
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -1335,3 +1335,29 @@
+ 		xfb_buffer_id = var_id;
+ 		printf("xfb_buffer_id = %u\n", var_id);
++
++		offset = ir.increase_bound_by(3);
++		uint32_t atomic_type_id = offset;
++		type_ptr_id = offset + 1;
++		var_id = offset + 2;
++
++		SPIRType atomic_type { OpTypeInt };
++		atomic_type.basetype = SPIRType::AtomicCounter;
++		atomic_type.width = 32;
++		atomic_type.vecsize = 1;
++		set<SPIRType>(atomic_type_id, atomic_type);
++
++		atomic_type.op = OpTypePointer;
++		atomic_type.pointer = true;
++		atomic_type.pointer_depth++;
++		atomic_type.parent_type = atomic_type_id;
++		atomic_type.storage = StorageClassStorageBuffer;
++		set<SPIRType>(type_ptr_id, atomic_type);
++		set<SPIRVariable>(var_id, type_ptr_id, StorageClassStorageBuffer);
++
++		set_name(var_id, "spvXfbCounterBuffer");
++		set_decoration(var_id, DecorationDescriptorSet, ~(7u));
++		set_decoration(var_id, DecorationBinding, msl_options.xfb_counter_buffer_index);
++		set_extended_decoration(var_id, SPIRVCrossDecorationResourceIndexSecondary,
++		                       msl_options.xfb_counter_buffer_index);
++		xfb_counter_buffer_id = var_id;
+ 	}
+@@ -2494,3 +2522,5 @@
+ 	if (xfb_buffer_id)
+ 		add_active_interface_variable(xfb_buffer_id);
++	if (xfb_counter_buffer_id)
++		add_active_interface_variable(xfb_counter_buffer_id);
+ 	if (builtin_frag_depth_id)
+@@ -11757,3 +11757,10 @@
+-		if (get_execution_model() == ExecutionModelGeometry && xfb_buffer_id)
++		if (get_execution_model() == ExecutionModelGeometry && xfb_buffer_id && xfb_counter_buffer_id)
+ 		{
++			uint32_t xfb_stride = 0;
++			ir.for_each_typed_id<SPIRVariable>([this, &xfb_stride](uint32_t var_id, SPIRVariable &var) {
++				if (xfb_stride == 0 && var.storage == StorageClassOutput && has_decoration(var_id, DecorationXfbBuffer))
++					xfb_stride = get_decoration(var_id, DecorationXfbStride);
++			});
++			statement("uint spvXfbVertexIndex = atomic_fetch_add_explicit(&", to_name(xfb_counter_buffer_id), ", ",
++			          std::to_string(xfb_stride), "u, memory_order_relaxed) / ", std::to_string(xfb_stride), "u;");
+ 			ir.for_each_typed_id<SPIRVariable>([this](uint32_t var_id, SPIRVariable &var) {
+@@ -11767,4 +11776,3 @@
+-				statement("spvWriteTranformFeedback<metal::primitive_type::triangle>(" + to_name(xfb_buffer_id) + ", (spvPrimitiveIndex * " +
+-				          std::to_string(get_entry_point().output_vertices) + " + meshStream.currentVertex), ", cast, to_expression(var_id), ", ",
+-				          std::to_string(get_decoration(var_id, DecorationOffset)), ", ",
+-				          std::to_string(get_decoration(var_id, DecorationXfbStride)), ");");
++				statement("spvWriteTranformFeedback<metal::primitive_type::triangle>(" + to_name(xfb_buffer_id) + ", spvXfbVertexIndex, ", cast, to_expression(var_id), ", ",
++				          std::to_string(get_decoration(var_id, DecorationOffset)), ", ",
++				          std::to_string(get_decoration(var_id, DecorationXfbStride)), ");");
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.h b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.h
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.h
+@@ -510,3 +510,5 @@
+ 	bool _transformFeedbackEnabled = false;
+ 	uint32_t _transformFeedbackBufferIndex = 19;
++	uint32_t _transformFeedbackCounterBufferIndex = 17;
+ 	MVKMTLBufferBinding _transformFeedbackBinding;
++	MVKMTLBufferBinding _transformFeedbackCounterBinding;
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdRendering.mm b/MoltenVK/MoltenVK/Commands/MVKCmdRendering.mm
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdRendering.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdRendering.mm
+@@ -601,3 +601,20 @@
+ void MVKCmdBeginTransformFeedback::encode(MVKCommandEncoder* cmdEncoder) {
++	const uint32_t initialCounter = 0;
++	const MVKMTLBufferAllocation* allocation = cmdEncoder->copyToTempMTLBufferAllocation(&initialCounter, sizeof(initialCounter));
++	MVKMTLBufferBinding binding;
++	binding.mtlBuffer = allocation->_mtlBuffer;
++	binding.offset = allocation->_offset;
++	binding.size = sizeof(uint32_t);
++	if (_counterBuffers.size() && _counterBuffers[0]) {
++		MVKBuffer* source = _counterBuffers[0];
++		id<MTLBlitCommandEncoder> mtlBlitEnc = cmdEncoder->getMTLBlitEncoder(kMVKCommandUseCopyBuffer);
++		[mtlBlitEnc copyFromBuffer: source->getMTLBuffer()
++					  sourceOffset: source->getMTLBufferOffset() + _counterBufferOffsets[0]
++						  toBuffer: binding.mtlBuffer
++				 destinationOffset: binding.offset
++							  size: sizeof(uint32_t)];
++	}
++	cmdEncoder->_transformFeedbackCounterBinding.index = cmdEncoder->_transformFeedbackCounterBufferIndex;
++	cmdEncoder->_transformFeedbackCounterBinding.update(binding);
+ 	cmdEncoder->_transformFeedbackEnabled = true;
+ }
+@@ -625,3 +642,13 @@
+ void MVKCmdEndTransformFeedback::encode(MVKCommandEncoder* cmdEncoder) {
+ 	cmdEncoder->_transformFeedbackEnabled = false;
++	if (_counterBuffers.size() && _counterBuffers[0] && cmdEncoder->_transformFeedbackCounterBinding.mtlBuffer) {
++		const auto& counter = cmdEncoder->_transformFeedbackCounterBinding;
++		MVKBuffer* destination = _counterBuffers[0];
++		id<MTLBlitCommandEncoder> mtlBlitEnc = cmdEncoder->getMTLBlitEncoder(kMVKCommandUseCopyBuffer);
++		[mtlBlitEnc copyFromBuffer: counter.mtlBuffer
++					  sourceOffset: counter.offset
++						  toBuffer: destination->getMTLBuffer()
++				 destinationOffset: destination->getMTLBufferOffset() + _counterBufferOffsets[0]
++							  size: sizeof(uint32_t)];
++	}
+ }
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+@@ -371,7 +371,14 @@
+ 					if (cmdEncoder->_transformFeedbackBinding.mtlBuffer) {
+ 						const auto& xfb = cmdEncoder->_transformFeedbackBinding;
+ 						MVKResourceBinder::Mesh().setBuffer(cmdEncoder->_mtlRenderEncoder,
+ 																	   xfb.mtlBuffer, xfb.offset, xfb.index);
+ 						[cmdEncoder->_mtlRenderEncoder useResource:xfb.mtlBuffer
+ 																 usage:MTLResourceUsageWrite stages:MTLRenderStageMesh];
+ 					}
++					if (cmdEncoder->_transformFeedbackCounterBinding.mtlBuffer) {
++						const auto& counter = cmdEncoder->_transformFeedbackCounterBinding;
++						MVKResourceBinder::Mesh().setBuffer(cmdEncoder->_mtlRenderEncoder,
++															   counter.mtlBuffer, counter.offset, counter.index);
++						[cmdEncoder->_mtlRenderEncoder useResource:counter.mtlBuffer
++														 usage:MTLResourceUsageRead | MTLResourceUsageWrite stages:MTLRenderStageMesh];
++					}
+@@ -661,7 +661,14 @@
+ 					if (cmdEncoder->_transformFeedbackBinding.mtlBuffer) {
+ 						const auto& xfb = cmdEncoder->_transformFeedbackBinding;
+ 						MVKResourceBinder::Mesh().setBuffer(cmdEncoder->_mtlRenderEncoder,
+ 																	   xfb.mtlBuffer, xfb.offset, xfb.index);
+ 						[cmdEncoder->_mtlRenderEncoder useResource:xfb.mtlBuffer
+ 																 usage:MTLResourceUsageWrite stages:MTLRenderStageMesh];
+ 					}
++					if (cmdEncoder->_transformFeedbackCounterBinding.mtlBuffer) {
++						const auto& counter = cmdEncoder->_transformFeedbackCounterBinding;
++						MVKResourceBinder::Mesh().setBuffer(cmdEncoder->_mtlRenderEncoder,
++															   counter.mtlBuffer, counter.offset, counter.index);
++						[cmdEncoder->_mtlRenderEncoder useResource:counter.mtlBuffer
++														 usage:MTLResourceUsageRead | MTLResourceUsageWrite stages:MTLRenderStageMesh];
++					}
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -3157,3 +3174,4 @@
+ 				opt.draw_info_index,
+ 				opt.xfb_buffer_index,
++				opt.xfb_counter_buffer_index,
+ 				opt.texture_offset_buffer_index,

@@ -1,0 +1,11 @@
+#version 450
+
+layout(set = 0, binding = 0) uniform sampler2D src_tex;
+layout(set = 0, binding = 1, std430) buffer Output {
+    uint value;
+} output_data;
+
+void main() {
+    vec4 sample_value = texelFetch(src_tex, ivec2(0, 0), 0);
+    output_data.value = floatBitsToUint(sample_value.r);
+}

@@ -1,0 +1,13 @@
+"compatibilitytools"
+{
+  "compat_tools"
+  {
+    "limen-linux-sniper"
+    {
+      "install_path" "."
+      "display_name" "Limen Linux (sniper)"
+      "from_oslist" "linux"
+      "to_oslist" "linux"
+    }
+  }
+}

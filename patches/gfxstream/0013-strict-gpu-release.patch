@@ -1,0 +1,130 @@
+Gfxstream strict GPU export completion
+
+Base: google/gfxstream 07ee40efb0e7037a9a9b7fe59071e7c4997e7cbe plus 0006/0009/0011.
+Checked 2026-10-06: main unchanged; PR 168 remains open and has no replacement.
+https://github.com/google/gfxstream/pull/168
+Export-sync completion must never acknowledge timeout, invalid fences or device
+loss as successful completion. Fail the isolated worker on such errors. Existing
+legacy waits retain their original behaviour. The wait runs on SyncThread, not
+the transport submission thread. This does not yet carry a dependency with image
+imports or implement transferable Metal images.
+Assisted-by: LLM
+
+--- a/host/sync_thread.h
++++ b/host/sync_thread.h
+@@ -90,7 +90,8 @@
+     // This increments the timeline after the QSRI completes.
+     void triggerWaitVkQsri(VkImage vkImage, uint64_t timeline);
+ 
+-    void triggerWaitVkWithCompletionCallback(VkFence fenceHandle, FenceCompletionCallback);
++    void triggerWaitVkWithCompletionCallback(VkFence fenceHandle, FenceCompletionCallback,
++                                            bool requireCompletion = false);
+     void triggerWaitVkQsriWithCompletionCallback(VkImage image, FenceCompletionCallback);
+     void triggerGeneral(FenceCompletionCallback, std::string description);
+ 
+@@ -133,7 +134,8 @@
+     // |doSyncThreadCmd| execute the actual task. These run on the sync thread.
+     void doSyncThreadCmd(Command&& command, ThreadPool::WorkerId);
+ 
+-    static int doSyncWaitVk(VkFence, std::function<void()> onComplete);
++    static int doSyncWaitVk(VkFence, std::function<void()> onComplete,
++                           bool requireCompletion = false);
+ 
+     // EGL objects / object handles specific to
+     // a sync thread.
+--- a/host/sync_thread.cpp
++++ b/host/sync_thread.cpp
+@@ -292,11 +292,14 @@
+         ss.str());
+ }
+ 
+-void SyncThread::triggerWaitVkWithCompletionCallback(VkFence vkFence, FenceCompletionCallback cb) {
++void SyncThread::triggerWaitVkWithCompletionCallback(VkFence vkFence, FenceCompletionCallback cb,
++                                                   bool requireCompletion) {
+     std::stringstream ss;
+     ss << "triggerWaitVkWithCompletionCallback vkFence=0x" << std::hex
+        << reinterpret_cast<uintptr_t>(vkFence);
+-    sendAsync([vkFence, cb = std::move(cb)](WorkerId) { doSyncWaitVk(vkFence, std::move(cb)); },
++    sendAsync([vkFence, cb = std::move(cb), requireCompletion](WorkerId) {
++                  doSyncWaitVk(vkFence, std::move(cb), requireCompletion);
++              },
+               ss.str());
+ }
+ 
+@@ -431,11 +434,18 @@
+     command.mTask(workerId);
+ }
+ 
+-int SyncThread::doSyncWaitVk(VkFence vkFence, std::function<void()> onComplete) {
++int SyncThread::doSyncWaitVk(VkFence vkFence, std::function<void()> onComplete,
++                           bool requireCompletion) {
+     DPRINT("enter");
+ 
+     auto decoder = vk::VkDecoderGlobalState::get();
+-    auto result = decoder->waitForFence(vkFence, kDefaultTimeoutNsecs);
++    auto result = decoder->waitForFence(vkFence, kDefaultTimeoutNsecs, requireCompletion);
++    // An export-sync acknowledgement releases foreign consumers. Timeout or
++    // device loss is failure, not successful GPU completion. Fail this isolated
++    // renderer so its owner can cancel imports rather than expose stale pixels.
++    if (requireCompletion && result != VK_SUCCESS) {
++        GFXSTREAM_FATAL("GPU release dependency failed: fence=%p result=%d", vkFence, result);
++    }
+     if (result == VK_TIMEOUT) {
+         DPRINT("SYNC_WAIT_VK timeout: vkFence=%p", vkFence);
+     } else if (result != VK_SUCCESS) {
+--- a/host/frame_buffer.cpp
++++ b/host/frame_buffer.cpp
+@@ -3732,7 +3732,8 @@
+ void FrameBuffer::Impl::asyncWaitForGpuVulkanWithCb(uint64_t deviceHandle, uint64_t fenceHandle,
+                                                     FenceCompletionCallback cb) {
+     (void)deviceHandle;
+-    SyncThread::get()->triggerWaitVkWithCompletionCallback((VkFence)fenceHandle, std::move(cb));
++    SyncThread::get()->triggerWaitVkWithCompletionCallback((VkFence)fenceHandle, std::move(cb),
++                                                         true);
+ }
+ 
+ void FrameBuffer::Impl::asyncWaitForGpuVulkanQsriWithCb(uint64_t image,
+--- a/host/vulkan/vk_decoder_global_state.h
++++ b/host/vulkan/vk_decoder_global_state.h
+@@ -1007,7 +1007,7 @@
+     void on_DeviceLost();
+ 
+     // Fence waits
+-    VkResult waitForFence(VkFence boxed_fence, uint64_t timeout);
++    VkResult waitForFence(VkFence boxed_fence, uint64_t timeout, bool requireFence = false);
+ 
+     // Wait for present (vkQueueSignalReleaseImageANDROID). This explicitly
+     // requires the image to be presented again versus how many times it's been
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -10232,7 +10232,7 @@
+         return vk->vkWaitForFences(unboxed_device, fenceCount, pFences, waitAll, timeoutLeft);
+     }
+ 
+-    VkResult waitForFence(VkFence fence, uint64_t timeout) {
++    VkResult waitForFence(VkFence fence, uint64_t timeout, bool requireFence) {
+         VkDevice device;
+         VulkanDispatch* vk;
+         {
+@@ -10241,7 +10241,7 @@
+             if (!fenceInfo) {
+                 // No fence, could be a semaphore.
+                 // TODO: Async wait for semaphores
+-                return VK_SUCCESS;
++                return requireFence ? VK_ERROR_INVALID_EXTERNAL_HANDLE : VK_SUCCESS;
+             }
+ 
+             device = fenceInfo->device;
+@@ -13154,9 +13154,10 @@
+ 
+ void VkDecoderGlobalState::on_DeviceLost() { mImpl->on_DeviceLost(); }
+ 
+-VkResult VkDecoderGlobalState::waitForFence(VkFence boxed_fence, uint64_t timeout) {
++VkResult VkDecoderGlobalState::waitForFence(VkFence boxed_fence, uint64_t timeout,
++                                         bool requireFence) {
+     VkFence fence = unbox_VkFence(boxed_fence);
+-    return mImpl->waitForFence(fence, timeout);
++    return mImpl->waitForFence(fence, timeout, requireFence);
+ }
+ 
+ AsyncResult VkDecoderGlobalState::registerQsriCallback(VkImage image,

@@ -1,0 +1,200 @@
+Contain null/failed pipeline binds as logical-device loss, without killing the worker.
+Base: a2c0dbad + Limen 0019/0021/0025/0026. No successful pipeline is changed.
+Upstream checked 2026-10-19: virglrenderer main 07a5bc398dfffdc36ad20a3476348753aa10a322;
+pipeline/submit MR searches have no equivalent containment. Read !568/!890/!1045.
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/568
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1045
+
+Known failed async identities may reach only DestroyPipeline or CmdBindPipeline.
+The bind latches a logical-device failure; all later recording skips native
+calls and synchronous end/submit/fence paths report DEVICE_LOST. Async submits are
+consumed without host execution; their next status query reports the loss. Other logical devices and
+the worker remain alive. Arbitrary IDs and wrong types remain fatal protocol
+errors. Never ignore a failed bind and execute draws against a stale pipeline.
+Local review copy only; the human rewrites published prose.
+Assisted-by: LLM
+
+diff --git a/src/venus/vkr_command_buffer.c b/src/venus/vkr_command_buffer.c
+index 1c22bad..863f3eb 100644
+--- a/src/venus/vkr_command_buffer.c
++++ b/src/venus/vkr_command_buffer.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "vkr_command_buffer.h"
++#include "vkr_pipeline.h"
+ 
+ #include "vkr_command_buffer_gen.h"
+ 
+@@ -16,6 +17,8 @@
+       struct vkr_command_buffer *_cmd =                                                  \
+          vkr_command_buffer_from_handle(args->commandBuffer);                            \
+       struct vn_device_proc_table *_vk = &_cmd->device->proc_table;                      \
++      if (atomic_load(&_cmd->device->pipeline_failed))                                    \
++         return;                                                                         \
+                                                                                          \
+       vn_replace_vk##cmd_name##_args_handle(args);                                       \
+       _vk->cmd_name(args->commandBuffer, ##__VA_ARGS__);                                 \
+@@ -114,6 +117,10 @@ vkr_dispatch_vkResetCommandBuffer(UNUSED struct vn_dispatch_context *dispatch,
+    struct vn_device_proc_table *vk = &cmd->device->proc_table;
+ 
+    vn_replace_vkResetCommandBuffer_args_handle(args);
++   if (atomic_load(&cmd->device->pipeline_failed)) {
++      args->ret = VK_ERROR_DEVICE_LOST;
++      return;
++   }
+    args->ret = vk->ResetCommandBuffer(args->commandBuffer, args->flags);
+ }
+ 
+@@ -126,6 +133,10 @@ vkr_dispatch_vkBeginCommandBuffer(UNUSED struct vn_dispatch_context *dispatch,
+    struct vn_device_proc_table *vk = &cmd->device->proc_table;
+ 
+    vn_replace_vkBeginCommandBuffer_args_handle(args);
++   if (atomic_load(&cmd->device->pipeline_failed)) {
++      args->ret = VK_ERROR_DEVICE_LOST;
++      return;
++   }
+    args->ret = vk->BeginCommandBuffer(args->commandBuffer, args->pBeginInfo);
+ }
+ 
+@@ -138,6 +149,10 @@ vkr_dispatch_vkEndCommandBuffer(UNUSED struct vn_dispatch_context *dispatch,
+    struct vn_device_proc_table *vk = &cmd->device->proc_table;
+ 
+    vn_replace_vkEndCommandBuffer_args_handle(args);
++   if (atomic_load(&cmd->device->pipeline_failed)) {
++      args->ret = VK_ERROR_DEVICE_LOST;
++      return;
++   }
+    args->ret = vk->EndCommandBuffer(args->commandBuffer);
+ }
+ 
+@@ -145,11 +160,16 @@ static void
+ vkr_dispatch_vkCmdBindPipeline(struct vn_dispatch_context *dispatch,
+                                struct vn_command_vkCmdBindPipeline *args)
+ {
+-   if (args->pipeline == VK_NULL_HANDLE) {
++   struct vkr_pipeline *pipeline = vkr_pipeline_from_handle(args->pipeline);
++   if (!pipeline || pipeline->base.handle.pipeline == VK_NULL_HANDLE) {
+       struct vkr_context *ctx = dispatch->data;
+-      vkr_log("LIMEN_VKR_INVALID_PIPELINE:context=%u command=vkCmdBindPipeline pipeline=NULL",
++      struct vkr_command_buffer *cmd =
++         vkr_command_buffer_from_handle(args->commandBuffer);
++      vkr_log("LIMEN_VKR_INVALID_PIPELINE:context=%u command=vkCmdBindPipeline pipeline=NULL result=VK_ERROR_DEVICE_LOST",
+               ctx->ctx_id);
+-      vkr_cs_decoder_set_fatal((struct vkr_cs_decoder *)dispatch->decoder);
++      /* Keep the stream decodable. Never execute later draws with a stale
++       * pipeline. End/submit/fence polling report logical-device loss. */
++      atomic_store(&cmd->device->pipeline_failed, true);
+       return;
+    }
+ 
+diff --git a/src/venus/vkr_cs.h b/src/venus/vkr_cs.h
+index aafc3ec..ed5de48 100644
+--- a/src/venus/vkr_cs.h
++++ b/src/venus/vkr_cs.h
+@@ -323,6 +323,13 @@ vkr_cs_decoder_lookup_object(const struct vkr_cs_decoder *dec,
+     */
+    if (obj && obj->type == VK_OBJECT_TYPE_PIPELINE &&
+        obj->handle.pipeline == VK_NULL_HANDLE) {
++      if (type == VK_OBJECT_TYPE_PIPELINE &&
++          dec->command_type == 93 /* vkCmdBindPipeline wire opcode */) {
++         /* The bind handler reports logical-device loss. Keep the failed
++          * identity until destruction; unknown IDs still fail validation. */
++         mtx_unlock(dec->object_mutex);
++         return obj;
++      }
+       if (type == VK_OBJECT_TYPE_PIPELINE &&
+           dec->command_type == 67 /* vkDestroyPipeline wire opcode */) {
+          list_del(&obj->track_head);
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index bb7ad3e..2e28e99 100644
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -195,6 +195,7 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+    }
+ 
+    atomic_init(&dev->diagnostic_loss.lost, false);
++   atomic_init(&dev->pipeline_failed, false);
+ 
+    vn_replace_vkCreateDevice_args_handle(args);
+    args->ret = vk->CreateDevice(args->physicalDevice, args->pCreateInfo, NULL,
+diff --git a/src/venus/vkr_device.h b/src/venus/vkr_device.h
+index b5e9d74..63563ce 100644
+--- a/src/venus/vkr_device.h
++++ b/src/venus/vkr_device.h
+@@ -18,6 +18,7 @@
+ struct vkr_device {
+    struct vkr_object base;
+    struct limen_device_loss diagnostic_loss;
++   atomic_bool pipeline_failed;
+    pthread_rwlock_t limen_cache_lock;
+    VkPipelineCache limen_cache;
+    unsigned limen_cache_dirty;
+diff --git a/src/venus/vkr_queue.c b/src/venus/vkr_queue.c
+index 328f5f5..90ec5c6 100644
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -17,8 +17,9 @@ static bool
+ vkr_diagnostic_device_lost(struct vkr_context *ctx, struct vkr_device *dev,
+                            const char *point)
+ {
+-   return !ctx->on_worker_thread &&
+-          limen_device_loss_check(&dev->diagnostic_loss, point);
++   return atomic_load(&dev->pipeline_failed) ||
++          (!ctx->on_worker_thread &&
++           limen_device_loss_check(&dev->diagnostic_loss, point));
+ }
+ 
+ static struct vkr_queue_sync *
+@@ -396,6 +397,21 @@ vkr_dispatch_vkGetDeviceQueue(struct vn_dispatch_context *dispatch,
+    return;
+ }
+ 
++/* Async queue replies have no result slot. Reporting DEVICE_LOST there makes
++ * the generated protocol kill the stream. Consume the command and let the
++ * next synchronous status/fence query report the latched logical-device loss. */
++static bool
++vkr_pipeline_failure_result(struct vn_dispatch_context *dispatch,
++                            struct vkr_device *dev, VkResult *result)
++{
++   if (!atomic_load(&dev->pipeline_failed))
++      return false;
++   const struct vkr_cs_decoder *dec = (const void *)dispatch->decoder;
++   *result = (dec->command_flags & VK_COMMAND_GENERATE_REPLY_BIT_EXT)
++                ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
++   return true;
++}
++
+ static void
+ vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
+                            struct vn_command_vkQueueSubmit *args)
+@@ -406,6 +422,9 @@ vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
+ 
+    vn_replace_vkQueueSubmit_args_handle(args);
+ 
++   if (vkr_pipeline_failure_result(dispatch, queue->device, &args->ret))
++      return;
++
+    mtx_lock(&queue->vk_mutex);
+    args->ret =
+       vkr_diagnostic_device_lost(queue->context, queue->device, "submit")
+@@ -424,6 +443,9 @@ vkr_dispatch_vkQueueBindSparse(UNUSED struct vn_dispatch_context *dispatch,
+ 
+    vn_replace_vkQueueBindSparse_args_handle(args);
+ 
++   if (vkr_pipeline_failure_result(dispatch, queue->device, &args->ret))
++      return;
++
+    mtx_lock(&queue->vk_mutex);
+    args->ret =
+       vkr_diagnostic_device_lost(queue->context, queue->device, "submit")
+@@ -451,6 +473,9 @@ vkr_dispatch_vkQueueSubmit2(UNUSED struct vn_dispatch_context *dispatch,
+ 
+    vn_replace_vkQueueSubmit2_args_handle(args);
+ 
++   if (vkr_pipeline_failure_result(dispatch, queue->device, &args->ret))
++      return;
++
+    mtx_lock(&queue->vk_mutex);
+    args->ret =
+       vkr_diagnostic_device_lost(queue->context, queue->device, "submit")

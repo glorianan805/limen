@@ -1,0 +1,14 @@
+#!/bin/sh
+# Native-only regression: no VM or game disk is used.
+set -eu
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+angle_dir="$project_dir/build/runtime/angle"
+result_dir="$project_dir/build/results/angle-vertex-stride"
+mkdir -p "$result_dir"
+# The WebKit build restricts GLES linking to its named clients, including tests.
+xcrun clang -arch arm64 -Wall -Wextra -Werror \
+    -I"$angle_dir/include" "$project_dir/tools/tests/angle_vertex_stride.c" \
+    -L"$angle_dir/lib" -Wl,-rpath,"$angle_dir/lib" \
+    -Wl,-client_name,WebCoreTestSupport -lEGL -lGLESv2 \
+    -o "$result_dir/angle-vertex-stride"
+MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 "$result_dir/angle-vertex-stride"

@@ -1,0 +1,57 @@
+MSL: no __restrict on buffers that share an argument buffer binding.
+
+From fxgl/steamac 6ef3992, Apache-2.0, author line "steamac <steamac@localhost>":
+https://github.com/fxgl/steamac/blob/6ef3992d869e41291bb2841bef2e71ae318d2a02/host/moltenvk/patches/spirv-cross/0023-MSL-No-__restrict-on-buffers-that-share-an-argument-.patch (2026-10-06)
+Original authorship is unverified; preserve the upstream source attribution.
+Rebased onto Limen UTM ef1c5461 + SPIRV-Cross 939b40b3 + patches 0000-0038.
+dxil-spirv declares vkd3d-proton heap bindings once per access type; the alias cast dropped
+__restrict and Metal rejected the shader. Upstream checked 2026-10-18: KhronosGroup/MoltenVK 5189f8de, KhronosGroup/SPIRV-Cross 300681bb,
+utmapp/MoltenVK geometry-shaders 0790efd5, utmapp/SPIRV-Cross geometry-shaders 939b40b3. No upstream fix found.
+Assisted-by: LLM
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+index 43a5b45..94f3f5d 100644
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -16423,6 +16423,10 @@ const char *CompilerMSL::to_restrict(uint32_t id, bool space)
+ 	Bitset flags;
+ 	if (ir.ids[id].get_type() == TypeVariable)
+ 	{
++		// Buffers sharing an argument buffer binding alias each other, and the aliases are casts of the declared
++		// member, which must not drop a qualifier.
++		if (argument_buffer_overlapping_vars.count(id))
++			return "";
+ 		uint32_t type_id = expression_type_id(id);
+ 		auto &type = expression_type(id);
+ 		if (type.basetype == SPIRType::Struct &&
+@@ -21958,6 +21962,7 @@ void CompilerMSL::analyze_argument_buffers()
+ 	// you will need to use the remapping from the API.
+ 	for (auto &id : argument_buffer_ids)
+ 		id = 0;
++	argument_buffer_overlapping_vars.clear();
+ 
+ 	// Output resources, sorted by resource index & type.
+ 	struct Resource
+@@ -22199,6 +22204,8 @@ void CompilerMSL::analyze_argument_buffers()
+ 					r2.overlapping_var_id = r1.var->self;
+ 
+ 				set_extended_decoration(r2.var->self, SPIRVCrossDecorationOverlappingBinding, r2.overlapping_var_id);
++				argument_buffer_overlapping_vars.insert(r2.overlapping_var_id);
++				argument_buffer_overlapping_vars.insert(r2.var->self);
+ 			}
+ 		}
+ 
+diff --git a/External/SPIRV-Cross/spirv_msl.hpp b/External/SPIRV-Cross/spirv_msl.hpp
+index 513dc8f..fc7d594 100644
+--- a/External/SPIRV-Cross/spirv_msl.hpp
++++ b/External/SPIRV-Cross/spirv_msl.hpp
+@@ -1470,6 +1470,9 @@ protected:
+ 	uint32_t pending_robust_buffer_atomic_result_id = 0;
+ 
+ 	SmallVector<uint32_t> buffer_aliases_discrete;
++	// Variables that share an argument buffer binding with another variable (the declared one and its aliases):
++	// none of them is __restrict, so the aliases' casts keep the qualifiers of the declared member.
++	std::unordered_set<uint32_t> argument_buffer_overlapping_vars;
+ 	std::unordered_set<uint32_t> atomic_image_vars_emulated; // Emulate texture2D atomic operations
+ 	// Pointer operands of atomics, and whether the access chain being emitted is one of them: atomics on
+ 	// vector components behind buffer device addresses need a scalar pointer (see

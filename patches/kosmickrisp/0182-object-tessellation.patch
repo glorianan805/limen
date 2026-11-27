@@ -1,0 +1,587 @@
+From: Limen contributors
+Subject: [PATCH] kk: dispatch tessellation kernels through in-pass object stages
+
+Local experiment following Mesa !43697 and issue #16317.
+Generated-by: LLM
+Assisted-by: LLM
+---
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.h b/src/kosmickrisp/bridge/mtl_compiler.h
+--- a/src/kosmickrisp/bridge/mtl_compiler.h
++++ b/src/kosmickrisp/bridge/mtl_compiler.h
+@@ -50,6 +50,10 @@
+                                uint64_t max_total_threads_per_threadgroup);
+ 
+ /* Render pipeline descriptor */
++mtl_render_pipeline_state *mtl_new_object_pipeline_state(
++   mtl_compiler *compiler, const char *source, const char *entry,
++   enum mtl_language_version version, uint32_t threads);
++
+ mtl_render_pipeline_descriptor *mtl_new_render_pipeline_descriptor(void);
+ 
+ void mtl_render_pipeline_descriptor_set_vertex_shader(
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -13,6 +13,7 @@
+ #include <Metal/MTL4LibraryFunctionDescriptor.h>
+ #include <Metal/MTL4RenderPipeline.h>
+ #include <Metal/MTLDevice.h>
++#include "limen_metal4_object.h"
+ 
+ /* Compiler */
+ mtl_compiler *
+diff --git a/src/kosmickrisp/bridge/mtl_encoder.h b/src/kosmickrisp/bridge/mtl_encoder.h
+--- a/src/kosmickrisp/bridge/mtl_encoder.h
++++ b/src/kosmickrisp/bridge/mtl_encoder.h
+@@ -8,6 +8,9 @@
+ #define MTL_ENCODER_H 1
+ 
+ #include "mtl_types.h"
++
++void mtl_object_dispatch(mtl_render_encoder *encoder, mtl_render_pipeline_state *pipeline,
++                         struct mtl_size grid, struct mtl_size local, uint64_t indirect);
+ 
+ #include <stdint.h>
+ 
+diff --git a/src/kosmickrisp/bridge/mtl_encoder.m b/src/kosmickrisp/bridge/mtl_encoder.m
+--- a/src/kosmickrisp/bridge/mtl_encoder.m
++++ b/src/kosmickrisp/bridge/mtl_encoder.m
+@@ -13,6 +13,23 @@
+ #include <Metal/MTLRenderPass.h>
+ 
+ /* Common encoder utils */
++void
++mtl_object_dispatch(mtl_render_encoder *encoder, mtl_render_pipeline_state *pipeline,
++                    struct mtl_size grid, struct mtl_size local, uint64_t indirect)
++{
++   @autoreleasepool {
++      id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++      [enc setRenderPipelineState:(id<MTLRenderPipelineState>)pipeline];
++      MTLSize threads = MTLSizeMake(local.x, local.y, local.z);
++      if (indirect)
++         [enc drawMeshThreadgroupsWithIndirectBuffer:indirect
++            threadsPerObjectThreadgroup:threads threadsPerMeshThreadgroup:MTLSizeMake(1,1,1)];
++      else
++         [enc drawMeshThreads:MTLSizeMake(grid.x,grid.y,grid.z)
++            threadsPerObjectThreadgroup:threads threadsPerMeshThreadgroup:MTLSizeMake(1,1,1)];
++   }
++}
++
+ void
+ mtl_end_encoding(void *encoder)
+ {
+diff --git a/src/kosmickrisp/clc/kk_precompiled_shader.h b/src/kosmickrisp/clc/kk_precompiled_shader.h
+--- a/src/kosmickrisp/clc/kk_precompiled_shader.h
++++ b/src/kosmickrisp/clc/kk_precompiled_shader.h
+@@ -18,6 +18,7 @@
+ struct kk_precompiled_shader {
+    struct kk_precompiled_info info;
+    mtl_compute_pipeline_state *pipeline;
++   mtl_render_pipeline_state *object_pipeline;
+ };
+ 
+ #endif /* KK_PRECOMPILED_SHADER_H_ */
+diff --git a/src/kosmickrisp/libkk/meson.build b/src/kosmickrisp/libkk/meson.build
+--- a/src/kosmickrisp/libkk/meson.build
++++ b/src/kosmickrisp/libkk/meson.build
+@@ -59,7 +59,7 @@
+       '--output-header', '@OUTPUT0@', '--output-source', '@OUTPUT1@',
+       '--output-manifest', '@OUTPUT2@', '--xcrun', prog_libkk_xcrun.full_path()],
+   )
+-  libkk_shader_sources = [libkk_shaders[0], libkk_metallibs[0], libkk_metallibs[1]]
++  libkk_shader_sources = [libkk_shaders, libkk_metallibs[0], libkk_metallibs[1]]
+   libkk_shader_headers += [libkk_metallibs[0]]
+ endif
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -15,6 +15,7 @@
+ #include "kk_entrypoints.h"
+ #include "kk_format.h"
+ #include "kk_image_view.h"
++#include "kk_physical_device.h"
+ #include "kk_query_pool.h"
+ #include "kk_msc.h"
+ 
+@@ -361,7 +362,7 @@
+    /* Argument table won't ever change */
+    mtl_render_set_argument_table(
+       cmd->metal.render, cmd->argument_table,
+-      MTL_RENDER_STAGE_VERTEX | MTL_RENDER_STAGE_FRAGMENT);
++      MTL_RENDER_STAGE_VERTEX | MTL_RENDER_STAGE_FRAGMENT | MTL_RENDER_STAGE_OBJECT);
+ 
+    kk_cmd_buffer_dirty_all_gfx(cmd);
+ }
+@@ -924,6 +925,102 @@
+    desc->push_dirty = 0;
+ }
+ 
++static void
++kk_init_object_grid(const void *data)
++{
++   struct kk_device *dev = (struct kk_device *)data;
++   const char *source =
++      "#include <metal_stdlib>\nusing namespace metal;\n"
++      "struct Args {device uint *out; const device uint *in; uint x,y,z,groups;};\n"
++      "vertex void grid_vertex(constant Args &p [[buffer(0)]]) {"
++      "uint3 l=uint3(p.x,p.y,p.z); for(uint i=0;i<3;i++) {"
++      "uint v=p.in[i]; uint n=p.groups ? v*l[i] : v;"
++      "p.out[i]=n; p.out[3+i]=n/l[i]+uint(n%l[i]!=0); } }\n"
++      "struct Heap {device uint *bottom; device uint *sample;};\n"
++      "vertex void heap_vertex(constant Heap &p [[buffer(0)]]) {"
++      "if(p.sample) *p.sample=*p.bottom; *p.bottom=0u; }\n";
++   mtl_library *lib = mtl_new_library(dev->mtl_compiler_handle, source,
++      kk_device_physical(dev)->info.msl_version, MTL_MATH_MODE_SAFE,
++      MTL_MATH_FLOATING_POINT_FUNCTIONS_PRECISE);
++   if (!lib)
++      return;
++   mtl_function_descriptor *fn = mtl_new_library_function_descriptor(lib, "grid_vertex");
++   mtl_render_pipeline_descriptor *desc = mtl_new_render_pipeline_descriptor();
++   mtl_render_pipeline_descriptor_set_vertex_shader(desc, fn);
++   mtl_render_pipeline_descriptor_set_rasterization_enabled(desc, false);
++   dev->object_grid_pipeline = mtl_new_render_pipeline(dev->mtl_compiler_handle, desc);
++   mtl_release(fn);
++   fn = mtl_new_library_function_descriptor(lib, "heap_vertex");
++   mtl_render_pipeline_descriptor_set_vertex_shader(desc, fn);
++   dev->object_heap_pipeline = mtl_new_render_pipeline(dev->mtl_compiler_handle, desc);
++   mtl_release(desc);
++   mtl_release(fn);
++   mtl_release(lib);
++}
++
++bool
++kk_object_grid_ready(struct kk_device *dev)
++{
++   util_call_once_data(&dev->object_grid_once, kk_init_object_grid, dev);
++   return dev->object_grid_pipeline != NULL && dev->object_heap_pipeline != NULL;
++}
++
++void
++kk_object_heap_reset(struct kk_cmd_buffer *cmd, uint64_t bottom, uint64_t sample)
++{
++   mtl_render_encoder *enc = cs_get_render(cmd);
++   uint64_t values[2] = {bottom, sample};
++   struct kk_ptr args = kk_pool_upload(cmd, values, sizeof(values), 8);
++   if (!args.gpu)
++      return;
++   mtl_set_address(cmd->argument_table, args.gpu, 0);
++   mtl_render_set_pipeline_state(enc, kk_cmd_buffer_device(cmd)->object_heap_pipeline);
++   mtl_barrier_after_encoder_stages(enc, MTL_STAGE_VERTEX | MTL_STAGE_MESH |
++      MTL_STAGE_OBJECTS, MTL_STAGE_VERTEX);
++   mtl_draw_primitives(enc, MTL_PRIMITIVE_TYPE_POINT, 0, 1, 1, 0);
++   mtl_barrier_after_encoder_stages(enc, MTL_STAGE_VERTEX, MTL_STAGE_OBJECTS);
++   mtl_set_address(cmd->argument_table, cmd->state.root_addr, 0);
++}
++
++void
++kk_dispatch_object(struct kk_cmd_buffer *cmd, mtl_render_pipeline_state *pipeline,
++                    struct kk_grid grid, struct mtl_size local, uint64_t root)
++{
++   mtl_render_encoder *enc = cs_get_render(cmd);
++   uint64_t indirect = 0;
++   struct kk_ptr exact;
++   if (grid.mode == KK_GRID_DIRECT) {
++      uint32_t size[3] = {grid.size.x, grid.size.y, grid.size.z};
++      exact = kk_pool_upload(cmd, size, sizeof(size), 4);
++      mtl_barrier_after_encoder_stages(enc, MTL_STAGE_VERTEX | MTL_STAGE_MESH |
++         MTL_STAGE_OBJECTS, MTL_STAGE_OBJECTS);
++   } else {
++      exact = kk_pool_alloc(cmd, 24, 4);
++      struct {
++         uint64_t out, in;
++         uint32_t x, y, z, groups;
++      } values = {exact.gpu, grid.addr, local.x, local.y, local.z,
++                   grid.mode == KK_GRID_INDIRECT};
++      struct kk_ptr args = kk_pool_upload(cmd, &values, sizeof(values), 8);
++      if (!exact.gpu || !args.gpu)
++         return;
++      mtl_set_address(cmd->argument_table, args.gpu, 0);
++      mtl_render_set_pipeline_state(enc, kk_cmd_buffer_device(cmd)->object_grid_pipeline);
++      mtl_barrier_after_encoder_stages(enc, MTL_STAGE_VERTEX | MTL_STAGE_MESH |
++         MTL_STAGE_OBJECTS, MTL_STAGE_VERTEX);
++      mtl_draw_primitives(enc, MTL_PRIMITIVE_TYPE_POINT, 0, 1, 1, 0);
++      mtl_barrier_after_encoder_stages(enc, MTL_STAGE_VERTEX, MTL_STAGE_OBJECTS);
++      indirect = exact.gpu + 12;
++   }
++   if (!exact.gpu)
++      return;
++   mtl_set_address(cmd->argument_table, root, 0);
++   mtl_set_address(cmd->argument_table, exact.gpu, 3);
++   mtl_object_dispatch(enc, pipeline, grid.size, local, indirect);
++   mtl_barrier_after_encoder_stages(enc, MTL_STAGE_OBJECTS,
++      MTL_STAGE_VERTEX | MTL_STAGE_MESH | MTL_STAGE_OBJECTS);
++}
++
+ void
+ kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,
+                     bool pre_gfx, enum libkk_program idx, void *data,
+@@ -931,6 +1028,18 @@
+ {
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+    struct kk_precompiled_shader *prog = &dev->precompiled_cache.shaders[idx];
++
++   if (cmd->tess_object_active) {
++      assert(prog->object_pipeline);
++      struct kk_ptr args = kk_pool_upload(cmd, data, data_size, 8u);
++      if (!args.gpu)
++         return;
++      struct mtl_size local = {prog->info.workgroup_size[0],
++         prog->info.workgroup_size[1], prog->info.workgroup_size[2]};
++      kk_dispatch_object(cmd, prog->object_pipeline, grid, local, args.gpu);
++      mtl_set_address(cmd->argument_table, cmd->state.root_addr, 0u);
++      return;
++   }
+ 
+    mtl_compute_encoder *encoder = cs_get_compute(cmd);
+    mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_DISPATCH,
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -344,6 +344,7 @@
+ 
+    /* Does the command buffer use the geometry heap? */
+    bool uses_heap;
++   bool tess_object_active;
+    unsigned msc_meta_depth;
+    uint32_t msc_recorded_emulation;
+    bool msc_stale_submit_logged;
+@@ -412,7 +413,8 @@
+    /* We just flushed out the heap use. If we want to use it again, we'll need
+     * to queue a free for it again.
+     */
+-   cmd->uses_heap = false;
++   if (!cmd->tess_object_active)
++      cmd->uses_heap = false;
+ }
+ 
+ void kk_cmd_release_dynamic_ds_state(struct kk_cmd_buffer *cmd);
+@@ -510,6 +512,11 @@
+ 
+ #define MESA_DISPATCH_PRECOMP kk_dispatch_precomp
+ 
++void kk_dispatch_object(struct kk_cmd_buffer *cmd, mtl_render_pipeline_state *pipeline,
++                        struct kk_grid grid, struct mtl_size local, uint64_t root);
++bool kk_object_grid_ready(struct kk_device *dev);
++void kk_object_heap_reset(struct kk_cmd_buffer *cmd, uint64_t bottom, uint64_t sample);
++
+ void kk_cmd_write(struct kk_cmd_buffer *cmd, struct libkk_imm_write write);
+ 
+ void kk_cmd_buffer_set_label(struct kk_cmd_buffer *cb, const char *label);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1359,6 +1359,20 @@
+    /* We need to free all allocations after each command buffer execution */
+    if (!cmd->uses_heap) {
+       uint64_t addr = dev->heap->gpu;
++      if (cmd->tess_object_active) {
++         uint64_t sample = 0;
++         if (kk_es_enabled()) {
++            if (!cmd->es_heap_samples)
++               kk_alloc_bo(dev, &cmd->vk.base, 65536, 0, &cmd->es_heap_samples);
++            if (cmd->es_heap_samples && cmd->es_heap_sample_count < 65536 / 4)
++               sample = cmd->es_heap_samples->gpu + cmd->es_heap_sample_count++ * 4;
++            else
++               kk_es_add(KK_ES_HEAP_SAMPLES_DROPPED);
++         }
++         kk_object_heap_reset(cmd, addr + offsetof(struct poly_heap, bottom), sample);
++         cmd->uses_heap = true;
++         return addr;
++      }
+ 
+       /* Zeroing the allocated index frees everything. Force compute encoder
+        * since this path is only taken by tessellation, GS and unroll, which
+@@ -3003,6 +3017,60 @@
+    return true;
+ }
+ 
++static bool
++kk_tess_object_enabled(struct kk_cmd_buffer *cmd)
++{
++   const char *enabled = getenv("LIMEN_KK_TESS_OBJECT");
++   bool value = !enabled || strcmp(enabled, "0");
++   const char *name = kk_cmd_buffer_device(cmd)->vk.physical->instance->app_info.app_name;
++   if (!name)
++      return value;
++   uint64_t hash = 14695981039346656037ull;
++   for (const unsigned char *p = (const unsigned char *)name; *p; ++p)
++      hash = (hash ^ *p) * 1099511628211ull;
++   char key[20];
++   snprintf(key, sizeof(key), "%016" PRIx64 "=", hash);
++   const char *overrides = getenv("LIMEN_KK_TESS_OBJECT_APPS");
++   for (const char *p = overrides; p && *p; p = strchr(p, ',')) {
++      if (*p == ',')
++         ++p;
++      if (!strncmp(p, key, 17) && (p[17] == '0' || p[17] == '1') &&
++          (p[18] == ',' || !p[18]))
++         return p[17] == '1';
++   }
++   return value;
++}
++
++static bool
++kk_tess_object_ready(struct kk_cmd_buffer *cmd)
++{
++   if (!kk_tess_object_enabled(cmd)) {
++      kk_es_add(KK_ES_TESS_OBJECT_OFF);
++      return false;
++   }
++   struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
++   if (kk_effective_gs_info(cmd) || vs->uses_msc || vs->info.vs.polygon_point ||
++       cmd->state.gfx.pipeline_statistics || cmd->state.gfx.render.view_mask ||
++       cmd->state.cond_render.enabled) {
++      kk_es_add(KK_ES_TESS_OBJECT_STATE);
++      return false;
++   }
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   unsigned mode = cmd->state.gfx.tess.info.mode;
++   unsigned program = mode == TESS_PRIMITIVE_TRIANGLES ? LIBKK_TESS_TRI :
++      mode == TESS_PRIMITIVE_QUADS ? LIBKK_TESS_QUAD : LIBKK_TESS_ISOLINE;
++   if (!vs->pipeline.gfx.tess_object[0] || !vs->pipeline.gfx.tess_object[1] ||
++       !dev->precompiled_cache.shaders[program].object_pipeline ||
++       !dev->precompiled_cache.shaders[LIBKK_TESS_SETUP_INDIRECT].object_pipeline ||
++       !dev->precompiled_cache.shaders[LIBKK_PREFIX_SUM_TESS].object_pipeline ||
++       !kk_object_grid_ready(dev)) {
++      kk_es_add(KK_ES_TESS_OBJECT_PIPELINE);
++      return false;
++   }
++   kk_es_add(KK_ES_TESS_OBJECT);
++   return true;
++}
++
+ static struct kk_draw_data
+ kk_launch_tess(struct kk_cmd_buffer *cmd, struct kk_draw_data draw)
+ {
+@@ -3016,6 +3084,7 @@
+    uint32_t input_patch_size = dyn->ts.patch_control_points;
+    uint64_t state = gfx->per_draw_data.tess_params;
+    struct kk_tess_info info = gfx->tess.info;
++   bool object = cmd->tess_object_active;
+ 
+    /* Setup grids */
+    if (kk_grid_is_indirect(draw.grid)) {
+@@ -3053,26 +3122,35 @@
+ 
+    /* First launch the VS and TCS */
+ 
+-   mtl_compute_encoder *enc = cs_get_compute(cmd);
++   mtl_compute_encoder *enc = object ? NULL : cs_get_compute(cmd);
+    {
+       mtl_compute_pipeline_state *pipeline = vs->pipeline.gfx.pre_render[0];
+       struct mtl_size local_size = {KK_POLY_WG_SIZE, 1, 1};
+-      mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
+-                                       MTL_STAGE_DISPATCH);
+-      mtl_compute_set_pipeline_state(enc, pipeline);
+-      kk_dispatch_compute(enc, grid_vs, local_size);
++      if (object) {
++         kk_dispatch_object(cmd, vs->pipeline.gfx.tess_object[0], grid_vs,
++                             local_size, cmd->state.root_addr);
++      } else {
++         mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH, MTL_STAGE_DISPATCH);
++         mtl_compute_set_pipeline_state(enc, pipeline);
++         kk_dispatch_compute(enc, grid_vs, local_size);
++      }
+    }
+    {
+       mtl_compute_pipeline_state *pipeline = vs->pipeline.gfx.pre_render[1];
+       struct mtl_size local_size = {tcs->info.tess.tcs_output_patch_size, 1, 1};
+       /* Avoid Metal validation error by trying to launch empty compute. Return
+        * empty data. We set restart to true to avoid unroll. */
+-      if (grid_tcs.mode == KK_GRID_DIRECT && grid_tcs.size.x == 0u)
++      if (grid_tcs.mode == KK_GRID_DIRECT && grid_tcs.size.x == 0u) {
+          return (struct kk_draw_data){.grid = kk_grid_1d(0u)};
+-      mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
+-                                       MTL_STAGE_DISPATCH);
+-      mtl_compute_set_pipeline_state(enc, pipeline);
+-      kk_dispatch_compute(enc, grid_tcs, local_size);
++      }
++      if (object) {
++         kk_dispatch_object(cmd, vs->pipeline.gfx.tess_object[1], grid_tcs,
++                             local_size, cmd->state.root_addr);
++      } else {
++         mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH, MTL_STAGE_DISPATCH);
++         mtl_compute_set_pipeline_state(enc, pipeline);
++         kk_dispatch_compute(enc, grid_tcs, local_size);
++      }
+    }
+ 
+    /* First generate counts, then prefix sum them, and then tessellate. */
+@@ -3083,6 +3161,10 @@
+ 
+    libkk_tessellate(cmd, grid_tess, true, info.mode, POLY_TESS_MODE_WITH_COUNTS,
+                     state);
++   if (object) {
++      kk_cmd_buffer_dirty_all_gfx(cmd);
++      kk_flush_gfx_state(cmd);
++   }
+ 
+    draw.grid = kk_grid_indirect(gfx->tess.out_draws_addr);
+ 
+@@ -3357,6 +3439,7 @@
+       return;
+ 
+    struct kk_shader *batch_vs = cmd->state.shaders[MESA_SHADER_VERTEX];
++   cmd->tess_object_active = tess && kk_tess_object_ready(cmd);
+    if (tess && !geom && data->upload_mask && kk_tess_batch() > 1 &&
+        !(batch_vs && (batch_vs->info.vs.polygon_point || batch_vs->uses_msc))) {
+       struct kk_draw_data batch_draws[64];
+@@ -3366,8 +3449,10 @@
+          for (uint32_t j = 0; j < n; j++) {
+             batch_draws[j] = build_draw_data(cmd, data, base + j);
+             if (!kk_upload_per_draw_data(cmd, data->upload_mask, base + j,
+-                                         &batch_draws[j], false))
++                                         &batch_draws[j], false)) {
++               cmd->tess_object_active = false;
+                return;
++            }
+             batch_data[j] = cmd->es_per_draw_addr;
+             batch_draws[j] = kk_launch_tess(cmd, batch_draws[j]);
+          }
+@@ -3380,7 +3465,10 @@
+             mtl_set_address(cmd->argument_table, batch_data[j], 2u);
+             kk_dispatch_draw(cmd, batch_draws[j]);
+          }
+-      }
++         if (cmd->tess_object_active)
++            cmd->uses_heap = false;
++      }
++      cmd->tess_object_active = false;
+       return;
+    }
+ 
+@@ -3391,8 +3479,10 @@
+ 
+       if (data->upload_mask &&
+           !kk_upload_per_draw_data(cmd, data->upload_mask, i, &draw_data,
+-                                   gs_restart))
++                                   gs_restart)) {
++         cmd->tess_object_active = false;
+          return;
++      }
+ 
+       if (tess)
+          draw_data = kk_launch_tess(cmd, draw_data);
+@@ -3423,7 +3513,10 @@
+          }
+          kk_dispatch_draw(cmd, draw_data);
+       }
+-   }
++      if (cmd->tess_object_active)
++         cmd->uses_heap = false;
++   }
++   cmd->tess_object_active = false;
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -107,6 +107,9 @@
+    util_once_flag heap_init_once;
+    util_once_flag count_vertex_once;
+    mtl_render_pipeline_state *count_vertex_pipeline;
++   util_once_flag object_grid_once;
++   mtl_render_pipeline_state *object_grid_pipeline;
++   mtl_render_pipeline_state *object_heap_pipeline;
+ };
+ 
+ VK_DEFINE_HANDLE_CASTS(kk_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
+diff --git a/src/kosmickrisp/vulkan/kk_device_lib.c b/src/kosmickrisp/vulkan/kk_device_lib.c
+--- a/src/kosmickrisp/vulkan/kk_device_lib.c
++++ b/src/kosmickrisp/vulkan/kk_device_lib.c
+@@ -63,13 +63,23 @@
+          goto fail;
+ 
+       memcpy(&shader->info, info, sizeof(*info));
++      if (i == LIBKK_TESS_SETUP_INDIRECT || i == LIBKK_PREFIX_SUM_TESS ||
++          i == LIBKK_TESS_ISOLINE || i == LIBKK_TESS_TRI || i == LIBKK_TESS_QUAD) {
++         const uint32_t *object_bin = libkk_AppleSilicon[i];
++         const char *object_source = (const char *)object_bin + sizeof(*info);
++         shader->object_pipeline = mtl_new_object_pipeline_state(
++            dev->mtl_compiler_handle, object_source, "main_entrypoint",
++            kk_device_physical(dev)->info.msl_version, local_size_threads);
++      }
+    }
+ 
+    return VK_SUCCESS;
+ 
+ fail:
+-   for (uint32_t j = 0u; j < i; ++j)
++   for (uint32_t j = 0u; j < i; ++j) {
+       mtl_release(dev->precompiled_cache.shaders[j].pipeline);
++      mtl_release(dev->precompiled_cache.shaders[j].object_pipeline);
++   }
+    return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
+ }
+ 
+@@ -83,6 +93,10 @@
+ kk_device_finish_lib(struct kk_device *dev)
+ {
+    mtl_release(dev->count_vertex_pipeline);
+-   for (uint32_t i = 0; i < LIBKK_NUM_PROGRAMS; ++i)
++   mtl_release(dev->object_grid_pipeline);
++   mtl_release(dev->object_heap_pipeline);
++   for (uint32_t i = 0; i < LIBKK_NUM_PROGRAMS; ++i) {
+       mtl_release(dev->precompiled_cache.shaders[i].pipeline);
++      mtl_release(dev->precompiled_cache.shaders[i].object_pipeline);
++   }
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_encoder_stats.h b/src/kosmickrisp/vulkan/kk_encoder_stats.h
+--- a/src/kosmickrisp/vulkan/kk_encoder_stats.h
++++ b/src/kosmickrisp/vulkan/kk_encoder_stats.h
+@@ -67,6 +67,10 @@
+    KK_ES_COUNT_FALLBACK_EMULATION,
+    KK_ES_COUNT_FALLBACK_STATE,
+    KK_ES_COUNT_FALLBACK_PIPELINE,
++   KK_ES_TESS_OBJECT,
++   KK_ES_TESS_OBJECT_OFF,
++   KK_ES_TESS_OBJECT_STATE,
++   KK_ES_TESS_OBJECT_PIPELINE,
+    KK_ES_COUNT
+ };
+ 
+@@ -183,6 +187,7 @@
+       "predicate_calls", "predicate_count_kernels", "predicate_conditional_kernels",
+       "count_vertex", "count_vertex_draws", "count_fallback_off",
+       "count_fallback_emulation", "count_fallback_state", "count_fallback_pipeline",
++      "tess_object", "tess_object_off", "tess_object_state", "tess_object_pipeline",
+    };
+    if (!kk_es_enabled())
+       return;
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1112,6 +1112,8 @@
+       mtl_release(pipe->cs);
+       pipe->cs = NULL;
+    } else if (shader->info.stage == MESA_SHADER_VERTEX) {
++      for (unsigned i = 0; i < 2; i++)
++         mtl_release(pipe->gfx.tess_object[i]);
+       /* Pre-render compute pipelines. */
+       for (uint32_t i = 0u; i < pipe->gfx.pre_render_count; ++i) {
+          mtl_release(pipe->gfx.pre_render[i]);
+@@ -2106,6 +2108,12 @@
+ 
+          if (result != VK_SUCCESS)
+             return VK_ERROR_INVALID_SHADER_NV;
++         if (i < 2 && (vs->info.vs.additional_stages_bits & BITFIELD_BIT(MESA_SHADER_TESS_EVAL)) &&
++             !(vs->info.vs.additional_stages_bits & BITFIELD_BIT(MESA_SHADER_GEOMETRY)))
++            pipe->gfx.tess_object[i] = mtl_new_object_pipeline_state(
++               device->mtl_compiler_handle, vs->msl_data[vs_stage].code,
++               vs->msl_data[vs_stage].entrypoint_name, pdev->info.msl_version,
++               local_thread_size);
+          vs_stage = u_bit_scan(&stages_bits);
+       }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -135,6 +135,7 @@
+          /* VS, TCS, TES and the GS compute pass at most run before the render
+           * pipeline. */
+          mtl_compute_pipeline_state *pre_render[4];
++         mtl_render_pipeline_state *tess_object[2];
+          mtl_depth_stencil_state *ds_handle;
+          mtl_compute_pipeline_state *point_count;
+          mtl_compute_pipeline_state *point_pre;

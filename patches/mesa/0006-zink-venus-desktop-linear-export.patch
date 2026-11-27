@@ -1,0 +1,418 @@
+Reference-commit: 31e9a6b2e95e30d84bf3177d1f497d063e59b6b2
+
+From: Limen local patches
+Subject: [LOCAL EXPERIMENT] Venus optimal render image with linear desktop export
+
+
+
+Assisted-by: LLM
+Generated-by: LLM
+---
+diff --git a/src/gallium/drivers/zink/zink_batch.c b/src/gallium/drivers/zink/zink_batch.c
+index 1f0ae16..080581b 100644
+--- a/src/gallium/drivers/zink/zink_batch.c
++++ b/src/gallium/drivers/zink/zink_batch.c
+@@ -7,6 +7,7 @@
+ #include "zink_resource.h"
+ #include "zink_screen.h"
+ #include "zink_surface.h"
++#include "util/box.h"
+ 
+ #ifdef VK_USE_PLATFORM_METAL_EXT
+ #include "QuartzCore/CAMetalLayer.h"
+@@ -363,6 +364,7 @@ create_batch_state(struct zink_context *ctx)
+    SET_CREATE(&bs->programs);
+    SET_CREATE(&bs->active_queries);
+    SET_CREATE(&bs->dmabuf_exports);
++   SET_CREATE(&bs->desktop_imports);
+    bs->signal_semaphores = UTIL_DYNARRAY_INIT;
+    bs->user_signal_semaphores = UTIL_DYNARRAY_INIT;
+    bs->user_signal_semaphore_values = UTIL_DYNARRAY_INIT;
+@@ -866,6 +868,26 @@ void
+ zink_end_batch(struct zink_context *ctx)
+ {
+    MESA_TRACE_FUNC();
++   set_foreach(&ctx->bs->desktop_imports, entry) {
++      struct zink_resource *res = (void *)entry->key;
++      if (res->desktop_dirty) {
++         struct pipe_box box;
++         u_box_2d(0, 0, res->base.b.width0, res->base.b.height0, &box);
++         res->desktop_copying = true;
++         ctx->base.resource_copy_region(&ctx->base, res->desktop_export, 0, 0, 0, 0,
++                                         &res->base.b, 0, &box);
++         res->desktop_copying = false;
++         res->desktop_dirty = false;
++      }
++      res->desktop_acquired = false;
++      for (unsigned i = 0; i < ARRAY_SIZE(ctx->need_barriers); i++) {
++         if (res->bind_count[i])
++            _mesa_set_add(ctx->need_barriers[i], res);
++      }
++      struct pipe_resource *reference = &res->base.b;
++      pipe_resource_reference(&reference, NULL);
++   }
++   _mesa_set_clear(&ctx->bs->desktop_imports, NULL);
+    if (!ctx->queries_disabled)
+       zink_suspend_queries(ctx);
+ 
+diff --git a/src/gallium/drivers/zink/zink_clear.c b/src/gallium/drivers/zink/zink_clear.c
+index aa29cab..24da5f8 100644
+--- a/src/gallium/drivers/zink/zink_clear.c
++++ b/src/gallium/drivers/zink/zink_clear.c
+@@ -158,6 +158,14 @@ zink_clear(struct pipe_context *pctx,
+    struct zink_screen *screen = zink_screen(pctx->screen);
+    struct pipe_framebuffer_state *fb = &ctx->fb_state;
+    bool needs_rp = false;
++   for (unsigned i = 0; i < fb->nr_cbufs; i++) {
++      if ((buffers & (PIPE_CLEAR_COLOR0 << i)) && fb->cbufs[i].texture) {
++         struct zink_resource *res = zink_resource(fb->cbufs[i].texture);
++         zink_desktop_acquire(ctx, res);
++         if (res->desktop_import)
++            res->desktop_dirty = true;
++      }
++   }
+ 
+    if (scissor_state) {
+       struct u_rect scissor = {scissor_state->minx, scissor_state->maxx, scissor_state->miny, scissor_state->maxy};
+@@ -462,6 +470,9 @@ zink_clear_texture_dynamic(struct pipe_context *pctx,
+    struct zink_context *ctx = zink_context(pctx);
+    struct zink_screen *screen = zink_screen(pctx->screen);
+    struct zink_resource *res = zink_resource(pres);
++   zink_desktop_acquire(ctx, res);
++   if (res->desktop_import)
++      res->desktop_dirty = true;
+ 
+    bool full_clear = 0 >= box->x && u_minify(pres->width0, level) >= box->width &&
+                      0 >= box->y && u_minify(pres->height0, level) >= box->height &&
+diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/zink_context.c
+index e178150..4724e75 100644
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -4765,6 +4765,26 @@ zink_memory_barrier(struct pipe_context *pctx, unsigned flags)
+    ctx->memory_barrier = flags;
+ }
+ 
++void
++zink_desktop_acquire(struct zink_context *ctx, struct zink_resource *res)
++{
++   if (!res->desktop_import || res->desktop_acquired || res->desktop_copying)
++      return;
++   res->desktop_acquired = true;
++   res->desktop_copying = true;
++   bool found = false;
++   _mesa_set_search_or_add(&ctx->bs->desktop_imports, res, &found);
++   if (!found) {
++      struct pipe_resource *reference = NULL;
++      pipe_resource_reference(&reference, &res->base.b);
++   }
++   struct pipe_box box;
++   u_box_2d(0, 0, res->base.b.width0, res->base.b.height0, &box);
++   ctx->base.resource_copy_region(&ctx->base, &res->base.b, 0, 0, 0, 0,
++                                   res->desktop_export, 0, &box);
++   res->desktop_copying = false;
++}
++
+ static void
+ zink_flush_resource(struct pipe_context *pctx,
+                     struct pipe_resource *pres)
+@@ -4783,6 +4803,22 @@ zink_flush_resource(struct pipe_context *pctx,
+       }
+       res->unflushed_transient = false;
+    }
++   if (res->desktop_export) {
++      struct pipe_box box;
++      u_box_2d(0, 0, pres->width0, pres->height0, &box);
++      zink_desktop_acquire(ctx, res);
++      if (!res->desktop_import || res->desktop_dirty) {
++         res->desktop_copying = true;
++         pctx->resource_copy_region(pctx, res->desktop_export, 0, 0, 0, 0, pres, 0, &box);
++         res->desktop_copying = false;
++         res->desktop_dirty = false;
++      }
++      struct pipe_fence_handle *fence = NULL;
++      pctx->flush(pctx, &fence, 0);
++      if (!pctx->screen->fence_finish(pctx->screen, pctx, fence, OS_TIMEOUT_INFINITE))
++         mesa_loge("ZINK: desktop export copy did not complete");
++      pctx->screen->fence_reference(pctx->screen, &fence, NULL);
++   }
+    if (res->obj->dt) {
+       if (zink_kopper_acquired(res->obj->dt, res->obj->dt_idx) && (!ctx->clears_enabled || !res->fb_bind_count)) {
+          zink_batch_no_rp_safe(ctx);
+@@ -5766,6 +5802,11 @@ zink_context_is_resource_busy(struct pipe_screen *pscreen, struct pipe_resource *pres, unsigned usage)
+ {
+    struct zink_screen *screen = zink_screen(pscreen);
+    struct zink_resource *res = zink_resource(pres);
++   /* A shadow upload depends on its acquire copy in the regular command
++    * buffers. tc's unsynchronized buffer runs before those copies and can
++    * also be recorded from the frontend thread while acquire mutates ctx. */
++   if (res->desktop_export && (usage & PIPE_MAP_UNSYNCHRONIZED))
++      return true;
+    uint32_t check_usage = 0;
+    if (usage & PIPE_MAP_UNSYNCHRONIZED && (!res->obj->unsync_access || zink_is_swapchain(res)))
+       return true;
+@@ -6334,6 +6375,20 @@ zink_update_barriers(struct zink_context *ctx, bool is_compute,
+                      struct pipe_resource *index, struct pipe_resource *indirect, struct pipe_resource *indirect_draw_count)
+ {
+    assert(!ctx->blitting);
++   for (unsigned stage = 0; stage < MESA_SHADER_MESH_STAGES; stage++) {
++      if ((stage == MESA_SHADER_COMPUTE) != is_compute)
++         continue;
++      for (unsigned i = 0; i < ctx->di.num_sampler_views[stage]; i++) {
++         struct pipe_sampler_view *view = ctx->sampler_views[stage][i];
++         if (!view || !view->texture)
++            continue;
++         struct zink_resource *res = zink_resource(view->texture);
++         if (res->desktop_import && !res->desktop_acquired) {
++            zink_desktop_acquire(ctx, res);
++            _mesa_set_add(ctx->need_barriers[is_compute], res);
++         }
++      }
++   }
+    if (!ctx->need_barriers[is_compute]->entries)
+       return;
+    struct set *need_barriers = ctx->need_barriers[is_compute];
+@@ -6344,6 +6394,7 @@ zink_update_barriers(struct zink_context *ctx, bool is_compute,
+    set_foreach(need_barriers, he) {
+       struct zink_resource *res = (struct zink_resource *)he->key;
+       if (res->bind_count[is_compute]) {
++         zink_desktop_acquire(ctx, res);
+          VkPipelineStageFlagBits pipeline = is_compute ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : res->gfx_barrier;
+          if (res->base.b.target == PIPE_BUFFER) {
+             zink_screen(ctx->base.screen)->buffer_barrier(ctx, res, res->barrier_access[is_compute], pipeline);
+@@ -6354,7 +6405,7 @@ zink_update_barriers(struct zink_context *ctx, bool is_compute,
+             bool is_feedback = is_compute ? false : add_implicit_feedback_loop(ctx, res);
+             VkImageLayout layout = zink_descriptor_util_image_layout_eval(ctx, res, is_compute);
+             /* GENERAL is only used for feedback loops and storage image binds */
+-            if (is_feedback || layout != VK_IMAGE_LAYOUT_GENERAL || res->image_bind_count[is_compute])
++            if (is_feedback || layout != VK_IMAGE_LAYOUT_GENERAL || res->image_bind_count[is_compute] || res->desktop_import)
+                zink_screen(ctx->base.screen)->image_barrier(ctx, res, layout, res->barrier_access[is_compute], pipeline);
+             assert(!check_rp || check_rp == ctx->in_rp);
+             if (!general_layout && is_feedback)
+diff --git a/src/gallium/drivers/zink/zink_context.h b/src/gallium/drivers/zink/zink_context.h
+index 4945d2c..2bb51ee 100644
+--- a/src/gallium/drivers/zink/zink_context.h
++++ b/src/gallium/drivers/zink/zink_context.h
+@@ -26,6 +26,7 @@
+ 
+ #include "util/u_rect.h"
+ #include "zink_types.h"
++
+ #include "vk_enum_to_str.h"
+ 
+ #define GFX_SHADER_BITS (VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | \
+@@ -39,6 +40,7 @@
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
++void zink_desktop_acquire(struct zink_context *ctx, struct zink_resource *res);
+ 
+ struct blitter_context;
+ struct list_head;
+diff --git a/src/gallium/drivers/zink/zink_resource.c b/src/gallium/drivers/zink/zink_resource.c
+index 263676f..ff8f296 100644
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -266,6 +266,7 @@ zink_resource_destroy(struct pipe_screen *pscreen,
+    }
+ 
+    free(res->modifiers);
++   pipe_resource_reference(&res->desktop_export, NULL);
+    struct pipe_resource *pres_transient = res->transient ? &res->transient->base.b : NULL;
+    pipe_resource_reference(&pres_transient, NULL);
+    zink_resource_object_reference(screen, &res->obj, NULL);
+@@ -1808,6 +1809,41 @@ resource_create(struct pipe_screen *pscreen,
+                 const void *loader_private, const void *user_mem)
+ {
+    struct zink_screen *screen = zink_screen(pscreen);
++   bool desktop_modifier = !modifiers_count ||
++      (modifiers_count == 1 && modifiers[0] == DRM_FORMAT_MOD_LINEAR);
++   if (!loader_private && !user_mem && desktop_modifier &&
++       screen->info.driver_props.driverID == VK_DRIVER_ID_MESA_VENUS &&
++       zink_desktop_shadow_format(templ->format) &&
++       (templ->bind & PIPE_BIND_RENDER_TARGET) &&
++       (whandle || (templ->bind & (PIPE_BIND_SCANOUT | PIPE_BIND_SHARED))) &&
++       (templ->target == PIPE_TEXTURE_2D || templ->target == PIPE_TEXTURE_RECT) &&
++       templ->array_size <= 1 && templ->depth0 == 1 &&
++       templ->last_level == 0 && util_res_sample_count(templ) == 1 &&
++       !util_format_is_depth_or_stencil(templ->format) &&
++       util_format_get_num_planes(templ->format) == 1) {
++      struct pipe_resource render = *templ;
++      render.bind &= ~(PIPE_BIND_SCANOUT | PIPE_BIND_SHARED | PIPE_BIND_LINEAR | ZINK_BIND_DMABUF);
++      struct pipe_resource *pres = resource_create(pscreen, &render, NULL, 0,
++                                                   NULL, 0, NULL, NULL);
++      if (!pres)
++         return NULL;
++      struct pipe_resource linear = *templ;
++      linear.bind = PIPE_BIND_SCANOUT | PIPE_BIND_SHARED | PIPE_BIND_LINEAR;
++      struct zink_resource *res = zink_resource(pres);
++      if (whandle)
++         linear.bind |= ZINK_BIND_DMABUF;
++      res->desktop_export = resource_create(pscreen, &linear, whandle, external_usage,
++                                            modifiers, modifiers_count, NULL, NULL);
++      if (!res->desktop_export) {
++         pipe_resource_reference(&pres, NULL);
++         return NULL;
++      }
++      res->base.b.bind = templ->bind;
++      res->desktop_import = whandle != NULL;
++      if (zink_resource(res->desktop_export)->linear)
++         zink_resource(res->desktop_export)->obj->modifier = DRM_FORMAT_MOD_LINEAR;
++      return pres;
++   }
+    struct zink_resource *res = CALLOC_STRUCT_CL(zink_resource);
+ 
+    if (!res) {
+@@ -2076,6 +2112,9 @@ zink_resource_get_param(struct pipe_screen *pscreen, struct pipe_context *pctx,
+                         unsigned handle_usage,
+                         uint64_t *value)
+ {
++   if (zink_resource(pres)->desktop_export)
++      return zink_resource_get_param(pscreen, pctx, zink_resource(pres)->desktop_export,
++                                     plane, layer, level, param, handle_usage, value);
+    while (plane && pres->next && !zink_resource_is_aux_plane(pres->next)) {
+       --plane;
+       pres = pres->next;
+@@ -2216,6 +2255,9 @@ zink_resource_get_handle(struct pipe_screen *pscreen,
+                          struct winsys_handle *whandle,
+                          unsigned usage)
+ {
++   if (zink_resource(tex)->desktop_export)
++      return zink_resource_get_handle(pscreen, context, zink_resource(tex)->desktop_export,
++                                      whandle, usage);
+    if (tex->target == PIPE_BUFFER)
+       tc_buffer_disable_cpu_storage(tex);
+ #ifdef HAVE_LIBDRM
+@@ -2974,8 +3016,11 @@ zink_image_subdata(struct pipe_context *pctx,
+    if (!(usage & TC_TRANSFER_MAP_THREADED_UNSYNC) &&
+        (res->obj->vkusage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT))
+       zink_fb_clears_apply_or_discard(ctx, pres, zink_rect_from_box(box), box->z, box->depth, false);
+-   /* only use HIC if supported on image and no pending usage */
+-   while (res->obj->vkusage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT &&
++   /* only use HIC if supported on image and no pending usage; a desktop
++    * shadow must take the GPU path so it acquires the export first and
++    * publishes the write, or the next acquire overwrites host copies */
++   while (!res->desktop_export &&
++          res->obj->vkusage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT &&
+           zink_resource_usage_check_completion(screen, res, ZINK_RESOURCE_ACCESS_RW)) {
+       /* uninit images are always supported */
+       bool change_layout = res->layout == VK_IMAGE_LAYOUT_UNDEFINED || res->layout == VK_IMAGE_LAYOUT_PREINITIALIZED;
+diff --git a/src/gallium/drivers/zink/zink_resource.h b/src/gallium/drivers/zink/zink_resource.h
+index 4349554..6bd4fa1 100644
+--- a/src/gallium/drivers/zink/zink_resource.h
++++ b/src/gallium/drivers/zink/zink_resource.h
+@@ -171,6 +171,17 @@ zink_resource_usage_wait(struct zink_context *ctx, struct zink_resource *res, en
+ static ALWAYS_INLINE void
+ zink_resource_usage_set(struct zink_resource *res, struct zink_batch_state *bs, bool write)
+ {
++   if (res->desktop_export && !res->desktop_copying && write) {
++      res->desktop_dirty = true;
++      bool found = false;
++      simple_mtx_lock(&bs->exportable_lock);
++      _mesa_set_search_or_add(&bs->desktop_imports, res, &found);
++      simple_mtx_unlock(&bs->exportable_lock);
++      if (!found) {
++         struct pipe_resource *reference = NULL;
++         pipe_resource_reference(&reference, &res->base.b);
++      }
++   }
+    zink_bo_usage_set(res->obj->bo, bs, write);
+    res->obj->unsync_access = false;
+ }
+diff --git a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
+index c11c6a2..35ef663 100644
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include "zink_screen.h"
++#include "drm-uapi/drm_fourcc.h"
+ 
+ #include "zink_kopper.h"
+ #include "zink_compiler.h"
+@@ -2651,8 +2652,16 @@ zink_query_dmabuf_modifiers(struct pipe_screen *pscreen, enum pipe_format format
+    *count = props->drmFormatModifierCount;
+    for (int i = 0; i < MIN2(max, *count); i++) {
+       modifiers[i] = props->pDrmFormatModifierProperties[i].drmFormatModifier;
+-      if (external_only)
++      if (external_only) {
+          external_only[i] = !(props->pDrmFormatModifierProperties[i].drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
++         if (screen->info.driver_props.driverID == VK_DRIVER_ID_MESA_VENUS &&
++             zink_desktop_shadow_format(format) && modifiers[i] == DRM_FORMAT_MOD_LINEAR &&
++             (screen->format_props[format].optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&
++             (screen->format_props[format].linearTilingFeatures &
++              (VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT)) ==
++             (VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT))
++            external_only[i] = false;
++      }
+    }
+ }
+ 
+diff --git a/src/gallium/drivers/zink/zink_synchronization.cpp b/src/gallium/drivers/zink/zink_synchronization.cpp
+index d47b052..aafb160 100644
+--- a/src/gallium/drivers/zink/zink_synchronization.cpp
++++ b/src/gallium/drivers/zink/zink_synchronization.cpp
+@@ -432,6 +432,7 @@ template <barrier_type BARRIER_API, bool UNSYNCHRONIZED, bool GENERAL>
+ void
+ zink_resource_image_barrier(struct zink_context *ctx, struct zink_resource *res, VkImageLayout new_layout, VkAccessFlags flags, VkPipelineStageFlags pipeline)
+ {
++   zink_desktop_acquire(ctx, res);
+    bool is_write = zink_resource_access_is_write(flags);
+    if (is_write && zink_is_swapchain(res))
+       zink_kopper_set_readback_needs_update(res);
+@@ -508,6 +509,8 @@ zink_check_valid_buffer_src_access(struct zink_context *ctx, struct zink_resourc
+ void
+ zink_resource_image_transfer_dst_barrier(struct zink_context *ctx, struct zink_resource *res, unsigned level, const struct pipe_box *box, bool unsync)
+ {
++   /* acquire even when the barrier below is skipped as redundant */
++   zink_desktop_acquire(ctx, res);
+    if (res->obj->copies_need_reset)
+       zink_resource_copies_reset(res);
+    /* skip TRANSFER_DST barrier if no intersection from previous copies */
+@@ -714,6 +717,7 @@ template <bool UNSYNCHRONIZED>
+ void
+ zink_resource_image_barrier_general(struct zink_context *ctx, struct zink_resource *res, VkImageLayout new_layout, VkAccessFlags flags, VkPipelineStageFlags pipeline)
+ {
++   zink_desktop_acquire(ctx, res);
+    assert(new_layout == VK_IMAGE_LAYOUT_GENERAL || new_layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    /* if this requires an actual image barrier, send it through to the image barrier handlers */
+    if (res->obj->needs_zs_evaluate || res->layout != new_layout ||
+diff --git a/src/gallium/drivers/zink/zink_types.h b/src/gallium/drivers/zink/zink_types.h
+index 00cdffc..370c548 100644
+--- a/src/gallium/drivers/zink/zink_types.h
++++ b/src/gallium/drivers/zink/zink_types.h
+@@ -645,6 +645,7 @@ struct zink_batch_state {
+ 
+    struct set programs;
+    struct set dmabuf_exports;
++   struct set desktop_imports;
+ 
+ #define BUFFER_HASHLIST_SIZE 32768
+    /* buffer_indices_hashlist[hash(bo)] returns -1 if the bo
+@@ -1272,6 +1273,11 @@ struct zink_resource {
+    enum pipe_format internal_format:16;
+ 
+    struct zink_resource_object *obj;
++   struct pipe_resource *desktop_export;
++   bool desktop_import;
++   bool desktop_acquired;
++   bool desktop_copying;
++   bool desktop_dirty;
+    struct zink_resource *transient; //for msrtt without EXT_multisampled_render_to_single_sampled and format view shadowing
+    uint32_t queue;
+    union {
+@@ -1338,6 +1344,14 @@ struct zink_resource {
+ #endif
+ };
+ 
++static inline bool
++zink_desktop_shadow_format(enum pipe_format format)
++{
++   return format == PIPE_FORMAT_B8G8R8A8_UNORM || format == PIPE_FORMAT_B8G8R8X8_UNORM ||
++          format == PIPE_FORMAT_R8G8B8A8_UNORM || format == PIPE_FORMAT_R8G8B8X8_UNORM ||
++          format == PIPE_FORMAT_R16G16B16A16_FLOAT || format == PIPE_FORMAT_R16G16B16X16_FLOAT;
++}
++
+ static inline struct zink_resource *
+ zink_resource(struct pipe_resource *r)
+ {

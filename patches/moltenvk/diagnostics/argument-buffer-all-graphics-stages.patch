@@ -1,0 +1,15 @@
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+@@ -728,8 +728,10 @@
+ }
+ 
+ static MVKResourceUsageStages getUseResourceStage(MVKMetalGraphicsStage stage) {
+-	// The single-stage enums are the same
+-	return static_cast<MVKResourceUsageStages>(stage);
++	// Diagnostic control: declare every indirect graphics resource to all render stages.
++	// This intentionally over-declares visibility to test stage-usage tracking only.
++	(void)stage;
++	return MVKResourceUsageStages::All;
+ }
+ 
+ /** Check if `add` is a subset of `current` */

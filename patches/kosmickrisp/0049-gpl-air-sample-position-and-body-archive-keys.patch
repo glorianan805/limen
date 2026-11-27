@@ -1,0 +1,205 @@
+KK: route sample positions through AIR and tag body archive identities.
+The sample_position.correctness.samples_2 CTS body crashes AGX dynamic-library
+compilation in setupShaderInputs when it calls get_sample_position directly.
+Move both sample-position NIR operations to a float2(uint) AIR callback, alongside
+the interpolation callbacks. A fresh actual Vulkan case then uses binary bodies
+without XPC failure. Tag libraries for the indexed shared archive helper; never
+blindly probe unindexed segments for binary functions.
+Apply normal unsigned layer/viewport I/O typing before body declarations.
+Upstream checked 2026-10-16: Mesa main 22055a2fcd8e2dd1d57dcfa0c56c632f6fea868a;
+this is a local GPL integration path, not an upstream implementation.
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index c8bad151..f89c4e16 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -116,11 +116,11 @@ mtl_new_gpl_pipeline(mtl_compiler *compiler,
+       link.fragmentLinkingDescriptor.maxCallStackDepth = 2;
+       if (callbacks) {
+          NSMutableArray *helpers = [NSMutableArray array];
+-         for (unsigned i = 0; i < 8; i++) {
++         for (unsigned i = 0; i < 9; i++) {
+             if (!(callbacks & (1u << i)))
+                continue;
+             MTL4LibraryFunctionDescriptor *fn = [[MTL4LibraryFunctionDescriptor new] autorelease];
+-            fn.name = [NSString stringWithFormat:@"kk_gpl_interp%u", i];
++            fn.name = i == 8 ? @"kk_gpl_sample_pos" : [NSString stringWithFormat:@"kk_gpl_interp%u", i];
+             fn.library = ((MTL4LibraryFunctionDescriptor *)desc.fragmentFunctionDescriptor).library;
+             [helpers addObject:fn];
+          }
+@@ -134,14 +134,15 @@ mtl_new_gpl_pipeline(mtl_compiler *compiler,
+       }
+       MTLVisibleFunctionTableDescriptor *td = [MTLVisibleFunctionTableDescriptor visibleFunctionTableDescriptor];
+       td.functionCount = 1;
+-      for (unsigned i = 0; i < (callbacks ? 10u : 2u); i++) {
++      for (unsigned i = 0; i < (callbacks ? 11u : 2u); i++) {
+          if (i >= 2 && !(callbacks & (1u << (i - 2))))
+             continue;
+          MTLRenderStages stage = i == 0 ? MTLRenderStageVertex : MTLRenderStageFragment;
+          id<MTLVisibleFunctionTable> table = [pso newVisibleFunctionTableWithDescriptor:td stage:stage];
+          id<MTLFunctionHandle> handle = i < 2 ?
+             [pso functionHandleWithBinaryFunction:(id)(i ? fragment : vertex) stage:stage] :
+-            [pso functionHandleWithName:[NSString stringWithFormat:@"kk_gpl_interp%u", i - 2] stage:stage];
++            [pso functionHandleWithName:i == 10 ? @"kk_gpl_sample_pos" :
++               [NSString stringWithFormat:@"kk_gpl_interp%u", i - 2] stage:stage];
+          if (!table || !handle) {
+             [table release];
+             for (unsigned j = 0; j < i; j++) {
+@@ -189,6 +190,7 @@ mtl_new_library(mtl_compiler *compiler, const char *src,
+       NSError *error;
+       [limen_metal4_cache(comp) begin];
+       id<MTLLibrary> lib = [comp newLibraryWithDescriptor:desc error:&error];
++      limen_metal4_tag_library(lib, ns_src, opts);
+       [limen_metal4_cache(comp) end:NO];
+       fprintf(stderr, "LIMEN_METAL_CACHE:source-library-request=1:success=%d\n", lib != nil);
+ 
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+index 861de9a2..d0351ed7 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -1223,7 +1223,8 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+       P(ctx, "gl_BaryCoord;\n");
+       break;
+    case nir_intrinsic_load_sample_pos:
+-      P(ctx, "get_sample_position(gl_SampleID);\n");
++      P(ctx, "%s(gl_SampleID);\n", ctx->gpl_mode == MSL_GPL_BODY ?
++        "gpl_sample_pos[0]" : "get_sample_position");
+       break;
+    case nir_intrinsic_load_amplification_id_kk:
+       P(ctx, "mtl_AmplificationID;\n");
+@@ -1295,7 +1296,8 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+       break;
+    }
+    case nir_intrinsic_load_sample_pos_from_id: {
+-      P(ctx, "get_sample_position(");
++      P(ctx, "%s(", ctx->gpl_mode == MSL_GPL_BODY ?
++        "gpl_sample_pos[0]" : "get_sample_position");
+       src_to_msl(ctx, &instr->src[0]);
+       P(ctx, ");\n");
+       break;
+@@ -2590,6 +2592,18 @@ static unsigned
+ gpl_callbacks(struct nir_to_msl_ctx *ctx)
+ {
+    unsigned mask = 0;
++   nir_foreach_function_impl(impl, ctx->shader) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
++            if (op == nir_intrinsic_load_sample_pos ||
++                op == nir_intrinsic_load_sample_pos_from_id)
++               mask |= BITFIELD_BIT(8);
++         }
++      }
++   }
+    for (unsigned i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++)
+       if (ctx->inputs_info[i].uses_interpolant)
+          mask |= BITFIELD_BIT(2 * (ctx->inputs_info[i].num_components - 1) +
+@@ -2635,12 +2649,17 @@ gpl_parameters(struct nir_to_msl_ctx *ctx, struct nir_to_msl_ctx *body,
+          else
+             P(ctx, ", GPLC%u gpl_cb%u", i, i)
+       }
++      if (gpl_callbacks(body) & BITFIELD_BIT(8))
++         P(ctx, ", %sgpl_sample_pos", arguments ? "" : "GPLSamplePos ");
+    }
+ }
+ 
+ static void
+ gpl_callback_types(struct nir_to_msl_ctx *ctx, unsigned helpers)
+ {
++   P(ctx, "using GPLSamplePos = visible_function_table<float2(uint)>;\n");
++   if (helpers & BITFIELD_BIT(8))
++      P(ctx, "[[visible]] float2 kk_gpl_sample_pos(uint sample) { return get_sample_position(sample); }\n");
+    for (unsigned i = 0; i < 8; i++) {
+       const char *suffix = i / 2 ? (i / 2 == 1 ? "2" : i / 2 == 2 ? "3" : "4") : "";
+       P(ctx, "using GPLI%u = interpolant<float%s,interpolation::%s>;\n",
+@@ -2734,6 +2753,8 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
+          for (unsigned i = 0; i < 8; i++)
+             if (gpl_callbacks(&body) & BITFIELD_BIT(i))
+                P(&ctx, ", GPLC%u gpl_cb%u [[buffer(%u)]]", i, i, i + 5);
++         if (gpl_callbacks(&body) & BITFIELD_BIT(8))
++            P(&ctx, ", GPLSamplePos gpl_sample_pos [[buffer(13)]]");
+       }
+    }
+    ctx.indentlevel--;
+@@ -2762,16 +2783,16 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
+          }
+          P(&ctx, "};\n");
+       }
++      /* An outputless wrapper must consume the opaque call's status too:
++       * otherwise Metal drops image/SSBO writes hidden in the binary body.
++       * Keep this off ordinary non-discarding output shaders (depth clamp).
++       */
+       if (shader->info.stage == MESA_SHADER_FRAGMENT &&
+           BITSET_TEST(body.shader->info.system_values_read, SYSTEM_VALUE_SAMPLE_MASK_IN))
+          P(&ctx, "gl_SampleMask &= %uu;\n", options->gpl_sample_mask);
+       P(&ctx, "gpl_bodies[0](");
+       gpl_parameters(&ctx, &body, true, false);
+       P(&ctx, ");\n");
+-      /* An outputless wrapper must consume the opaque call's status too:
+-       * otherwise Metal drops image/SSBO writes hidden in the binary body.
+-       * Keep this off ordinary non-discarding output shaders (depth clamp).
+-       */
+       if (shader->info.stage == MESA_SHADER_FRAGMENT &&
+           (body.shader->info.fs.uses_discard || !body.shader->info.outputs_written ||
+            !shader->info.outputs_written))
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 03c9cf20..640713d9 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -143,7 +143,7 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
+    {
+       mtl_argument_table_descriptor *desc = mtl_new_argument_table_descriptor();
+       /* Root at 0, samplers at 1 and per draw data at 2 */
+-      mtl_set_max_buffer_binding_count(desc, 13u);
++      mtl_set_max_buffer_binding_count(desc, 14u);
+       cmd->argument_table = mtl_new_argument_table(dev->mtl_handle, desc);
+       mtl_set_address(cmd->argument_table, dev->samplers.table.bo->gpu, 1u);
+       mtl_release(desc);
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+index 956d5e36..98c9c14e 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -161,7 +161,7 @@ enum kk_polygon_point_variant {
+ 
+ struct kk_gpl_tables {
+    int refs;
+-   void *tables[10];
++   void *tables[11];
+    void *binaries[2];
+ };
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_shader_gpl.h b/src/kosmickrisp/vulkan/kk_shader_gpl.h
+index bbeb1b19..019ca487 100644
+--- a/src/kosmickrisp/vulkan/kk_shader_gpl.h
++++ b/src/kosmickrisp/vulkan/kk_shader_gpl.h
+@@ -1,3 +1,5 @@
++/* SPDX-License-Identifier: MIT */
++
+ #include "util/u_atomic.h"
+ 
+ struct kk_gpl_body {
+@@ -81,9 +83,10 @@ kk_gpl_compile_body(struct kk_device *dev, struct vk_shader_compile_info *info,
+    kk_lower_nir_internal(dev, nir, false, info->robustness,
+       info->set_layout_count, info->set_layouts, state,
+       kk_make_feature_key(&dev->vk.enabled_features), true);
+-   if (nir->info.stage == MESA_SHADER_VERTEX)
++   if (nir->info.stage == MESA_SHADER_VERTEX) {
+       NIR_PASS(_, nir, msl_nir_lower_instance_id);
+-   else {
++      NIR_PASS(_, nir, msl_nir_vs_io_types);
++   } else {
+       nir->info.fs.uses_sample_shading |= state->ms && state->ms->sample_shading_enable;
+       if (nir->info.fs.uses_sample_shading)
+          NIR_PASS(_, nir, msl_nir_lower_sample_shading);
+@@ -156,6 +159,8 @@ kk_gpl_compile_body(struct kk_device *dev, struct vk_shader_compile_info *info,
+       if (strstr(source, parameter))
+          body->callbacks |= BITFIELD_BIT(i);
+    }
++   if (strstr(source, "GPLSamplePos gpl_sample_pos"))
++      body->callbacks |= BITFIELD_BIT(8);
+    fprintf(stderr, "LIMEN_GPL:body-source-request=1:stage=%u\n", info->stage);
+    body->library = mtl_new_library(dev->mtl_compiler_handle, source,
+       pdev->info.msl_version, MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);

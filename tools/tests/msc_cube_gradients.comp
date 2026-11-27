@@ -1,0 +1,53 @@
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform samplerCube image_cube;
+layout(set = 0, binding = 1) uniform samplerCubeArray image_array;
+layout(set = 0, binding = 2, std430) buffer Output { uint words[]; } output_data;
+
+vec3 direction(uint face, float s, float t, float major)
+{
+    if (face == 0) return vec3(major, -t, -s);
+    if (face == 1) return vec3(-major, -t, s);
+    if (face == 2) return vec3(s, major, t);
+    if (face == 3) return vec3(s, -major, -t);
+    if (face == 4) return vec3(s, -t, major);
+    return vec3(-s, -t, -major);
+}
+
+void main()
+{
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= 72) return;
+    uint face = id % 6;
+    uint kind = (id / 6) % 3;
+    uint footprint = id / 18;
+    vec3 coord = direction(face, 0.22, -0.14, 1.0);
+    vec3 dx = direction(face, footprint == 1 ? 0.2 : 0.8, 0.0, 0.0);
+    vec3 dy = direction(face, 0.0, footprint == 1 ? 0.8 : 0.2, 0.0);
+    if (footprint >= 2) {
+        dx += 0.5 * coord;
+        dy -= 0.25 * coord;
+    }
+    if (footprint == 3) {
+        coord *= 3.0;
+        dx *= 3.0;
+        dy *= 3.0;
+    }
+    vec4 grad_value;
+    vec4 point_value;
+    if (kind == 0) {
+        grad_value = textureGrad(image_cube, coord, dx, dy);
+        point_value = textureLod(image_cube, coord, 0.0);
+    } else {
+        vec4 p = vec4(coord, float(kind - 1));
+        grad_value = textureGrad(image_array, p, dx, dy);
+        point_value = textureLod(image_array, p, 0.0);
+    }
+    uvec4 g = floatBitsToUint(grad_value);
+    uvec4 p = floatBitsToUint(point_value);
+    for (uint c = 0; c < 4; c++) {
+        output_data.words[id * 12 + c] = g[c];
+        output_data.words[id * 12 + 4 + c] = p[c];
+    }
+    if (id == 0) output_data.words[879] = 0x51a7c0de;
+}

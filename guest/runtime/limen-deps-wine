@@ -1,0 +1,42 @@
+#!/usr/bin/python3
+"""Run Winetricks Wine/server calls in Valve's native ARM64 session environment.
+
+Native Wine loads the integrated FEX Unixlib for x86 PE installers. Never run
+an x86 Linux Wine executable or apply graphics-profile DLL installation here.
+"""
+import importlib.machinery
+import importlib.util
+import os
+from pathlib import Path
+import sys
+
+path = '/opt/limen/proton/proton'
+sys.path.insert(0, os.path.dirname(path))
+loader = importlib.machinery.SourceFileLoader('limen_dependency_proton', path)
+spec = importlib.util.spec_from_loader(loader.name, loader)
+proton = importlib.util.module_from_spec(spec)
+loader.exec_module(proton)
+proton.g_proton = proton.Proton(os.path.dirname(path))
+proton.g_compatdata = proton.CompatData(os.environ['STEAM_COMPAT_DATA_PATH'])
+proton.g_session = proton.Session()
+proton.g_session.init_wine()
+proton.g_session.init_session(False)
+binary = proton.g_proton.wineserver_bin if Path(sys.argv[0]).name.endswith('wineserver') else proton.g_proton.wine_bin
+if (os.environ.get('LIMEN_DEPS_NATIVE_FRAMEWORK_SETUP') == '1' and len(sys.argv) > 1 and
+        Path(sys.argv[1].replace('\\', '/')).name.lower() in
+        ('dotnetfx40_full_x86_x64.exe', 'ndp48-x86-x64-allos-enu.exe')):
+    loader = importlib.machinery.SourceFileLoader('limen_dependency_setup', '/usr/local/bin/limen-deps')
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    deps = importlib.util.module_from_spec(spec)
+    loader.exec_module(deps)
+    prefix = Path(os.environ['STEAM_COMPAT_DATA_PATH'])
+    links = deps.detach_shared_dotnet(prefix)
+    deps.record(prefix, 'shared-framework-links-removed', links=links, count=len(links),
+                stage='before-vendor-setup', reason='Explicit Microsoft .NET replacement')
+    deps.repair_framework_registration(prefix, proton.g_session.env, binary, 'before-vendor-setup')
+sys.path.insert(0, '/usr/local/bin')
+from limen_deps_host import installer_arguments
+arguments = installer_arguments(sys.argv[1:]) if not Path(sys.argv[0]).name.endswith('wineserver') else sys.argv[1:]
+if arguments != sys.argv[1:]:
+    print('LIMEN_DEPS:installer-host=x86:package=xnafx40_redist.msi:bridge=integrated-FEX', flush=True)
+raise SystemExit(proton.g_session.run_proc([binary, *arguments]))

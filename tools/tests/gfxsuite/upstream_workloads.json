@@ -1,0 +1,188 @@
+{
+  "schema": 1,
+  "checked_on": "2026-11-24",
+  "purpose": "Pinned external workloads; their native metrics stay separate from gfxsuite frame timings and correctness checks.",
+  "projects": {
+    "vkoverhead": {
+      "url": "https://github.com/zmike/vkoverhead.git",
+      "revision": "c61ea2a1a4e7012f7b7320be96a7859bc881a597",
+      "commit_date": "2026-10-23",
+      "source_url": "https://github.com/zmike/vkoverhead/tree/c61ea2a1a4e7012f7b7320be96a7859bc881a597",
+      "license": "MIT",
+      "license_files": [
+        "meson.build",
+        "src/vkoverhead.c"
+      ],
+      "role": "CPU overhead: draw state, descriptor state, render-pass transitions, submit paths",
+      "platforms": [
+        "darwin",
+        "linux"
+      ],
+      "build_system": "meson",
+      "meson_options": [
+        "-Dplatforms=[]"
+      ],
+      "target": "vkoverhead",
+      "binary": "vkoverhead",
+      "install": false,
+      "dependencies": [
+        {
+          "id": "mesa",
+          "path": "subprojects/mesa",
+          "url": "https://gitlab.freedesktop.org/mesa/mesa.git",
+          "revision": "9444b9c2c5aa90a8167fc88599c941d68d7ae86e",
+          "source_url": "https://gitlab.freedesktop.org/mesa/mesa/-/tree/9444b9c2c5aa90a8167fc88599c941d68d7ae86e",
+          "pin_file": "subprojects/mesa.wrap",
+          "license": "Mesa per-file licenses; retain the complete checkout"
+        }
+      ],
+      "list_args": [
+        "-list"
+      ],
+      "sample_args": [
+        "-test",
+        "0",
+        "-duration",
+        "1",
+        "-csv",
+        "-nocolor"
+      ],
+      "metric": "Native op/s or 1000op/s; retain the category header and units. Relative percentages compare an upstream base case.",
+      "correctness": "An overhead workload, not a pixel correctness oracle. Pair it with gfxsuite validation.",
+      "representative_cases": [
+        {
+          "id": 0,
+          "name": "draw",
+          "unit": "1000op/s"
+        },
+        {
+          "id": 8,
+          "name": "draw_rp_begin_end_dynrender",
+          "unit": "1000op/s"
+        },
+        {
+          "id": 17,
+          "name": "draw_vbo_change",
+          "unit": "1000op/s"
+        },
+        {
+          "id": 26,
+          "name": "draw_1ubo_change",
+          "unit": "1000op/s"
+        },
+        {
+          "id": 48,
+          "name": "descriptor_1ubo",
+          "unit": "1000op/s"
+        }
+      ],
+      "patches": [
+        {
+          "path": "upstream-patches/vkoverhead-darwin-build.patch",
+          "sha256": "81b23c9fe7a388d688ecd19e1ffdfa8cfd9c660fd83ac1b98c5a134574955a03",
+          "purpose": "Build-only: initialize the Meson include list as an array and define MoltenVK platform macros consistently before Vulkan header inclusion. No benchmark or shader changes."
+        }
+      ]
+    },
+    "piglit": {
+      "url": "https://gitlab.freedesktop.org/mesa/piglit.git",
+      "revision": "fb2884b0835a25a1bd53f1163858c653d8b1c06d",
+      "commit_date": "2026-11-23",
+      "source_url": "https://gitlab.freedesktop.org/mesa/piglit/-/tree/fb2884b0835a25a1bd53f1163858c653d8b1c06d",
+      "license": "MIT for tests/perf/drawoverhead.c; other Piglit files retain their own notices",
+      "license_files": [
+        "tests/perf/drawoverhead.c"
+      ],
+      "role": "OpenGL CPU draw overhead through the Linux guest Zink route",
+      "platforms": [
+        "linux"
+      ],
+      "build_system": "cmake",
+      "cmake_options": [
+        "-DPIGLIT_BUILD_GL_TESTS=ON",
+        "-DPIGLIT_USE_WAFFLE=ON",
+        "-DPIGLIT_USE_GBM=OFF",
+        "-DPIGLIT_USE_WAYLAND=ON",
+        "-DPIGLIT_USE_X11=ON",
+        "-DPIGLIT_BUILD_DMA_BUF_TESTS=OFF",
+        "-DPIGLIT_BUILD_CL_TESTS=OFF",
+        "-DPIGLIT_BUILD_VK_TESTS=OFF",
+        "-DPIGLIT_BUILD_GLES1_TESTS=OFF",
+        "-DPIGLIT_BUILD_GLES2_TESTS=OFF",
+        "-DPIGLIT_BUILD_GLES3_TESTS=OFF"
+      ],
+      "target": "drawoverhead",
+      "binary": "bin/drawoverhead",
+      "install": false,
+      "dependencies": [],
+      "sample_args": [
+        "-test",
+        "0",
+        "-duration",
+        "1",
+        "-nocolor"
+      ],
+      "metric": "Native draw throughput; preserve upstream output, profile type, renderer and selected test ID.",
+      "correctness": "Not a replacement for Piglit's functional suite or gfxsuite checksum validation."
+    },
+    "vkmark": {
+      "url": "https://github.com/vkmark/vkmark.git",
+      "revision": "83a128d65b1adddfacb4fa2e555a7e90817a7266",
+      "commit_date": "2025-09-09",
+      "source_url": "https://github.com/vkmark/vkmark/tree/83a128d65b1adddfacb4fa2e555a7e90817a7266",
+      "license": "LGPL-2.1-or-later; retain individual asset notices",
+      "license_files": [
+        "src/main.cpp"
+      ],
+      "role": "Vulkan vertex, shading, texture and desktop scenes in the Linux guest",
+      "platforms": [
+        "linux"
+      ],
+      "build_system": "meson",
+      "meson_options": [
+        "-Dkms=false",
+        "-Dxcb=true",
+        "-Dwayland=true"
+      ],
+      "target": "vkmark",
+      "binary": "src/vkmark",
+      "install": true,
+      "dependencies": [],
+      "sample_args": [
+        "-b",
+        "vertex:duration=3.0"
+      ],
+      "metric": "Scene FPS / frame time; retain scene parameters, resolution, presentation mode and GPU identity.",
+      "correctness": "Visual scene inspection is required; scores alone do not establish rendering correctness."
+    },
+    "glmark2": {
+      "url": "https://github.com/glmark2/glmark2.git",
+      "revision": "22c527cb0556f3a1ac4445aaa52cc532760928d5",
+      "commit_date": "2025-09-29",
+      "source_url": "https://github.com/glmark2/glmark2/tree/22c527cb0556f3a1ac4445aaa52cc532760928d5",
+      "license": "GPL-3.0-or-later; retain individual asset notices",
+      "license_files": [
+        "COPYING",
+        "src/main.cpp"
+      ],
+      "role": "OpenGL scenes through the Linux guest Zink route",
+      "platforms": [
+        "linux"
+      ],
+      "build_system": "meson",
+      "meson_options": [
+        "-Dflavors=wayland-gl,x11-gl"
+      ],
+      "target": "glmark2-wayland",
+      "binary": "src/glmark2-wayland",
+      "install": true,
+      "dependencies": [],
+      "sample_args": [
+        "-b",
+        "build:duration=3.0"
+      ],
+      "metric": "Scene FPS / frame time; retain scene parameters, resolution, presentation mode and GL renderer.",
+      "correctness": "Visual scene inspection is required; scores alone do not establish rendering correctness."
+    }
+  }
+}

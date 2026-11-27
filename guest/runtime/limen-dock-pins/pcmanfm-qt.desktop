@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Files
+Exec=env -u GTK_THEME /usr/bin/pcmanfm-qt --profile=limen
+Icon=system-file-manager
+NoDisplay=true
+StartupWMClass=pcmanfm-qt

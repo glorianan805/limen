@@ -1,0 +1,28 @@
+Limen local fix: avoid residency commits for command-buffer-free submissions.
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 plus patches through 0035.
+Upstream checked 2026-10-09: Mesa main e2e6232ee6619362626cd7addc0cbbb207702fc3
+still calls kk_device_make_resources_resident for every queue submission.
+https://gitlab.freedesktop.org/mesa/mesa/-/blob/main/src/kosmickrisp/vulkan/kk_queue.c
+
+Venus transport fences issue vkQueueSubmit with no command buffers. These
+submissions signal synchronization objects but execute no resource accesses.
+Leave residency updates pending until the next command-buffer submission;
+re-recorded command buffers still commit their newly allocated resources.
+Do not change assisted submission or semaphore/fence ordering.
+Assisted-by: LLM
+
+Rebased 2026-10-18 alongside fxgl/steamac sparse series (see comparison report).
+
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -197,7 +197,8 @@
+    /* Ensure any changes to residency are propagated before we submit any
+     * work. All resources should have been allocated before submission.
+     * Otherwise, users are playing with fire. */
+-   kk_device_make_resources_resident(dev);
++   if (submit->command_buffer_count || vk_queue_submit_has_bind(submit))
++      kk_device_make_resources_resident(dev);
+ 
+    /* Mapping updates go on the Metal queue after the waits; signals below
+     * follow them, command buffers barrier against them

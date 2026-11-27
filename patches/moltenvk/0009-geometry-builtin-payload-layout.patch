@@ -1,0 +1,98 @@
+Make the object-to-mesh payload for a lowered geometry pipeline match the
+geometry stage's actual inputs. The vertex converter must receive the
+geometry inputs before it emits its object shader, transport only requested
+user varyings, and preserve a complete plain-data gl_PerVertex block only
+when the geometry stage requests builtin Position. Reset the temporary
+requested-output set before the geometry converter emits its own output
+interface.
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -1966,5 +1966,12 @@ void CompilerMSL::emit_mesh_wrapper()
+ 	if (execution.model == ExecutionModelVertex)
+ 	{
+ 		auto out_var_type = get_variable_data_type(get<SPIRVariable>(stage_out_var_id));
++		uint32_t per_vertex_type_id = 0;
++		ir.for_each_typed_id<SPIRVariable>([&](uint32_t, SPIRVariable &var) {
++			auto &type = get_variable_data_type(var);
++			if (var.self != stage_out_var_id && var.storage == StorageClassOutput && is_builtin_variable(var) &&
++			    has_decoration(type.self, DecorationBlock))
++				per_vertex_type_id = type.self;
++		});
+ 
+ 		// Emit the payload struct
+@@ -1988,1 +1995,3 @@ void CompilerMSL::emit_mesh_wrapper()
+-			if (!has_member_decoration(out_var_type.self, member_index, DecorationBuiltIn))
++			if (!has_member_decoration(out_var_type.self, member_index, DecorationBuiltIn) &&
++			    (outputs_by_location.empty() || outputs_by_location.count({ get_member_location(out_var_type.self, member_index),
++			                                                      get_member_decoration(out_var_type.self, member_index, DecorationComponent) })))
+@@ -1994,3 +2003,5 @@ void CompilerMSL::emit_mesh_wrapper()
+ 			member_index++;
+ 		}
++		if (per_vertex_type_id && outputs_by_builtin.count(BuiltInPosition))
++			statement(type_to_glsl(get<SPIRType>(per_vertex_type_id)), " _limen_per_vertex;");
+ 		end_scope_decl("in");
+@@ -2232,1 +2243,3 @@ void CompilerMSL::emit_mesh_wrapper()
+-			if (!has_member_decoration(out_var_type.self, member_index, DecorationBuiltIn))
++			if (!has_member_decoration(out_var_type.self, member_index, DecorationBuiltIn) &&
++			    (outputs_by_location.empty() || outputs_by_location.count({ get_member_location(out_var_type.self, member_index),
++			                                                      get_member_decoration(out_var_type.self, member_index, DecorationComponent) })))
+@@ -2237,4 +2250,25 @@ void CompilerMSL::emit_mesh_wrapper()
+ 			member_index++;
+ 		}
++		if (per_vertex_type_id && outputs_by_builtin.count(BuiltInPosition))
++		{
++			auto &per_vertex_type = get<SPIRType>(per_vertex_type_id);
++			statement("payload.vertices[i].in._limen_per_vertex = {};");
++			for (uint32_t per_vertex_member = 0; per_vertex_member < per_vertex_type.member_types.size(); per_vertex_member++)
++			{
++				BuiltIn builtin = BuiltInMax;
++				if (!is_member_builtin(per_vertex_type, per_vertex_member, &builtin))
++					continue;
++				for (uint32_t out_member = 0; out_member < out_var_type.member_types.size(); out_member++)
++				{
++					BuiltIn out_builtin = BuiltInMax;
++					if (is_member_builtin(out_var_type, out_member, &out_builtin) && out_builtin == builtin)
++					{
++						statement("payload.vertices[i].in._limen_per_vertex.", to_member_name(per_vertex_type, per_vertex_member),
++						          " = out.", to_member_name(out_var_type, out_member), ";");
++						break;
++					}
++				}
++			}
++		}
+ 
+ 		end_scope();
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -1320,5 +1320,13 @@ MTLMeshRenderPipelineDescriptor* MVKGraphicsPipeline::newMTLMeshRenderPipelineDe
+ 
+     plDesc.rasterSampleCount = mvkSampleCountFromVkSampleCountFlagBits(pCreateInfo->pMultisampleState->rasterizationSamples);
+ 
++    std::string errorLog;
++    SPIRVShaderInputs geometryInputs;
++    if (!getShaderInputs(_geometryModule->getSPIRV(), spv::ExecutionModelGeometry, pGeometrySS->pName, geometryInputs, errorLog)) {
++        reportError(VK_ERROR_INITIALIZATION_FAILED, "Failed to get geometry inputs: %s", errorLog.c_str());
++        return nullptr;
++    }
++    addNextStageInputToShaderConversionConfig(shaderConfig, geometryInputs);
++
+     if (!addVertexShaderToPipeline(plDesc, pCreateInfo, shaderConfig, pVertexSS, pVertexFB))
+         return nullptr;
+@@ -1344,5 +1352,4 @@ MTLMeshRenderPipelineDescriptor* MVKGraphicsPipeline::newMTLMeshRenderPipelineDe
+         }
+     }
+ 
+-    std::string errorLog;
+     SPIRVShaderOutputs vertexOutputs, geometryOutputs;
+@@ -1840,5 +1847,8 @@ bool MVKGraphicsPipeline::addGeometryShaderToPipeline(MTLMeshRenderPipelineDescr
+ 		reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "Unsupported topology: %lu", mtlPrimitiveType);
+ 
+ 	addPrevStageOutputToShaderConversionConfig(shaderConfig, vertexOutputs);
++	// The vertex conversion used geometry inputs as its requested outputs. The
++	// geometry conversion must start with its own output interface instead.
++	shaderConfig.shaderOutputs.clear();
+ 
+ 	MVKMTLFunction func = getMTLFunction(shaderConfig, pGeometrySS, pGeometryFB, _geometryModule, "Geometry");

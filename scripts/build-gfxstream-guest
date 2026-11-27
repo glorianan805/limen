@@ -1,0 +1,68 @@
+#!/bin/sh
+set -eu
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+revision=4f554dafa8dcd81048916f1382f561ed134db8ec
+source_dir=${LIMEN_GFXSTREAM_GUEST_SOURCE_DIR:-"$project_dir/build/upstream/mesa-gfxstream-guest-${revision}"}
+build_dir=${LIMEN_GFXSTREAM_GUEST_BUILD_DIR:-"$project_dir/build/build/gfxstream-guest-${revision}"}
+output_dir=${LIMEN_GFXSTREAM_GUEST_OUTPUT_DIR:-"$project_dir/build/runtime/gfxstream-guest"}
+patch_dir="$project_dir/patches/gfxstream"
+expected_diff=a004452b0f61e6187936e30dd32fd0d132fcd5daf6463ffec637c4d1d151a114
+image=limen-gfxstream-builder:debian-trixie-arm64
+jobs=${LIMEN_BUILD_JOBS:-4}
+case "$jobs" in ''|*[!0-9]*|0) echo 'LIMEN_BUILD_JOBS must be positive' >&2; exit 2;; esac
+mkdir -p "$project_dir/build/upstream" "$project_dir/build/build" "$output_dir/lib" "$output_dir/icd.d"
+mkdir "$build_dir.lock" 2>/dev/null || { echo 'gfxstream guest build already active' >&2; exit 1; }
+trap 'rmdir "$build_dir.lock"' EXIT HUP INT TERM
+if test ! -d "$source_dir/.git"; then
+    git init -q "$source_dir"
+    git -C "$source_dir" remote add origin https://gitlab.freedesktop.org/mesa/mesa.git
+    git -C "$source_dir" fetch --depth 1 origin "$revision"
+    git -C "$source_dir" -c advice.detachedHead=false checkout --detach FETCH_HEAD
+fi
+test "$(git -C "$source_dir" rev-parse HEAD)" = "$revision" || { echo 'Mesa gfxstream revision mismatch' >&2; exit 1; }
+while read -r expected filename; do
+    test "$(shasum -a 256 "$patch_dir/$filename" | awk '{print $1}')" = "$expected" || { echo 'Mesa gfxstream patch hash mismatch' >&2; exit 1; }
+done <<'PATCHES'
+5b8df529473cb5c0645b9bd59c3ca5439b96c0140cee669ee7f034b87b75c524 0008-mesa-cross-device-rebase.patch
+PATCHES
+if test -z "$(git -C "$source_dir" status --porcelain)"; then
+    git -C "$source_dir" apply "$patch_dir/0008-mesa-cross-device-rebase.patch"
+fi
+test -z "$(git -C "$source_dir" ls-files --others --exclude-standard)" || { echo 'untracked Mesa gfxstream source files' >&2; exit 1; }
+test "$(git -C "$source_dir" diff HEAD | shasum -a 256 | awk '{print $1}')" = "$expected_diff" || { echo 'Mesa gfxstream source differs from pinned backports' >&2; exit 1; }
+docker build --platform linux/arm64 --tag "$image" --file "$project_dir/tools/venus-guest-builder.Dockerfile" "$project_dir/tools" >"$output_dir/image.log" 2>&1
+mkdir -p "$build_dir"
+docker run --rm --platform linux/arm64 --volume "$source_dir:/src:ro" \
+    --volume "$build_dir:/build" --volume "$output_dir:/out" "$image" sh -ec '
+    mkdir -p /out/lib /out/icd.d
+    reconfigure=
+    test ! -f /build/build.ninja || reconfigure=--reconfigure
+    meson setup $reconfigure /build /src --buildtype=release --prefix=/opt/limen/gfxstream \
+        -Dvulkan-drivers=gfxstream -Dgallium-drivers= -Dplatforms=x11 \
+        -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dllvm=disabled \
+        -Dshared-glapi=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled \
+        -Dvideo-codecs= -Dbuild-tests=false -Db_lto=false
+    meson compile -C /build -j "$1"
+    install -m 0755 /build/src/gfxstream/guest/vulkan/libvulkan_gfxstream.so /out/lib/
+    strip --strip-unneeded /out/lib/libvulkan_gfxstream.so
+    python3 - <<"PY"
+import json
+with open("/build/src/gfxstream/guest/vulkan/gfxstream_vk_icd.aarch64.json") as f:
+    data = json.load(f)
+data["ICD"]["library_path"] = "../lib/libvulkan_gfxstream.so"
+with open("/out/icd.d/gfxstream_icd.json", "w") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+PY
+    readelf -d /out/lib/libvulkan_gfxstream.so > /out/dynamic-section.txt
+    dpkg-query -W > /out/builder-packages.lock
+    ' sh "$jobs" >"$output_dir/build.log" 2>&1
+file "$output_dir/lib/libvulkan_gfxstream.so" | rg 'ARM aarch64|AArch64' >/dev/null
+{
+    printf 'schema=1\nrevision=%s\narchitecture=aarch64-linux-gnu\nbuildtype=release\n' "$revision"
+    docker image inspect --format 'builder_image_id={{.Id}}' "$image"
+    shasum -a 256 "$0" "$project_dir/tools/venus-guest-builder.Dockerfile" "$project_dir/tools/debian-trixie.sources"
+    shasum -a 256 "$patch_dir/0008-mesa-cross-device-rebase.patch"
+} >"$output_dir/build.lock"
+(cd "$output_dir" && shasum -a 256 lib/libvulkan_gfxstream.so icd.d/gfxstream_icd.json >artifacts.sha256)
+cat "$output_dir/build.lock" "$output_dir/artifacts.sha256"

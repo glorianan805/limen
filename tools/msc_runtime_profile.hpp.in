@@ -1,0 +1,410 @@
+// Runtime data parser for a dedicated, pinned Fossilize replay build.
+// Generated feature mappings come only from the pinned Vulkan registry.
+// No profile JSON is compiled as C++ and no host feature is enabled implicitly.
+// Assisted-by: LLM. SPDX-License-Identifier: MIT
+#pragma once
+#include <rapidjson/document.h>
+#include <rapidjson/stringbuffer.h>
+#include <rapidjson/writer.h>
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <initializer_list>
+#include <set>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+class LimenRuntimeProfile {
+    using Value = rapidjson::Value;
+    rapidjson::Document document;
+    std::vector<std::vector<float>> queue_priorities;
+    std::vector<VkDeviceQueueCreateInfo> queue_infos;
+    std::vector<VkBaseOutStructure *> chain;
+    std::vector<const char *> extension_names;
+    bool attempted = false;
+    // Legacy captures collapsed null names to empty strings. Resolve presence
+    // once from the paired archive, without changing captured device features.
+    mutable std::atomic<int> legacy_presence{-1};
+
+    static bool error(const char *reason) {
+        fprintf(stderr, "LIMEN_FOSSILIZE_PROFILE_ERROR %s\n", reason);
+        return false;
+    }
+    static bool exact(const Value &v, std::initializer_list<const char *> keys) {
+        if (!v.IsObject() || v.MemberCount() != keys.size()) return false;
+        for (const char *key : keys)
+            if (!v.HasMember(key)) return false;
+        return true;
+    }
+    static bool text(const Value &v, size_t maximum = 4096) {
+        return v.IsString() && v.GetStringLength() <= maximum &&
+               strlen(v.GetString()) == v.GetStringLength();
+    }
+    static bool word(const Value &v, size_t maximum, bool extension = false) {
+        if (!text(v, maximum) || !v.GetStringLength()) return false;
+        for (unsigned char c : std::string(v.GetString(), v.GetStringLength()))
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_' ||
+                  (!extension && (c == '.' || c == '-')))) return false;
+        return !extension || !strncmp(v.GetString(), "VK_", 3);
+    }
+    static bool unique_json(const Value &root) {
+        std::vector<std::pair<const Value *, unsigned>> pending{{&root, 0}};
+        while (!pending.empty()) {
+            auto entry = pending.back(); pending.pop_back();
+            const Value &v = *entry.first;
+            if (entry.second > 64) return false;
+            if (v.IsObject()) {
+                std::set<std::string> names;
+                for (auto i = v.MemberBegin(); i != v.MemberEnd(); ++i) {
+                    if (!text(i->name) || !names.emplace(i->name.GetString(), i->name.GetStringLength()).second)
+                        return false;
+                    pending.emplace_back(&i->value, entry.second + 1);
+                }
+            } else if (v.IsArray()) {
+                for (const auto &item : v.GetArray()) pending.emplace_back(&item, entry.second + 1);
+            } else if (v.IsString() && !text(v)) return false;
+            else if (v.IsNumber() && !std::isfinite(v.GetDouble())) return false;
+        }
+        return true;
+    }
+    static bool has_extension(const std::vector<VkExtensionProperties> &available, const char *name) {
+        for (const auto &ext : available) if (!strcmp(name, ext.extensionName)) return true;
+        return false;
+    }
+    static bool field(const Value &v, const char *name, VkBool32 &out) {
+        auto i = v.FindMember(name);
+        if (i == v.MemberEnd() || !i->value.IsUint() || i->value.GetUint() > 1) return false;
+        out = i->value.GetUint();
+        return true;
+    }
+
+    bool assign_features(const Value &dev) {
+        const Value &core = dev["core_features"];
+        if (!core.IsObject() || core.MemberCount() != @CORE_COUNT@) return error("core-feature-fields");
+@ASSIGN_CORE@
+        const Value &features = dev["feature_chain"];
+        if (!features.IsArray() || features.Size() > 256) return error("feature-chain");
+        std::set<std::string> names;
+        std::set<VkStructureType> types;
+        chain.clear();
+        for (const auto &entry : features.GetArray()) {
+            if (!exact(entry, {"name", "fields"}) || !text(entry["name"]) ||
+                !entry["fields"].IsObject() || !names.insert(entry["name"].GetString()).second)
+                return error("feature-structure");
+            const char *name = entry["name"].GetString();
+            const Value &fields = entry["fields"];
+            VkBaseOutStructure *node = nullptr;
+@ASSIGN_CHAIN@
+            if (!node || !types.insert(node->sType).second) return error("unknown-or-duplicate-feature-structure");
+            chain.push_back(node);
+        }
+        features2.pNext = chain.empty() ? nullptr : chain.front();
+        for (size_t i = 0; i < chain.size(); ++i)
+            chain[i]->pNext = i + 1 < chain.size() ? chain[i + 1] : nullptr;
+        return true;
+    }
+    void clear_features() {
+        features2.features = {};
+@CLEAR_FEATURES@
+    }
+    bool validate() {
+        const Value &d = document;
+        if (!exact(d, {"schema", "origin", "registry_sha256", "synthetic", "session",
+                       "process", "application", "physical_device", "device", "complete",
+                       "vkCreateDevice_result"})) return error("capture-fields");
+        if (!d["schema"].IsUint() ||
+            (d["schema"].GetUint() != 1 && d["schema"].GetUint() != 2) ||
+            !text(d["origin"]) || strcmp(d["origin"].GetString(), d["schema"].GetUint() == 1 ?
+                "limen-vkCreateDevice-capture-v1" : "limen-vkCreateDevice-capture-v2") ||
+            !d["synthetic"].IsBool() || d["synthetic"].GetBool() ||
+            !d["complete"].IsBool() || !d["complete"].GetBool() ||
+            !d["vkCreateDevice_result"].IsInt() || d["vkCreateDevice_result"].GetInt() != 0)
+            return error("not-successful-native-capture");
+        if (!text(d["registry_sha256"], 64) || strcmp(d["registry_sha256"].GetString(), "@REGISTRY_SHA256@"))
+            return error("registry-mismatch");
+        if (!word(d["session"], 128)) return error("capture-session");
+        const Value &process = d["process"];
+        if (!exact(process, {"pid", "platform", "machine"}) ||
+            !process["pid"].IsUint() || !process["pid"].GetUint() || process["pid"].GetUint() > 0x7fffffff ||
+            !text(process["platform"]) || strcmp(process["platform"].GetString(), "Linux") ||
+            !text(process["machine"]) ||
+            (strcmp(process["machine"].GetString(), "aarch64") && strcmp(process["machine"].GetString(), "arm64")))
+            return error("capture-process");
+        const Value &app = d["application"];
+        bool legacy = d["schema"].GetUint() == 1;
+        if (!(legacy ? exact(app, {"name", "engine", "version", "engine_version", "api_version"}) :
+                      exact(app, {"present", "name", "engine", "version", "engine_version", "api_version"})) ||
+            (!legacy && !app["present"].IsBool()) ||
+            !(text(app["name"]) || (!legacy && app["name"].IsNull())) ||
+            !(text(app["engine"]) || (!legacy && app["engine"].IsNull())) ||
+            !app["version"].IsUint() || !app["engine_version"].IsUint() || !app["api_version"].IsUint() ||
+            (app["api_version"].GetUint() && (app["api_version"].GetUint() < VK_API_VERSION_1_0 ||
+                VK_API_VERSION_VARIANT(app["api_version"].GetUint())))) return error("capture-application");
+        if (!legacy && !app["present"].GetBool() &&
+            (!app["name"].IsNull() || !app["engine"].IsNull() || app["version"].GetUint() ||
+             app["engine_version"].GetUint() || app["api_version"].GetUint()))
+            return error("absent-application-metadata");
+        const Value &physical = d["physical_device"];
+        if (!exact(physical, {"name", "api_version", "driver_version", "vendor_id", "device_id", "limits"}) ||
+            !text(physical["name"]) || !physical["name"].GetStringLength() ||
+            !physical["api_version"].IsUint() || !physical["driver_version"].IsUint() ||
+            !physical["vendor_id"].IsUint() || !physical["device_id"].IsUint())
+            return error("physical-device-metadata");
+        const Value &limits = physical["limits"];
+        if (!limits.IsObject() || limits.MemberCount() != @LIMIT_COUNT@) return error("observed-limit-fields");
+@VALIDATE_LIMITS@
+        const Value &dev = d["device"];
+        if (!exact(dev, {"flags", "extensions", "core_source", "core_features", "feature_chain",
+                         "unknown_pnext", "queues"}) ||
+            !dev["flags"].IsUint() || dev["flags"].GetUint() ||
+            !dev["unknown_pnext"].IsArray() || !dev["unknown_pnext"].Empty())
+            return error("device-flags-or-pnext");
+        if (!text(dev["core_source"]) ||
+            (strcmp(dev["core_source"].GetString(), "pEnabledFeatures") &&
+             strcmp(dev["core_source"].GetString(), "VkPhysicalDeviceFeatures2") &&
+             strcmp(dev["core_source"].GetString(), "none"))) return error("core-source");
+        const Value &extensions = dev["extensions"];
+        if (!extensions.IsArray() || extensions.Size() > 1024) return error("extension-list");
+        std::set<std::string> unique_extensions;
+        for (const auto &value : extensions.GetArray()) {
+            if (!word(value, VK_MAX_EXTENSION_NAME_SIZE - 1, true) ||
+                !unique_extensions.insert(value.GetString()).second) return error("extension-name");
+            extension_names.push_back(value.GetString());
+        }
+        if (!assign_features(dev)) return false;
+        if (!strcmp(dev["core_source"].GetString(), "none")) {
+            for (auto i = dev["core_features"].MemberBegin(); i != dev["core_features"].MemberEnd(); ++i)
+                if (i->value.GetUint()) return error("enabled-core-without-source");
+        }
+        const Value &queues = dev["queues"];
+        if (!queues.IsArray() || queues.Empty() || queues.Size() > 64) return error("queue-list");
+        std::set<uint32_t> families;
+        queue_priorities.reserve(queues.Size());
+        queue_infos.reserve(queues.Size());
+        for (const auto &queue : queues.GetArray()) {
+            if (!exact(queue, {"flags", "family", "priorities", "pnext"}) ||
+                !queue["flags"].IsUint() || queue["flags"].GetUint() ||
+                !queue["family"].IsUint() || !families.insert(queue["family"].GetUint()).second ||
+                !queue["pnext"].IsArray() || !queue["pnext"].Empty() ||
+                !queue["priorities"].IsArray() || queue["priorities"].Empty() ||
+                queue["priorities"].Size() > 256) return error("queue-state");
+            std::vector<float> priorities;
+            for (const auto &priority : queue["priorities"].GetArray()) {
+                if (!priority.IsNumber() || !std::isfinite(priority.GetDouble()) ||
+                    priority.GetDouble() < 0 || priority.GetDouble() > 1) return error("queue-priority");
+                priorities.push_back(float(priority.GetDouble()));
+            }
+            queue_priorities.push_back(std::move(priorities));
+            VkDeviceQueueCreateInfo info = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
+            info.queueFamilyIndex = queue["family"].GetUint();
+            info.queueCount = uint32_t(queue_priorities.back().size());
+            info.pQueuePriorities = queue_priorities.back().data();
+            queue_infos.push_back(info);
+        }
+        return true;
+    }
+
+public:
+    VkPhysicalDeviceFeatures2 features2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+@FEATURE_MEMBERS@
+    bool valid = false;
+    LimenRuntimeProfile() = default;
+    LimenRuntimeProfile(const LimenRuntimeProfile &) = delete;
+    LimenRuntimeProfile &operator=(const LimenRuntimeProfile &) = delete;
+
+    bool load(const char *path) {
+        if (attempted || !path || *path != '/') return error("absolute-profile-path-required");
+        attempted = true;
+        int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) return error("cannot-open-profile");
+        struct stat before = {}, after = {};
+        if (fstat(fd, &before) || !S_ISREG(before.st_mode) || before.st_size <= 0 || before.st_size > 1024 * 1024) {
+            close(fd); return error("profile-file-size-or-type");
+        }
+        std::vector<char> data(size_t(before.st_size));
+        size_t done = 0;
+        while (done < data.size()) {
+            ssize_t n = read(fd, data.data() + done, data.size() - done);
+            if (n <= 0) { close(fd); return error("profile-read"); }
+            done += size_t(n);
+        }
+        char extra;
+        bool stable = read(fd, &extra, 1) == 0 && !fstat(fd, &after) &&
+                      before.st_size == after.st_size && before.st_mtime == after.st_mtime &&
+                      before.st_ctime == after.st_ctime;
+        close(fd);
+#if defined(__APPLE__)
+        stable = stable && before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec &&
+                 before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec;
+#else
+        stable = stable && before.st_mtim.tv_nsec == after.st_mtim.tv_nsec &&
+                 before.st_ctim.tv_nsec == after.st_ctim.tv_nsec;
+#endif
+        if (!stable) return error("profile-changed-while-reading");
+        document.Parse<rapidjson::kParseValidateEncodingFlag | rapidjson::kParseIterativeFlag>(
+            data.data(), data.size());
+        if (document.HasParseError() || !unique_json(document)) return error("malformed-json");
+        valid = validate();
+        return valid;
+    }
+    VkApplicationInfo application_info() const {
+        VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
+        if (!valid) return app;
+        const Value &saved = document["application"];
+        int presence = application_presence();
+        if (!(presence & 1)) return app;
+        app.pApplicationName = presence & 2 ? saved["name"].GetString() : nullptr;
+        app.pEngineName = presence & 4 ? saved["engine"].GetString() : nullptr;
+        app.applicationVersion = saved["version"].GetUint();
+        app.engineVersion = saved["engine_version"].GetUint();
+        app.apiVersion = saved["api_version"].GetUint();
+        return app;
+    }
+    int application_presence() const {
+        if (!valid) return 0;
+        if (document["schema"].GetUint() == 1) {
+            int resolved = legacy_presence.load(std::memory_order_acquire);
+            return resolved < 0 ? 7 : resolved;
+        }
+        const Value &saved = document["application"];
+        return saved["present"].GetBool() ?
+            1 | (saved["name"].IsNull() ? 0 : 2) | (saved["engine"].IsNull() ? 0 : 4) : 0;
+    }
+    bool application_present() const { return application_presence() & 1; }
+    uint32_t effective_api_version() const {
+        uint32_t requested = application_info().apiVersion;
+        return requested ? requested : VK_API_VERSION_1_0;
+    }
+    bool matches_application(const VkApplicationInfo *app) const {
+        if (!valid) return error("missing-application-record");
+        const Value &saved = document["application"];
+        bool legacy = document["schema"].GetUint() == 1;
+        if (legacy) {
+            if (!app) {
+                if (saved["name"].GetStringLength() || saved["engine"].GetStringLength() ||
+                    saved["version"].GetUint() || saved["engine_version"].GetUint() ||
+                    (saved["api_version"].GetUint() && saved["api_version"].GetUint() != VK_API_VERSION_1_0))
+                    return error("missing-application-record");
+            } else {
+                auto matches_name = [](const Value &name, const char *actual) {
+                    return actual ? !strcmp(name.GetString(), actual) : !name.GetStringLength();
+                };
+                if (!matches_name(saved["name"], app->pApplicationName) ||
+                    !matches_name(saved["engine"], app->pEngineName) ||
+                    saved["version"].GetUint() != app->applicationVersion ||
+                    saved["engine_version"].GetUint() != app->engineVersion ||
+                    saved["api_version"].GetUint() != app->apiVersion)
+                    return error("application-record-mismatch");
+            }
+            int observed = app ? 1 | (app->pApplicationName ? 2 : 0) | (app->pEngineName ? 4 : 0) : 0;
+            int unresolved = -1;
+            if (legacy_presence.compare_exchange_strong(unresolved, observed, std::memory_order_acq_rel)) {
+                if (observed != 7)
+                    fprintf(stderr, "LIMEN_FOSSILIZE_PROFILE:legacy-application-presence-from-archive=%d\n", observed);
+            } else if (unresolved != observed) return error("application-presence-mismatch");
+        }
+        if (!application_present()) return app == nullptr || error("unexpected-application-record");
+        if (!app) return error("missing-application-record");
+        const auto expected = application_info();
+        auto equal_name = [](const char *a, const char *b) { return a && b ? !strcmp(a, b) : a == b; };
+        if (!equal_name(expected.pApplicationName, app->pApplicationName) ||
+            !equal_name(expected.pEngineName, app->pEngineName) ||
+            expected.applicationVersion != app->applicationVersion ||
+            expected.engineVersion != app->engineVersion || expected.apiVersion != app->apiVersion)
+            return error("application-record-mismatch");
+        return true;
+    }
+    bool enabled(const char *name) const {
+        if (!valid) return false;
+        for (const auto &entry : document["device"]["feature_chain"].GetArray()) {
+            auto field = entry["fields"].FindMember(name);
+            if (field != entry["fields"].MemberEnd() && field->value.GetUint()) return true;
+        }
+        return false;
+    }
+    const std::vector<const char *> &extensions() const { return extension_names; }
+    const std::vector<VkDeviceQueueCreateInfo> &queues() const { return queue_infos; }
+
+    bool check(VkPhysicalDevice gpu, const std::vector<VkExtensionProperties> &available,
+               uint32_t api_version) const {
+        if (!valid || !vkGetPhysicalDeviceFeatures2 || !vkGetPhysicalDeviceQueueFamilyProperties)
+            return error("missing-profile-or-query");
+        for (const char *requested : extension_names) {
+            bool found = false;
+            for (const auto &ext : available) found |= !strcmp(requested, ext.extensionName);
+            if (!found) return error("unsupported-captured-extension");
+        }
+        for (const auto &entry : document["device"]["feature_chain"].GetArray()) {
+            const char *name = entry["name"].GetString();
+@CHECK_PROVIDERS@
+        }
+        LimenRuntimeProfile supported;
+        if (!supported.assign_features(document["device"])) return false;
+        supported.clear_features();
+        vkGetPhysicalDeviceFeatures2(gpu, &supported.features2);
+@CHECK_FEATURES@
+        uint32_t count = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, nullptr);
+        if (!count || count > 1024) return error("invalid-queue-family-count");
+        std::vector<VkQueueFamilyProperties> props(count);
+        vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, props.data());
+        if (count > props.size()) return error("changed-queue-family-count");
+        for (const auto &queue : queue_infos)
+            if (queue.queueFamilyIndex >= count || queue.queueCount > props[queue.queueFamilyIndex].queueCount)
+                return error("unsupported-captured-queue");
+        return true;
+    }
+    void log_limits(const VkPhysicalDeviceLimits &host) const {
+        if (!valid) return;
+        const Value &limits = document["physical_device"]["limits"];
+@LOG_LIMITS@
+    }
+    int inspect() const {
+        if (!valid) return EXIT_FAILURE;
+        rapidjson::StringBuffer buffer;
+        rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+        writer.StartObject();
+        writer.Key("schema"); writer.Uint(1);
+        writer.Key("validated"); writer.Bool(true);
+        writer.Key("registry_sha256"); writer.String("@REGISTRY_SHA256@");
+        writer.Key("session"); document["session"].Accept(writer);
+        writer.Key("capture_process"); document["process"].Accept(writer);
+        writer.Key("application"); document["application"].Accept(writer);
+        writer.EndObject();
+        printf("%s\n", buffer.GetString());
+        return EXIT_SUCCESS;
+    }
+    void success() const {
+        if (!valid) return;
+        rapidjson::StringBuffer buffer;
+        rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+        writer.StartObject();
+        writer.Key("schema"); writer.Uint(1);
+        writer.Key("registry_sha256"); writer.String("@REGISTRY_SHA256@");
+        writer.Key("session"); document["session"].Accept(writer);
+        writer.Key("capture_process"); document["process"].Accept(writer);
+        writer.Key("application"); document["application"].Accept(writer);
+        writer.Key("vkCreateDevice_result"); writer.Int(0);
+        writer.Key("exact_features"); writer.Bool(true);
+        writer.Key("exact_extensions"); writer.Bool(true);
+        writer.Key("exact_queues"); writer.Bool(true);
+        writer.Key("corpus_device_association"); writer.String("unverified");
+        writer.EndObject();
+        fprintf(stderr, "LIMEN_FOSSILIZE_RUNTIME_PROFILE %s\n", buffer.GetString());
+    }
+};
+
+static LimenRuntimeProfile &limen_runtime_profile() {
+    static LimenRuntimeProfile profile;
+    static const bool loaded = profile.load(getenv("LIMEN_FOSSILIZE_DEVICE_PROFILE"));
+    (void)loaded;
+    return profile;
+}

@@ -1,0 +1,162 @@
+Limen local fix: implement WAIT_PENDING as "signal submitted" and keep
+dependency completion off the caller thread.
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 plus builder patches through 0138.
+Upstream checked 2026-10-23: kk sync work (!39067, !43697) does not overlap; 0035
+is local.
+
+0035 kept Metal 4 timed queue waits away from Vulkan semaphores but implemented
+WAIT_PENDING as GPU completion. Mesa calls it synchronously in vkQueueSubmit
+before moving binary payloads, so the Venus ring thread waited for the GPU behind
+every semaphore. Track the highest submitted or CPU-signalled value per sync,
+let WAIT_PENDING wait only for that, complete dependencies in kk_queue_submit,
+and always use the submit thread so that wait never runs on the caller.
+No Metal GPU waits are added. Timeline-semaphore CTS sample (272 cases): results
+identical to the previous driver; synchronization basic groups 0 failures.
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_sync.h
++++ b/src/kosmickrisp/vulkan/kk_sync.h
+@@ -16,8 +16,13 @@
+ struct kk_sync_timeline {
+    struct vk_sync base;
+    mtl_shared_event *mtl_handle;
++   /* Highest value whose signal operation was submitted or CPU-signalled. */
++   uint64_t submitted;
+ };
+ 
++void kk_sync_timeline_note_submitted(struct kk_sync_timeline *timeline,
++                                     uint64_t value);
++
+ extern const struct vk_sync_type kk_sync_type;
+ 
+ VkResult kk_sync_binary_move(struct vk_device *device, struct vk_sync *dst,
+--- a/src/kosmickrisp/vulkan/kk_sync.c
++++ b/src/kosmickrisp/vulkan/kk_sync.c
+@@ -11,6 +11,24 @@
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ 
++#include "util/os_time.h"
++#include "util/u_atomic.h"
++
++#include <sched.h>
++
++void
++kk_sync_timeline_note_submitted(struct kk_sync_timeline *timeline,
++                                uint64_t value)
++{
++   uint64_t current = p_atomic_read(&timeline->submitted);
++   while (current < value) {
++      const uint64_t seen = p_atomic_cmpxchg(&timeline->submitted, current, value);
++      if (seen == current)
++         break;
++      current = seen;
++   }
++}
++
+ static VkResult
+ kk_timeline_init(struct vk_device *device, struct vk_sync *sync,
+                  uint64_t initial_value)
+@@ -23,6 +41,7 @@
+    if (!timeline->mtl_handle)
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+    mtl_shared_event_set_signaled_value(timeline->mtl_handle, initial_value);
++   timeline->submitted = initial_value;
+ 
+    return VK_SUCCESS;
+ }
+@@ -46,8 +65,10 @@
+     * The application semaphore can immediately start a new signal cycle. */
+    mtl_release(tdst->mtl_handle);
+    tdst->mtl_handle = tsrc->mtl_handle;
++   tdst->submitted = p_atomic_read(&tsrc->submitted);
+    bdst->next_point = bsrc->next_point;
+    tsrc->mtl_handle = replacement;
++   tsrc->submitted = 0;
+    bsrc->next_point = 1;
+    return VK_SUCCESS;
+ }
+@@ -67,6 +88,7 @@
+    struct kk_sync_timeline *timeline =
+       container_of(sync, struct kk_sync_timeline, base);
+    mtl_shared_event_set_signaled_value(timeline->mtl_handle, value);
++   kk_sync_timeline_note_submitted(timeline, value);
+    return VK_SUCCESS;
+ }
+ 
+@@ -88,6 +110,22 @@
+    struct kk_sync_timeline *timeline =
+       container_of(sync, struct kk_sync_timeline, base);
+ 
++   /* WAIT_PENDING only needs the signal operation to have been submitted.
++    * Mesa asks for it synchronously in vkQueueSubmit before moving binary
++    * payloads; waiting for GPU completion there stalled the Venus ring thread
++    * behind every semaphore. The completion wait happens in kk_queue_submit,
++    * on the submit thread, before work that depends on it is committed.
++    */
++   if (wait_flags & VK_SYNC_WAIT_PENDING) {
++      while (p_atomic_read(&timeline->submitted) < wait_value) {
++         if (abs_timeout_ns != OS_TIMEOUT_INFINITE &&
++             os_time_get_nano() >= abs_timeout_ns)
++            return VK_TIMEOUT;
++         sched_yield();
++      }
++      return VK_SUCCESS;
++   }
++
+    /* abs_timeout_ns is the point in time when we should stop waiting, not the
+     * absolute time in ns. Therefore, we need to compute the delta from now to
+     * when we should stop waiting and convert to ms for Metal to be happy
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -16,6 +16,7 @@
+ #include "kk_msc.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
++#include "util/os_time.h"
+ #include "kosmickrisp/bridge/vk_to_mtl_map.h"
+ 
+ #include "vk_cmd_queue.h"
+@@ -191,13 +192,15 @@
+    for (struct vk_sync_wait *wait = submit->waits,
+                             *end = submit->waits + submit->wait_count;
+         wait != end; ++wait) {
+-      ASSERTED struct kk_sync_timeline *sync =
++      struct kk_sync_timeline *sync =
+          container_of(wait->sync, struct kk_sync_timeline, base);
+-      /* Assisted submission waits for completion before calling us. Metal
+-       * queue waits can time out and run dependent work without satisfying
+-       * the dependency, so never enqueue them for Vulkan semaphores. */
+-      assert(mtl_shared_event_get_signaled_value(sync->mtl_handle) >=
+-             wait->wait_value);
++      /* Assisted submission guarantees the signal was submitted. Metal queue
++       * waits can time out and run dependent work without satisfying the
++       * dependency, so complete it here on the submit thread instead. */
++      if (mtl_shared_event_get_signaled_value(sync->mtl_handle) < wait->wait_value)
++         mtl_shared_event_wait_until_signaled_value(sync->mtl_handle,
++                                                    wait->wait_value,
++                                                    OS_TIMEOUT_INFINITE);
+    }
+ 
+    for (uint32_t i = 0; i < submit->command_buffer_count; ++i) {
+@@ -256,6 +259,7 @@
+          container_of(signal->sync, struct kk_sync_timeline, base);
+       mtl_signal_event(queue->mtl_handle, sync->mtl_handle,
+                        signal->signal_value);
++      kk_sync_timeline_note_submitted(sync, signal->signal_value);
+    }
+ 
+    return VK_SUCCESS;
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -385,6 +385,10 @@
+    /* Unsatisfied semaphore dependencies must not reach Metal's timed GPU
+     * waits, including when MESA_VK_ENABLE_SUBMIT_THREAD=0 is set. */
+    vk_device_enable_threaded_submit(&dev->vk);
++   /* Dependency completion is a CPU wait in kk_queue_submit. Always run it
++    * on the per-queue submit thread: on-demand mode submits on the caller,
++    * which under Venus is the renderer's ring thread. */
++   dev->vk.submit_mode = VK_QUEUE_SUBMIT_MODE_THREADED;
+ 
+    dev->vk.shader_ops = &kk_device_shader_ops;
+    dev->mtl_handle = pdev->mtl_dev_handle;

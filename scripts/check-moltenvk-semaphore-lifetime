@@ -1,0 +1,21 @@
+#!/bin/sh
+# Native MoltenVK-only semaphore/event lifetime regression; no VM or game state.
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+source_dir=${LIMEN_MOLTENVK_SOURCE_DIR:-"$project_dir/build/upstream/moltenvk-utm"}
+runtime_dir=${LIMEN_MOLTENVK_RUNTIME_DIR:-"$project_dir/build/runtime/moltenvk"}
+output_dir=${LIMEN_MOLTENVK_SEMAPHORE_TEST_OUTPUT:-"$project_dir/build/results/moltenvk-semaphore-lifetime"}
+count=${LIMEN_MOLTENVK_SEMAPHORE_COUNT:-65536}
+chunk=${LIMEN_MOLTENVK_SEMAPHORE_CHUNK:-256}
+
+mkdir -p "$output_dir"
+xcrun clang -std=c11 -Wall -Wextra -Werror \
+    -I"$source_dir/External/Vulkan-Headers/include" \
+    "$project_dir/tools/tests/moltenvk_semaphore_lifetime.c" \
+    -L"$runtime_dir" -lMoltenVK -Wl,-rpath,"$runtime_dir" \
+    -o "$output_dir/moltenvk-semaphore-lifetime"
+
+MTL_DEBUG_LAYER=${MTL_DEBUG_LAYER:-1} \
+MTL_SHADER_VALIDATION=${MTL_SHADER_VALIDATION:-1} \
+    exec "$output_dir/moltenvk-semaphore-lifetime" "$count" "$chunk"

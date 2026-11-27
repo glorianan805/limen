@@ -1,0 +1,566 @@
+From: Limen local development
+Subject: [PATCH] kk: MSC buffer bounds checks follow the pipeline's robustness
+
+Private local patch, not for publication. Applies after 0200.
+
+Converted shaders bounds-checked every buffer access whether or not the
+application asked for robust buffer access: the converter's own check on
+every load, and a compare and a branch around each component of each
+storage-buffer access (a mat4 load was 16 branches). Vulkan requires neither
+without robustBufferAccess, robustBufferAccess2, pipeline robustness or
+nullDescriptor.
+
+1. LIMEN_KK_MSC_BOUNDS_CHECK=auto (default) keeps the converter's check only
+   in shaders whose pipeline has robust uniform- or storage-buffer access or
+   null buffer descriptors. "always" is the old behaviour, "never" a
+   diagnostic.
+2. LIMEN_KK_MSC_SSBO_BOUNDS=auto (default) drops the storage-buffer check in
+   shaders without robust storage-buffer access or null descriptors, and uses
+   "select" in the others: a load that is not wholly inside its buffer reads
+   offset 0 of the same buffer and yields zero, with no branch. Stores and
+   atomics branch once per access and fall back to per-component checks only
+   when that test fails. "component" is the old behaviour, "never" a
+   diagnostic. A vector load that straddles the end of a buffer now reads all
+   zero instead of its in-range components; Vulkan allows either.
+3. "select" needs offset 0 of every buffer a shader can name to be readable
+   for 32 bytes. Buffers report 32 bytes (KK_BUFFER_TAIL_PAD) more memory than
+   their size, so the bytes after any offset inside a buffer belong to that
+   buffer's memory for heap, imported and sparse backing alike. Null buffer
+   descriptors, descriptor-set entries nobody wrote and the entry an
+   out-of-range descriptor index resolves to point at a zero-filled device
+   table with size 0. LIMEN_KK_BUFFER_TAIL_PAD=0 restores exact sizes, and
+   "select" then means "component".
+4. Vertex pulling already range-checks its loads; they are marked in bounds
+   and no longer checked twice.
+
+Both modes join the converter key and the worker request (protocol 8).
+LIMEN_KK_MSC_BOUNDS_LOG=1 prints the modes chosen for each shader.
+
+Measured 2026-11-21, M5 Max, Outskirts (Godot 4.3) 1280x720 at 30 fps, one
+build, old = component/always, GPU time per frame and GPU power:
+  Vulkan (no robustness requested): 18.3 -> 13.4 ms, 18.1 -> 13.7 W
+  Vulkan with the checks forced ("select"/"always"): 14.5 ms
+  Direct3D 12 (VKD3D-Proton, robust): 19.0 -> 16.3 ms, 18.8 -> 17.1 W, twice
+Frames unchanged. tools/tests/msc_robust_buffer passes in auto, select and
+component with the padding on and off and fails in never;
+test_msc_vertex_input.py (41), test_msc_vertex_edges.py (38) and
+test_msc_software_reduction.py (6) pass.
+
+Upstream checked 2026-11-21: Mesa main's MSL path bounds-checks only under
+robust access. !46466 (open) skips provably passing UBO checks in compute
+dispatches on that path; nothing covers the converter path, which is local.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46466
+
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_buffer.c b/src/kosmickrisp/vulkan/kk_buffer.c
+index 6d1625a..936c241 100644
+--- a/src/kosmickrisp/vulkan/kk_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_buffer.c
+@@ -7,6 +7,8 @@
+ 
+ #include "kk_buffer.h"
+ 
++#include "util/u_debug.h"
++
+ #include "kk_device.h"
+ #include "kk_entrypoints.h"
+ #include "kk_physical_device.h"
+@@ -15,6 +17,16 @@
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ 
++uint64_t
++kk_buffer_tail_pad(void)
++{
++   static int pad = -1;
++   if (pad < 0)
++      pad = debug_get_bool_option("LIMEN_KK_BUFFER_TAIL_PAD", true) ?
++         KK_BUFFER_TAIL_PAD : 0;
++   return pad;
++}
++
+ static uint64_t
+ kk_get_buffer_alignment(const struct kk_physical_device *pdev, uint64_t size,
+                         VkBufferUsageFlags2KHR usage_flags,
+@@ -53,7 +65,8 @@ kk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
+     * writes (MTLBufferSparseTier1). */
+    if (pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
+       buffer->metal.handle = mtl_new_placement_sparse_buffer(
+-         dev->mtl_handle, align64(pCreateInfo->size, KK_SPARSE_PAGE_SIZE_B));
++         dev->mtl_handle, align64(pCreateInfo->size + kk_buffer_tail_pad(),
++                                  KK_SPARSE_PAGE_SIZE_B));
+       if (buffer->metal.handle == NULL) {
+          vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
+          return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+@@ -109,12 +122,12 @@ kk_GetDeviceBufferMemoryRequirements(
+    VK_FROM_HANDLE(kk_device, dev, device);
+    struct kk_physical_device *pdev = kk_device_physical(dev);
+ 
++   const uint64_t size = pInfo->pCreateInfo->size + kk_buffer_tail_pad();
+    const uint64_t alignment = kk_get_buffer_alignment(
+-      pdev, pInfo->pCreateInfo->size, pInfo->pCreateInfo->usage,
+-      pInfo->pCreateInfo->flags);
++      pdev, size, pInfo->pCreateInfo->usage, pInfo->pCreateInfo->flags);
+ 
+    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){
+-      .size = align64(pInfo->pCreateInfo->size, alignment),
++      .size = align64(size, alignment),
+       .alignment = alignment,
+       .memoryTypeBits = BITFIELD_MASK(pdev->mem_type_count),
+    };
+@@ -205,10 +218,12 @@ kk_bind_buffer_memory(struct kk_device *dev, const VkBindBufferMemoryInfo *info)
+    if (mem->bo->mtl_handle) {
+       /* Keep aligned raw-word accesses inside the actual Metal view while
+        * retaining the original Vulkan size for every logical range check. */
+-      uint64_t length = buffer->vk.size;
++      uint64_t length = buffer->vk.size + kk_buffer_tail_pad();
+       if (buffer->vk.usage & (VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT |
+                               VK_BUFFER_USAGE_2_VERTEX_BUFFER_BIT))
+          length = ALIGN_POT(length, 4);
++      if (info->memoryOffset + length > mem->vk.size)
++         length = buffer->vk.size;
+       buffer->metal.handle = mtl_new_buffer_with_length(
+          mem->bo->mtl_handle, length, info->memoryOffset);
+       buffer->metal.offset = 0u;
+diff --git a/src/kosmickrisp/vulkan/kk_buffer.h b/src/kosmickrisp/vulkan/kk_buffer.h
+index f06ca11..35ccfaf 100644
+--- a/src/kosmickrisp/vulkan/kk_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_buffer.h
+@@ -35,6 +35,13 @@ struct kk_buffer {
+ VK_DEFINE_NONDISP_HANDLE_CASTS(kk_buffer, vk.base, VkBuffer,
+                                VK_OBJECT_TYPE_BUFFER)
+ 
++/* Memory every buffer has past its end, so a shader load of up to this many
++ * bytes at any offset inside the buffer stays in the buffer's own memory. */
++#define KK_BUFFER_TAIL_PAD 32
++
++/* LIMEN_KK_BUFFER_TAIL_PAD=0 restores exact buffer memory sizes. */
++uint64_t kk_buffer_tail_pad(void);
++
+ static inline struct kk_addr_range
+ kk_buffer_addr_range(const struct kk_buffer *buffer, uint64_t offset,
+                      uint64_t range)
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+index f325b2c..f0cb436 100644
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -73,6 +73,91 @@ msc_coherent_mode(void)
+    return MSC_COHERENT_AUTO;
+ }
+ 
++/* LIMEN_KK_MSC_BOUNDS_CHECK: whether the converter bounds-checks buffer
++ * accesses (IRCompatibilityFlagBoundsCheck: a compare and a select per
++ * access).
++ *   auto    (default) only for shaders whose pipeline asked for robust buffer
++ *           access or can be given null buffer descriptors;
++ *   always  every shader: the behaviour before this switch existed;
++ *   never   diagnostic, not safe: no shader. */
++DEBUG_GET_ONCE_OPTION(msc_bounds_check, "LIMEN_KK_MSC_BOUNDS_CHECK", "auto")
++DEBUG_GET_ONCE_BOOL_OPTION(msc_bounds_log, "LIMEN_KK_MSC_BOUNDS_LOG", false)
++
++enum msc_bounds_mode { MSC_BOUNDS_AUTO = 1, MSC_BOUNDS_ALWAYS = 2, MSC_BOUNDS_NEVER = 3 };
++
++static enum msc_bounds_mode
++msc_bounds_mode(void)
++{
++   const char *mode = debug_get_option_msc_bounds_check();
++   if (!strcmp(mode, "always"))
++      return MSC_BOUNDS_ALWAYS;
++   if (!strcmp(mode, "never"))
++      return MSC_BOUNDS_NEVER;
++   return MSC_BOUNDS_AUTO;
++}
++
++/* The converter's check is the only bounds check uniform-buffer loads have on
++ * this path, and what makes a load through a null buffer descriptor read
++ * zero. Storage-buffer accesses have their own check in NIR
++ * (msc_lower_ssbo_bounds, see msc_ssbo_bounds below); buffer device addresses
++ * and vertex pulling (kk_msc_vertex.h) keep theirs in every mode. Vulkan
++ * requires bounds-checked buffer access only with robustBufferAccess,
++ * robustBufferAccess2 or the equivalent pipeline robustness; a shader
++ * compiled without robustness state keeps the check. */
++static bool
++msc_needs_bounds_check(const struct vk_shader_compile_info *info)
++{
++   switch (msc_bounds_mode()) {
++   case MSC_BOUNDS_ALWAYS: return true;
++   case MSC_BOUNDS_NEVER: return false;
++   default: break;
++   }
++   const struct vk_pipeline_robustness_state *rs = info->robustness;
++   return !rs ||
++      rs->uniform_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED ||
++      rs->storage_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED ||
++      rs->null_uniform_buffer_descriptor || rs->null_storage_buffer_descriptor;
++}
++
++/* LIMEN_KK_MSC_SSBO_BOUNDS: the range check msc_lower_ssbo_bounds puts around
++ * storage-buffer loads, stores and atomics (a compare and a branch each).
++ *   auto       (default) only in shaders whose pipeline asked for robust
++ *              storage-buffer access or can be given null storage-buffer
++ *              descriptors, and there as "select";
++ *   select     every shader: a load that fails its check reads offset 0 and
++ *              yields zero, without a branch (needs KK_BUFFER_TAIL_PAD, else
++ *              this is "component"); stores and atomics branch once per
++ *              access, with per-component checks only when that fails;
++ *   component  every shader, accesses split into components first, so a mat4
++ *              load is 16 checks: the behaviour before this switch existed;
++ *   never      diagnostic, not safe: no check. */
++DEBUG_GET_ONCE_OPTION(msc_ssbo_bounds, "LIMEN_KK_MSC_SSBO_BOUNDS", "auto")
++
++enum msc_ssbo_bounds {
++   MSC_SSBO_BOUNDS_NONE = 0,
++   MSC_SSBO_BOUNDS_SELECT = 1,
++   MSC_SSBO_BOUNDS_COMPONENT = 2,
++};
++
++static enum msc_ssbo_bounds
++msc_ssbo_bounds(const struct vk_shader_compile_info *info)
++{
++   const char *mode = debug_get_option_msc_ssbo_bounds();
++   if (!strcmp(mode, "component"))
++      return MSC_SSBO_BOUNDS_COMPONENT;
++   if (!strcmp(mode, "never"))
++      return MSC_SSBO_BOUNDS_NONE;
++   const enum msc_ssbo_bounds checked = kk_buffer_tail_pad() ?
++      MSC_SSBO_BOUNDS_SELECT : MSC_SSBO_BOUNDS_COMPONENT;
++   if (!strcmp(mode, "select"))
++      return checked;
++   const struct vk_pipeline_robustness_state *rs = info->robustness;
++   return !rs ||
++      rs->storage_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED ||
++      rs->null_storage_buffer_descriptor ?
++      checked : MSC_SSBO_BOUNDS_NONE;
++}
++
+ static bool
+ msc_needs_coherent_buffers(nir_shader *nir)
+ {
+@@ -663,6 +748,14 @@ msc_cache_key(KKMSCCache *cache, const struct vk_shader_compile_info *info,
+       blob_write_uint32(&b, info->robustness->null_uniform_buffer_descriptor);
+       blob_write_uint32(&b, info->robustness->null_storage_buffer_descriptor);
+    }
++   /* Shaders that keep the converter's bounds check keep the key, and so the
++    * records, they had before the check became conditional. */
++   if (!msc_needs_bounds_check(info))
++      blob_write_string(&b, "limen-msc-no-bounds-check");
++   if (msc_ssbo_bounds(info) != MSC_SSBO_BOUNDS_COMPONENT) {
++      blob_write_string(&b, "limen-msc-ssbo-bounds");
++      blob_write_uint32(&b, msc_ssbo_bounds(info));
++   }
+    struct msc_vertex_static vertex_static;
+    bool vertex_is_static = msc_vertex_static_layout(info->nir, state, &vertex_static);
+    blob_write_uint32(&b, vertex_is_static);
+@@ -685,6 +778,10 @@ msc_cache_key(KKMSCCache *cache, const struct vk_shader_compile_info *info,
+ #include "kk_msc_worker_transport.h"
+ 
+ static _Thread_local struct blob *msc_worker_result;
++/* In the worker: the parent's msc_needs_bounds_check() for this request. */
++static _Thread_local bool msc_worker_bounds_check = true;
++/* In the worker: the parent's msc_ssbo_bounds() for this request. */
++static _Thread_local uint32_t msc_worker_ssbo_bounds = MSC_SSBO_BOUNDS_COMPONENT;
+ static _Thread_local uint32_t msc_worker_test_fault;
+ 
+ static void
+@@ -886,9 +983,11 @@ kk_msc_device_init(struct kk_device *dev)
+    if (!msc) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    VkResult result = msc_alloc_descriptor_heap(dev, &msc->heap);
+    if (result != VK_SUCCESS) { free(msc); return result; }
+-   result = kk_alloc_bo(dev, NULL, 8, 8, &msc->null_table);
++   result = kk_alloc_bo(dev, NULL, 2 * KK_BUFFER_TAIL_PAD, 8, &msc->null_table);
+    if (result != VK_SUCCESS) { msc_destroy_descriptor_heap(dev, msc->heap); free(msc); return result; }
+-   memset(msc->null_table->cpu, 0, 8);
++   memset(msc->null_table->cpu, 0, 2 * KK_BUFFER_TAIL_PAD);
++   /* Entry 0 is what an out-of-range descriptor index resolves to. */
++   ((struct kk_msc_entry *)msc->heap->cpu)[0].address = msc->null_table->gpu;
+    simple_mtx_init(&msc->lock, mtx_plain);
+    simple_mtx_init(&msc->observed_lock, mtx_plain);
+    list_inithead(&msc->recipes);
+@@ -1175,7 +1274,8 @@ msc_dynamic_table(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+    struct kk_msc_entry *heap = dev->msc->heap->cpu;
+    for (unsigned i = 0; i < count; i++) {
+       heap[base + i] = (struct kk_msc_entry){
+-         .address = desc->root.dynamic_buffers[i].base_addr,
++         .address = desc->root.dynamic_buffers[i].size ?
++            desc->root.dynamic_buffers[i].base_addr : dev->msc->null_table->gpu,
+          .metadata = desc->root.dynamic_buffers[i].size,
+       };
+       ((uint32_t *)table.cpu)[i * 2] = base + i;
+@@ -1319,7 +1419,10 @@ kk_msc_set_init(struct kk_device *dev, struct kk_descriptor_set *set,
+       ((uint32_t *)set->msc_table->cpu)[i * 2] = base + i;
+       ((uint32_t *)set->msc_table->cpu)[i * 2 + 1] = 0;
+    }
+-   memset((char *)dev->msc->heap->cpu + base * 24, 0, count * 24);
++   /* A descriptor nobody wrote still reads as an empty buffer. */
++   for (unsigned i = 0; i < count; i++)
++      ((struct kk_msc_entry *)dev->msc->heap->cpu)[base + i] =
++         (struct kk_msc_entry){.address = dev->msc->null_table->gpu};
+    memset((char *)dev->msc->heap->cpu + MSC_SAMPLER_OFFSET + base * 24, 0, count * 24);
+    memset((char *)dev->msc->heap->cpu + MSC_MIN_LOD_OFFSET + base * 8, 0, count * 8);
+    for (unsigned b = 0; b < layout->binding_count; b++)
+@@ -1373,7 +1476,7 @@ kk_msc_write(struct kk_descriptor_set *set, uint32_t binding, uint32_t elem,
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: {
+       const struct kk_buffer_address *addr = native;
+-      entry.address = addr->base_addr;
++      entry.address = addr->size ? addr->base_addr : dev->msc->null_table->gpu;
+       entry.metadata = addr->size;
+       break;
+    }
+@@ -1904,10 +2007,64 @@ msc_long_vertex_ssbo_loop(nir_shader *nir)
+    return false;
+ }
+ 
++/* Inserts a storage-buffer access of `bytes` bytes at `offset` that only runs
++ * when it lies inside the buffer. Returns the loaded value, zero when it does
++ * not run; NULL for a store. */
++static nir_def *
++msc_ssbo_checked(nir_builder *b, nir_intrinsic_instr *access, nir_def *size,
++                 nir_def *offset, unsigned bytes)
++{
++   bool has_dest = nir_intrinsic_infos[access->intrinsic].has_dest;
++   nir_def *valid = nir_iand(b, nir_uge_imm(b, size, bytes),
++      nir_uge(b, nir_iadd_imm(b, size, -(int)bytes), offset));
++   nir_def *zero = has_dest ?
++      nir_imm_zero(b, access->def.num_components, access->def.bit_size) : NULL;
++   nir_push_if(b, valid);
++   nir_builder_instr_insert(b, &access->instr);
++   nir_pop_if(b, NULL);
++   return has_dest ? nir_if_phi(b, &access->def, zero) : NULL;
++}
++
++/* Marks a storage-buffer load for msc_lower_ssbo_select_bounds between the
++ * two passes; no other code sees the bit. */
++#define MSC_ACCESS_SELECT_BOUNDS ACCESS_SMEM_AMD
++
++/* A load that is not wholly inside its buffer reads offset 0 of the same
++ * buffer instead and yields zero. Nothing branches, so loads can still be
++ * hoisted and merged. Offset 0 is always readable: every buffer's memory
++ * extends KK_BUFFER_TAIL_PAD bytes past its end, and null, unwritten and
++ * out-of-range descriptors point at the device's zero table with size 0.
++ * Vulkan lets an access wider than 32 bits be checked as a whole. */
++static bool
++msc_lower_ssbo_select_bounds(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_load_ssbo ||
++       !(nir_intrinsic_access(intr) & MSC_ACCESS_SELECT_BOUNDS))
++      return false;
++   nir_intrinsic_set_access(intr, nir_intrinsic_access(intr) & ~MSC_ACCESS_SELECT_BOUNDS);
++   const unsigned bytes = intr->def.bit_size / 8 * intr->def.num_components;
++   assert(bytes <= KK_BUFFER_TAIL_PAD);
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *size = nir_get_ssbo_size(b, 32, intr->src[0].ssa);
++   nir_def *offset = intr->src[1].ssa;
++   nir_def *valid = nir_iand(b, nir_uge_imm(b, size, bytes),
++      nir_uge(b, nir_iadd_imm(b, size, -(int)bytes), offset));
++   nir_src_rewrite(&intr->src[1], nir_bcsel(b, valid, offset, nir_imm_int(b, 0)));
++   b->cursor = nir_after_instr(&intr->instr);
++   nir_def_rewrite_uses_after(&intr->def, nir_bcsel(b, valid, &intr->def,
++      nir_imm_zero(b, intr->def.num_components, intr->def.bit_size)));
++   return true;
++}
++
++/* Bounds-checks one storage-buffer access. Every component is checked on its
++ * own: a vector that straddles the end of the buffer still reads and writes
++ * the components that are inside. With `data` (one check per access) a vector
++ * access first tests its whole range and runs unsplit when that passes, which
++ * is the usual case; only a failing access takes the per-component path. */
+ static bool
+ msc_lower_ssbo_bounds(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+ {
+-   unsigned index_src, offset_src, bytes;
++   unsigned index_src, offset_src, components, component_bytes;
+    bool has_dest = nir_intrinsic_infos[intr->intrinsic].has_dest;
+    switch (intr->intrinsic) {
+    case nir_intrinsic_load_ssbo:
+@@ -1915,27 +2072,74 @@ msc_lower_ssbo_bounds(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+    case nir_intrinsic_ssbo_atomic_swap:
+       index_src = 0;
+       offset_src = 1;
+-      bytes = intr->def.bit_size / 8;
++      components = intr->def.num_components;
++      component_bytes = intr->def.bit_size / 8;
+       break;
+    case nir_intrinsic_store_ssbo:
+       index_src = 1;
+       offset_src = 2;
+-      bytes = intr->src[0].ssa->bit_size / 8;
++      components = intr->src[0].ssa->num_components;
++      component_bytes = intr->src[0].ssa->bit_size / 8;
+       break;
+    default:
+       return false;
+    }
++   const bool store = intr->intrinsic == nir_intrinsic_store_ssbo;
++   if (data && (nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS))
++      return false;
++   if (data && intr->intrinsic == nir_intrinsic_load_ssbo &&
++       components * component_bytes <= KK_BUFFER_TAIL_PAD) {
++      /* Checked without a branch once the descriptor is a heap index. */
++      nir_intrinsic_set_access(intr, nir_intrinsic_access(intr) | MSC_ACCESS_SELECT_BOUNDS);
++      return true;
++   }
++   const bool split = components > 1 &&
++      (store || intr->intrinsic == nir_intrinsic_load_ssbo);
++   assert(split || components == 1 || !data);
+    b->cursor = nir_before_instr(&intr->instr);
+    nir_def *size = nir_get_ssbo_size(b, 32, intr->src[index_src].ssa);
+-   nir_def *valid = nir_iand(b, nir_uge_imm(b, size, bytes),
+-      nir_uge(b, nir_iadd_imm(b, size, -(int)bytes), intr->src[offset_src].ssa));
+-   nir_def *zero = has_dest ? nir_imm_zero(b, intr->def.num_components, intr->def.bit_size) : NULL;
+-   nir_push_if(b, valid);
+-   nir_intrinsic_instr *access = nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
+-   nir_builder_instr_insert(b, &access->instr);
+-   nir_pop_if(b, NULL);
++   nir_def *offset = intr->src[offset_src].ssa;
++   nir_def *result;
++   if (!split) {
++      nir_intrinsic_instr *access =
++         nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
++      result = msc_ssbo_checked(b, access, size, offset, component_bytes * components);
++   } else {
++      const unsigned bytes = component_bytes * components;
++      nir_def *whole = nir_iand(b, nir_uge_imm(b, size, bytes),
++         nir_uge(b, nir_iadd_imm(b, size, -(int)bytes), offset));
++      nir_push_if(b, whole);
++      nir_intrinsic_instr *access =
++         nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
++      nir_builder_instr_insert(b, &access->instr);
++      nir_push_else(b, NULL);
++      nir_def *chans[NIR_MAX_VEC_COMPONENTS];
++      const unsigned mask = store ? nir_intrinsic_write_mask(intr) : ~0u;
++      for (unsigned i = 0; i < components; i++) {
++         if (!(mask & BITFIELD_BIT(i)))
++            continue;
++         nir_intrinsic_instr *chan =
++            nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
++         nir_def *chan_offset = nir_iadd_imm(b, offset, i * component_bytes);
++         chan->num_components = 1;
++         chan->src[offset_src] = nir_src_for_ssa(chan_offset);
++         nir_intrinsic_set_align_offset(chan,
++            (nir_intrinsic_align_offset(intr) + i * component_bytes) %
++            nir_intrinsic_align_mul(intr));
++         if (store) {
++            chan->src[0] = nir_src_for_ssa(nir_channel(b, intr->src[0].ssa, i));
++            nir_intrinsic_set_write_mask(chan, 1);
++         } else {
++            chan->def.num_components = 1;
++         }
++         chans[i] = msc_ssbo_checked(b, chan, size, chan_offset, component_bytes);
++      }
++      nir_def *slow = store ? NULL : nir_vec(b, chans, components);
++      nir_pop_if(b, NULL);
++      result = store ? NULL : nir_if_phi(b, &access->def, slow);
++   }
+    if (has_dest)
+-      nir_def_rewrite_uses(&intr->def, nir_if_phi(b, &access->def, zero));
++      nir_def_rewrite_uses(&intr->def, result);
+    nir_instr_remove(&intr->instr);
+    return true;
+ }
+@@ -2317,8 +2521,17 @@ msc_compile_stage_uncached(struct kk_device *dev, struct vk_shader_compile_info
+       *reason = "sample-rate fragment shape requires MSL";
+       goto done;
+    }
+-   NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_mem_ssbo, NULL, NULL);
+-   nir_shader_intrinsics_pass(nir, msc_lower_ssbo_bounds, nir_metadata_none, NULL);
++   switch (msc_worker_result ? msc_worker_ssbo_bounds : msc_ssbo_bounds(info)) {
++   case MSC_SSBO_BOUNDS_COMPONENT:
++      NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_mem_ssbo, NULL, NULL);
++      nir_shader_intrinsics_pass(nir, msc_lower_ssbo_bounds, nir_metadata_none, NULL);
++      break;
++   case MSC_SSBO_BOUNDS_SELECT:
++      nir_shader_intrinsics_pass(nir, msc_lower_ssbo_bounds, nir_metadata_none, (void *)1);
++      break;
++   case MSC_SSBO_BOUNDS_NONE:
++      break;
++   }
+    if (state) {
+       nir->info.limen_msc_graphics_io = true;
+       nir_variable_mode modes = info->stage == MESA_SHADER_VERTEX ? nir_var_shader_out : nir_var_shader_in;
+@@ -2347,6 +2560,7 @@ msc_compile_stage_uncached(struct kk_device *dev, struct vk_shader_compile_info
+       .remap_binding = msc_remap, .callback_context = &layout,
+    };
+    dxil_spirv_nir_lower_bindless(nir, &bindless);
++   nir_shader_intrinsics_pass(nir, msc_lower_ssbo_select_bounds, nir_metadata_none, NULL);
+    const uint32_t emulation = msc_effective_emulation(dev);
+    msc_audit_lowering(nir, "before-texture-emulation");
+    if (dev->vk.enabled_features.samplerFilterMinmax &&
+@@ -2404,7 +2618,13 @@ dxil_ready:
+    *reason = "IRCompilerCreate failed";
+    if (!compiler) goto done;
+    p_IRCompilerSetMinimumGPUFamily(compiler, IRGPUFamilyMetal3);
+-   p_IRCompilerSetCompatibilityFlags(compiler, IRCompatibilityFlagBoundsCheck |
++   const bool bounds_check = msc_worker_result ? msc_worker_bounds_check :
++                                                 msc_needs_bounds_check(info);
++   if (!msc_worker_result && debug_get_option_msc_bounds_log())
++      fprintf(stderr, "LIMEN_KK_MSC bounds_check=%d ssbo_bounds=%d stage=%u path=in-process\n",
++              bounds_check, msc_ssbo_bounds(info), info->stage);
++   p_IRCompilerSetCompatibilityFlags(compiler,
++      (bounds_check ? IRCompatibilityFlagBoundsCheck : 0) |
+       IRCompatibilityFlagTextureMinLODClamp | IRCompatibilityFlagSamplerLODBias |
+       IRCompatibilityFlagDisableNanInfOptimization);
+    char entry[128] = "limen_msc_main";
+diff --git a/src/kosmickrisp/vulkan/kk_msc_vertex.h b/src/kosmickrisp/vulkan/kk_msc_vertex.h
+index 3a46533..46e0a4f 100644
+--- a/src/kosmickrisp/vulkan/kk_msc_vertex.h
++++ b/src/kosmickrisp/vulkan/kk_msc_vertex.h
+@@ -543,7 +543,8 @@ msc_lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+        * aligned word; packed 10/11-bit components share an aligned 32-bit word.
+        * Enabling legacyVertexAttributes requires a two-word extraction here. */
+       raw[i] = nir_load_ssbo(b, 1, 32, nir_channel(b, descriptor, 0), word,
+-         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
++         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
++                                   ACCESS_IN_BOUNDS);
+    }
+    nir_push_else(b, NULL);
+    nir_def *zero = nir_imm_int(b, 0);
+diff --git a/src/kosmickrisp/vulkan/kk_msc_worker.h b/src/kosmickrisp/vulkan/kk_msc_worker.h
+index 3c02648..b45f18e 100644
+--- a/src/kosmickrisp/vulkan/kk_msc_worker.h
++++ b/src/kosmickrisp/vulkan/kk_msc_worker.h
+@@ -388,7 +388,7 @@ msc_compile_isolated(struct kk_device *dev, struct vk_shader_compile_info *info,
+    uint32_t response_size = 0;
+    struct blob request;
+    blob_init(&request);
+-   blob_write_uint32(&request, 7);
++   blob_write_uint32(&request, 8);
+    size_t priority_offset = request.size;
+    uint64_t request_sequence = 0;
+    uint32_t request_urgent = 0;
+@@ -396,6 +396,12 @@ msc_compile_isolated(struct kk_device *dev, struct vk_shader_compile_info *info,
+    blob_write_uint32(&request, request_urgent);
+    blob_write_uint32(&request, msc_worker_fault_requested());
+    blob_write_uint32(&request, msc_compile_request_features(dev, emulation));
++   const bool bounds_check = msc_needs_bounds_check(info);
++   if (debug_get_option_msc_bounds_log())
++      fprintf(stderr, "LIMEN_KK_MSC bounds_check=%d ssbo_bounds=%d stage=%u path=worker\n",
++              bounds_check, msc_ssbo_bounds(info), info->stage);
++   blob_write_uint32(&request, bounds_check);
++   blob_write_uint32(&request, msc_ssbo_bounds(info));
+    blob_write_uint32(&request, info->stage);
+    blob_write_uint32(&request, state != NULL);
+    blob_write_uint32(&request, state && state->ms ? state->ms->rasterization_samples : 1);
+@@ -544,7 +550,7 @@ kk_msc_worker_run(int input, int output)
+       @autoreleasepool {
+          struct blob_reader r;
+          blob_reader_init(&r, request, size);
+-         if (blob_read_uint32(&r) != 7) { free(request); return 2; }
++         if (blob_read_uint32(&r) != 8) { free(request); return 2; }
+          uint64_t request_sequence;
+          const void *sequence_bytes = blob_read_bytes(&r, sizeof(request_sequence));
+          if (r.overrun) { free(request); return 2; }
+@@ -560,6 +566,12 @@ kk_msc_worker_run(int input, int output)
+          if (r.overrun || (features & ~MSC_COMPILE_FEATURE_MASK)) {
+             free(request); return 2;
+          }
++         const uint32_t bounds_check = blob_read_uint32(&r);
++         if (r.overrun || bounds_check > 1) { free(request); return 2; }
++         msc_worker_bounds_check = bounds_check;
++         const uint32_t ssbo_bounds = blob_read_uint32(&r);
++         if (r.overrun || ssbo_bounds > MSC_SSBO_BOUNDS_COMPONENT) { free(request); return 2; }
++         msc_worker_ssbo_bounds = ssbo_bounds;
+          struct vk_shader_compile_info info = {0};
+          info.stage = blob_read_uint32(&r);
+          bool graphics = blob_read_uint32(&r);

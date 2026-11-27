@@ -1,0 +1,335 @@
+Reference-commit: 69f1f21f0258a77046dbaeb8ed7a8ad37a683006
+
+Subject: [PATCH] kk: retain MSC vertex layouts across binding changes
+
+Separate immutable format/layout metadata from compact draw binding snapshots.
+Offset/range-only changes no longer decode formats or upload the 3 KiB layout.
+Capture binding bounds and raw descriptors in fresh command-owned heap slots;
+recorded draws never observe a later bind. The shader remains layout independent.
+
+Use a two-slot heap alignment for the 16-byte-aligned draw data, and retain a
+zero binding record for absent attributes. Preserve full-width bounds, null
+bindings, partial logical tails, instance divisors and all channel conversions.
+
+
+
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_msc_vertex.h
++++ b/src/kosmickrisp/vulkan/kk_msc_vertex.h
+@@ -32,22 +32,41 @@
+    uint32_t constant;
+ };
+ 
++/* Layout data is immutable across vertex-buffer address/range changes. */
+ struct msc_vertex_attribute {
+-   uint32_t heap_base, offset, stride, divisor;
+-   uint32_t size_lo, size_hi, format_size, instanced;
++   uint32_t binding, offset, stride, divisor;
++   uint32_t reserved[2], format_size, instanced;
+    struct msc_vertex_channel channel[4];
+ };
++
++struct msc_vertex_binding {
++   uint32_t heap_base, offset, size_lo, size_hi;
++};
++
++/* Captured in command-owned descriptor-heap slots, not the upload pool.
++ * Binding zero is a permanent null record for missing vertex attributes. */
++struct msc_vertex_draw {
++   uint32_t layout_index, reserved[3];
++   struct msc_vertex_binding bindings[];
++};
++
++/* Descriptor entries are 24 bytes.  A two-slot-aligned allocation and a
++ * 32-byte data offset make all vec4 loads from the draw block 16-byte aligned. */
++#define MSC_VERTEX_DRAW_OFFSET ALIGN_POT(sizeof(struct kk_msc_entry), 16)
+ 
+ struct msc_vertex_snapshot {
+    struct vk_vertex_input_state vi;
+    struct kk_addr_range ranges[KK_MAX_VBUFS];
+    uint16_t strides[MESA_VK_MAX_VERTEX_BINDINGS];
+-   uint32_t attributes, metadata_index;
++   uint32_t attributes, used_bindings, layout_index, metadata_index;
+ };
+ 
+ static_assert(sizeof(struct dxil_spirv_vertex_runtime_data) <=
+               MSC_VERTEX_RUNTIME_WORD * sizeof(uint32_t), "runtime overlap");
+ static_assert(sizeof(struct msc_vertex_attribute) == 96, "vertex metadata ABI");
++static_assert(sizeof(struct msc_vertex_binding) == 16, "vertex binding ABI");
++static_assert(sizeof(struct msc_vertex_draw) == 16, "vertex draw ABI");
++static_assert(2 * sizeof(struct kk_msc_entry) % 16 == 0, "heap alignment");
+ static_assert(KK_MAX_ATTRIBS == 32 && KK_MAX_VBUFS == 32, "vertex table bounds");
+ 
+ static bool
+@@ -98,9 +117,9 @@
+    return out->format_size != 0;
+ }
+ 
+-/* Runtime state is captured only when it changes.  Old heap entries and uploaded
+- * metadata remain owned by the command buffer until reset, including recordings
+- * that switch MSC/native pipelines or bind full/null/full ranges in one buffer.
++/* Layout and binding state have separate lifetimes.  Old heap entries and
++ * uploaded layouts stay owned by the command buffer until reset.  A later bind
++ * must never rewrite data referenced by an earlier recorded draw.
+  */
+ static bool
+ msc_vertex_metadata(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+@@ -113,9 +132,11 @@
+ 
+    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+    struct msc_vertex_snapshot *snapshot = cmd->msc_vertex_snapshot;
+-   if (snapshot && snapshot->attributes == attributes &&
+-       !memcmp(&snapshot->vi, dyn->vi, sizeof(snapshot->vi)) &&
+-       !memcmp(snapshot->strides, dyn->vi_binding_strides, sizeof(snapshot->strides)) &&
++   bool layout_changed = !snapshot || !snapshot->metadata_index ||
++      snapshot->attributes != attributes ||
++      memcmp(&snapshot->vi, dyn->vi, sizeof(snapshot->vi)) ||
++      memcmp(snapshot->strides, dyn->vi_binding_strides, sizeof(snapshot->strides));
++   if (!layout_changed &&
+        !memcmp(snapshot->ranges, cmd->state.gfx.vb.addr_range, sizeof(snapshot->ranges))) {
+       *metadata_index = snapshot->metadata_index;
+       if (debug_get_bool_option("LIMEN_KK_MSC_VERTEX_LOG", false))
+@@ -124,32 +145,51 @@
+    }
+ 
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+-   uint32_t used_bindings = 0, count = 1;
+-   uint32_t chunks[KK_MAX_VBUFS] = {0}, binding_base[KK_MAX_VBUFS] = {0};
+-   struct msc_vertex_attribute data[KK_MAX_ATTRIBS] = {0};
+-   u_foreach_bit(location, attributes) {
+-      for (unsigned c = 0; c < 4; c++) {
+-         data[location].channel[c].encoding = MSC_VERTEX_CONSTANT << 16;
+-         data[location].channel[c].constant = c == 3;
+-      }
+-      if (!(dyn->vi->attributes_valid & BITFIELD_BIT(location)))
+-         continue;
+-      const struct vk_vertex_attribute_state *a = &dyn->vi->attributes[location];
+-      if (a->binding >= KK_MAX_VBUFS ||
+-          !(dyn->vi->bindings_valid & BITFIELD_BIT(a->binding)) ||
+-          !msc_vertex_format_channels(a->format, &data[location])) {
+-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
+-         return false;
+-      }
+-      used_bindings |= BITFIELD_BIT(a->binding);
+-   }
+-
++   uint32_t used_bindings = layout_changed ? 0 : snapshot->used_bindings;
++   struct msc_vertex_attribute data[KK_MAX_ATTRIBS];
++   if (layout_changed) {
++      memset(data, 0, sizeof(data));
++      u_foreach_bit(location, attributes) {
++         for (unsigned c = 0; c < 4; c++) {
++            data[location].channel[c].encoding = MSC_VERTEX_CONSTANT << 16;
++            data[location].channel[c].constant = c == 3;
++         }
++         if (!(dyn->vi->attributes_valid & BITFIELD_BIT(location)))
++            continue;
++         const struct vk_vertex_attribute_state *a = &dyn->vi->attributes[location];
++         if (a->binding >= KK_MAX_VBUFS ||
++             !(dyn->vi->bindings_valid & BITFIELD_BIT(a->binding)) ||
++             !msc_vertex_format_channels(a->format, &data[location])) {
++            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
++            return false;
++         }
++         used_bindings |= BITFIELD_BIT(a->binding);
++      }
++   }
++
++   uint32_t binding_index[KK_MAX_VBUFS] = {0};
++   uint32_t binding_count = 1;
++   u_foreach_bit(binding, used_bindings)
++      binding_index[binding] = binding_count++;
++
++   size_t draw_bytes = sizeof(struct msc_vertex_draw) +
++      binding_count * sizeof(struct msc_vertex_binding);
++   uint32_t draw_slots = DIV_ROUND_UP(MSC_VERTEX_DRAW_OFFSET + draw_bytes,
++                                     sizeof(struct kk_msc_entry));
++   uint32_t count = draw_slots + layout_changed;
++   uint32_t chunks[KK_MAX_VBUFS] = {0};
+    u_foreach_bit(binding, used_bindings) {
+       const struct kk_addr_range *range = &cmd->state.gfx.vb.addr_range[binding];
+       if (!range->addr || !range->range)
+          continue;
++      /* Check the padded size before ALIGN_POT can wrap. */
++      if (range->range > UINT64_MAX - (range->addr & 3) - 3) {
++         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++         return false;
++      }
+       uint64_t size = ALIGN_POT(range->range + (range->addr & 3), 4);
+-      uint64_t n = DIV_ROUND_UP(size, MSC_VERTEX_CHUNK_SIZE);
++      uint64_t n = size / MSC_VERTEX_CHUNK_SIZE +
++                   (size % MSC_VERTEX_CHUNK_SIZE != 0);
+       if (n >= MSC_SLOTS || count > MSC_SLOTS - n) {
+          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+          return false;
+@@ -166,23 +206,67 @@
+       }
+       cmd->msc_vertex_snapshot = snapshot;
+    }
++
++   struct kk_ptr upload = {0};
++   if (layout_changed) {
++      u_foreach_bit(location, attributes & dyn->vi->attributes_valid) {
++         const struct vk_vertex_attribute_state *a = &dyn->vi->attributes[location];
++         const struct vk_vertex_binding_state *b = &dyn->vi->bindings[a->binding];
++         struct msc_vertex_attribute *out = &data[location];
++         out->binding = binding_index[a->binding];
++         out->offset = a->offset;
++         out->stride = dyn->vi_binding_strides[a->binding];
++         out->divisor = b->divisor;
++         out->instanced = b->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE;
++      }
++      upload = kk_pool_upload(cmd, data, sizeof(data), 16);
++      if (!upload.gpu)
++         return false;
++   }
++
+    simple_mtx_lock(&dev->msc->lock);
+-   uint32_t base = util_vma_heap_alloc(&dev->msc->slots, count, 1);
++   uint32_t base = util_vma_heap_alloc(&dev->msc->slots, count, 2);
+    simple_mtx_unlock(&dev->msc->lock);
+    if (!base) {
+       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+       return false;
+    }
+-   struct msc_allocation allocation = {base, count};
+-   util_dynarray_append(&cmd->msc_allocations, allocation);
++   struct msc_allocation *allocation = util_dynarray_grow(
++      &cmd->msc_allocations, struct msc_allocation, 1);
++   if (!allocation) {
++      simple_mtx_lock(&dev->msc->lock);
++      util_vma_heap_free(&dev->msc->slots, base, count);
++      simple_mtx_unlock(&dev->msc->lock);
++      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
++      return false;
++   }
++   *allocation = (struct msc_allocation){base, count};
+    struct kk_msc_entry *heap = dev->msc->heap->cpu;
+-   unsigned next = base + 1;
++   struct msc_vertex_draw *draw =
++      (void *)((char *)&heap[base] + MSC_VERTEX_DRAW_OFFSET);
++   memset(draw, 0, draw_bytes);
++   unsigned next = base + draw_slots;
++   uint32_t layout_index = snapshot->layout_index;
++   if (layout_changed) {
++      layout_index = next++;
++      heap[layout_index] = (struct kk_msc_entry) {
++         .address = upload.gpu, .metadata = sizeof(data),
++      };
++   }
++   draw->layout_index = layout_index;
++
+    u_foreach_bit(binding, used_bindings) {
+       const struct kk_addr_range *range = &cmd->state.gfx.vb.addr_range[binding];
+-      if (!chunks[binding]) continue;
+-      binding_base[binding] = next;
++      struct msc_vertex_binding *out = &draw->bindings[binding_index[binding]];
++      uint64_t logical_size = range->addr ? range->range + (range->addr & 3) : 0;
++      out->offset = range->addr & 3;
++      out->size_lo = logical_size;
++      out->size_hi = logical_size >> 32;
++      if (!chunks[binding])
++         continue;
++      out->heap_base = next;
+       uint64_t address = range->addr & ~UINT64_C(3);
+-      uint64_t size = ALIGN_POT(range->range + (range->addr & 3), 4);
++      uint64_t size = ALIGN_POT(logical_size, 4);
+       for (unsigned i = 0; i < chunks[binding]; i++) {
+          uint64_t offset = (uint64_t)i << MSC_VERTEX_CHUNK_SHIFT;
+          heap[next++] = (struct kk_msc_entry) {
+@@ -191,31 +275,26 @@
+          };
+       }
+    }
+-   u_foreach_bit(location, attributes & dyn->vi->attributes_valid) {
+-      const struct vk_vertex_attribute_state *a = &dyn->vi->attributes[location];
+-      const struct vk_vertex_binding_state *b = &dyn->vi->bindings[a->binding];
+-      const struct kk_addr_range *range = &cmd->state.gfx.vb.addr_range[a->binding];
+-      struct msc_vertex_attribute *out = &data[location];
+-      uint64_t size = range->addr ? range->range + (range->addr & 3) : 0;
+-      out->heap_base = binding_base[a->binding];
+-      out->offset = a->offset + (range->addr & 3);
+-      out->stride = dyn->vi_binding_strides[a->binding];
+-      out->divisor = b->divisor;
+-      out->size_lo = size;
+-      out->size_hi = size >> 32;
+-      out->instanced = b->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE;
+-   }
+-   struct kk_ptr upload = kk_pool_upload(cmd, data, sizeof(data), 16);
+-   if (!upload.gpu) return false;
+-   heap[base] = (struct kk_msc_entry){.address = upload.gpu, .metadata = sizeof(data)};
++   assert(next == base + count);
++   heap[base] = (struct kk_msc_entry) {
++      .address = dev->msc->heap->gpu + base * sizeof(*heap) + MSC_VERTEX_DRAW_OFFSET,
++      .metadata = draw_bytes,
++   };
++
+    snapshot->vi = *dyn->vi;
+    memcpy(snapshot->ranges, cmd->state.gfx.vb.addr_range, sizeof(snapshot->ranges));
+    memcpy(snapshot->strides, dyn->vi_binding_strides, sizeof(snapshot->strides));
+    snapshot->attributes = attributes;
++   snapshot->used_bindings = used_bindings;
++   snapshot->layout_index = layout_index;
+    snapshot->metadata_index = *metadata_index = base;
+-   if (debug_get_bool_option("LIMEN_KK_MSC_VERTEX_LOG", false))
+-      fprintf(stderr, "LIMEN_KK_MSC_VERTEX metadata=upload entries=%u bytes=%zu\n",
+-              count, sizeof(data));
++   if (debug_get_bool_option("LIMEN_KK_MSC_VERTEX_LOG", false)) {
++      if (layout_changed)
++         fprintf(stderr, "LIMEN_KK_MSC_VERTEX metadata=upload entries=%u bytes=%zu\n",
++                 count, sizeof(data));
++      fprintf(stderr, "LIMEN_KK_MSC_VERTEX metadata=bindings entries=%u bytes=%zu layout_reused=%u\n",
++              count, draw_bytes, !layout_changed);
++   }
+    return true;
+ }
+ 
+@@ -292,9 +371,21 @@
+    nir_def *metadata = nir_load_vulkan_descriptor(b, 2, 32,
+       nir_vec2(b, metadata_index, nir_imm_int(b, 0)),
+       .desc_type = nir_descriptor_type_uniform_buffer);
+-   nir_def *cbv = nir_channel(b, metadata, 0);
++   nir_def *draw_cbv = nir_channel(b, metadata, 0);
++   nir_def *layout_index = nir_load_ubo(b, 1, 32, draw_cbv, nir_imm_int(b, 0),
++      .align_mul = 16, .range = sizeof(uint32_t));
++   nir_def *layout = nir_load_vulkan_descriptor(b, 2, 32,
++      nir_vec2(b, layout_index, nir_imm_int(b, 0)),
++      .desc_type = nir_descriptor_type_uniform_buffer);
++   nir_def *cbv = nir_channel(b, layout, 0);
+    nir_def *h0 = msc_vertex_load_metadata(b, cbv, location, 0);
+    nir_def *h1 = msc_vertex_load_metadata(b, cbv, location, 16);
++   nir_def *binding_offset = nir_iadd_imm(b,
++      nir_imul_imm(b, nir_channel(b, h0, 0), sizeof(struct msc_vertex_binding)),
++      sizeof(struct msc_vertex_draw));
++   nir_def *binding = nir_load_ubo(b, 4, 32, draw_cbv, binding_offset,
++      .align_mul = 16, .range = sizeof(struct msc_vertex_draw) +
++         (KK_MAX_VBUFS + 1) * sizeof(struct msc_vertex_binding));
+    nir_def *divisor = nir_channel(b, h0, 3);
+    nir_def *instance = nir_udiv(b, nir_load_instance_id(b),
+       nir_umax(b, divisor, nir_imm_int(b, 1)));
+@@ -304,11 +395,12 @@
+       instance, nir_load_vertex_id(b));
+    nir_def *offset = nir_iadd(b,
+       nir_imul(b, nir_u2u64(b, element), nir_u2u64(b, nir_channel(b, h0, 2))),
+-      nir_u2u64(b, nir_channel(b, h0, 1)));
+-   nir_def *size = nir_pack_64_2x32(b, nir_channels(b, h1, 3));
++      nir_iadd(b, nir_u2u64(b, nir_channel(b, h0, 1)),
++                   nir_u2u64(b, nir_channel(b, binding, 1))));
++   nir_def *size = nir_pack_64_2x32(b, nir_channels(b, binding, 12));
+    nir_def *bytes = nir_u2u64(b, nir_channel(b, h1, 2));
+    nir_def *valid = nir_iand(b, location_valid,
+-      nir_iand(b, nir_ine_imm(b, nir_channel(b, h0, 0), 0),
++      nir_iand(b, nir_ine_imm(b, nir_channel(b, binding, 0), 0),
+          nir_iand(b, nir_uge(b, size, bytes),
+                       nir_uge(b, nir_isub(b, size, bytes), offset))));
+    nir_def *channels[4], *raw[4], *word_shift[4];
+@@ -322,7 +414,7 @@
+    for (unsigned i = 0; i < intr->num_components; i++) {
+       nir_def *component_offset = nir_iadd(b, offset,
+          nir_u2u64(b, nir_channel(b, channels[i], 0)));
+-      nir_def *heap_index = nir_iadd(b, nir_channel(b, h0, 0),
++      nir_def *heap_index = nir_iadd(b, nir_channel(b, binding, 0),
+          nir_u2u32(b, nir_ushr_imm(b, component_offset, MSC_VERTEX_CHUNK_SHIFT)));
+       nir_def *descriptor = nir_load_vulkan_descriptor(b, 2, 32,
+          nir_vec2(b, heap_index, nir_imm_int(b, 0)),

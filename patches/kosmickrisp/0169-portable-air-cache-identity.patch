@@ -1,0 +1,31 @@
+kk: keep portable AIR cache identity independent of the host GPU and OS
+
+The exact converter, codegen identity and enabled-device feature mask still
+bind every record. Device-specific Metal archives keep their independent
+GPU/OS validation. Required by curated portable AIR packages, local only.
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -327,7 +327,6 @@
+    if (!self) return nil;
+    disabled = debug_get_bool_option("MESA_SHADER_CACHE_DISABLE", false);
+    struct kk_physical_device *pdev = kk_device_physical(dev);
+-   id<MTLDevice> metal = (id<MTLDevice>)dev->mtl_handle;
+    struct blob b;
+    blob_init(&b);
+    const char abi[] = "limen-msc-cache-v6-sm66-val18-root32-runtime256-metal3-bounds-minlod-bias-naninf-pullv2-bdav1-coherentv1-sparsestatusv1-minlodv3-samplerorder-texelmirrorv2-customborderv2";
+@@ -336,12 +335,8 @@
+     * are enabled. Use the same bounded profile as the isolated worker. */
+    blob_write_uint32(&b, msc_compile_features(&dev->vk.enabled_features));
+    blob_write_bytes(&b, pdev->vk.properties.pipelineCacheUUID, VK_UUID_SIZE);
+-   blob_write_bytes(&b, pdev->vk.properties.deviceUUID, VK_UUID_SIZE);
+    blob_write_bytes(&b, kk_msc_identity(), 32);
+-   const char *os = NSProcessInfo.processInfo.operatingSystemVersionString.UTF8String;
+-   blob_write_bytes(&b, os, strlen(os) + 1);
+-   const char *arch = metal.architecture.name.UTF8String;
+-   if (arch) blob_write_bytes(&b, arch, strlen(arch) + 1);
++   /* AIR is portable. Final Metal archives retain their exact GPU/OS keys. */
+    if (b.out_of_memory || b.size > UINT32_MAX) {
+       blob_finish(&b);
+       [self release];

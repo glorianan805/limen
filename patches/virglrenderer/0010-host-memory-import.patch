@@ -1,0 +1,377 @@
+Tracks-upstream: https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1685
+Upstream-head: 99697d77c56bbf2fedbdb974e7cbc0a4f88a941c
+Base: UTM a2c0dbada964 + Limen patches 0001-0009.
+Checked: 2026-10-01 UTC; review requests separate addition and cleanup.
+Adds host-memory import while preserving explicit device-local exports.
+Cross-context SHM import is not implemented or qualified.
+Generated-by: LLM
+
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index 1d099111..e6238308 100644
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -140,6 +140,7 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+    uint32_t ext_count = args->pCreateInfo->enabledExtensionCount;
+    ext_count += physical_dev->EXT_external_memory_metal;
+    ext_count += physical_dev->EXT_metal_objects;
++   ext_count += physical_dev->use_host_memory_import;
+    ext_count += physical_dev->KHR_portability_subset;
+    ext_count += physical_dev->KHR_external_memory_fd;
+    ext_count += physical_dev->EXT_external_memory_dma_buf;
+@@ -152,8 +153,11 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+       }
+ 
+       ext_count = 0;
++      bool has_external_memory_host = false;
+       for (uint32_t i = 0; i < args->pCreateInfo->enabledExtensionCount; i++) {
+          const char *name = args->pCreateInfo->ppEnabledExtensionNames[i];
++         if (!strcmp(name, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME))
++            has_external_memory_host = true;
+ 
+          if (physical_dev->is_dma_buf_emulated &&
+              (!strcmp(name, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) ||
+@@ -171,6 +175,8 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+ 
+       if (physical_dev->EXT_external_memory_metal)
+          exts[ext_count++] = "VK_EXT_external_memory_metal";
++      if (physical_dev->use_host_memory_import && !has_external_memory_host)
++         exts[ext_count++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
+       if (physical_dev->EXT_metal_objects)
+          exts[ext_count++] = "VK_EXT_metal_objects";
+       if (physical_dev->KHR_portability_subset)
+@@ -212,6 +218,18 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+    if (physical_dev->EXT_external_memory_metal)
+       dev->mtl_device =
+          vkr_metal_get_device(dev->base.handle.device, vk->GetDeviceProcAddr);
++   if (physical_dev->use_host_memory_import) {
++      dev->GetMemoryHostPointerPropertiesEXT =
++         (PFN_vkGetMemoryHostPointerPropertiesEXT)vk->GetDeviceProcAddr(
++            dev->base.handle.device, "vkGetMemoryHostPointerPropertiesEXT");
++      if (!dev->GetMemoryHostPointerPropertiesEXT) {
++         dev->proc_table.DestroyDevice(dev->base.handle.device, NULL);
++         free(exts);
++         free(dev);
++         args->ret = VK_ERROR_EXTENSION_NOT_PRESENT;
++         return;
++      }
++   }
+ 
+    free(exts);
+ 
+@@ -245,6 +263,13 @@ vkr_device_object_destroy(struct vkr_context *ctx,
+ 
+    assert(vkr_device_should_track_object(obj));
+ 
++   /* Imported pointers must outlive their Vulkan memory even when teardown
++    * occurs outside the command worker. */
++   const bool free_imported_memory = obj->type == VK_OBJECT_TYPE_DEVICE_MEMORY &&
++      ((struct vkr_device_memory *)obj)->shm && !ctx->on_worker_thread;
++   if (free_imported_memory)
++      vk->FreeMemory(device, obj->handle.device_memory, NULL);
++
+    if (ctx->on_worker_thread) {
+       switch (obj->type) {
+       case VK_OBJECT_TYPE_SEMAPHORE:
+diff --git a/src/venus/vkr_device.h b/src/venus/vkr_device.h
+index f7de555c..4df3fe92 100644
+--- a/src/venus/vkr_device.h
++++ b/src/venus/vkr_device.h
+@@ -28,6 +28,7 @@ struct vkr_device {
+    struct list_head objects;
+ 
+    void *mtl_device;
++   PFN_vkGetMemoryHostPointerPropertiesEXT GetMemoryHostPointerPropertiesEXT;
+ };
+ VKR_DEFINE_OBJECT_CAST(device, VK_OBJECT_TYPE_DEVICE, VkDevice)
+ 
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index 4048ae1c..e9d3e4d8 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -10,6 +10,7 @@
+ #include "venus-protocol/vn_protocol_renderer_transport.h"
+ 
+ #include "vkr_device_memory_gen.h"
++#include "vkr_host_memory.h"
+ #include "vkr_metal_helpers.h"
+ #include "vkr_physical_device.h"
+ 
+@@ -298,8 +299,10 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    int udmabuf_fd = -1;
+    void *gbm_bo = NULL;
+    struct vkr_mtl_shm *mtl_shm = NULL;
++   struct vkr_shm *shm = NULL;
+    VkExportMemoryAllocateInfo local_export_info;
+    VkImportMemoryMetalHandleInfoEXT local_metal_import;
++   VkImportMemoryHostPointerInfoEXT local_host_import;
+ 
+    /* The Metal path is the only way this host can hand memory out as an fd, so it
+     * has to cover everything the guest may want an fd for: host visible memory,
+@@ -312,7 +315,53 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+                                    ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ||
+                                     might_export);
+ 
+-   if (force_metal_import) {
++   if (physical_dev->use_host_memory_import && !res_info &&
++       ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) || might_export)) {
++      /* Keep explicit device-local exports: desktop scanout uses them too.
++       * These guest fd handles are transport emulation, not host exports. */
++      if (export_info) {
++         if (export_info->handleTypes &
++             ~(VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT |
++               VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)) {
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
++         void *prev = vkr_find_prev_struct(
++            alloc_info, VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO);
++         vkr_pnext_set_next(prev, export_info->pNext);
++         export_info = NULL;
++      }
++      shm = vkr_shm_alloc(alloc_info->allocationSize,
++                          physical_dev->min_imported_host_pointer_alignment);
++      if (!shm) {
++         args->ret = VK_ERROR_OUT_OF_HOST_MEMORY;
++         return;
++      }
++      VkMemoryHostPointerPropertiesEXT host_props = {
++         .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
++      };
++      args->ret = dev->GetMemoryHostPointerPropertiesEXT(
++         dev->base.handle.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++         shm->ptr, &host_props);
++      /* Never pick a different type behind the guest's back. Its selected
++       * type must satisfy both resource requirements and pointer properties. */
++      if (args->ret == VK_SUCCESS &&
++          !(host_props.memoryTypeBits & (1u << mem_type_index)))
++         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      if (args->ret != VK_SUCCESS) {
++         vkr_shm_free(shm);
++         return;
++      }
++      local_host_import = (VkImportMemoryHostPointerInfoEXT){
++         .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
++         .pNext = alloc_info->pNext,
++         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++         .pHostPointer = shm->ptr,
++      };
++      alloc_info->pNext = &local_host_import;
++      alloc_info->allocationSize = shm->size;
++      valid_fd_types = 1 << VIRGL_RESOURCE_FD_SHM;
++   } else if (force_metal_import) {
+       if (export_info) {
+          /* Strip export info since valid_fd_types can only be shm here.  The
+           * guest asks for a dma_buf export when dma_buf is emulated, which
+@@ -433,6 +482,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+       if (gbm_bo)
+          vkr_gbm_bo_destroy(gbm_bo);
+       vkr_mtl_shm_free(mtl_shm);
++      vkr_shm_free(shm);
+       return;
+    }
+ 
+@@ -443,6 +493,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    mem->udmabuf_fd = udmabuf_fd;
+    mem->gbm_bo = gbm_bo;
+    mem->mtl_shm = mtl_shm;
++   mem->shm = shm;
+    mem->allocation_size = alloc_info->allocationSize;
+    mem->memory_type_index = mem_type_index;
+ }
+@@ -456,8 +507,10 @@ vkr_dispatch_vkFreeMemory(struct vn_dispatch_context *dispatch,
+    if (!mem)
+       return;
+ 
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   vkr_device_memory_destroy_driver_handle(dispatch->data, args);
+    vkr_device_memory_release(mem);
+-   vkr_device_memory_destroy_and_remove(dispatch->data, args);
++   vkr_device_remove_object(dispatch->data, dev, &mem->base);
+ }
+ 
+ static void
+@@ -551,6 +604,7 @@ vkr_context_init_device_memory_dispatch(struct vkr_context *ctx)
+ void
+ vkr_device_memory_release(struct vkr_device_memory *mem)
+ {
++   vkr_shm_free(mem->shm);
+    vkr_mtl_shm_free(mem->mtl_shm);
+    if (mem->gbm_bo)
+       vkr_gbm_bo_destroy(mem->gbm_bo);
+@@ -589,6 +643,21 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+                                       : VIRGL_RENDERER_MAP_CACHE_WC;
+    }
+ 
++   if (mem->shm) {
++      if (blob_size > mem->shm->size)
++         return false;
++      const int fd = os_dupfd_cloexec(mem->shm->fd);
++      if (fd < 0)
++         return false;
++      mem->exported = true;
++      *out_blob = (struct virgl_context_blob){
++         .type = VIRGL_RESOURCE_FD_SHM,
++         .u.fd = fd,
++         .map_info = map_info,
++      };
++      return true;
++   }
++
+    if (mem->mtl_shm && mem->mtl_shm->shm_fd >= 0) {
+       mem->exported = true;
+       *out_blob = (struct virgl_context_blob){
+diff --git a/src/venus/vkr_device_memory.h b/src/venus/vkr_device_memory.h
+index 32599664..282730e3 100644
+--- a/src/venus/vkr_device_memory.h
++++ b/src/venus/vkr_device_memory.h
+@@ -10,6 +10,7 @@
+ 
+ struct gbm_bo;
+ struct vkr_mtl_shm;
++struct vkr_shm;
+ 
+ struct vkr_device_memory {
+    struct vkr_object base;
+@@ -29,6 +30,7 @@ struct vkr_device_memory {
+ 
+    /* Metal buffer backed by POSIX shared memory */
+    struct vkr_mtl_shm *mtl_shm;
++   struct vkr_shm *shm;
+ 
+    uint64_t allocation_size;
+    uint32_t memory_type_index;
+diff --git a/src/venus/vkr_host_memory.h b/src/venus/vkr_host_memory.h
+new file mode 100644
+index 00000000..b33851cb
+--- /dev/null
++++ b/src/venus/vkr_host_memory.h
+@@ -0,0 +1,77 @@
++/* SPDX-License-Identifier: MIT
++ * POSIX shared backing for VK_EXT_external_memory_host. */
++#ifndef VKR_HOST_MEMORY_H
++#define VKR_HOST_MEMORY_H
++
++#include <stdint.h>
++#include <stdlib.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#include "util/anon_file.h"
++
++struct vkr_shm {
++   int fd;
++   void *ptr;
++   size_t size;
++};
++
++static inline struct vkr_shm *
++vkr_shm_alloc(uint64_t size, uint64_t min_alignment)
++{
++   const uint64_t page_size = getpagesize();
++   const uint64_t alignment = MAX2(page_size, min_alignment);
++   /* Vulkan guarantees a power of two. Fail closed on invalid host data and
++    * on size_t/off_t overflow before truncating or reserving address space. */
++   if (!size || !alignment || (alignment & (alignment - 1)) ||
++       alignment > SIZE_MAX || size > INT64_MAX - (alignment - 1))
++      return NULL;
++   const uint64_t aligned_size = (size + alignment - 1) & ~(alignment - 1);
++   if (aligned_size > SIZE_MAX - alignment)
++      return NULL;
++
++   struct vkr_shm *shm = calloc(1, sizeof(*shm));
++   if (!shm)
++      return NULL;
++   shm->fd = os_create_anonymous_file(aligned_size, "vkr-host-mem");
++   if (shm->fd < 0) {
++      free(shm);
++      return NULL;
++   }
++
++   /* Reserve first, then replace only our own pages with the shared mapping.
++    * mmap(NULL) alone only guarantees page alignment, not driver alignment. */
++   const size_t reserved_size = aligned_size + alignment;
++   void *reservation = mmap(NULL, reserved_size, PROT_NONE,
++                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++   if (reservation == MAP_FAILED)
++      goto fail;
++   const uintptr_t base = (uintptr_t)reservation;
++   const uintptr_t aligned_base = (base + alignment - 1) & ~(alignment - 1);
++   shm->ptr = mmap((void *)aligned_base, aligned_size, PROT_READ | PROT_WRITE,
++                   MAP_SHARED | MAP_FIXED, shm->fd, 0);
++   if (shm->ptr == MAP_FAILED) {
++      munmap(reservation, reserved_size);
++      goto fail;
++   }
++   const size_t prefix = aligned_base - base;
++   if (prefix)
++      munmap(reservation, prefix);
++   munmap((char *)shm->ptr + aligned_size, reserved_size - prefix - aligned_size);
++   shm->size = aligned_size;
++   return shm;
++fail:
++   close(shm->fd);
++   free(shm);
++   return NULL;
++}
++
++static inline void
++vkr_shm_free(struct vkr_shm *shm)
++{
++   if (!shm)
++      return;
++   munmap(shm->ptr, shm->size);
++   close(shm->fd);
++   free(shm);
++}
++#endif
+diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+index e8558156..434c5224 100644
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -290,6 +290,8 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
+          physical_dev->EXT_external_memory_metal = true;
+       else if (!strcmp(props->extensionName, "VK_EXT_metal_objects"))
+          physical_dev->EXT_metal_objects = true;
++      else if (!strcmp(props->extensionName, "VK_EXT_external_memory_host"))
++         physical_dev->EXT_external_memory_host = true;
+       else if (!strcmp(props->extensionName, "VK_KHR_portability_subset"))
+          physical_dev->KHR_portability_subset = true;
+ 
+@@ -311,8 +313,23 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
+     */
+    VkExtensionProperties prop;
+    uint32_t emulated_count = 0;
++   physical_dev->use_host_memory_import = physical_dev->EXT_external_memory_host &&
++      !physical_dev->KHR_external_memory_fd && !physical_dev->EXT_external_memory_dma_buf;
++   if (physical_dev->use_host_memory_import) {
++      VkPhysicalDeviceExternalMemoryHostPropertiesEXT host_props = {
++         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT,
++      };
++      VkPhysicalDeviceProperties2 props = {
++         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
++         .pNext = &host_props,
++      };
++      vk->GetPhysicalDeviceProperties2(handle, &props);
++      physical_dev->min_imported_host_pointer_alignment =
++         host_props.minImportedHostPointerAlignment;
++   }
+    physical_dev->is_dma_buf_emulated =
+-      !physical_dev->EXT_external_memory_dma_buf && physical_dev->EXT_external_memory_metal;
++      physical_dev->use_host_memory_import ||
++      (!physical_dev->EXT_external_memory_dma_buf && physical_dev->EXT_external_memory_metal);
+    emulated_count += 2 * physical_dev->is_dma_buf_emulated;
+    emulated_count += !physical_dev->EXT_image_drm_format_modifier;
+    emulated_count += !physical_dev->EXT_queue_family_foreign;
+diff --git a/src/venus/vkr_physical_device.h b/src/venus/vkr_physical_device.h
+index 82afa94d..d6ac3c8c 100644
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -31,6 +31,9 @@ struct vkr_physical_device {
+ 
+    bool EXT_external_memory_metal;
+    bool EXT_metal_objects;
++   bool EXT_external_memory_host;
++   bool use_host_memory_import;
++   VkDeviceSize min_imported_host_pointer_alignment;
+ 
+    VkPhysicalDeviceMemoryProperties memory_properties;
+    VkPhysicalDeviceIDProperties id_properties;

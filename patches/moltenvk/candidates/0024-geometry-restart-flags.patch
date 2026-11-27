@@ -1,0 +1,50 @@
+Subject: [LOCAL CANDIDATE] Respect disabled restart in geometry index reads
+
+Apply after canonical patches and 0023. Keep the DrawInfo ABI unchanged:
+indexed bit 0 selects index reads, bit 1 enables restart, bit 2 retains UINT8
+identity after the bind-time widening. Disabled restart must preserve maximum
+index values as vertices, including UINT8 widened to 0xffff.
+Invalidate previous generated geometry code with cache UUID tag 4c4d0002.
+Checked 2026-10-06 UTM main 8961682137e3db280100bb7b2b2645153610e560;
+Khronos main fae55a18779ee59da2cc5373a367a0282779c171 lacks this mesh path.
+Local only; user rewrites/submits. No MoltenVK AI rule found; SPIRV-Cross
+allows reviewed AI assistance. This does not implement geometry strip restart
+segmentation, first/base vertex or indirect geometry drawing.
+
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+index ea656405..8087982b 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+@@ -654,2 +654,3 @@ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
+-					drawInfo.indexed = true;
++					drawInfo.indexed = 1 | (cmdEncoder->getState().vkGraphics().isPrimitiveRestartEnabled() ? 2 : 0)
++                        | (ibb.vkIndexType == VK_INDEX_TYPE_UINT8 ? 4 : 0);
+ 					drawInfo.indexSize = (int)idxSize;
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+index d4252fcf..bf9ea9d2 100644
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -2033,3 +2033,3 @@ void CompilerMSL::emit_mesh_wrapper()
+ 			vertexIndex = ((constant uchar *)drawInfo->indexBuffer)[inputIndex];
+-			if (vertexIndex == 0xff) {
++			if ((drawInfo->indexed & 2) && vertexIndex == 0xff) {
+ 				return;
+@@ -2038,3 +2038,4 @@ void CompilerMSL::emit_mesh_wrapper()
+ 			vertexIndex = ((constant ushort *)drawInfo->indexBuffer)[inputIndex];
+-			if (vertexIndex == 0xffff) {
++			if (!(drawInfo->indexed & 2) && (drawInfo->indexed & 4) && vertexIndex == 0xffff) vertexIndex = 0xff;
++			if ((drawInfo->indexed & 2) && vertexIndex == 0xffff) {
+ 				return;
+@@ -2043,3 +2044,3 @@ void CompilerMSL::emit_mesh_wrapper()
+ 			vertexIndex = ((constant uint *)drawInfo->indexBuffer)[inputIndex];
+-			if (vertexIndex == 0xffffffff) {
++			if ((drawInfo->indexed & 2) && vertexIndex == 0xffffffff) {
+ 				return;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -3299,3 +3299,3 @@
+ 	// Limen archive schema: reject caches missing fork/depth-clip options.
+-	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d0001);
++	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d0002);
+ }

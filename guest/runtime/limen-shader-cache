@@ -1,0 +1,1925 @@
+#!/usr/bin/python3 -I
+"""Shared game/replay cache policy. Never put saves or prefixes under this root.
+
+The configurable 16 GiB high-water cleanup runs between launches and skips
+leased namespaces; it is not a filesystem quota on a running driver. Mesa uses
+the same configured byte budget. Driver UUIDs/formats own compatibility, so changing
+an app's install path, worker PID or bundle location doesn't invalidate data.
+"""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zlib
+
+APIS = ('VULKAN', 'OPENGL', 'D3D8', 'D3D9', 'D3D10', 'D3D11', 'D3D12')
+BUDGET = 16 * 1024**3
+DXVK_LIBRARIES = tuple(Path('/opt/limen/proton/files/lib/wine/dxvk') / arch / 'd3d11.dll'
+                       for arch in ('aarch64-windows', 'i386-windows'))
+
+
+def cache_budget(env):
+    value = env.get('LIMEN_SHADER_CACHE_BUDGET_MB', str(BUDGET // 1024**2))
+    if not re.fullmatch(r'[1-9][0-9]*', value):
+        raise ValueError('LIMEN_SHADER_CACHE_BUDGET_MB must be a positive integer')
+    return int(value) * 1024**2
+
+
+def root(env):
+    return Path(env.get('XDG_CACHE_HOME', str(Path(env['HOME']) / '.cache'))) / 'limen/shaders/v1'
+
+
+def valid_recording_id(appid):
+    return isinstance(appid, str) and bool(
+        re.fullmatch(r'exe-[0-9a-f]{64}', appid) or
+        (re.fullmatch(r'[1-9][0-9]{0,9}', appid) and int(appid) <= 0xffffffff))
+
+
+def launch_identity(appid, program):
+    if valid_recording_id(appid):
+        return appid
+    return 'exe-' + hashlib.sha256(os.fsencode(os.path.realpath(program))).hexdigest()
+
+
+def title_id(appid, program):
+    if valid_recording_id(appid) and not appid.startswith('exe-'):
+        return 'steam-' + appid
+    # Keep existing portable cache locations while using the full executable
+    # identity in recording manifests and per-app settings.
+    return 'portable-' + launch_identity(appid, program)[4:28]
+
+
+def policy(env):
+    keys = ['LIMEN_API_' + api + '_PROFILE' for api in APIS]
+    keys += ['LIMEN_VULKAN_LANE', 'LIMEN_GAME_GRAPHICS_PROFILE', 'LIMEN_DESKTOP_PROFILE']
+    return hashlib.sha256(json.dumps({k: env.get(k, '') for k in keys}, sort_keys=True).encode()).hexdigest()
+
+
+def saved_route_apis(env, appid):
+    # The newest matching receipt can still be in a pre-migration product arm.
+    base = root(env)
+    name = title_id(appid, '') + '.json'
+    receipts = [base / 'routes' / name]
+    if env.get('LIMEN_COMPILE_CACHE_ISOLATED') != '1':
+        receipts.extend((base.parents[2] / 'limen-compile-arms').glob(
+            'fast-*-draw-*-gpl-*/limen/shaders/v1/routes/' + name))
+    matching = []
+    for receipt in receipts:
+        try:
+            saved = json.loads(receipt.read_text())
+            apis = saved['apis'].split()
+            if saved['policy'] == policy(env) and all(api.upper() in APIS for api in apis):
+                matching.append((receipt.stat().st_mtime_ns, ' '.join(apis)))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+    return max(matching)[1] if matching else None
+
+
+def replay_apis(env, appid):
+    saved = saved_route_apis(env, appid)
+    if saved is not None:
+        return saved
+    # Before a title's first launch we can warm an unambiguous Vulkan lane.
+    # Different per-API lanes require a game receipt; native Vulkan replay
+    # cannot tell which Windows API originally produced a pipeline.
+    d3d11 = env.get('LIMEN_API_D3D11_PROFILE') or env.get('LIMEN_GAME_GRAPHICS_PROFILE') or 'dxvk-' + env.get('LIMEN_VULKAN_LANE', '')
+    if d3d11 == 'dxmt':
+        raise ValueError('title-needs-game-route-receipt:DXMT-has-no-Vulkan-replay')
+    lanes = {value.rsplit('-', 1)[-1] for key, value in env.items()
+             if key.startswith('LIMEN_API_') and key.endswith('_PROFILE')
+             and value.endswith(('-moltenvk', '-kosmickrisp', '-lavapipe'))}
+    lanes.add(d3d11.rsplit('-', 1)[-1])
+    lanes.add(env.get('LIMEN_VULKAN_LANE', ''))
+    if len(lanes) != 1 or '' in lanes:
+        raise ValueError('title-needs-game-route-receipt:multiple-API-lanes')
+    return ''
+
+
+def non_vulkan_route(env):
+    return (not env.get('VN_LIMEN_HOST_LANE')
+            and not env.get('VK_DRIVER_FILES', '').endswith('/lvp_icd.json')
+            and env.get('LIMEN_GRAPHICS_PROFILE') in (
+                'dxmt', 'opengl-virgl', 'wined3d', 'wined3d-gl',
+                'virgl-cgl', 'opengl-software', 'wined3d-llvmpipe'))
+
+
+def cache_tree_files(directory):
+    """Never follow links out of a title/lane cache during migration."""
+    if directory.is_symlink():
+        raise ValueError('cache migration refuses symlinks: ' + str(directory))
+    if not directory.exists():
+        return []
+    files = []
+    for parent, directories, names in os.walk(directory, followlinks=False):
+        for name in directories + names:
+            path = Path(parent) / name
+            if path.is_symlink():
+                raise ValueError('cache migration refuses symlinks: ' + str(path))
+        files.extend(Path(parent) / name for name in names
+                     if stat.S_ISREG((Path(parent) / name).lstat().st_mode))
+    return files
+
+
+def publish_cache_tree(source, destination, *, preserve_existing=False):
+    """Publish a whole cache unit; never mix DXVK LUT/bin or corpus files."""
+    if destination.is_symlink() or destination.parent.is_symlink():
+        raise ValueError('cache destination is a symlink')
+    if destination.exists() and any(destination.iterdir()) and not preserve_existing:
+        return False
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = Path(tempfile.mkdtemp(prefix='.arm-seed-', dir=destination.parent))
+    try:
+        for path in cache_tree_files(source):
+            target = temporary / path.relative_to(source)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            stable_copy(path, target)
+        preserved = None
+        if destination.exists():
+            if any(destination.iterdir()):
+                archive = destination.parent / 'legacy-preserved'
+                archive.mkdir(exist_ok=True)
+                if archive.is_symlink():
+                    raise ValueError('cache preservation directory is a symlink')
+                preserved = Path(tempfile.mkdtemp(prefix=destination.name + '-', dir=archive))
+                preserved.rmdir()
+                os.rename(destination, preserved)
+                print(f'LIMEN_SHADER_CACHE_SEED:preserved={preserved}', file=sys.stderr)
+            else:
+                destination.rmdir()
+        try:
+            os.rename(temporary, destination)
+        except OSError:
+            if preserved is not None:
+                os.rename(preserved, destination)
+            raise
+    finally:
+        if temporary.exists():
+            shutil.rmtree(temporary)
+    return True
+
+
+def dxvk_cache_compatible(directory):
+    """The current LUT format embeds the exact DXVK build's version string.
+
+    Check against the installed DLL's literal, just as DXVK checks its LUT.
+    Older state-cache formats remain the owning DXVK version's responsibility.
+    Never stitch LUTs and binaries from different cache roots together.
+    """
+    versions = set()
+    for lut in directory.glob('*.dxvk.lut'):
+        with lut.open('rb') as stream:
+            header = stream.read(6)
+            if len(header) != 6 or header[:4] != b'DXVK':
+                return False
+            length, = struct.unpack('<H', header[4:])
+            version = stream.read(length)
+            if not 0 < length <= 1024 or len(version) != length or b'\0' in version:
+                return False
+            versions.add(version)
+        if not lut.with_suffix('.bin').is_file():
+            return False
+    if not versions:
+        return True
+    binaries = []
+    for library in DXVK_LIBRARIES:
+        try:
+            if regular_file(library).st_size <= 64 * 1024**2:
+                binaries.append(library.read_bytes())
+        except OSError:
+            pass
+    return all(any(b'\0' + version + b'\0' in binary for binary in binaries) for version in versions)
+
+
+def seed_legacy_arms(env, title, lane):
+    """Recover old product arms once, without deleting or overwriting originals.
+
+    Size ranks warmth, not compatibility: DXVK versions and Mesa/driver keys
+    still validate their own data. Keep each component and recording set whole.
+    Explicit measurement arms opt out, including import back into normal play.
+    """
+    if env.get('LIMEN_COMPILE_CACHE_ISOLATED') == '1':
+        return
+    base = root(env)
+    destination = base / title / lane
+    cache = base.parents[2]
+    if any((cache / Path(*destination.relative_to(cache).parts[:i])).is_symlink()
+           for i in range(len(destination.relative_to(cache).parts) + 1)):
+        raise ValueError('cache destination path is a symlink')
+    marker = destination / '.legacy-arms-v1'
+    if marker.exists():
+        return
+    arms = base.parents[2] / 'limen-compile-arms'
+    if not arms.exists():
+        return
+    if arms.is_symlink():
+        raise ValueError('legacy cache arms directory is a symlink')
+    # Lock the destination against active game/replay writers and eviction.
+    with (destination / '.lease').open('a') as target_lease:
+        try:
+            fcntl.flock(target_lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print('LIMEN_SHADER_CACHE_SEED:deferred=active-destination', file=sys.stderr)
+            return
+        if marker.exists():
+            return
+        sources, leases = [], []
+        complete = True
+        try:
+            for arm in sorted(arms.iterdir()):
+                if not re.fullmatch(r'fast-[01]-draw-(off|skip-until-ready|bounded)-gpl-(off|on|auto)', arm.name):
+                    continue
+                source = arm / 'limen/shaders/v1' / title / lane
+                # Check every path component, not just the leaf directory.
+                if any((arms / Path(*source.relative_to(arms).parts[:i])).is_symlink()
+                       for i in range(len(source.relative_to(arms).parts) + 1)):
+                    raise ValueError('legacy cache path is a symlink')
+                if not source.is_dir():
+                    continue
+                lease = (source / '.lease').open('a')
+                leases.append(lease)
+                try:
+                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    complete = False
+                    print(f'LIMEN_SHADER_CACHE_SEED:deferred=active-source:path={source}', file=sys.stderr)
+                    continue
+                sources.append(source)
+            for component in ('mesa', 'dxvk', 'vkd3d'):
+                candidates = [(sum(p.stat().st_size for p in cache_tree_files(s / component)), s / component)
+                              for s in [destination, *sources]]
+                for size, source in sorted(candidates, key=lambda row: (
+                        -row[0], row[1] != destination / component, str(row[1]))):
+                    if component == 'dxvk' and size and not dxvk_cache_compatible(source):
+                        print(f'LIMEN_SHADER_CACHE_SEED:skipped=DXVK-version-mismatch:source={source}', file=sys.stderr)
+                        continue
+                    if source == destination / component:
+                        break
+                    if size and publish_cache_tree(source, destination / component, preserve_existing=True):
+                        print(f'LIMEN_SHADER_CACHE_SEED:component={component}:bytes={size}:source={source}', file=sys.stderr)
+                        break
+            # Sets are independent replay jobs with their own device profiles.
+            # A name collision keeps the existing complete set, never a mixture.
+            for source in sources:
+                recordings = source / 'recordings'
+                if recordings.is_symlink():
+                    raise ValueError('legacy recording store is a symlink')
+                for recording in sorted(recordings.glob('capture-*')):
+                    if publish_cache_tree(recording, destination / 'recordings' / recording.name):
+                        print(f'LIMEN_SHADER_CACHE_SEED:component=recording:source={recording}', file=sys.stderr)
+            if complete:
+                marker.write_text('Original arms and replaced components retained; recording collisions keep the destination.\n')
+        finally:
+            for lease in leases:
+                lease.close()
+
+
+def environment(env, appid, program, replay):
+    if env.get('LIMEN_STEAM_DRIVER_PROBE') == '1':
+        print('LIMEN_SHADER_CACHE:Steam-driver-probe:preserve-discovery-directory', file=sys.stderr)
+        return {}
+    lane = env.get('VN_LIMEN_HOST_LANE', '')
+    if env.get('VK_DRIVER_FILES', '').endswith('/lvp_icd.json'):
+        lane = 'lavapipe'
+    if non_vulkan_route(env):
+        print('LIMEN_SHADER_CACHE:no-Vulkan-consumer:profile=' + env['LIMEN_GRAPHICS_PROFILE'], file=sys.stderr)
+        return {}
+    if lane not in ('moltenvk', 'kosmickrisp', 'lavapipe'):
+        raise ValueError('missing-effective-lane')
+    title = title_id(appid, program)
+    base = root(env)
+    # Share the driver namespace between API translators and native replay.
+    # DXVK/VKD3D remain separate subdirectories, driver UUIDs distinguish builds.
+    directory = base / title / lane
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    seen = (directory / 'seen').exists()
+    (directory / 'seen').touch()
+    if not replay:
+        routes = base / 'routes'
+        routes.mkdir(exist_ok=True)
+        temporary = routes / (title + f'.{os.getpid()}.tmp')
+        temporary.write_text(json.dumps(dict(policy=policy(env), apis=env.get('LIMEN_PROCESS_APIS', ''), lane=lane)))
+        os.replace(temporary, routes / (title + '.json'))
+    print(f'LIMEN_SHADER_CACHE:title={title}:lane={lane}:previously_seen={int(seen)}:role={"replay" if replay else "game"}:path={directory}:miss-diagnostic=driver-feedback-required', file=sys.stderr)
+    # Explicit disabled/boot-local diagnostic policies must remain intact.
+    if env.get('MESA_SHADER_CACHE_DISABLE') == 'true' or env.get('MESA_SHADER_CACHE_DIR', '').startswith('/run/'):
+        print('LIMEN_SHADER_CACHE:explicit-diagnostic-policy-preserved', file=sys.stderr)
+        return {}
+    try:
+        seed_legacy_arms(env, title, lane)
+    except (OSError, ValueError) as error:
+        # Preserve normal launch and every original when migration can't finish.
+        # No completion marker: the next launch retries the remaining units.
+        print(f'LIMEN_SHADER_CACHE_SEED:deferred={error}', file=sys.stderr)
+    for name in ('mesa', 'dxvk', 'vkd3d'):
+        (directory / name).mkdir(exist_ok=True)
+    return dict(LIMEN_SHADER_CACHE_ROOT=str(directory),
+                MESA_SHADER_CACHE_DIR=str(directory / 'mesa'),
+                MESA_SHADER_CACHE_MAX_SIZE=str(cache_budget(env) // 1024**2) + 'M',
+                DXVK_SHADER_CACHE_PATH=str(directory / 'dxvk'), DXVK_STATE_CACHE_PATH=str(directory / 'dxvk'),
+                VKD3D_SHADER_CACHE_PATH=str(directory / 'vkd3d'))
+
+
+def prune(base, budget=BUDGET):
+    """Evict whole inactive namespaces; never unlink a live driver's files."""
+    entries = []
+    for title in base.iterdir():
+        if title.is_symlink() or not title.is_dir() or not title.name.startswith(('steam-', 'portable-')):
+            continue
+        for lane in title.iterdir():
+            if lane.is_symlink() or lane.name not in ('moltenvk', 'kosmickrisp', 'lavapipe') or not lane.is_dir():
+                continue
+            size = sum(p.lstat().st_size for p in lane.rglob('*') if p.is_file() and not p.is_symlink())
+            entries.append((lane.stat().st_mtime_ns, lane, size))
+    total = sum(entry[2] for entry in entries)
+    for _, lane, size in sorted(entries):
+        if total <= budget:
+            break
+        with (lane / '.lease').open('a') as lease:
+            try:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            shutil.rmtree(lane)
+            total -= size
+            print(f'LIMEN_SHADER_CACHE_EVICTED:path={lane}:bytes={size}', file=sys.stderr)
+    return total
+
+
+def lease_namespace(env):
+    directory = Path(env['LIMEN_SHADER_CACHE_ROOT'])
+    base = root(env)
+    # Every launcher takes the same lock before leasing, so cleanup cannot
+    # remove a namespace in the gap between mkdir and shared-lock acquisition.
+    base.mkdir(parents=True, exist_ok=True)
+    with (base / '.cleanup.lock').open('a') as cleanup:
+        fcntl.flock(cleanup, fcntl.LOCK_EX)
+        directory.mkdir(parents=True, exist_ok=True)
+        for name in ('mesa', 'dxvk', 'vkd3d'):
+            (directory / name).mkdir(exist_ok=True)
+        lease = (directory / '.lease').open('a')
+        fcntl.flock(lease, fcntl.LOCK_SH)
+        os.utime(directory)
+        budget = cache_budget(env)
+        total = prune(base, budget)
+        if total > budget:
+            print(f'LIMEN_SHADER_CACHE_BUDGET:active-bytes={total}:high-water={budget}:cleanup-deferred', file=sys.stderr)
+    return lease
+
+
+def execute(env, command):
+    if not env.get('LIMEN_SHADER_CACHE_ROOT'):
+        os.execvpe(command[0], command, env)
+    lease = lease_namespace(env)
+    # Keep the lease until the launched process and its children exit. exec
+    # preserves Steam's control/shared-memory descriptors and signal semantics.
+    os.set_inheritable(lease.fileno(), True)
+    os.execvpe(command[0], command, env)
+
+
+def recording_namespace(env, appid, lane=None):
+    """A corpus follows the explicit title and effective Vulkan lane."""
+    if not valid_recording_id(appid):
+        raise ValueError('recordings require a Steam ID or executable identity')
+    if lane is None:
+        lane = env.get('VN_LIMEN_HOST_LANE', '')
+        if env.get('VK_DRIVER_FILES', '').endswith('/lvp_icd.json'):
+            lane = 'lavapipe'
+    if lane not in ('moltenvk', 'kosmickrisp', 'lavapipe'):
+        raise ValueError('recordings require an explicit Vulkan lane')
+    directory = root(env) / title_id(appid, '') / lane
+    selected = env.get('LIMEN_SHADER_CACHE_ROOT')
+    if selected and Path(selected) != directory:
+        raise ValueError('recording title/lane differs from the active cache namespace')
+    return directory
+
+
+def regular_file(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError('recording input is not a regular file: ' + str(path))
+    return info
+
+
+def read_recording_json(path):
+    if regular_file(path).st_size > 1024 * 1024:
+        raise ValueError('recording metadata exceeds 1 MiB')
+    with path.open('rb') as stream:
+        value = json.load(stream)
+    if not isinstance(value, dict):
+        raise ValueError('recording metadata must be an object')
+    return value
+
+
+def stable_copy(source, destination, maximum=None):
+    """Copy a completed recording without changing or following its input."""
+    before = regular_file(source)
+    if maximum is not None and not 0 < before.st_size <= maximum:
+        raise ValueError('recording input exceeds its size limit')
+    with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as input_:
+        opened = os.fstat(input_.fileno())
+        if (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino):
+            raise ValueError('recording input changed while opening')
+        with destination.open('xb') as output:
+            if maximum is None:
+                shutil.copyfileobj(input_, output, 1024 * 1024)
+            else:
+                remaining = before.st_size
+                while remaining:
+                    chunk = input_.read(min(remaining, 1024 * 1024))
+                    if not chunk:
+                        raise ValueError('recording input truncated while copying')
+                    output.write(chunk)
+                    remaining -= len(chunk)
+                if input_.read(1):
+                    raise ValueError('recording input grew while copying')
+            output.flush()
+            os.fsync(output.fileno())
+        after = os.fstat(input_.fileno())
+    current = regular_file(source)
+    identity = lambda info: (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    if identity(before) != identity(after) or identity(before) != identity(current):
+        raise ValueError('recording input changed while copying')
+    return before.st_size
+
+
+def validate_recording(path, *, bound=False):
+    """Require complete v6 framing, not successful pipeline creation.
+
+    A truncated final record is legal to upstream's reader, but this import
+    contract deliberately requires a completed snapshot. Fossilize remains
+    responsible for decompression, checksums, JSON and dependency validation.
+    """
+    size = regular_file(path).st_size
+    with path.open('rb') as stream:
+        if stream.read(16) != b'\x81FOSSILIZEDB\0\0\0\x06':
+            raise ValueError('recording is not a v6 Fossilize database')
+        offset, records, application_records = 16, 0, 0
+        keys = set()
+        while offset < size:
+            stream.seek(offset)
+            header = stream.read(56)
+            if len(header) != 56 or any(byte not in b'0123456789abcdefABCDEF'
+                                       for byte in header[:40]):
+                raise ValueError('recording has an incomplete or invalid entry')
+            stored, format_, _, unpacked = struct.unpack_from('<IIII', header, 40)
+            if format_ not in (1, 2) or (format_ == 1 and stored != unpacked):
+                raise ValueError('recording has an invalid payload format')
+            if bound:
+                key = header[:40].lower()
+                tag = int(key[:24], 16)
+                if (format_ != 1 or header[48:52] != b'\0' * 4 or tag >= 11
+                        or key in keys or records >= 250000):
+                    raise ValueError('invalid private per-device recording entry')
+                keys.add(key)
+                application_records += tag == 0
+            offset += 56 + stored
+            if offset > size:
+                raise ValueError('recording has a truncated payload')
+            records += 1
+    if not records:
+        raise ValueError('recording has no entries')
+    if bound and application_records != 1:
+        raise ValueError('device recording must have one application entry')
+    return records
+
+
+FOSSILIZE_CAPTURE_REVISION = '556da9ff7d7616704dda515756219ab1dab693ec'
+FOSSILIZE_CAPTURE_REGISTRY = '264d0d7350e37d70c82407fb430d085040fc01a9a961d43dec8c2d6ed1dfd183'
+
+
+def strict_recording_json(path, maximum=16384):
+    """Bound untrusted receipt/manifest input and reject ambiguous JSON."""
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError('duplicate recording metadata key')
+            result[key] = value
+        return result
+    def constant(_):
+        raise ValueError('nonfinite recording metadata number')
+    before = regular_file(path)
+    if not 0 < before.st_size <= maximum:
+        raise ValueError('recording metadata exceeds its size limit')
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as stream:
+        opened = os.fstat(stream.fileno())
+        data = stream.read(maximum + 1)
+        after = os.fstat(stream.fileno())
+    identity = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+    if (len(data) > maximum or identity(before) != identity(opened)
+            or identity(before) != identity(after)):
+        raise ValueError('recording metadata changed while reading')
+    try:
+        result = json.loads(data, object_pairs_hook=pairs, parse_constant=constant)
+    except (UnicodeError, RecursionError) as error:
+        raise ValueError('invalid recording metadata') from error
+    if not isinstance(result, dict):
+        raise ValueError('recording metadata must be an object')
+    return result
+
+
+def exact_replayer(env):
+    tool = Path(env.get('LIMEN_STEAM_TOOL_ROOT', str(Path(__file__).parent)))
+    program = tool / 'limen-fossilize-replay-exact'
+    if not program.is_absolute() or not program.exists():
+        raise ValueError('packaged exact-profile replayer is unavailable')
+    regular_file(program)
+    if not os.access(program, os.X_OK):
+        raise ValueError('packaged exact-profile replayer is not executable')
+    return program
+
+
+def inspect_enabled_profile(path, env):
+    # The native parser owns registry/field validation. JSON is runtime data,
+    # never generated C++; this mode returns before any Vulkan initialization.
+    child = dict(env, LIMEN_FOSSILIZE_DEVICE_PROFILE=str(path))
+    clear_device_capture(child)
+    for key in ('FOSSILIZE_REPLAY_WRAPPER', 'FOSSILIZE_REPLAY_WRAPPER_ORIGINAL_APP',
+                'STEAM_FOSSILIZE_REPLAY_WRAP'):
+        child.pop(key, None)
+    try:
+        checked = subprocess.run([str(exact_replayer(env)), '--limen-profile-check'],
+                                 env=child, capture_output=True, text=True, check=True, timeout=10)
+    except subprocess.TimeoutExpired as error:
+        raise ValueError('enabled-device profile validation timed out') from error
+    value = json.loads(checked.stdout)
+    if (not isinstance(value, dict) or value.get('schema') != 1
+            or value.get('validated') is not True
+            or value.get('registry_sha256') != FOSSILIZE_CAPTURE_REGISTRY
+            or not isinstance(value.get('capture_process'), dict)):
+        raise ValueError('exact-profile replayer returned invalid validation metadata')
+    return value
+
+
+def device_recording_receipt(directory, env, *, inspect_profile=True):
+    """Validate one closed per-device set. This is not a PSO-readiness proof."""
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError('device recording must be a private directory')
+    receipt = strict_recording_json(directory / 'complete.json')
+    expected = {'schema', 'origin', 'source_revision', 'association', 'closed', 'profile',
+                'database', 'coverage', 'device_token', 'pid', 'profile_bytes',
+                'database_bytes', 'database_entries'}
+    if (set(receipt) != expected or type(receipt.get('schema')) is not int or receipt['schema'] != 1
+            or receipt['origin'] != 'limen-fossilize-device-capture-v1'
+            or receipt['source_revision'] != FOSSILIZE_CAPTURE_REVISION
+            or receipt['association'] != 'successful-vkCreateDevice' or receipt['closed'] is not True
+            or receipt['profile'] != 'profile.json' or receipt['database'] != 'recording.foz'
+            or receipt['coverage'] != 'unverified'):
+        raise ValueError('invalid device recording completion receipt')
+    for name, minimum, maximum in [('pid', 1, 0x7fffffff), ('profile_bytes', 1, 1024**2),
+                                    ('database_bytes', 17, 512 * 1024**2),
+                                    ('database_entries', 1, 250000)]:
+        if type(receipt[name]) is not int or not minimum <= receipt[name] <= maximum:
+            raise ValueError('invalid device recording bound: ' + name)
+    token = receipt['device_token']
+    if (not isinstance(token, str) or not re.fullmatch(
+            'device-' + str(receipt['pid']) + r'-[1-9][0-9]{0,19}', token)):
+        raise ValueError('invalid device recording token')
+    for name, count in [('profile.json', 'profile_bytes'), ('recording.foz', 'database_bytes')]:
+        if regular_file(directory / name).st_size != receipt[count]:
+            raise ValueError('device recording size differs from its completion receipt')
+    if validate_recording(directory / 'recording.foz', bound=True) != receipt['database_entries']:
+        raise ValueError('device recording entry count differs from its completion receipt')
+    if inspect_profile:
+        value = inspect_enabled_profile(directory / 'profile.json', env)
+        if value['capture_process'].get('pid') != receipt['pid']:
+            raise ValueError('device recording profile/process mismatch')
+    return receipt
+
+
+# Capture is an explicit development opt-in, scoped to the actual game child.
+# Pending launch roots are outside driver-cache eviction. Retire after the
+# wrapper and every tagged child exit; Session.run alone isn't enough.
+# Aborted devices retain only bounded diagnostics, never a replay input.
+# Two roots bound the active reservation to
+# 8 GiB of FOZ plus 16 MiB of profiles, even across different titles.
+CAPTURE_PENDING_LIMIT = 2
+CAPTURE_ABORTED_LIMIT = 2
+CAPTURE_ABORTED_BYTES = 1024 * 1024
+CAPTURE_LAYER_MANIFESTS = {
+    'VkLayer_LIMEN_device_fossilize.json': ('VK_LAYER_fossilize', 'libVkLayer_fossilize.so'),
+    'VkLayer_LIMEN_msc_device_capture.json':
+        ('VK_LAYER_LIMEN_msc_device_capture', 'liblimen_msc_device_capture.so'),
+}
+
+
+def disable_steam_recorder(env):
+    """Turn Steam's own Fossilize layer off wherever its dump path is removed.
+
+    Without STEAM_FOSSILIZE_DUMP_PATH that implicit layer still records, to
+    "fossilize.*" in the current directory: Proton's, the game's install
+    folder (49 files in TrackMania's folder on 2026-11-17, from pre-launch
+    replays and probes).
+    """
+    env.pop('ENABLE_VK_LAYER_VALVE_steam_fossilize_1', None)
+    env['DISABLE_VK_LAYER_VALVE_steam_fossilize_1'] = '1'
+
+
+STRAY_RECORDING = re.compile(r'fossilize\.[0-9a-f]{16}\.[0-9]+\.foz')
+STRAY_BUCKET = re.compile(r'fossilize\.[0-9a-f]{16}')
+
+
+def remove_stray_steam_recordings(env):
+    """Delete recordings that layer left in the game folder before the fix.
+
+    Only exact Fossilize names directly in this title's install folder, and
+    bucket folders holding nothing but Fossilize's own files, are removed.
+    """
+    install = Path(env.get('STEAM_COMPAT_INSTALL_PATH', ''))
+    if not install.is_absolute() or install.parent.name != 'common' or \
+            install.parent.parent.name != 'steamapps' or not install.is_dir():
+        return 0
+    removed = 0
+    uid = os.getuid()
+    try:
+        entries = list(install.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        try:
+            info = entry.lstat()
+            if info.st_uid != uid:
+                continue
+            if stat.S_ISREG(info.st_mode) and STRAY_RECORDING.fullmatch(entry.name):
+                entry.unlink()
+                removed += 1
+            elif stat.S_ISDIR(info.st_mode) and STRAY_BUCKET.fullmatch(entry.name):
+                children = list(entry.iterdir())
+                if all(child.is_file() and not child.is_symlink() and
+                       (child.name in ('bucket.json', 'TOUCH') or STRAY_RECORDING.fullmatch(child.name))
+                       for child in children):
+                    for child in children:
+                        child.unlink()
+                    entry.rmdir()
+                    removed += len(children)
+        except OSError:
+            continue
+    if removed:
+        print(f'LIMEN_SHADER_STRAY_RECORDINGS_REMOVED:{removed}', file=sys.stderr, flush=True)
+    return removed
+
+
+def clear_device_capture(env):
+    """Replay/probes cannot inherit the game's private recorder selection."""
+    for key in list(env):
+        if (key.startswith('LIMEN_FOSSILIZE_CAPTURE_') or key in (
+                'LIMEN_SHADER_CAPTURE_APPLICATION', 'LIMEN_MSC_CAPTURE_SESSION',
+                'LIMEN_MSC_DEVICE_CAPTURE_DIR', 'STEAM_FOSSILIZE_DUMP_PATH',
+                'FOSSILIZE_DUMP_PATH')):
+            env.pop(key, None)
+    disable_steam_recorder(env)
+    layers = {'VK_LAYER_fossilize', 'VK_LAYER_LIMEN_msc_device_capture'}
+    for key, separator in (('VK_INSTANCE_LAYERS', ':'), ('VK_LOADER_LAYERS_ENABLE', ',')):
+        if key in env:
+            selected = [name for name in env[key].split(separator) if name not in layers]
+            if selected:
+                env[key] = separator.join(selected)
+            else:
+                env.pop(key, None)
+
+
+def capture_root(env):
+    base = Path(env.get('XDG_CACHE_HOME', str(Path(env['HOME']) / '.cache')))
+    if not base.is_absolute() or '..' in base.parts:
+        raise ValueError('capture cache path must be absolute')
+    return base / 'limen/shader-captures/v1'
+
+
+def private_capture_directory(path, *, create=False):
+    if create:
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_mode & 0o077):
+        raise ValueError('capture directory must be private and owned by this user')
+    return path
+
+
+def capture_lock(base):
+    private_capture_directory(base, create=True)
+    fd = os.open(base / '.capture.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    stream = os.fdopen(fd, 'a+')
+    info = os.fstat(fd)
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_mode & 0o077 or info.st_nlink != 1):
+        stream.close()
+        raise ValueError('capture lock must be a private regular file')
+    try:
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        stream.close()
+        raise
+    return stream
+
+
+def private_capture_write(path, data):
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                           0o600), 'w') as stream:
+        stream.write(data)
+
+
+def capture_control(context):
+    return ('limen-capture-v1\n' + context['session'] + '\n' + context['app_id'] + '\n'
+            + context['lane'] + '\n8\n536870912\n')
+
+
+def begin_device_capture(env, program=''):
+    application = env.get('LIMEN_SHADER_CAPTURE_APPLICATION')
+    if env.get('LIMEN_STEAM_DRIVER_PROBE') == '1':
+        clear_device_capture(env)
+        return None
+    if not application:
+        return None
+    if non_vulkan_route(env):
+        clear_device_capture(env)
+        print('LIMEN_SHADER_CAPTURE_SKIPPED:reason=no-Vulkan-consumer', file=sys.stderr, flush=True)
+        return None
+    if not re.fullmatch(r'[ -~]{1,255}', application) or not application.strip():
+        raise ValueError('capture application must be an exact printable Vulkan application name')
+    if any(key.startswith('LIMEN_FOSSILIZE_CAPTURE_') or key in (
+            'LIMEN_MSC_CAPTURE_SESSION', 'LIMEN_MSC_DEVICE_CAPTURE_DIR') for key in env):
+        raise ValueError('automatic device capture conflicts with explicit diagnostic capture')
+    route = env.get('LIMEN_ROUTE_TITLE_ID', '')
+    if re.fullmatch(r'exe-[0-9a-f]{64}', route):
+        # Proton's fallback 480 is not a portable program's recording identity.
+        appid = route
+    else:
+        appid = env.get('STEAM_COMPAT_APP_ID', env.get('SteamAppId', ''))
+        for key in ('STEAM_COMPAT_APP_ID', 'SteamAppId'):
+            if env.get(key) not in (None, '', appid):
+                raise ValueError('capture app IDs disagree')
+    namespace = recording_namespace(env, appid)
+    install = env.get('STEAM_COMPAT_INSTALL_PATH')
+    if application == '*':
+        # A Steam install root covers nested game binaries after a launcher.
+        # Portable launches use the selected executable's containing directory.
+        install = install or (str(Path(program).parent) if program.startswith('/') else '')
+        if (not install or not Path(install).is_absolute() or not Path(install).is_dir()
+                or Path(install).resolve() == Path('/')):
+            raise ValueError('capture requires the title install directory')
+        install = str(Path(install).resolve(strict=True))
+    lane = namespace.name
+    tool = Path(env.get('LIMEN_STEAM_TOOL_ROOT', '/opt/limen/steam-compat'))
+    if tool == Path('/usr/local/bin'):
+        tool = Path('/opt/limen/steam-compat')
+    layers = tool / 'prewarm/layers'
+    if not layers.is_absolute() or layers.is_symlink():
+        raise ValueError('packaged capture layer directory is unavailable')
+    for name, (layer_name, library) in CAPTURE_LAYER_MANIFESTS.items():
+        manifest = strict_recording_json(layers / name)
+        layer = manifest.get('layer', {})
+        if (not isinstance(layer, dict) or layer.get('name') != layer_name
+                or layer.get('type') != 'GLOBAL' or layer.get('library_path') != './' + library):
+            raise ValueError('packaged capture manifest redirects its layer')
+        regular_file(layers / library)
+    exact_replayer(env)
+    base = capture_root(env)
+    if base.exists():
+        reconcile_capture_queue(env)
+    with capture_lock(base):
+        if len(list(base.glob('capture-*'))) >= CAPTURE_PENDING_LIMIT:
+            raise ValueError('pending capture store is full: ' + str(base))
+        import uuid
+        session = 'capture-' + uuid.uuid4().hex
+        launch = base / session
+        launch.mkdir(mode=0o700)
+        try:
+            devices = launch / 'devices'
+            devices.mkdir(mode=0o700)
+            context = dict(schema_version=1, session=session, app_id=appid, lane=lane,
+                           application=application, max_devices=8,
+                           max_database_bytes=512 * 1024**2)
+            private_capture_write(launch / 'launch.json', json.dumps(context, sort_keys=True) + '\n')
+            private_capture_write(devices / 'launch.control', capture_control(context))
+            owner = capture_process_identity(os.getpid())
+            if owner is not None:
+                private_capture_write(launch / 'owner.json', json.dumps(owner))
+        except BaseException:
+            shutil.rmtree(launch)
+            raise
+    # Do not modify os.environ: Steam, prefix setup and dependency helpers must
+    # remain outside capture. This dictionary belongs only to Session.run.
+    clear_device_capture(env)
+    # Steam deliberately omits immutable samplers from its DXVK recordings.
+    # Our complete per-device recorder rejects that filtered mode. A private
+    # opt-in capture must retain the dependencies needed to replay the game.
+    env.pop('FOSSILIZE_APPLICATION_INFO_FILTER_PATH', None)
+    env.pop('STEAM_FOSSILIZE_APPLICATION_INFO_FILTER_PATH', None)
+    for key in list(env):
+        if key.startswith(('STEAM_FOSSILIZE_', 'FOSSILIZE_')) and 'DUMP_PATH' in key:
+            env.pop(key)
+    for key in ('VK_ADD_LAYER_PATH', 'VK_LOADER_LAYERS_ENABLE', 'VK_LOADER_LAYERS_ALLOW'):
+        env.pop(key, None)
+    env.update(VK_LAYER_PATH=str(layers),
+               VK_INSTANCE_LAYERS='VK_LAYER_fossilize:VK_LAYER_LIMEN_msc_device_capture',
+               VK_LOADER_LAYERS_DISABLE='VK_LAYER_VALVE_steam_fossilize_*',
+               DISABLE_VK_LAYER_VALVE_steam_fossilize_1='1',
+               LIMEN_FOSSILIZE_CAPTURE_MODE='application',
+               LIMEN_FOSSILIZE_CAPTURE_APPLICATION=application,
+               LIMEN_FOSSILIZE_CAPTURE_APPID=appid, LIMEN_FOSSILIZE_CAPTURE_LANE=lane,
+               LIMEN_MSC_CAPTURE_SESSION=session, LIMEN_FOSSILIZE_CAPTURE_DIR=str(devices))
+    if application == '*':
+        env['LIMEN_FOSSILIZE_CAPTURE_INSTALL_ROOT'] = install
+    print(f'LIMEN_SHADER_CAPTURE:configured:appid={appid}:lane={lane}:application={application}:'
+          f'session={session}:max-devices=8:coverage=unverified', file=sys.stderr, flush=True)
+    # The desktop collector runs outside Steam's user namespace. A child here
+    # cannot inspect desktop peers and would keep pressure-vessel alive while
+    # waiting for those unreadable peers to disappear.
+    return dict(context, path=str(launch))
+
+
+def finish_device_capture(context, status):
+    """A tiny queue hint only; wrapper return does not prove children exited."""
+    if context is None:
+        return
+    launch = private_capture_directory(Path(context['path']))
+    private_capture_write(launch / 'queued.json', json.dumps(dict(
+        schema_version=1, wrapper_finished=True,
+        status=status if type(status) is int else None, children_finished=False)) + '\n')
+
+
+def validate_capture_binding(directory, env, context, receipt):
+    profile = inspect_enabled_profile(directory / 'profile.json', env)
+    if (profile.get('session') != context['session']
+            or (context['application'] != '*'
+                and profile.get('application', {}).get('name') != context['application'])
+            or profile['capture_process'].get('pid') != receipt['pid']):
+        raise ValueError('completed device profile differs from its launch/application/process')
+
+
+def capture_children_alive(context):
+    """Never infer child exit from wrapper return or a closed Vulkan device."""
+    proc = Path('/proc')
+    if not (proc / 'self/environ').is_file():
+        return True
+    tag = b'LIMEN_MSC_CAPTURE_SESSION=' + context['session'].encode()
+    if os.environ.get('LIMEN_MSC_CAPTURE_SESSION') == context['session']:
+        return True
+    # The collection helper's own control ancestors precede capture setup.
+    # In particular sshd-session is intentionally non-dumpable; treating our
+    # inspection connection as an unknown game would prevent all retirement.
+    ancestors, parent = set(), os.getppid()
+    try:
+        while parent > 1 and parent not in ancestors:
+            ancestors.add(parent)
+            status = (proc / str(parent) / 'status').read_text()
+            parent = int(next(line.split()[1] for line in status.splitlines()
+                              if line.startswith('PPid:')))
+    except (OSError, StopIteration, ValueError):
+        return True
+    for process in proc.iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            if process.stat().st_uid != os.getuid():
+                continue
+            if (process / 'stat').read_text().rsplit(')', 1)[1].split()[0] in ('Z', 'X'):
+                continue  # Exited children cannot write a completion marker.
+            if tag in (process / 'environ').read_bytes().split(b'\0'):
+                return True
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            if int(process.name) in ancestors:
+                continue
+            return True  # Inspection failure must preserve pending state.
+    return False
+
+
+def capture_process_identity(pid, proc=Path('/proc')):
+    """PID reuse and a reboot must not make a dead wrapper look alive."""
+    try:
+        fields = (proc / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()
+        if fields[0] in ('Z', 'X'):
+            return None
+        return dict(pid=pid, start=fields[19],
+                    boot=(proc / 'sys/kernel/random/boot_id').read_text().strip())
+    except FileNotFoundError:
+        return None
+
+
+def retain_aborted_devices(launch, sources):
+    """Keep two devices globally, at most 1 MiB each; partial FOZ is not replayable."""
+    base = launch.parent / 'aborted'
+    private_capture_directory(base, create=True)
+    for source in sources:
+        private_capture_directory(source)
+        destination = base / (launch.name + '-' + source.name)
+        if destination.exists():
+            continue
+        retained = sorted(base.iterdir(), key=lambda path: path.stat().st_mtime_ns)
+        for old in retained[:max(0, len(retained) - CAPTURE_ABORTED_LIMIT + 1)]:
+            shutil.rmtree(old)
+        destination.mkdir(mode=0o700)
+        remaining = CAPTURE_ABORTED_BYTES
+        # Metadata first; a bounded FOZ prefix is useful for crash diagnosis.
+        for name in ('profile.json', 'complete.json', 'recording.foz'):
+            path = source / name
+            if not path.exists() or path.is_symlink() or not path.is_file():
+                continue
+            with path.open('rb') as stream:
+                data = stream.read(remaining)
+            (destination / name).write_bytes(data)
+            remaining -= len(data)
+
+
+def capture_writers_exited(launch, context):
+    """Only a dead wrapper and an inspectable, tag-free process tree can seal bytes."""
+    queued = launch / 'queued.json'
+    owner = launch / 'owner.json'
+    if owner.exists():
+        identity = strict_recording_json(owner)
+        if (set(identity) != {'pid', 'start', 'boot'} or type(identity['pid']) is not int
+                or not 0 < identity['pid'] <= 0x7fffffff
+                or not isinstance(identity['start'], str) or not identity['start'].isdigit()
+                or not isinstance(identity['boot'], str) or not identity['boot']):
+            raise ValueError('invalid capture wrapper identity')
+        if capture_process_identity(identity['pid']) == identity:
+            return False
+    else:
+        # Legacy wrappers may exit without writing their hint. Their session
+        # tag still identifies every process capable of writing these files.
+        if queued.exists():
+            hint = strict_recording_json(queued)
+            if (hint.get('schema_version') != 1 or hint.get('wrapper_finished') is not True
+                    or hint.get('children_finished') is not False):
+                raise ValueError('invalid capture completion hint')
+    if capture_children_alive(context):
+        return False
+    return True
+
+
+def seal_exited_device(source, context, env):
+    """Recover a closed recorded subset, never fabricate a complete game session.
+
+    Caller holds capture_lock and has proved all launch writers exited. Require
+    exact v6 framing and the original successful-device/session/PID binding.
+    Do not truncate, repair or overwrite a producer's bytes or existing receipt.
+    """
+    private_capture_directory(source)
+    match = re.fullmatch(r'device-([1-9][0-9]{0,9})-([1-8])', source.name)
+    if not match:
+        raise ValueError('invalid exited device token')
+    pid = int(match[1])
+    profile = regular_file(source / 'profile.json')
+    database = regular_file(source / 'recording.foz')
+    if not 0 < profile.st_size <= 1024**2 or not 16 < database.st_size <= 512 * 1024**2:
+        raise ValueError('exited device exceeds recording bounds')
+    count = validate_recording(source / 'recording.foz', bound=True)
+    receipt = dict(schema=1, origin='limen-fossilize-device-capture-v1',
+                   source_revision=FOSSILIZE_CAPTURE_REVISION,
+                   association='successful-vkCreateDevice', closed=True,
+                   profile='profile.json', database='recording.foz', coverage='unverified',
+                   device_token=source.name, pid=pid, profile_bytes=profile.st_size,
+                   database_bytes=database.st_size, database_entries=count)
+    validate_capture_binding(source, env, context, receipt)
+    reservation = source.parent / ('.reserve-' + match[2])
+    info = regular_file(reservation)
+    expected = str(pid) + '\n'
+    if (info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1
+            or info.st_size != len(expected) or reservation.read_text() != expected):
+        raise ValueError('exited device has no matching reservation')
+    private_capture_write(source / 'complete.json', json.dumps(receipt, sort_keys=True) + '\n')
+    print(f'LIMEN_SHADER_CAPTURE:sealed-exited-device:session={context["session"]}:'
+          f'device={source.name}:entries={count}:coverage=recorded-objects-only',
+          file=sys.stderr, flush=True)
+
+
+def retire_imported_capture(launch, context, sources, imported_sources=()):
+    """Called under capture_lock after imports, including failed/aborted devices."""
+    if not capture_writers_exited(launch, context):
+        return
+    aborted = [source for source in sources if source not in imported_sources]
+    try:
+        retain_aborted_devices(launch, aborted)
+    except OSError as error:
+        # A full disk must not turn diagnostic retention into another leaked slot.
+        print(f'LIMEN_SHADER_CAPTURE:aborted-diagnostics-unavailable:{error}',
+              file=sys.stderr, flush=True)
+    shutil.rmtree(launch)
+    print(f'LIMEN_SHADER_CAPTURE:retired:session={context["session"]}:'
+          f'aborted={len(aborted)}:reason=wrapper-and-children-exited', file=sys.stderr, flush=True)
+
+
+def import_pending_device(source, devices, context, namespace, appid, env):
+    private_capture_directory(source)
+    receipt = device_recording_receipt(source, env, inspect_profile=False)
+    if source.name != receipt['device_token']:
+        raise ValueError('completed capture directory differs from its device token')
+    slot = int(source.name.rsplit('-', 1)[-1])
+    reservation = devices / ('.reserve-' + str(slot))
+    info = regular_file(reservation)
+    expected = str(receipt['pid']) + '\n'
+    if (not 1 <= slot <= 8 or info.st_uid != os.getuid() or info.st_mode & 0o077
+            or info.st_nlink != 1 or info.st_size != len(expected)
+            or reservation.read_text() != expected):
+        raise ValueError('completed capture has no matching process reservation')
+    return import_device_recording(
+        appid, namespace.name, source, env,
+        retained_name=context['session'] + '-' + source.name, capture_context=context)
+
+
+def reconcile_device_captures(appid, env, *, include_held=True):
+    """Import only closed, launch-bound devices; never wait for game children."""
+    namespace = recording_namespace(env, appid)
+    base = capture_root(env)
+    if not base.exists():
+        return []
+    imported = []
+    with capture_lock(base):
+        # Older full queues and explicitly held launches must be collectable.
+        # The limit applies to new reservations, not to draining old data.
+        launches = capture_launches(base, include_held=include_held)
+        for launch in launches:
+            try:
+                imported.extend(reconcile_capture_launch(launch, appid, namespace, env))
+            except (OSError, ValueError, TypeError, subprocess.CalledProcessError) as error:
+                if not launch.name.startswith('held-'):
+                    raise
+                print(f'LIMEN_SHADER_CAPTURE:held-deferred:path={launch}:reason={error}',
+                      file=sys.stderr, flush=True)
+    return imported
+
+
+def reconcile_capture_launch(launch, appid, namespace, env):
+    """Collect one launch under capture_lock; held failures keep their originals."""
+    imported = []
+    private_capture_directory(launch)
+    context = strict_recording_json(launch / 'launch.json')
+    if (set(context) != {'schema_version', 'session', 'app_id', 'lane', 'application',
+                         'max_devices', 'max_database_bytes'}
+            or type(context.get('schema_version')) is not int or context['schema_version'] != 1
+            or not re.fullmatch(r'capture-[0-9a-f]{32}', context.get('session', ''))
+            or not (context['session'] == launch.name
+                    or (launch.name.startswith('held-')
+                        and launch.name.endswith('-' + context['session'])))
+            or not valid_recording_id(context.get('app_id'))
+            or context.get('lane') not in ('kosmickrisp', 'moltenvk', 'lavapipe')
+            or not isinstance(context.get('application'), str)
+            or not re.fullmatch(r'[ -~]{1,255}', context['application'])
+            or not context['application'].strip()
+            or type(context.get('max_devices')) is not int or context['max_devices'] != 8
+            or type(context.get('max_database_bytes')) is not int
+            or context['max_database_bytes'] != 512 * 1024**2):
+        raise ValueError('invalid pending capture launch context')
+    if context['app_id'] != appid or context['lane'] != namespace.name:
+        return []
+    devices = private_capture_directory(launch / 'devices')
+    control = devices / 'launch.control'
+    info = regular_file(control)
+    if (info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1
+            or info.st_size != len(capture_control(context))
+            or control.read_text() != capture_control(context)):
+        raise ValueError('pending capture launch control differs from context')
+    candidates = sorted(devices.glob('device-*'))
+    if len(candidates) > 8:
+        raise ValueError('pending capture exceeds its device limit')
+    successful, errors = [], []
+    exited = capture_writers_exited(launch, context)
+    for source in candidates:
+        if not (source / 'complete.json').exists():
+            if not exited:
+                continue
+            try:
+                seal_exited_device(source, context, env)
+            except (OSError, ValueError) as error:
+                print(f'LIMEN_SHADER_CAPTURE:unsealed:device={source.name}:reason={error}',
+                      file=sys.stderr, flush=True)
+                continue
+        try:
+            imported.append(import_pending_device(source, devices, context, namespace, appid, env))
+            successful.append(source)
+        except Exception as error:
+            errors.append(error)
+    if not launch.name.startswith('held-'):
+        retire_imported_capture(launch, context, candidates, successful)
+    if errors:
+        # Keep the originals of held data. One rejected device must
+        # not prevent another title from reserving a recording slot.
+        print(f'LIMEN_SHADER_CAPTURE:import-rejected:session={context["session"]}:'
+              f'reason={errors[0]}', file=sys.stderr, flush=True)
+    return imported
+
+
+def reconcile_capture_queue(env, *, include_held=True, exited_only=False):
+    """Free completed slots even when the next launch is a different title."""
+    base = capture_root(env)
+    with capture_lock(base):
+        contexts = []
+        for path in capture_launches(base, include_held=include_held):
+            try:
+                context = strict_recording_json(path / 'launch.json')
+                if path.name.startswith('held-') and (
+                        not valid_recording_id(context.get('app_id'))
+                        or context.get('lane') not in ('kosmickrisp', 'moltenvk', 'lavapipe')):
+                    raise ValueError('invalid held capture title/lane')
+                if not exited_only or capture_writers_exited(path, context):
+                    contexts.append(context)
+            except (OSError, ValueError) as error:
+                if not path.name.startswith('held-'):
+                    raise
+                print(f'LIMEN_SHADER_CAPTURE:held-deferred:path={path}:reason={error}',
+                      file=sys.stderr, flush=True)
+    seen = set()
+    for context in contexts:
+        appid, lane = context.get('app_id'), context.get('lane')
+        if (not valid_recording_id(appid)
+                or lane not in ('kosmickrisp', 'moltenvk', 'lavapipe')):
+            raise ValueError('invalid pending capture title/lane')
+        if (appid, lane) in seen:
+            continue
+        seen.add((appid, lane))
+        scoped = dict(env, VN_LIMEN_HOST_LANE=lane)
+        scoped.pop('LIMEN_SHADER_CACHE_ROOT', None)
+        scoped.pop('VK_DRIVER_FILES', None)  # CPU profile inspection only.
+        if include_held:
+            reconcile_device_captures(appid, scoped)
+        else:
+            reconcile_device_captures(appid, scoped, include_held=False)
+
+
+def capture_launches(base, *, include_held=True):
+    """Only recognizable held launch archives are migration inputs."""
+    held = [path for path in sorted(base.glob('held-*'))
+            if re.fullmatch(r'held-.+-capture-[0-9a-f]{32}', path.name)] if include_held else []
+    return sorted(base.glob('capture-*')) + held
+
+
+def collect_after_exit(launch, env):
+    launch = Path(launch)
+    private_capture_directory(launch)
+    context = strict_recording_json(launch / 'launch.json')
+    if launch != capture_root(env) / context['session']:
+        raise ValueError('collector launch path differs from its session')
+    while launch.exists():
+        if capture_writers_exited(launch, context):
+            reconcile_device_captures(context['app_id'], env)
+            return
+        time.sleep(2)
+
+
+def recover_capture_stores(env, *, include_held=True, exited_only=False):
+    """Drain the default store, legacy arms and explicit measurement stores.
+
+    Held sources remain in place, including rejected recordings. Recovery only
+    inspects profiles with the CPU parser; it never loads a Vulkan driver.
+    """
+    cache = Path(env.get('XDG_CACHE_HOME', str(Path(env['HOME']) / '.cache')))
+    roots = [cache]
+    for name in ('limen-compile-arms', 'limen-measurement-arms'):
+        arms = cache / name
+        if arms.is_dir() and not arms.is_symlink():
+            roots.extend(path for path in sorted(arms.iterdir())
+                         if path.is_dir() and not path.is_symlink())
+    for path in roots:
+        scoped = dict(env, XDG_CACHE_HOME=str(path))
+        scoped.pop('LIMEN_SHADER_CACHE_ROOT', None)
+        scoped.pop('VK_DRIVER_FILES', None)
+        if capture_root(scoped).exists():
+            try:
+                reconcile_capture_queue(scoped, include_held=include_held, exited_only=exited_only)
+            except (ValueError, OSError, subprocess.CalledProcessError) as error:
+                print(f'LIMEN_SHADER_CAPTURE:recovery-deferred:path={path}:reason={error}',
+                      file=sys.stderr, flush=True)
+
+
+def serve_capture_stores(env):
+    """Desktop-owned collection, outside pressure-vessel and its subreaper.
+
+    Migrate held archives once. Poll only exited ordinary launches afterward;
+    an active game does not repeatedly hash/import its already closed devices.
+    """
+    recover_capture_stores(env)
+    while True:
+        time.sleep(2)
+        recover_capture_stores(env, include_held=False, exited_only=True)
+
+
+def import_device_recording(appid, lane, source, env, *, retained_name=None, capture_context=None):
+    """Retain a device binding, with deterministic identity for launch collection."""
+    if (retained_name is None) != (capture_context is None):
+        raise ValueError('automatic import requires both launch context and retained identity')
+    if retained_name is not None and not re.fullmatch(
+            r'capture-[0-9a-f]{32}-device-[1-9][0-9]{0,9}-[1-8]', retained_name):
+        raise ValueError('invalid automatic recording identity')
+    directory = recording_namespace(env, appid, lane)
+    source = Path(os.path.abspath(source))
+    if source == directory or directory in source.parents or source in directory.parents:
+        raise ValueError('recording source overlaps its cache namespace')
+    receipt = device_recording_receipt(source, env, inspect_profile=False)
+    if receipt['profile_bytes'] + receipt['database_bytes'] + 16384 > cache_budget(env):
+        raise ValueError('recording exceeds the configured cache budget')
+    # Fail before retaining data if the runtime has not shipped the parser.
+    exact_replayer(env)
+    lease = lease_namespace(dict(env, LIMEN_SHADER_CACHE_ROOT=str(directory)))
+    temporary = None
+    try:
+        parent = directory / 'recordings'
+        parent.mkdir(exist_ok=True)
+        if parent.is_symlink():
+            raise ValueError('recording store is a symlink')
+        manifest = dict(schema_version=2, app_id=appid, lane=lane,
+                        source='device-capture', association='successful-vkCreateDevice',
+                        device_profile='validated-enabled-device',
+                        dependency_coverage='unverified', metal_pso_coverage='unverified')
+        if retained_name is not None:
+            destination = parent / retained_name
+            if destination.exists() or destination.is_symlink():
+                if (device_recording_receipt(destination, env) != receipt
+                        or strict_recording_json(destination / 'manifest.json') != manifest):
+                    raise ValueError('retained automatic recording differs from its completion receipt')
+                validate_capture_binding(destination, env, capture_context, receipt)
+                return destination
+        temporary = Path(tempfile.mkdtemp(prefix='.import-', dir=parent))
+        for name, maximum in [('complete.json', 16384), ('profile.json', 1024**2),
+                              ('recording.foz', 512 * 1024**2)]:
+            stable_copy(source / name, temporary / name, maximum=maximum)
+        if device_recording_receipt(temporary, env) != receipt:
+            raise ValueError('device recording receipt changed during import')
+        if capture_context is not None:
+            validate_capture_binding(temporary, env, capture_context, receipt)
+        (temporary / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+        destination = parent / (retained_name or temporary.name.replace('.import-', 'capture-', 1))
+        os.replace(temporary, destination)
+        temporary = None
+        print(f'LIMEN_SHADER_RECORDING:imported:appid={appid}:lane={lane}:databases=1:'
+              f'device-profile=validated-enabled-device:path={destination}:'
+              'association=successful-vkCreateDevice:coverage=recorded-objects-only',
+              file=sys.stderr, flush=True)
+        return destination
+    finally:
+        if temporary is not None:
+            shutil.rmtree(temporary)
+        lease.close()
+
+
+def import_recording(appid, lane, source, env):
+    """Retain a completed corpus; no layer, VM, game or replayer is started.
+
+    A private capture launch directory preserves its route and device JSON.
+    Other directories are explicit local imports. Retaining a device capture
+    does not cause Steam's generic replayer to enable that exact feature set.
+    """
+    directory = recording_namespace(env, appid, lane)
+    source = Path(os.path.abspath(source))
+    if source.is_symlink() or not source.is_dir():
+        raise ValueError('recording source must be a completed directory')
+    if source == directory or directory in source.parents or source in directory.parents:
+        raise ValueError('recording source overlaps its cache namespace')
+    route_path = source / 'route.json'
+    if route_path.is_symlink():
+        raise ValueError('private capture route is a symlink')
+    route = read_recording_json(route_path) if route_path.exists() else None
+    if route is not None:
+        if (route.get('schema_version') != 1
+                or route.get('status') != 'configured-before-game-exec'
+                or route.get('app_id') != appid):
+            raise ValueError('private capture route does not match the selected title')
+        database_root = source / 'fossilize'
+    else:
+        database_root = source
+    if database_root.is_symlink() or not database_root.is_dir():
+        raise ValueError('recording database directory is unavailable')
+    files = sorted(database_root.rglob('*.foz'))
+    if not files or len(files) > 512:
+        raise ValueError('recording must contain between 1 and 512 databases')
+    for path in files:
+        parent = source
+        for part in path.relative_to(source).parts[:-1]:
+            parent /= part
+            if parent.is_symlink():
+                raise ValueError('recording directory contains a symlink')
+        regular_file(path)
+    metadata = []
+    if route is not None:
+        metadata.append(route_path)
+        device = source / 'device'
+        if device.is_symlink():
+            raise ValueError('device capture directory is a symlink')
+        if device.is_dir():
+            metadata.extend(sorted(device.glob('*.json')))
+    if len(metadata) > 65:
+        raise ValueError('recording has too many device profiles')
+    for path in metadata:
+        read_recording_json(path)
+    if sum(regular_file(path).st_size for path in files + metadata) > cache_budget(env):
+        raise ValueError('recording exceeds the configured cache budget')
+    # The same namespace lease protects import and subsequent replay from the
+    # between-launch eviction policy. Publish only after every copy validates.
+    lease = lease_namespace(dict(env, LIMEN_SHADER_CACHE_ROOT=str(directory)))
+    temporary = None
+    try:
+        parent = directory / 'recordings'
+        parent.mkdir(exist_ok=True)
+        if parent.is_symlink():
+            raise ValueError('recording store is a symlink')
+        temporary = Path(tempfile.mkdtemp(prefix='.import-', dir=parent))
+        entries = []
+        for index, path in enumerate(files):
+            name = f'{index:04d}.foz'
+            destination = temporary / name
+            size = stable_copy(path, destination)
+            records = validate_recording(destination)
+            entries.append(dict(name=name, source=str(path.relative_to(source)),
+                                bytes=size, entries=records,
+                                downloaded=path.name == 'steam_pipeline_cache.foz'))
+        copied_metadata = []
+        for index, path in enumerate(metadata):
+            name = 'route.json' if path == route_path else f'device-{index:04d}.json'
+            stable_copy(path, temporary / name)
+            copied = read_recording_json(temporary / name)
+            if path == route_path and copied != route:
+                raise ValueError('private capture route changed during import')
+            copied_metadata.append(name)
+        manifest = dict(schema_version=1, app_id=appid, lane=lane,
+                        source='private-capture' if route is not None else 'local-import',
+                        databases=entries, metadata=copied_metadata,
+                        device_profile=('retained-unverified' if len(metadata) > 1 else 'missing'),
+                        dependency_coverage='unverified',
+                        replay_feature_equivalence='unverified', metal_pso_coverage='unverified')
+        (temporary / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+        destination = parent / temporary.name.replace('.import-', 'capture-', 1)
+        os.replace(temporary, destination)
+        temporary = None
+        print(f'LIMEN_SHADER_RECORDING:imported:appid={appid}:lane={lane}:databases={len(entries)}:'
+              f'device-profile={manifest["device_profile"]}:path={destination}:coverage=recorded-objects-only',
+              file=sys.stderr, flush=True)
+        return destination
+    finally:
+        if temporary is not None:
+            shutil.rmtree(temporary)
+        lease.close()
+
+
+def retained_recordings(appid, env, mode, *, grouped=False, jobs=False):
+    """Return only complete, correctly scoped published corpus sets."""
+    parent = recording_namespace(env, appid) / 'recordings'
+    databases, sets, profiles = [], 0, 0
+    if not parent.exists():
+        return databases, sets, profiles
+    if parent.is_symlink():
+        raise ValueError('recording store is a symlink')
+    for directory in sorted(parent.glob('capture-*')):
+        if directory.is_symlink() or not directory.is_dir():
+            raise ValueError('recording set is not a private directory')
+        manifest = read_recording_json(directory / 'manifest.json')
+        if (manifest.get('schema_version') not in (1, 2) or manifest.get('app_id') != appid
+                or manifest.get('lane') != parent.parent.name):
+            raise ValueError('recording manifest title/lane mismatch')
+        if manifest['schema_version'] == 2:
+            manifest = strict_recording_json(directory / 'manifest.json')
+            expected = dict(schema_version=2, app_id=appid, lane=parent.parent.name,
+                            source='device-capture', association='successful-vkCreateDevice',
+                            device_profile='validated-enabled-device',
+                            dependency_coverage='unverified', metal_pso_coverage='unverified')
+            if manifest != expected:
+                raise ValueError('invalid device recording manifest')
+            device_recording_receipt(directory, env)
+            selected = [directory / 'recording.foz']
+            if jobs:
+                databases.append(dict(databases=selected, profile=directory / 'profile.json',
+                                      association='successful-vkCreateDevice'))
+            elif grouped:
+                databases.append(selected)
+            else:
+                databases.extend(selected)
+            sets += 1
+            profiles += 1
+            continue
+        rows = manifest.get('databases')
+        if not isinstance(rows, list) or not 1 <= len(rows) <= 512:
+            raise ValueError('recording manifest has no bounded database list')
+        selected = []
+        downloaded = False
+        names = set()
+        for entry in rows:
+            if (not isinstance(entry, dict) or
+                    not re.fullmatch(r'[0-9]{4}\.foz', str(entry.get('name', ''))) or
+                    entry['name'] in names or type(entry.get('bytes')) is not int or
+                    type(entry.get('downloaded')) is not bool):
+                raise ValueError('recording manifest has an invalid database entry')
+            names.add(entry['name'])
+            path = directory / entry['name']
+            if regular_file(path).st_size != entry['bytes']:
+                raise ValueError('recording database changed after import')
+            downloaded |= entry['downloaded']
+            selected.append(path)
+        if mode == 'recorded' and downloaded:
+            # Keep sets together: recorded objects may reference dependencies
+            # present only in the downloaded database imported alongside them.
+            print('LIMEN_SHADER_RECORDING:skipped=download-dependent-set:scope=recorded',
+                  file=sys.stderr, flush=True)
+            continue
+        if jobs:
+            databases.append(dict(databases=selected, profile=None, association='unverified'))
+        elif grouped:
+            databases.append(selected)
+        else:
+            databases.extend(selected)
+        sets += 1
+        profiles += manifest.get('device_profile') == 'retained-unverified'
+    return databases, sets, profiles
+
+
+def replay_cache_input(argument, env):
+    """Recover a zero-filled record tail into the leased cache, never the input.
+
+    Ordinary files read only their final header's worth of bytes. A fully zero
+    suffix at a valid v6 entry boundary can follow interrupted capture writes;
+    indexing that fake record otherwise makes Fossilize abort the whole replay.
+    """
+    if not argument.endswith('.foz') or not Path(argument).name.startswith('steamapp'):
+        return argument
+    try:
+        source = open(argument, 'rb')
+    except OSError:
+        return argument
+    with source:
+        size = os.fstat(source.fileno()).st_size
+        if size < 72:
+            return argument
+        source.seek(size - 56)
+        if any(source.read(56)):
+            return argument
+        source.seek(0)
+        if source.read(16) != b'\x81FOSSILIZEDB\0\0\0\x06':
+            return argument
+        offset = 16
+        while offset + 56 <= size:
+            source.seek(offset)
+            header = source.read(56)
+            if not any(header):
+                if any(any(chunk) for chunk in iter(lambda: source.read(65536), b'')):
+                    return argument
+                namespace = env.get('LIMEN_SHADER_CACHE_ROOT')
+                if not namespace:
+                    return argument
+                directory = Path(namespace) / 'foz-recovery'
+                directory.mkdir(parents=True, exist_ok=True)
+                name = hashlib.sha256(os.fsencode(os.path.abspath(argument))).hexdigest() + '.foz'
+                destination = directory / name
+                temporary = None
+                try:
+                    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as output:
+                        temporary = output.name
+                        source.seek(0)
+                        remaining = offset
+                        while remaining:
+                            chunk = source.read(min(remaining, 1024**2))
+                            if not chunk:
+                                raise ValueError('recorded-cache-changed-during-recovery')
+                            output.write(chunk)
+                            remaining -= len(chunk)
+                        output.flush()
+                        os.fsync(output.fileno())
+                    os.replace(temporary, destination)
+                finally:
+                    if temporary and os.path.exists(temporary):
+                        os.unlink(temporary)
+                print(f'LIMEN_SHADER_REPLAY:recovered-zero-tail:valid-bytes={offset}:discarded-bytes={size-offset}', file=sys.stderr, flush=True)
+                return str(destination)
+            if any(byte not in b'0123456789abcdefABCDEF' for byte in header[:40]):
+                return argument
+            stored, format_, _, _ = struct.unpack_from('<IIII', header, 40)
+            if format_ not in (1, 2):
+                return argument
+            offset += 56 + stored
+    return argument
+
+
+def community_database_engines(path):
+    """Read only v6 application records; unknown/malformed input must replay.
+
+    Bound metadata/decompression work and seek over shader/pipeline payloads.
+    None means we can't safely prove a mismatch. This isn't a pipeline count
+    or a compilation/hit counter.
+    """
+    engines = set()
+    maximum = 1024 * 1024
+    try:
+        before = regular_file(path)
+        size = before.st_size
+        with path.open('rb') as stream:
+            if stream.read(16) != b'\x81FOSSILIZEDB\0\0\0\x06':
+                return None
+            offset, applications, entries = 16, 0, 0
+            while offset < size:
+                stream.seek(offset)
+                header = stream.read(56)
+                if len(header) != 56 or any(c not in b'0123456789abcdefABCDEF' for c in header[:40]):
+                    return None
+                stored, format_, crc, unpacked = struct.unpack_from('<IIII', header, 40)
+                if format_ not in (1, 2) or offset + 56 + stored > size:
+                    return None
+                entries += 1
+                if entries > 10000000:
+                    return None
+                if int(header[:24], 16) == 0:
+                    applications += 1
+                    if applications > 4096 or not 0 < stored <= maximum or not 0 < unpacked <= maximum:
+                        return None
+                    payload = stream.read(stored)
+                    if crc and zlib.crc32(payload) != crc:
+                        return None
+                    if format_ == 2:
+                        decoder = zlib.decompressobj()
+                        payload = decoder.decompress(payload, maximum + 1)
+                        if not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+                            return None
+                    if len(payload) != unpacked:
+                        return None
+                    application = json.loads(payload)['applicationInfo']
+                    if not isinstance(application, dict):
+                        return None
+                    # Fossilize also stores an anonymous/default application
+                    # record. Missing/empty engineName is an explicit absence,
+                    # and cannot be DXVK/vkd3d (both always supply that field).
+                    engine = application.get('engineName', '')
+                    if not isinstance(engine, str):
+                        return None
+                    engines.add(engine or '<unnamed>')
+                offset += 56 + stored
+        after = regular_file(path)
+        identity = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+        return (engines or None) if identity(before) == identity(after) else None
+    except (OSError, ValueError, KeyError, TypeError, zlib.error, UnicodeError, RecursionError):
+        return None
+
+
+def filter_community_replay(args, env):
+    appid = env.get('STEAM_COMPAT_APP_ID', '')
+    if not valid_recording_id(appid):
+        return args
+    apis = saved_route_apis(env, appid)
+    # A native Vulkan/mixed/unknown route may use any engine. A receipt with
+    # an actual D3D-only route is required, never just the default profiles.
+    if not apis or any(api not in ('d3d8', 'd3d9', 'd3d10', 'd3d11', 'd3d12') for api in apis.split()):
+        return args
+    engines = set()
+    for api in apis.split():
+        profile = env.get('LIMEN_API_' + api.upper() + '_PROFILE', '')
+        if profile.startswith('dxvk-'):
+            engines.add('DXVK')
+        elif profile.startswith('vkd3d-proton'):
+            engines.add('vkd3d')
+        else:
+            return args
+    selected = []
+    for argument in args:
+        path = Path(argument)
+        found = community_database_engines(path) if path.name == 'steam_pipeline_cache.foz' else None
+        if found and not engines.intersection(found):
+            print('LIMEN_SHADER_REPLAY:skipped=community-engine-mismatch:'
+                  f'expected={",".join(sorted(engines))}:found={",".join(sorted(found))}:'
+                  f'path={path}:pipelines-created=0:compiled=0', file=sys.stderr, flush=True)
+        else:
+            selected.append(argument)
+    return selected
+
+
+def replay(program, args):
+    # proton-run has now resolved the title's actual replay route. The private
+    # completion marker drains KK futures only; ordinary drivers complete their
+    # synchronous pipeline-create calls without it. Do not require a feature
+    # absent from an exact captured device on those drivers.
+    if os.environ.get('LIMEN_FOSSILIZE_PREWARM') == '1':
+        # App settings were applied after precompile_leased's environment.
+        # Restore enqueue acknowledgements here, after that final policy pass,
+        # so the completion barrier cannot overtake creates on another ring.
+        # KK futures still compile concurrently after each acknowledged enqueue.
+        os.environ['VN_LIMEN_PIPELINE_CREATE'] = 'sync'
+        lane = os.environ.get('VN_LIMEN_HOST_LANE', '')
+        if os.environ.get('VK_DRIVER_FILES', '').endswith('/lvp_icd.json'):
+            lane = 'lavapipe'
+        if lane in ('moltenvk', 'lavapipe'):
+            os.environ['LIMEN_FOSSILIZE_PREWARM'] = '0'
+            completion = 'driver-create'
+        elif lane == 'kosmickrisp':
+            os.environ['LIMEN_FOSSILIZE_PREWARM'] = '2'
+            completion = 'kk-futures-binary-role'
+        else:
+            raise ValueError('exact-prewarm-needs-effective-Vulkan-lane')
+        print(f'LIMEN_SHADER_REPLAY:lane={lane}:completion={completion}',
+              file=sys.stderr, flush=True)
+    # Steam may queue several titles. Serialize replay jobs across processes;
+    # each job then compiles on every guest CPU. The work is Metal compilation
+    # on the Mac, one pipeline per replay thread at a time, so two threads left
+    # the Mac's other cores idle (2026-10-20: one in flight, ~0.15-0.3 s each).
+    # Keep the lock across exec.
+    prepared_threads = os.environ.get('LIMEN_PREPARED_SHADER_THREADS')
+    if prepared_threads is not None and prepared_threads not in ('1','2','3','4'):
+        raise ValueError('prepared shader threads must be between 1 and 4')
+    base = root(os.environ)
+    base.mkdir(parents=True, exist_ok=True)
+    # A paused background producer must never hold up a player's explicit
+    # pre-launch replay. The daemon serializes its own jobs independently.
+    lock_name = '.prepared-replay.lock' if prepared_threads else '.replay.lock'
+    replay_lock = (base / lock_name).open('a')
+    fcntl.flock(replay_lock, fcntl.LOCK_EX)
+    os.set_inheritable(replay_lock.fileno(), True)
+    # Replace every existing value (including --num-threads=N); retain Steam's
+    # master/control/shared-memory arguments and all inherited descriptors.
+    bounded = []
+    index = 0
+    while index < len(args):
+        if args[index] == '--num-threads':
+            index += 2
+            continue
+        if not args[index].startswith('--num-threads='):
+            bounded.append(args[index])
+        index += 1
+    # Steam owns downloading and choosing compatible databases. Don't silently
+    # drop its community cache: that leaves unseen areas compiling at draw time.
+    scope = os.environ.get('LIMEN_SHADER_REPLAY_SCOPE', 'available')
+    if scope not in ('available', 'recorded'):
+        raise ValueError('LIMEN_SHADER_REPLAY_SCOPE must be available or recorded')
+    if scope == 'recorded':
+        bounded = [arg for arg in bounded if Path(arg).name != 'steam_pipeline_cache.foz']
+        if not any(arg.endswith('.foz') for arg in bounded):
+            print('LIMEN_SHADER_REPLAY:skipped=no-recorded-databases', file=sys.stderr, flush=True)
+            sys.exit(0)
+    filtered = filter_community_replay(bounded, os.environ)
+    if filtered != bounded and not any(arg.endswith('.foz') for arg in filtered):
+        sys.exit(0)
+    bounded = [replay_cache_input(arg, os.environ) for arg in filtered]
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
+    threads = max(1, cpus)
+    if prepared_threads:
+        threads = min(threads, int(prepared_threads))
+    bounded += ['--num-threads', str(threads)]
+    # Low priority keeps the desktop and a running game ahead of replay.
+    os.nice(10)
+    print(f'LIMEN_SHADER_REPLAY:jobs=1:threads={threads}:nice=10:guest-CPUs={cpus}', file=sys.stderr, flush=True)
+    # A manual prelaunch replay inherits Steam's wrapper hook. Entering it
+    # again after acquiring .replay.lock deadlocks on our inherited lock FD.
+    for key in ('FOSSILIZE_REPLAY_WRAPPER', 'FOSSILIZE_REPLAY_WRAPPER_ORIGINAL_APP',
+                'STEAM_FOSSILIZE_REPLAY_WRAP'):
+        os.environ.pop(key, None)
+    os.execv(program, [program, *bounded])
+
+
+def precompile(appid, env):
+    if env.get('LIMEN_SHADER_PRECOMPILE', 'off') == 'off':
+        return
+    if (env.get('LIMEN_STEAM_DRIVER_PROBE') == '1' or
+            env.get('MESA_SHADER_CACHE_DISABLE') == 'true' or
+            env.get('MESA_SHADER_CACHE_DIR', '').startswith('/run/')):
+        print('LIMEN_SHADER_PRECOMPILE:explicit-probe-or-diagnostic-policy-preserved',
+              file=sys.stderr, flush=True)
+        return
+    if env.get('LIMEN_SHADER_PRECOMPILE') not in ('available', 'recorded'):
+        raise ValueError('LIMEN_SHADER_PRECOMPILE must be off, available or recorded')
+    directory = recording_namespace(env, appid)
+    env = dict(env, LIMEN_SHADER_CACHE_ROOT=str(directory))
+    lease = lease_namespace(env)
+    try:
+        # Hold one lease across publication and replay. An import's shorter
+        # lease alone leaves an eviction window before replay begins.
+        try:
+            reconcile_device_captures(appid, env)
+        except Exception as error:
+            print('LIMEN_SHADER_CAPTURE_SKIPPED:reason=reconcile-' +
+                  str(error).replace('\n', ' ').replace('\r', ' ')[:512],
+                  file=sys.stderr, flush=True)
+            # Preparation must not turn a collection failure into a launch failure.
+            return False
+        return precompile_leased(appid, env)
+    finally:
+        lease.close()
+
+
+def precompile_leased(appid, env):
+    """Opt-in launch barrier using installed native replayers and route policy.
+
+    Steam remains responsible for downloads. Missing inputs are not complete
+    coverage. Process failures stop launch, except a device recording whose
+    features this device no longer has: that set is removed and the launch
+    continues. Process success alone does not prove exact enabled features,
+    complete pipeline coverage or warm Metal PSOs.
+    """
+    mode = env.get('LIMEN_SHADER_PRECOMPILE', 'off')
+    if mode == 'off':
+        return
+    if mode not in ('available', 'recorded'):
+        raise ValueError('LIMEN_SHADER_PRECOMPILE must be off, available or recorded')
+    if not valid_recording_id(appid):
+        raise ValueError('precompile requires a Steam ID or executable identity')
+    portable = appid.startswith('exe-')
+    remove_stray_steam_recordings(env)
+    client = env.get('STEAM_COMPAT_CLIENT_INSTALL_PATH')
+    if not client and not portable:
+        raise ValueError('precompile requires the Steam client path')
+    client = Path(client) if client else None
+    replayer = client / 'steamrtarm64/fossilize_replay' if client else None
+    cache = env.get('STEAM_COMPAT_SHADER_PATH')
+    if portable:
+        cache = None  # Only exact locally captured devices belong to this app.
+    elif cache:
+        cache = Path(cache)
+    else:
+        install = Path(env.get('STEAM_COMPAT_INSTALL_PATH', ''))
+        if install.parent.name == 'common' and install.parent.parent.name == 'steamapps':
+            cache = install.parent.parent / 'shadercache' / appid
+        else:
+            cache = client / 'steamapps/shadercache' / appid
+    databases = sorted(p for p in (cache.rglob('*.foz') if cache else [])
+                       if p.is_file() and p.stat().st_size > 16
+                       and (p.name.startswith('steamapp') or
+                            (mode == 'available' and p.name == 'steam_pipeline_cache.foz')))
+    downloaded = sum(p.name == 'steam_pipeline_cache.foz' for p in databases)
+    retained, sets, profiles = retained_recordings(appid, env, mode, jobs=True)
+    exact_only = env.get('LIMEN_SHADER_PRECOMPILE_EXACT_ONLY') == '1'
+    if exact_only or portable:
+        # Automatic preparation must never guess the game's enabled features.
+        databases = []
+        downloaded = 0
+        retained = [job for job in retained if job['profile'] is not None]
+    # Fossilize initializes one VkDevice from its first application record.
+    # Keep independently captured sets in separate processes so a preceding
+    # game's/session's profile cannot silently govern every imported set.
+    jobs = ([dict(databases=databases, profile=None, association='unverified')] if databases else []) + retained
+    if any(job['profile'] is None for job in jobs):
+        if replayer is None or not replayer.is_file() or not os.access(replayer, os.X_OK):
+            raise ValueError('native Steam shader replayer is unavailable')
+    total = sum(len(job['databases']) for job in jobs)
+    print(f'LIMEN_SHADER_PRECOMPILE:appid={appid}:scope={mode}:databases={total}:downloaded={downloaded}:'
+          f'retained-sets={sets}:retained-device-profiles={profiles}:coverage=available-only:'
+          'feature-profile-equivalence=unverified:metal-pso-coverage=unverified',
+          file=sys.stderr, flush=True)
+    if not jobs:
+        print('LIMEN_SHADER_PRECOMPILE:no-available-databases:first-use-compilation-remains',
+              file=sys.stderr, flush=True)
+        return
+    policy = Path(env.get('LIMEN_STEAM_TOOL_ROOT', str(Path(__file__).parent))) / 'limen-steam-policy'
+    child_env = dict(env, LIMEN_SHADER_PRECOMPILE='off', LIMEN_SHADER_REPLAY_SCOPE=mode)
+    for key in ('FOSSILIZE_REPLAY_WRAPPER', 'FOSSILIZE_REPLAY_WRAPPER_ORIGINAL_APP',
+                'STEAM_FOSSILIZE_REPLAY_WRAP'):
+        child_env.pop(key, None)
+    # A caller's inherited profile cannot silently govern a generic Steam set.
+    child_env.pop('LIMEN_FOSSILIZE_DEVICE_PROFILE', None)
+    clear_device_capture(child_env)
+    # A launch barrier, not a compile queue: replays of a played title should
+    # mostly hit the cache. If one keeps compiling (RE4 Chainsaw Demo on
+    # 2026-11-07: a 45k-entry recording held the launch for minutes), stop it
+    # at the budget and start the game; finished pipelines stay cached.
+    budget = replay_budget(env)
+    deadline = time.monotonic() + budget
+    for index, job in enumerate(jobs, 1):
+        run_env = dict(child_env)
+        selected = replayer
+        if job['profile'] is not None:
+            selected = exact_replayer(env)
+            run_env['LIMEN_FOSSILIZE_DEVICE_PROFILE'] = str(job['profile'])
+            # Create acknowledgements order host futures before the completion
+            # barrier. Keep both controls inside the replay subprocess.
+            run_env['VN_LIMEN_PIPELINE_CREATE'] = 'sync'
+            run_env['LIMEN_FOSSILIZE_PREWARM'] = '1'
+        print(f'LIMEN_SHADER_PRECOMPILE:replay-set={index}/{len(jobs)}:databases={len(job["databases"])}:'
+              f'association={job["association"]}:exact-profile-requested={int(job["profile"] is not None)}',
+              file=sys.stderr, flush=True)
+        command = [sys.executable, '-I', str(policy), 'replay', appid,
+                   str(selected), *map(str, job['databases'])]
+        try:
+            finished = run_within(command, run_env, deadline,
+                                  exact_profile=job['profile'] is not None)
+        except UnsupportedDeviceProfile as error:
+            retire_unsupported_recording(job, appid, env, str(error))
+            continue
+        if not finished:
+            print(f'LIMEN_SHADER_PRECOMPILE:budget-reached:seconds={budget}:'
+                  f'replay-set={index}/{len(jobs)}:launching-with-partial-cache',
+                  file=sys.stderr, flush=True)
+            return
+    print('LIMEN_SHADER_PRECOMPILE:replay-returned-success:coverage=available-only:'
+          'feature-profile-equivalence=unverified:metal-pso-coverage=unverified',
+          file=sys.stderr, flush=True)
+
+
+def replay_budget(env):
+    value = env.get('LIMEN_SHADER_PRECOMPILE_BUDGET_SECONDS', '60')
+    if not re.fullmatch(r'[1-9][0-9]{0,3}', value):
+        raise ValueError('LIMEN_SHADER_PRECOMPILE_BUDGET_SECONDS must be 1-9999')
+    return int(value)
+
+
+UNSUPPORTED_PROFILE = re.compile(r'^LIMEN_FOSSILIZE_PROFILE_ERROR (unsupported-[a-z-]+)\s*$')
+
+
+class UnsupportedDeviceProfile(Exception):
+    """The replayer could not create the recorded device on this device."""
+
+
+def run_within(command, env, deadline, *, exact_profile=False):
+    """Run one replay set; False when the launch budget ran out first.
+
+    A replay failure still stops the launch. At the budget the replay's whole
+    process group is stopped (TERM, then KILL) and the launch continues.
+
+    With exact_profile the replayer's log is also read for its report that
+    this device lacks a feature the recording's device had; that failure
+    raises UnsupportedDeviceProfile instead.
+    """
+    unsupported = []
+    reader = None
+    if exact_profile:
+        child = subprocess.Popen(command, env=env, start_new_session=True,
+                                 stderr=subprocess.PIPE, text=True, errors='replace')
+
+        def forward():
+            for line in child.stderr:
+                match = UNSUPPORTED_PROFILE.match(line)
+                if match:
+                    unsupported.append(match.group(1))
+                sys.stderr.write(line)
+            sys.stderr.flush()
+
+        reader = threading.Thread(target=forward, daemon=True)
+        reader.start()
+    else:
+        child = subprocess.Popen(command, env=env, start_new_session=True)
+    try:
+        code = child.wait(timeout=max(0.0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        for sig, grace in ((signal.SIGTERM, 5), (signal.SIGKILL, 5)):
+            try:
+                os.killpg(child.pid, sig)
+            except ProcessLookupError:
+                break
+            try:
+                child.wait(timeout=grace)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        return False
+    if reader is not None:
+        # A surviving grandchild may hold the pipe; the report precedes exit.
+        reader.join(timeout=5)
+    if code and unsupported:
+        raise UnsupportedDeviceProfile(unsupported[0])
+    if code:
+        raise subprocess.CalledProcessError(code, command)
+    return True
+
+
+def retire_unsupported_recording(job, appid, env, reason):
+    """Remove a device recording this device can no longer replay.
+
+    Its profile lists features of the device that made it. After a driver
+    update, a changed graphics setting or a move to another Mac the device may
+    lack one, and the replay would fail before every launch. The game records
+    a new set on its next run.
+    """
+    directory = Path(job['profile']).parent
+    parent = recording_namespace(env, appid) / 'recordings'
+    if (directory.parent != parent or directory.is_symlink() or not directory.is_dir()
+            or not directory.name.startswith('capture-')):
+        raise ValueError('unsupported recording is outside the recording store')
+    shutil.rmtree(directory)
+    print(f'LIMEN_SHADER_RECORDING:retired=unsupported-device-profile:reason={reason}:'
+          f'set={directory.name}:launch-continues', file=sys.stderr, flush=True)
+
+
+if __name__ == '__main__':
+    try:
+        if sys.argv[1] == 'launch-identity':
+            print(launch_identity(sys.argv[2], sys.argv[3]))
+        elif sys.argv[1] == 'replay-apis':
+            print(replay_apis(os.environ, sys.argv[2]))
+        elif sys.argv[1] == 'environment':
+            for key, value in environment(os.environ, sys.argv[2], sys.argv[3], sys.argv[4] == '1').items():
+                print('export ' + key + '=' + shlex.quote(value))
+        elif sys.argv[1] == 'replay':
+            replay(sys.argv[2], sys.argv[3:])
+        elif sys.argv[1] == 'execute':
+            execute(dict(os.environ), sys.argv[2:])
+        elif sys.argv[1] == 'precompile':
+            if precompile(sys.argv[2], dict(os.environ)) is False:
+                # Internal handshake: proton-run continues without recording.
+                raise SystemExit(75)
+        elif sys.argv[1] == 'collect' and len(sys.argv) == 3:
+            collect_after_exit(sys.argv[2], dict(os.environ))
+        elif sys.argv[1] == 'recover' and len(sys.argv) == 2:
+            recover_capture_stores(dict(os.environ))
+        elif sys.argv[1] == 'serve' and len(sys.argv) == 2:
+            serve_capture_stores(dict(os.environ))
+        elif sys.argv[1] == 'import' and len(sys.argv) == 5:
+            print(import_recording(sys.argv[2], sys.argv[3], sys.argv[4], dict(os.environ)))
+        elif sys.argv[1] == 'import-device' and len(sys.argv) == 5:
+            print(import_device_recording(sys.argv[2], sys.argv[3], sys.argv[4], dict(os.environ)))
+        else:
+            raise ValueError('unknown-operation')
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        print(f'LIMEN_SHADER_CACHE_REJECTED:{error}', file=sys.stderr)
+        raise SystemExit(2)

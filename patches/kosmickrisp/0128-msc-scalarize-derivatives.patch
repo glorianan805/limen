@@ -1,0 +1,86 @@
+Subject: [PATCH] kk: scalarize MSC derivatives before nir_to_dxil
+
+nir_to_dxil lowers ddx/ddy (and the _fine/_coarse variants) to a scalar
+DXIL op and stores only channel 0 of the result. It relies on the
+producer having set nir_shader_compiler_options::scalarize_ddx so that
+nir_builder emits one derivative per component; spirv_to_dxil does this
+by building NIR with the DXIL options. The KosmicKrisp MSC path instead
+compiles NIR that spirv_to_nir built with kk_nir_options, which keeps
+vector derivatives for MSL. Swapping nir->options to the DXIL options
+afterwards does not split derivatives that already exist.
+
+A vec3 OpDPdx/OpDPdy (Wolfenstein II fragment shaders) therefore
+reached nir_to_dxil as "32x3 %a = @ddx %p", and the first use of %a.y or
+%a.z read an unset DXIL value: assert(ctx->defs[ssa->index].chans[chan])
+in get_src_ssa() with assertions enabled, a NULL dereference in
+dxil_value_type_equal_to() in release builds.
+
+Split any multi-component derivative into per-channel derivatives plus a
+vec right before nir_to_dxil, preserving the intrinsic and fp_math_ctrl.
+
+The replay of the Wolfenstein II demo cache on 2026-10-22 lost the compile
+worker on 58 pipelines with this signature; all 58 compile through MSC with
+the pass.
+
+
+
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -1217,7 +1217,46 @@
+    }
+ }
+ 
++/* nir_to_dxil emits derivatives with a scalar DXIL op and stores only channel
++ * zero; it relies on the producer's nir_shader_compiler_options::scalarize_ddx
++ * to build them one component at a time. MSC compiles NIR that spirv_to_nir
++ * built with kk_nir_options, which keeps vector derivatives for MSL, so split
++ * them here before DXIL emission. Without this, a later use of .y/.z/.w reads
++ * an undefined DXIL value (an assertion in debug builds, a NULL dereference in
++ * release builds).
++ */
+ static bool
++msc_scalarize_derivative(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   switch (intr->intrinsic) {
++   case nir_intrinsic_ddx:
++   case nir_intrinsic_ddx_fine:
++   case nir_intrinsic_ddx_coarse:
++   case nir_intrinsic_ddy:
++   case nir_intrinsic_ddy_fine:
++   case nir_intrinsic_ddy_coarse:
++      break;
++   default:
++      return false;
++   }
++   if (intr->def.num_components == 1)
++      return false;
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *chans[NIR_MAX_VEC_COMPONENTS];
++   for (unsigned i = 0; i < intr->def.num_components; i++) {
++      nir_intrinsic_instr *chan = nir_intrinsic_instr_create(b->shader, intr->intrinsic);
++      chan->num_components = 1;
++      nir_intrinsic_set_fp_math_ctrl(chan, nir_intrinsic_fp_math_ctrl(intr));
++      chan->src[0] = nir_src_for_ssa(nir_channel(b, intr->src[0].ssa, i));
++      nir_def_init(&chan->instr, &chan->def, 1, intr->def.bit_size);
++      nir_builder_instr_insert(b, &chan->instr);
++      chans[i] = &chan->def;
++   }
++   nir_def_replace(&intr->def, nir_vec(b, chans, intr->def.num_components));
++   return true;
++}
++
++static bool
+ msc_lower_unused_sparse_status(nir_builder *b, nir_instr *instr, void *data)
+ {
+    nir_def *def = msc_sparse_result(instr);
+@@ -1679,6 +1718,8 @@
+    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+    *reason = "descriptor not in pipeline layout";
+    if (layout.missing) goto done;
++   NIR_PASS(_, nir, nir_shader_intrinsics_pass, msc_scalarize_derivative,
++            nir_metadata_control_flow, NULL);
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+    const struct nir_to_dxil_options options = {
+       .environment = DXIL_ENVIRONMENT_VULKAN, .shader_model_max = SHADER_MODEL_6_6,

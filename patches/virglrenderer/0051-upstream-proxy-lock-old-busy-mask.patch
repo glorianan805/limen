@@ -1,0 +1,41 @@
+From: Yiwei Zhang <zzyiwei@chromium.org>
+Date: Tue, 20 Oct 2026 16:55:22 -0700
+Subject: [PATCH] proxy: old_busy_mask bookkeep should be lock protected
+
+This only affect the error path of fence submission failure.
+
+Part-of: <https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1698>
+
+Limen backport of an upstream virglrenderer hardening commit.
+Upstream MR: https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1698 (merged 2026-10-21)
+Upstream commit: https://gitlab.freedesktop.org/virgl/virglrenderer/-/commit/fd10f6dec311a019451ffbfa9e8a69deedabd36f
+Checked 2026-11-02: merged on main (head e0a1caf3b147); no revert, follow-up or
+objection in the MR discussion.
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e plus
+patches 0001-0050.
+Adaptation: none; the upstream diff applies unchanged.
+Assisted-by: LLM (backport integration)
+---
+ src/proxy/proxy_context.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/proxy/proxy_context.c b/src/proxy/proxy_context.c
+index 4c31bdee..6006c6de 100644
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -296,7 +296,6 @@ proxy_context_submit_fence(struct virgl_context *base,
+                            uint64_t fence_id)
+ {
+    struct proxy_context *ctx = (struct proxy_context *)base;
+-   const uint64_t old_busy_mask = ctx->timeline_busy_mask;
+ 
+    if (ring_idx >= PROXY_CONTEXT_TIMELINE_COUNT)
+       return -EINVAL;
+@@ -314,6 +313,7 @@ proxy_context_submit_fence(struct virgl_context *base,
+       mtx_lock(&ctx->timeline_mutex);
+ 
+    list_addtail(&fence->head, &timeline->fences);
++   const uint64_t old_busy_mask = ctx->timeline_busy_mask;
+    ctx->timeline_busy_mask |= 1ull << ring_idx;
+ 
+    if (proxy_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)

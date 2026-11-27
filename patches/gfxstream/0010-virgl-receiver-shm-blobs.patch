@@ -1,0 +1,34 @@
+Gfxstream process-worker receiver SHM blobs
+
+Base: UTM virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e,
+after the pinned prerequisite patches and gfxstream 0001.
+Requires host gfxstream 0009. Upstream checked 2026-10-05: gfxstream
+PR 168 leaves cross-process sharing as follow-up. Accept only SHM;
+the host validates the extent and owns a duplicate. This creates a
+receiver blob, not a receiving VkImage; image and sync gates stay open.
+Assisted-by: LLM
+
+diff --git a/src/gfxstream_bridge.c b/src/gfxstream_bridge.c
+--- a/src/gfxstream_bridge.c
++++ b/src/gfxstream_bridge.c
+@@ -104,8 +104,17 @@ bool gfxstream_bridge_import(uint32_t ctx, uint32_t res, enum virgl_resource_fd_type type,
+                             int fd, uint64_t size)
+ {
+-   (void)ctx; (void)res; (void)type; (void)fd; (void)size;
+-   /* External images need an explicit Metal sharing contract first. */
+-   return false;
++   if (type != VIRGL_RESOURCE_FD_SHM || fd < 0 || !size) return false;
++   struct stream_renderer_create_blob args = {
++      .blob_mem = STREAM_BLOB_MEM_GUEST,
++      .blob_flags = STREAM_BLOB_FLAG_CREATE_GUEST_HANDLE,
++      .blob_id = res, .size = size,
++   };
++   struct stream_renderer_handle handle = {
++      .os_handle = fd, .handle_type = STREAM_HANDLE_TYPE_MEM_SHM,
++   };
++   if (stream_renderer_create_blob(ctx, res, &args, NULL, 0, &handle)) return false;
++   stream_renderer_ctx_attach_resource(ctx, res);
++   return true;
+ }
+ void gfxstream_bridge_unref(uint32_t ctx, uint32_t res)
+ {

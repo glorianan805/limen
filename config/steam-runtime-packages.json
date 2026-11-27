@@ -1,0 +1,19 @@
+{
+ "native": {
+  "1070560": "Steam Linux Runtime 1.0 (scout)",
+  "1391110": "Steam Linux Runtime 2.0 (soldier)",
+  "1493710": "Proton Experimental",
+  "1628350": "Steam Linux Runtime 3.0 (sniper)",
+  "2805730": "Proton 9.0",
+  "3127680": "FEX",
+  "3658110": "Proton 10.0",
+  "4183110": "Steam Linux Runtime 4.0",
+  "4185400": "Steam Linux Runtime 4.0 - Arm64",
+  "4427310": "Proton Experimental (ARM64)",
+  "4628710": "Proton 11.0",
+  "4628740": "Proton 11.0 (ARM64)"
+ },
+ "library_only": {
+  "228980": "Steamworks Common Redistributables"
+ }
+}

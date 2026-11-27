@@ -1,0 +1,195 @@
+#!/bin/sh
+# Direct-DRM Wayland desktop; component failures must never request poweroff.
+set -eu
+
+export HOME=${HOME:-/home/limen}
+export USER=limen
+export PATH=/usr/local/bin:/usr/bin:/bin
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/1000}
+export XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}
+export XDG_CACHE_HOME=${XDG_CACHE_HOME:-$HOME/.cache}
+export XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}
+export XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP=Limen
+export XDG_SESSION_DESKTOP=limen
+export DESKTOP_SESSION=limen
+export GTK_THEME=Adwaita:dark
+export LIBSEAT_BACKEND=seatd
+export WLR_BACKENDS=drm,libinput
+export LANG=C.UTF-8
+unset DISPLAY WAYLAND_DISPLAY
+
+if test -z "${DBUS_SESSION_BUS_ADDRESS:-}" && test "${LIMEN_DESKTOP_DBUS:-0}" != 1; then
+    export LIMEN_DESKTOP_DBUS=1
+    while :; do
+        dbus-run-session -- "$0" && status=0 || status=$?
+        if test -e "$XDG_RUNTIME_DIR/limen-desktop.shutdown" || test -e /run/limen/control.shutdown; then
+            exit 0
+        fi
+        echo "LIMEN_DESKTOP_RESTARTING:session-bus:status=$status" >&2
+        sleep 5
+    done
+fi
+
+. /usr/local/lib/limen/graphics-profile-env
+# Skipping draws until their shaders are ready suits games, which redraw
+# every frame. The desktop, browser and Steam redraw only damaged regions,
+# so a skipped draw stays missing until hovered. proton-run sets each game's
+# own mode explicitly; everything started from the desktop draws normally.
+export LIMEN_COLD_DRAW_MODE=off
+mkdir -p "$XDG_CACHE_HOME/limen/log" "$HOME/Desktop" "$HOME/Downloads" "$HOME/Shared"
+. /usr/local/lib/limen/audio-session
+labwc_pid=
+bus_watch_pid=
+sampler_pid=
+cleanup_session() {
+    rm -f "$XDG_RUNTIME_DIR/limen-desktop.ready"
+    for pid in "$bus_watch_pid" "$labwc_pid" "$sampler_pid"; do
+        test -z "$pid" || kill "$pid" 2>/dev/null || true
+        test -z "$pid" || wait "$pid" 2>/dev/null || true
+    done
+    stop_audio_session
+}
+trap cleanup_session EXIT
+trap 'exit 0' HUP INT TERM
+log="$XDG_CACHE_HOME/limen/log/labwc.log"
+# One session per file; keep the previous one for a crash report.
+test ! -f "$log" || mv -f "$log" "$log.previous"
+shutdown_request="$XDG_RUNTIME_DIR/limen-desktop.shutdown"
+rm -f "$shutdown_request" "$XDG_RUNTIME_DIR/limen-desktop.ready"
+
+LIMEN_DESKTOP_SCALE=1
+# Keep fullscreen buffers on the compositor path while the X11 flip stall is
+# unresolved. The opt-in arm remains available for correctness A/B checks.
+direct_scanout=0
+# wlroots debug output is written synchronously by the compositor thread and
+# reached 50 MB a session; errors are logged without it.
+labwc_debug=0
+test -z "${LIMEN_FRAME_TRACE:-}" || labwc_debug=1
+for argument in $(cat /proc/cmdline); do
+    case "$argument" in
+        limen.labwc_direct_scanout=0) direct_scanout=0 ;;
+        limen.labwc_direct_scanout=1) direct_scanout=1 ;;
+        limen.labwc_debug=1) labwc_debug=1 ;;
+        limen.desktop_scale=2) LIMEN_DESKTOP_SCALE=2 ;;
+        limen.labwc_renderer=gles2|limen.labwc_renderer=virgl)
+            export WLR_RENDERER=gles2 ;;
+        limen.labwc_renderer=vulkan) export WLR_RENDERER=vulkan ;;
+        limen.desktop_probe=1)
+            export VK_LOADER_DEBUG=driver
+            export VN_DEBUG=init,result,wsi
+            export LD_DEBUG=libs
+            ;;
+        limen.desktop_image_trace=1)
+            export VK_INSTANCE_LAYERS=VK_LAYER_LIMEN_desktop_image
+            export VK_LAYER_PATH=/opt/limen/desktop-probe
+            ;;
+    esac
+done
+if test "$direct_scanout" = 1; then
+    export WLR_SCENE_DISABLE_DIRECT_SCANOUT=0
+    unset WLR_NO_HARDWARE_CURSORS
+else
+    export WLR_SCENE_DISABLE_DIRECT_SCANOUT=1
+    export WLR_NO_HARDWARE_CURSORS=1
+fi
+echo "LIMEN_DESKTOP_DIRECT_SCANOUT:$direct_scanout:WLR_SCENE_DISABLE_DIRECT_SCANOUT=$WLR_SCENE_DISABLE_DIRECT_SCANOUT"
+printf 'LIMEN_DESKTOP_DIRECT_SCANOUT:%s:WLR_SCENE_DISABLE_DIRECT_SCANOUT=%s\n' \
+    "$direct_scanout" "$WLR_SCENE_DISABLE_DIRECT_SCANOUT" >> "$log"
+export LIMEN_DESKTOP_SCALE
+export LIMEN_DISPLAY_TELEMETRY="$XDG_RUNTIME_DIR/limen-app-frames.json"
+rm -f "$LIMEN_DISPLAY_TELEMETRY"
+if grep -qw limen.desktop_probe=1 /proc/cmdline; then
+    python3 /opt/limen/desktop-probe/cpu.py > "$log.cpu-sampler" 2>&1 &
+    sampler_pid=$!
+fi
+# Native Wayland clients receive output scale from labwc. Forcing toolkit
+# scale as well would make controls 4x on a 2x output.
+unset GDK_SCALE QT_SCALE_FACTOR
+# X11 clients (Steam's UI, Wine games) look their cursor up by theme name
+# through Xwayland. The system default already inherits Adwaita through
+# Debian's x-cursor-theme alternative; name it here too for clients whose
+# own runtime doesn't follow that symlink chain.
+export XCURSOR_THEME=Adwaita
+# Cursor surfaces on the 2x Wayland output are scaled again for display.
+# A 32 px request made the Terminal I-beam visibly oversized in the pilot.
+if test "$LIMEN_DESKTOP_SCALE" = 2; then
+    export XCURSOR_SIZE=16
+else
+    export XCURSOR_SIZE=24
+fi
+
+cd "$HOME"
+restart_count=0
+session_uid=$(id -u)
+steam_was_running="$XDG_RUNTIME_DIR/limen-desktop.steam-running"
+rm -f "$steam_was_running"
+while :; do
+    started=$(date +%s)
+    bus_failed="$XDG_RUNTIME_DIR/limen-desktop.bus-failed"
+    rm -f "$bus_failed"
+    labwc $(test "$labwc_debug" = 0 || echo -d) -C /etc/xdg/labwc >> "$log" 2>&1 &
+    labwc_pid=$!
+    (
+        trap - EXIT HUP INT TERM
+        bus_failures=0
+        bus_tick=0
+        while sleep 1; do
+            # Xwayland belongs to labwc, so its clients lose their connection
+            # on compositor restart. Remember whether Steam needs reopening.
+            if pgrep -u "$session_uid" -x steam >/dev/null 2>&1; then
+                test -e "$steam_was_running" || : > "$steam_was_running"
+            elif test -e "$steam_was_running"; then
+                rm -f "$steam_was_running"
+            fi
+            bus_tick=$((bus_tick + 1))
+            test "$bus_tick" -ge 5 || continue
+            bus_tick=0
+            if ! timeout -k 1 2 dbus-send --session --print-reply --reply-timeout=1000 \
+                --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+                org.freedesktop.DBus.GetId >/dev/null 2>&1; then
+                bus_failures=$((bus_failures + 1))
+                test "$bus_failures" -ge 3 || continue
+                touch "$bus_failed"
+                kill "$labwc_pid" 2>/dev/null || true
+                exit 0
+            else
+                bus_failures=0
+            fi
+        done
+    ) &
+    bus_watch_pid=$!
+    if wait "$labwc_pid"; then
+        status=0
+    else
+        status=$?
+    fi
+    labwc_pid=
+    kill "$bus_watch_pid" 2>/dev/null || true
+    wait "$bus_watch_pid" 2>/dev/null || true
+    bus_watch_pid=
+    if test -e "$steam_was_running"; then
+        touch "$XDG_RUNTIME_DIR/limen-desktop.restore-steam"
+    fi
+    rm -f "$steam_was_running"
+    rm -f "$XDG_RUNTIME_DIR/limen-desktop.ready"
+    if test -e "$shutdown_request" || test -e /run/limen/control.shutdown; then
+        echo LIMEN_DESKTOP_SHUTDOWN_REQUESTED
+        exit 0
+    fi
+    # dbus-run-session does not promise to end its program when its bus dies.
+    # Return to the outer supervisor so it creates a fresh bus as well.
+    if test -e "$bus_failed"; then exit 1; fi
+    if grep -qw limen.desktop_probe=1 /proc/cmdline; then
+        echo "LIMEN_DESKTOP_FAILED:labwc-probe-exit:status=$status" >&2
+        exit 1
+    fi
+    if test $(($(date +%s) - started)) -ge 60; then restart_count=0; fi
+    restart_count=$((restart_count + 1))
+    delay=$((restart_count * 2))
+    test "$delay" -le 30 || delay=30
+    test "$restart_count" -le 15 || restart_count=15
+    echo "LIMEN_DESKTOP_RESTARTING:labwc:status=$status:delay=$delay" >&2
+    echo "LIMEN_DESKTOP_WM_RESTART:labwc:attempt=$restart_count:status=$status" >&2
+    sleep "$delay"
+done

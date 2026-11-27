@@ -1,0 +1,112 @@
+Treat VK_NULL_HANDLE set layouts as empty and skip VK_NULL_HANDLE bound descriptor sets.
+
+From fxgl/steamac 6ef3992, Apache-2.0, author line "steamac <steamac@localhost>":
+https://github.com/fxgl/steamac/blob/6ef3992d869e41291bb2841bef2e71ae318d2a02/host/moltenvk/patches/moltenvk/0023-Treat-VK_NULL_HANDLE-descriptor-set-layouts-as-empty.patch (2026-10-05)
+https://github.com/fxgl/steamac/blob/6ef3992d869e41291bb2841bef2e71ae318d2a02/host/moltenvk/patches/moltenvk/0034-Ignore-VK_NULL_HANDLE-descriptor-sets-in-vkCmdBindDe.patch (2026-10-07)
+Original authorship is unverified; preserve the upstream source attribution.
+Rebased onto Limen UTM ef1c5461 + SPIRV-Cross 939b40b3 + patches 0000-0038.
+Guests send these through Venus (independent-set layouts; Counter-Strike 2 binds a null set);
+MoltenVK dereferenced them on the renderer thread. A null set binds nothing (RADV/ANV behavior).
+Repro: steamac repro/invalid_usage.c (6/6 pass after, crash before).
+Upstream checked 2026-10-18: KhronosGroup/MoltenVK 5189f8de, KhronosGroup/SPIRV-Cross 300681bb,
+utmapp/MoltenVK geometry-shaders 0790efd5, utmapp/SPIRV-Cross geometry-shaders 939b40b3. No upstream fix found.
+Assisted-by: LLM
+
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+index 6b1b074..f671fde 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+@@ -456,6 +456,7 @@ static void bindDescriptorSets(MVKImplicitBufferData& target,
+ 	VkShaderStageFlags vkStage = mvkVkShaderStageFlagBitsFromMVKShaderStage(stage);
+ 	for (uint32_t i = 0; i < setCount; i++) {
+ 		MVKDescriptorSet* set = sets[i];
++		if ( !set ) { continue; }	// VK_NULL_HANDLE: see MVKCommandEncoderState::bindDescriptorSets().
+ 		MVKDescriptorSetLayout* setLayout = layout->getDescriptorSetLayout(firstSet + i);
+ 		const MVKShaderStageResourceBinding& offsets = layout->getResourceBindingOffsets(firstSet + i).stages[stage];
+ 		const MVKShaderStageResourceBinding& stride = setLayout->totalResourceCount().stages[stage];
+@@ -1198,7 +1199,7 @@ void MVKVulkanGraphicsCommandEncoderState::bindDescriptorSets(
+ 		::bindDescriptorSets(_implicitBufferData[stage], stage, layout, firstSet, setCount, sets, dynamicOffsetCount, dynamicOffsets);
+ 	}
+ 	for (uint32_t i = 0; i < setCount; i++) {
+-		_descriptorSets[firstSet + i] = sets[i];
++		if (sets[i]) { _descriptorSets[firstSet + i] = sets[i]; }
+ 	}
+ }
+ 
+@@ -1214,7 +1215,7 @@ void MVKVulkanComputeCommandEncoderState::bindDescriptorSets(
+ {
+ 	::bindDescriptorSets(_implicitBufferData, kMVKShaderStageCompute, layout, firstSet, setCount, sets, dynamicOffsetCount, dynamicOffsets);
+ 	for (uint32_t i = 0; i < setCount; i++) {
+-		_descriptorSets[firstSet + i] = sets[i];
++		if (sets[i]) { _descriptorSets[firstSet + i] = sets[i]; }
+ 	}
+ }
+ 
+@@ -1969,6 +1970,10 @@ void MVKCommandEncoderState::pushConstants(uint32_t offset, uint32_t size, const
+ 	invalidateImplicitBuffer(*this, VK_PIPELINE_BIND_POINT_ALL, MVKNonVolatileImplicitBuffer::PushConstant);
+ }
+ 
++// VK_NULL_HANDLE elements of sets are legal with graphics pipeline libraries, and applications send them
++// through Venus although MoltenVK does not advertise that extension (Counter-Strike 2 binds five sets with
++// the fourth null; the dereference killed the VM process at submission, STEAMAC-25). Like RADV and ANV, a
++// null set binds nothing (the set bound there before stays) and takes no dynamic offsets.
+ void MVKCommandEncoderState::bindDescriptorSets(
+   VkPipelineBindPoint bindPoint,
+   MVKPipelineLayout* layout,
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index 82966ec..1ef2856 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -352,6 +352,20 @@ MVKPipelineLayout* MVKPipelineLayout::Create(MVKDevice* device, const VkPipeline
+ 		device
+ 	);
+ 
++	// VK_NULL_HANDLE set layouts are legal with VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT (graphics
++	// pipeline libraries), and guest drivers send them through Venus even though MoltenVK does not advertise
++	// that extension. Such a set is empty: use one empty set layout for all of them.
++	MVKDescriptorSetLayout* emptyLayout = nullptr;
++	for (auto& dsl : ret->_descriptorSetLayouts) {
++		if (dsl) { continue; }
++		if ( !emptyLayout ) {
++			VkDescriptorSetLayoutCreateInfo emptyInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
++			emptyLayout = MVKDescriptorSetLayout::Create(device, &emptyInfo);
++		}
++		dsl = emptyLayout;
++	}
++	auto setLayouts = ret->getDescriptorSetLayouts();
++
+ 	for (const VkPushConstantRange& range : MVKArrayRef(pCreateInfo->pPushConstantRanges, pCreateInfo->pushConstantRangeCount)) {
+ 		ret->_pushConstantStages |= range.stageFlags;
+ 		ret->_pushConstantsLength = std::max(ret->_pushConstantsLength, range.offset + range.size);
+@@ -370,7 +384,7 @@ MVKPipelineLayout* MVKPipelineLayout::Create(MVKDevice* device, const VkPipeline
+ 	//   - Descriptor set content
+ 
+ 	// If we are using Metal argument buffers, consume a fixed number of buffer indices for the Metal argument buffers themselves.
+-	for (const MVKDescriptorSetLayout* layout : layouts) {
++	for (const MVKDescriptorSetLayout* layout : setLayouts) {
+ 		if (layout->argBufMode() != MVKArgumentBufferMode::Off) {
+ 			ret->_mtlResourceCounts.addArgumentBuffers(kMVKMaxDescriptorSetCount);
+ 			break;
+@@ -383,16 +397,17 @@ MVKPipelineLayout* MVKPipelineLayout::Create(MVKDevice* device, const VkPipeline
+ 			++ret->_mtlResourceCounts.stages[stage].bufferIndex;
+ 	}
+ 
+-	for (size_t i = 0; i < layouts.size(); i++) {
+-		layouts[i]->retain();
++	for (size_t i = 0; i < setLayouts.size(); i++) {
++		setLayouts[i]->retain();
+ 		ret->_resourceIndexOffsets[i] = ret->_mtlResourceCounts;
+-		MVKShaderResourceBinding count = layouts[i]->totalResourceCount();
+-		if (layouts[i]->argBufMode() != MVKArgumentBufferMode::Off)
++		MVKShaderResourceBinding count = setLayouts[i]->totalResourceCount();
++		if (setLayouts[i]->argBufMode() != MVKArgumentBufferMode::Off)
+ 			count.clearArgumentBufferResources();
+ 		ret->_mtlResourceCounts += count;
+-		if (layouts[i]->isPushDescriptorSetLayout())
++		if (setLayouts[i]->isPushDescriptorSetLayout())
+ 			ret->_pushDescriptor = i;
+ 	}
++	if (emptyLayout) { emptyLayout->release(); }	// Each null set retained it above.
+ 
+ 	return ret;
+ }

@@ -1,0 +1,35 @@
+Emit geometry transform-feedback records at each `OpEmitVertex` rather than
+in the entry point's final output cleanup. Geometry output variables hold only
+the last emitted vertex at function exit, so the old cleanup wrote one record
+and could not represent triangle or line output.
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -11719,3 +11719,20 @@
+ 	case OpEmitVertex:
+ 	{
++		if (get_execution_model() == ExecutionModelGeometry && xfb_buffer_id)
++		{
++			ir.for_each_typed_id<SPIRVariable>([this](uint32_t var_id, SPIRVariable &var) {
++				if (var.storage != StorageClassOutput || !has_decoration(var_id, DecorationXfbBuffer))
++					return;
++				SPIRType type = get<SPIRType>(var.basetype);
++				type = get<SPIRType>(type.parent_type);
++				string cast;
++				if (type.basetype != SPIRType::Boolean && (is_vector(type) || is_matrix(type)))
++					cast = "(packed_" + type_to_glsl(type, 0) + ")";
++				statement("spvWriteTranformFeedback<metal::primitive_type::triangle>(" + to_name(xfb_buffer_id) + ", (spvPrimitiveIndex * " +
++				          std::to_string(get_entry_point().output_vertices) + " + meshStream.currentVertex), ", cast, to_expression(var_id), ", ",
++				          std::to_string(get_decoration(var_id, DecorationOffset)), ", ",
++				          std::to_string(get_decoration(var_id, DecorationXfbStride)), ");");
++				add_spv_func_and_recompile(SPVFuncImplWriteXfb);
++			});
++		}
+ 		add_spv_func_and_recompile(SPVFuncImplEmitVertex);
+@@ -17486,3 +17502,5 @@
+ 		else if (var.storage == StorageClassOutput && has_decoration(var_id, DecorationXfbBuffer))
+ 		{
++			if (get_execution_model() == ExecutionModelGeometry)
++				return;
+ 			const bool declare_geometry_xfb_vertex_index =

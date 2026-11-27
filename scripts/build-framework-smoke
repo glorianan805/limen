@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+output=${1:?usage: build-framework-smoke absolute-output-directory}
+mkdir -p "$output"
+# Native ARM64 Mono is only a CIL compiler in this disposable builder; these
+# probes require Microsoft's CLR in the Windows prefix and reject Wine-Mono.
+docker run --rm --platform linux/arm64 --volume "$project_dir/guest:/source:ro" \
+    --volume "$output:/out" limen-runtime-arm64:debian-trixie sh -ec '
+        apt-get update >/dev/null
+        apt-get install -y --no-install-recommends mono-mcs=6.12.0.199+dfsg-6 mono-runtime=6.12.0.199+dfsg-6 >/dev/null
+        for abi in x86 x64; do
+            mcs -sdk:4 -platform:$abi -out:/out/framework-probe-$abi.exe /source/dependency-smoke/framework-probe.cs
+        done
+    '

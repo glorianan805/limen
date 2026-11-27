@@ -1,0 +1,95 @@
+From: Yiwei Zhang <zzyiwei@chromium.org>
+Date: Wed, 26 Aug 2026 17:16:43 -0700
+Subject: [PATCH] vkr: avoid TOCTOU in object id validation
+
+Part-of: <https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1676>
+
+Limen backport of an upstream virglrenderer hardening commit.
+Upstream MR: https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1676 (merged 2026-08-31)
+Upstream commit: https://gitlab.freedesktop.org/virgl/virglrenderer/-/commit/795d2475761ac00cc1591521de87e47c7a5cee61
+Checked 2026-11-02: merged on main (head e0a1caf3b147); no revert, follow-up or
+objection in the MR discussion.
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e plus
+patches 0001-0042.
+Adaptation: none; the upstream diff applies unchanged.
+Assisted-by: LLM (backport integration)
+---
+ src/venus/vkr_context.h         | 15 +++------------
+ src/venus/vkr_physical_device.c |  3 ---
+ src/venus/vkr_queue.c           |  2 --
+ 3 files changed, 3 insertions(+), 17 deletions(-)
+
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+index d403f6c3..ebbf7a2f 100644
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -168,17 +168,13 @@ vkr_context_get_fatal(struct vkr_context *ctx)
+ }
+ 
+ static inline bool
+-vkr_context_validate_object_id(struct vkr_context *ctx, vkr_object_id id)
++vkr_context_validate_object_id_locked(struct vkr_context *ctx, vkr_object_id id)
+ {
+-   mtx_lock(&ctx->object_mutex);
+    if (unlikely(!id || _mesa_hash_table_search(ctx->object_table, &id))) {
+-      mtx_unlock(&ctx->object_mutex);
+       vkr_log("invalid object id %" PRIu64, id);
+       vkr_context_set_fatal(ctx);
+       return false;
+    }
+-   mtx_unlock(&ctx->object_mutex);
+-
+    return true;
+ }
+ 
+@@ -189,9 +185,6 @@ vkr_context_alloc_object(UNUSED struct vkr_context *ctx,
+                          const void *id_handle)
+ {
+    const vkr_object_id id = vkr_cs_handle_load_id((const void **)id_handle, type);
+-   if (!vkr_context_validate_object_id(ctx, id))
+-      return NULL;
+-
+    return vkr_object_alloc(size, type, id);
+ }
+ 
+@@ -202,11 +195,9 @@ static inline void
+ vkr_context_add_object(struct vkr_context *ctx, struct vkr_object *obj)
+ {
+    assert(vkr_is_recognized_object_type(obj->type));
+-   assert(obj->id);
+-
+    mtx_lock(&ctx->object_mutex);
+-   assert(!_mesa_hash_table_search(ctx->object_table, &obj->id));
+-   _mesa_hash_table_insert(ctx->object_table, &obj->id, obj);
++   if (vkr_context_validate_object_id_locked(ctx, obj->id))
++      _mesa_hash_table_insert(ctx->object_table, &obj->id, obj);
+    mtx_unlock(&ctx->object_mutex);
+ }
+ 
+diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+index f43e7122..51f9aae9 100644
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -486,9 +486,6 @@ vkr_dispatch_vkEnumeratePhysicalDevices(struct vn_dispatch_context *dispatch,
+          continue;
+       }
+ 
+-      if (!vkr_context_validate_object_id(ctx, id))
+-         break;
+-
+       physical_dev =
+          vkr_object_alloc(sizeof(*physical_dev), VK_OBJECT_TYPE_PHYSICAL_DEVICE, id);
+       if (!physical_dev) {
+diff --git a/src/venus/vkr_queue.c b/src/venus/vkr_queue.c
+index a6084e72..a45a4aff 100644
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -333,8 +333,6 @@ vkr_queue_assign_object_id(struct vkr_context *ctx,
+          vkr_context_set_fatal(ctx);
+       return;
+    }
+-   if (!vkr_context_validate_object_id(ctx, id))
+-      return;
+ 
+    queue->base.id = id;
+ 

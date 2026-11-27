@@ -1,0 +1,61 @@
+#!/usr/bin/python3 -I
+"""Guest file chooser: register a Windows program without executing it."""
+import json
+from pathlib import Path
+import runpy
+import sys
+
+
+def choose_program(home, discovery_id=None):
+    import gi
+    gi.require_version('Gtk', '3.0')
+    from gi.repository import Gtk
+
+    discovery = runpy.run_path(str(Path(__file__).with_name('limen-app-discovery')))
+    if discovery_id is not None and not discovery['valid_discovery_id'](discovery_id):
+        raise ValueError('Invalid installed app identity')
+    dialog = Gtk.FileChooserDialog(title='Link App' if discovery_id else 'Add App', action=Gtk.FileChooserAction.OPEN)
+    dialog.add_buttons('Cancel', Gtk.ResponseType.CANCEL,
+                       'Link' if discovery_id else 'Add', Gtk.ResponseType.ACCEPT)
+    dialog.set_default_response(Gtk.ResponseType.ACCEPT)
+    dialog.set_current_folder(str(home))
+    accepted = Gtk.FileFilter()
+    accepted.set_name('Windows apps and shortcuts' if discovery_id else
+                      'Windows apps, installers and shortcuts')
+    patterns = ['*.[eE][xX][eE]', '*.[lL][nN][kK]']
+    if not discovery_id:
+        patterns.append('*.[mM][sS][iI]')
+    for pattern in patterns:
+        accepted.add_pattern(pattern)
+    dialog.add_filter(accepted)
+    try:
+        while dialog.run() == Gtk.ResponseType.ACCEPT:
+            try:
+                if discovery_id:
+                    title_id = discovery['link_program'](home, discovery_id, dialog.get_filename() or '')
+                else:
+                    title_id = discovery['add_program'](home, dialog.get_filename() or '')
+                return dict(title_id=title_id, cancelled=False)
+            except (OSError, ValueError) as error:
+                print('LIMEN_APP_ADD_FAILED:' + type(error).__name__, file=sys.stderr, flush=True)
+                message = Gtk.MessageDialog(transient_for=dialog, modal=True,
+                    message_type=Gtk.MessageType.ERROR, buttons=Gtk.ButtonsType.OK,
+                    text='Couldn’t link this app.' if discovery_id else 'Couldn’t add this app.')
+                message.format_secondary_text(
+                    'Choose the app’s program file or its shortcut in this install.' if discovery_id else
+                    'Check that the file is available, then choose a Windows app, installer or shortcut.')
+                message.run()
+                message.destroy()
+        return dict(title_id=None, cancelled=True)
+    finally:
+        dialog.destroy()
+
+
+if __name__ == '__main__':
+    if len(sys.argv) == 1:
+        identity = None
+    elif len(sys.argv) == 3 and sys.argv[1] == '--link-app':
+        identity = sys.argv[2]
+    else:
+        raise SystemExit('Use Add App or Link App from the Library.')
+    print(json.dumps(choose_program(Path.home(), identity)), flush=True)

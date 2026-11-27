@@ -1,0 +1,370 @@
+#!/usr/bin/python3 -I
+"""Supervise pinned earlyoom and protect desktop processes without cmdline reads.
+
+The native, mlocked earlyoom owns selection, signals and PSI/low-memory policy.
+This small supervisor only sets kernel OOM priorities and records its notice.
+Never protect a desktop ancestor with -1000: games inherit that immunity.
+"""
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import time
+
+
+PROTECTED = re.compile(r'^(init|labwc|Xwayland|Xorg|openbox|picom|seatd|'
+                       r'limen-agent|limen-display.*|limen-wayland.*|'
+                       r'steam|steamwebhelper|steam-runtime.*|'
+                       r'dbus-daemon|waybar|tint2|plank|pcmanfm.*|earlyoom|limen-memory.*)$')
+PREFERRED = re.compile(r'(\.exe$|^Cr.*Main$|^RockstarService$|^FEX.*|^wine.*|^limen-mem-load$)')
+PROTECTED_EXES = {'steam', 'steamwebhelper', 'labwc', 'Xwayland', 'limen-agent'}
+NOTICES = Path('/run/limen/memory-notices')
+
+
+def memory_snapshot(pid, proc=Path('/proc')):
+    """Read identity and pressure immediately; exited victims have explicit nulls."""
+    result = dict(parent_pid=None, parent_program=None, rss_kib=None,
+                  mem_available_kib=None, swap_used_kib=None, psi=None)
+    try:
+        # stat's comm may itself contain spaces and ')' characters.
+        fields = (proc / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()
+        parent = int(fields[1])
+        result['parent_pid'] = parent
+        result['parent_program'] = (proc / str(parent) / 'comm').read_text().strip()[:64]
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        status = (proc / str(pid) / 'status').read_text()
+        match = re.search(r'^VmRSS:\s+(\d+) kB', status, re.M)
+        if match:
+            result['rss_kib'] = int(match[1])
+    except OSError:
+        pass
+    try:
+        info = {key: int(value.split()[0]) for line in (proc / 'meminfo').read_text().splitlines()
+                for key, value in [line.split(':', 1)]}
+        result['mem_available_kib'] = info['MemAvailable']
+        result['swap_used_kib'] = info['SwapTotal'] - info['SwapFree']
+    except (OSError, KeyError, ValueError):
+        pass
+    try:
+        result['psi'] = (proc / 'pressure/memory').read_text()[:1024].strip()
+    except OSError:
+        pass
+    return result
+
+
+def protect_processes(proc=Path('/proc'), known=None):
+    """Set OOM priorities. With `known` (a set), only PIDs not in it are read.
+
+    Reading comm/exe/oom_score_adj of every process four times a second cost
+    the guard 2-10% of a core during games; callers pass `known` between full
+    rescans, which still catch a renamed or exec'd process within seconds.
+    """
+    seen = set()
+    for entry in proc.iterdir():
+        if not entry.name.isdecimal():
+            continue
+        seen.add(entry.name)
+        if known is not None and entry.name in known:
+            continue
+        try:
+            name = (entry / 'comm').read_text().strip()
+            try:
+                executable = (entry / 'exe').readlink().name.removesuffix(' (deleted)')
+            except OSError:
+                executable = ''
+            score = entry / 'oom_score_adj'
+            current = int(score.read_text())
+            if current == -1000:
+                continue  # Preserve deliberate immunity; PID 1 is also kernel-exempt.
+            protected = PROTECTED.fullmatch(name) or executable in PROTECTED_EXES
+            target = -900 if protected else 300 if PREFERRED.search(name) else None
+            if target is not None and current != target:
+                score.write_text(str(target))
+        except (OSError, ValueError):
+            continue  # Process exited, or the kernel forbids changing its score.
+    return seen
+
+
+def read_meminfo(proc=Path('/proc')):
+    return {key: int(value.split()[0]) for line in (proc / 'meminfo').read_text().splitlines()
+            for key, value in [line.split(':', 1)]}
+
+
+def psi_avg10(path, kind):
+    """avg10 of the `some` or `full` line of a PSI file, or None."""
+    try:
+        for line in path.read_text().splitlines():
+            if line.startswith(kind + ' '):
+                return float(line.split('avg10=', 1)[1].split()[0])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def vmstat_value(name, proc=Path('/proc')):
+    try:
+        for line in (proc / 'vmstat').read_text().splitlines():
+            key, _, value = line.partition(' ')
+            if key == name:
+                return int(value)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+MIB = 1024
+
+
+def trim_kib(meminfo, io_some, memory_full, refault_kib_per_s):
+    """KiB of cold page cache to reclaim now, or 0.
+
+    Page cache is never free memory, so free-page reporting can't return it to
+    the Mac, and the Mac already caches the disk image file itself. Small
+    steps from the oldest generation keep Linux's cache near a floor without
+    evicting a working set: no trim while the disk is busy (a game loading),
+    while the kernel is already reclaiming, or while trimmed pages come back.
+    """
+    total = meminfo.get('MemTotal', 0)
+    file_kib = meminfo.get('Active(file)', 0) + meminfo.get('Inactive(file)', 0)
+    inactive = meminfo.get('Inactive(file)', 0)
+    floor = max(256 * MIB, total // 16)
+    if io_some is None or memory_full is None:
+        return 0
+    if io_some > 10 or memory_full > 0.5 or refault_kib_per_s > 4 * MIB:
+        return 0
+    amount = min(64 * MIB, inactive, file_kib - floor)
+    return amount if amount >= 8 * MIB else 0
+
+
+class CacheTrimmer:
+    """Proactive reclaim of cold file pages through the root `memory.reclaim`.
+
+    `swappiness=0` limits the kernel to file pages; anonymous memory and
+    tmpfs are never touched here (zram and earlyoom own those). The private
+    cgroup2 mount enables no controllers and creates no groups.
+    """
+    INTERVAL = 5.0
+    MAX_INTERVAL = 60.0
+
+    def __init__(self, mount=Path('/run/limen/memory-cgroup'), proc=Path('/proc'),
+                 clock=time.monotonic):
+        self.mount, self.proc, self.clock = mount, proc, clock
+        self.reclaim = None
+        self.interval = self.INTERVAL
+        self.next_due = 0.0
+        self.last_refaults = None
+        self.last_sample = None
+        self.trimmed_kib = 0
+        self.report_due = 0.0
+
+    def start(self):
+        reclaim = self.mount / 'memory.reclaim'
+        try:
+            if not reclaim.exists():
+                self.mount.mkdir(parents=True, exist_ok=True)
+                subprocess.run(['mount', '-t', 'cgroup2', 'cgroup2', str(self.mount)],
+                               check=True, capture_output=True, timeout=10)
+            if not reclaim.exists():
+                raise OSError('memory.reclaim is missing')
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f'LIMEN_MEMORY_GUARD_DEGRADED:cache-trim:{error}', flush=True)
+            return False
+        self.reclaim = reclaim
+        print('LIMEN_MEMORY_CACHE_TRIM_READY:step_mib=64:interval_s=5:swappiness=0', flush=True)
+        return True
+
+    def tick(self):
+        if self.reclaim is None:
+            return 0
+        now = self.clock()
+        if now < self.next_due:
+            return 0
+        refaults = vmstat_value('workingset_refault_file', self.proc)
+        rate = 0.0
+        if refaults is not None and self.last_refaults is not None and self.last_sample is not None:
+            elapsed = max(now - self.last_sample, 0.001)
+            rate = max(refaults - self.last_refaults, 0) * 4 / elapsed  # 4 KiB guest pages
+        self.last_refaults, self.last_sample = refaults, now
+        try:
+            meminfo = read_meminfo(self.proc)
+        except (OSError, ValueError):
+            meminfo = {}
+        amount = trim_kib(meminfo, psi_avg10(self.proc / 'pressure/io', 'some'),
+                          psi_avg10(self.proc / 'pressure/memory', 'full'), rate)
+        # Back off while trimmed pages are read again; recover when quiet.
+        self.interval = (min(self.interval * 2, self.MAX_INTERVAL) if rate > 4 * MIB
+                         else self.INTERVAL)
+        self.next_due = now + self.interval
+        if amount:
+            try:
+                self.reclaim.write_text(f'{amount * 1024} swappiness=0')
+            except OSError as error:
+                if error.errno != 11:  # EAGAIN: reclaimed less than asked.
+                    print(f'LIMEN_MEMORY_GUARD_DEGRADED:cache-trim:{error}', flush=True)
+                    self.reclaim = None
+                    return 0
+            self.trimmed_kib += amount
+        if self.trimmed_kib and now >= self.report_due:
+            file_kib = meminfo.get('Active(file)', 0) + meminfo.get('Inactive(file)', 0)
+            print(f'LIMEN_MEMORY_CACHE_TRIMMED:requested_mib={self.trimmed_kib // MIB}'
+                  f':file_cache_mib={file_kib // MIB}', flush=True)
+            self.trimmed_kib = 0
+            self.report_due = now + 60
+        return amount
+
+
+def record_notice(pid, name, action, actor='Limen', notices=NOTICES,
+                  log_path=Path('/var/log/limen/memory.log'), snapshot=None):
+    # comm is untrusted text. JSON encodes it; never interpret it as shell/markup.
+    name = ''.join(char if char.isprintable() else '?' for char in name[:64])
+    reason = 'Guest memory ran low or sustained memory stalls threatened the desktop.'
+    event = dict(id=time.time_ns(), pid=pid, program=name, action=action, actor=actor, reason=reason)
+    event.update(snapshot or memory_snapshot(pid))
+    message = f'{actor} {action} {name} (PID {pid}). {reason}'
+    marker = 'LIMEN_MEMORY_NOTICE:' + json.dumps(event, ensure_ascii=True)
+    print(marker, flush=True)
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open('a') as log:
+            log.write(marker + '\n')
+    except OSError as error:
+        print(f'LIMEN_MEMORY_GUARD_DEGRADED:notice-log:{error}', flush=True)
+    try:
+        notices.mkdir(parents=True, exist_ok=True)
+        notice = notices / f"{event['id']}-{pid}.json"
+        temporary = notice.with_suffix('.tmp')
+        temporary.write_text(json.dumps(event))
+        temporary.chmod(0o644)
+        temporary.replace(notice)
+        # Keep a small boot-local queue, rather than overwriting concurrent kills.
+        for old in sorted(notices.glob('*.json'))[:-64]:
+            old.unlink(missing_ok=True)
+    except OSError as error:
+        print(f'LIMEN_MEMORY_GUARD_DEGRADED:notice-file:{error}', flush=True)
+    print(message, flush=True)
+
+
+def notify(notices=NOTICES, log_path=Path('/var/log/limen/memory.log'), proc=Path('/proc')):
+    pid = int(os.environ['EARLYOOM_PID'])
+    snapshot = memory_snapshot(pid, proc)
+    action = 'asked to stop' if (proc / str(pid)).exists() else 'stopped'
+    record_notice(pid, os.environ.get('EARLYOOM_NAME', 'program'), action,
+                  notices=notices, log_path=log_path, snapshot=snapshot)
+
+
+def kernel_notice(record, notices=NOTICES, log_path=Path('/var/log/limen/memory.log')):
+    # MGLRU's kernel OOM relief valve can race earlyoom. Those kills must have
+    # the same visible explanation, labelled with their actual actor.
+    match = re.search(r'Killed process (\d+) \((.*)\) total-vm:', record)
+    if not match:
+        return False
+    record_notice(int(match[1]), match[2], 'stopped', actor='Linux',
+                  notices=notices, log_path=log_path)
+    return True
+
+
+def read_kernel_notices(fd):
+    for _ in range(64):
+        try:
+            record = os.read(fd, 8192)
+        except BlockingIOError:
+            break
+        except OSError as error:
+            if error.errno == 32:  # EPIPE: reader fell behind the printk ring.
+                continue
+            raise
+        if not record:
+            break
+        kernel_notice(record.decode('utf-8', errors='replace'))
+
+
+def run_guard():
+    try:
+        Path('/proc/self/oom_score_adj').write_text('-1000')
+    except OSError as error:
+        print(f'LIMEN_MEMORY_GUARD_DEGRADED:self-protection:{error}', flush=True)
+    protect_processes()
+    kernel_log = None
+    try:
+        kernel_log = os.open('/dev/kmsg', os.O_RDONLY | os.O_NONBLOCK)
+        os.lseek(kernel_log, 0, os.SEEK_END)
+    except OSError as error:
+        if kernel_log is not None:
+            os.close(kernel_log)
+        kernel_log = None
+        print(f'LIMEN_MEMORY_GUARD_DEGRADED:kernel-notices:{error}', flush=True)
+    trimmer = CacheTrimmer()
+    if not trimmer.start():
+        trimmer = None
+    env = dict(os.environ, LIMEN_EARLYOOM_PSI='1', LIMEN_EARLYOOM_NO_CMDLINE='1',
+               LIMEN_EARLYOOM_SAFE_DESKTOP='1')
+    child = None
+    try:
+        child = subprocess.Popen(['/usr/local/bin/earlyoom', '-m', '3,1', '-s', '100,100',
+                              '-r', '30', '--sort-by-rss', '--ignore-root-user',
+                              '--ignore', PROTECTED.pattern, '--prefer', PREFERRED.pattern,
+                              # -N runs after kill_wait, when identity/RSS are
+                              # usually gone. v1.9.0's -P waits up to 200 ms.
+                                  '-P', '/usr/local/sbin/limen-memory-notify'], env=env)
+        print('LIMEN_MEMORY_GUARD_READY:earlyoom=1.9.0:mem_term=3:mem_kill=1:psi_full_term=10:psi_full_kill=25:psi_headroom=20', flush=True)
+        known, ticks = None, 0
+        while child.poll() is None:
+            # New processes every second, everything every five seconds.
+            if ticks % 4 == 0:
+                known = protect_processes(known=None if ticks % 20 == 0 else known)
+            ticks += 1
+            if trimmer is not None:
+                trimmer.tick()
+            if kernel_log is not None:
+                try:
+                    read_kernel_notices(kernel_log)
+                except OSError as error:
+                    print(f'LIMEN_MEMORY_GUARD_DEGRADED:kernel-notices:{error}', flush=True)
+                    os.close(kernel_log)
+                    kernel_log = None
+            time.sleep(0.25)
+        raise RuntimeError(f'earlyoom exited with status {child.returncode}')
+    finally:
+        if kernel_log is not None:
+            os.close(kernel_log)
+        if child is not None:
+            if child.poll() is None:
+                child.terminate()
+            try:
+                child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+
+def serve():
+    def stop(_sig, _frame):
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    delay = 1
+    while True:
+        started = time.monotonic()
+        try:
+            run_guard()
+        except Exception as error:
+            print(f'LIMEN_MEMORY_GUARD_DEGRADED:{error}:retry={delay}', flush=True)
+        if time.monotonic() - started >= 60:
+            delay = 1
+        time.sleep(delay)
+        delay = min(delay * 2, 30)
+
+
+if __name__ == '__main__':
+    try:
+        if '--notify' in sys.argv:
+            notify()
+        else:
+            serve()
+    except Exception as error:
+        print(f'LIMEN_MEMORY_GUARD_DEGRADED:{error}', flush=True)

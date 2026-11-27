@@ -1,0 +1,47 @@
+Limen local fix: allow D3D12's paired million-descriptor heaps.
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 and the MSC patch stack.
+Upstream checked 2026-10-28: recent kk MRs contain no MSC heap implementation;
+this allocator is Limen-only. No upstream posting was made.
+
+Black Myth allocates two variable-count sets of 1,000,002 and 1,000,000
+entries. The device-wide MSC allocator had only 1,048,572 usable entries,
+so the second allocation returned OUT_OF_POOL_MEMORY despite sufficient
+space in the Vulkan descriptor pool. Venus had already returned success
+asynchronously; the next descriptor update then killed its host ring.
+
+Provide eight million entries, within the existing 24-bit sparse slot ABI.
+This increases each MSC device's shared backing allocation from about 56 MiB
+to 448 MiB. This is a capacity fix for the observed workload, not a growable
+heap: many simultaneous large heaps can still exhaust it. Report exhaustion
+of device-wide backing as device memory exhaustion, not pool fragmentation.
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -39,7 +39,7 @@
+ #include <signal.h>
+ #include <metal_irconverter/metal_irconverter.h>
+ 
+-#define MSC_SLOTS (1024 * 1024)
++#define MSC_SLOTS (8 * 1024 * 1024)
+ #define MSC_SAMPLER_OFFSET (MSC_SLOTS * sizeof(struct kk_msc_entry))
+ #define MSC_MIN_LOD_OFFSET (2 * MSC_SAMPLER_OFFSET)
+ #define MSC_MIN_LOD_SLOT 1
+@@ -857,7 +857,7 @@
+       uint32_t n = msc_binding_count(&layout->binding[b]);
+       if (layout->binding[b].flags & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)
+          n = variable_count;
+-      if (n >= MSC_SLOTS || count > MSC_SLOTS - n) return VK_ERROR_OUT_OF_POOL_MEMORY;
++      if (n >= MSC_SLOTS || count > MSC_SLOTS - n) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+       count += n;
+    }
+    if (!count) return VK_SUCCESS;
+@@ -864,7 +864,7 @@
+    simple_mtx_lock(&dev->msc->lock);
+    uint32_t base = util_vma_heap_alloc(&dev->msc->slots, count, 1);
+    simple_mtx_unlock(&dev->msc->lock);
+-   if (!base) return VK_ERROR_OUT_OF_POOL_MEMORY;
++   if (!base) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    set->msc_device = dev;
+    set->msc_count = count;
+    set->msc_base = base;

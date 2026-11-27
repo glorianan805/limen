@@ -1,0 +1,13 @@
+{
+  "file_format_version": "1.0.0",
+  "layer": {
+    "name": "VK_LAYER_LIMEN_frame_limiter",
+    "type": "GLOBAL",
+    "library_path": "./libVkLayer_LIMEN_frame_limiter.so",
+    "api_version": "1.3.0",
+    "implementation_version": "1",
+    "description": "Limen game frame limiter",
+    "enable_environment": { "LIMEN_FRAME_LIMITER_ENABLE": "1" },
+    "disable_environment": { "LIMEN_FRAME_LIMITER_DISABLE": "1" }
+  }
+}

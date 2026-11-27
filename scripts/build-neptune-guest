@@ -1,0 +1,417 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+. "$project_dir/scripts/lib/ensure-pinned-container-image"
+source_dir="$project_dir/build/upstream/virtio-win-mesa"
+host_protocol="$project_dir/build/upstream/virglrenderer/src/neptune/neptune-protocol"
+guest_protocol="$source_dir/src/virtio/neptune/neptune-protocol"
+build_dir=${LIMEN_NEPTUNE_BUILD_DIR:-"$project_dir/build/build/neptune-arm64ec"}
+patched_source_dir="$build_dir/source"
+meson_build_dir="$build_dir/meson"
+pe32_meson_build_dir="$build_dir/meson-i386"
+output_dir=${LIMEN_NEPTUNE_OUTPUT_DIR:-"$project_dir/build/runtime/neptune-arm64ec"}
+pe32_output_dir=${LIMEN_NEPTUNE_PE32_OUTPUT_DIR:-"$project_dir/build/runtime/neptune-pe32"}
+lock_dir="$build_dir.lock"
+mesa_revision=9af316b3d8690c6f8a3026e4e88bd8035362d0b1
+sdk_image=registry.gitlab.steamos.cloud/proton/steamrt4/sdk/arm64-llvm@sha256:99db33ac7a587feb12e91150787b5e7ca5380d5506ae019574b44d3c7b611f7a
+llvm_readobj=${LIMEN_LLVM_READOBJ:-/opt/homebrew/opt/llvm@15/bin/llvm-readobj}
+if test "$(uname -s)" = Linux; then llvm_readobj=${LIMEN_LLVM_READOBJ:-$(command -v llvm-readobj-15)}; fi
+arm64ec_patch="$project_dir/patches/neptune/0001-neptune-arm64ec-llvm-mingw.patch"
+wsi_patch="$project_dir/patches/neptune/0002-wsi-validation-and-retirement.patch"
+wsi_sessions_patch="$project_dir/patches/neptune/0003-multi-swapchain-wsi-sessions.patch"
+wow64_patch="$project_dir/patches/neptune/0004-pe32-wow64-unixlib.patch"
+lowva_patch="$project_dir/patches/neptune/0005-pe32-lowva-mappings.patch"
+nullable_rtv_patch="$project_dir/patches/neptune/0006-null-render-target-outputs.patch"
+timeline_sync_patch="$project_dir/patches/neptune/0007-timeline-explicit-sync-present.patch"
+release_points_patch="$project_dir/patches/neptune/0008-explicit-sync-release-points.patch"
+nullable_binding_patch="$project_dir/patches/neptune/0009-nullable-binding-command-sizing.patch"
+query_version_patch="$project_dir/patches/neptune/0010-upstream-query-end-versions.patch"
+feedback_pool_patch="$project_dir/patches/neptune/0011-recycle-feedback-slots.patch"
+present_telemetry_patch="$project_dir/patches/neptune/0012-off-thread-present-telemetry.patch"
+present_telemetry_patch_sha256=f25a66663555350951a8ceeb26d91d7dd983f53b38f667f5391bdfa975438989
+jobs=${LIMEN_BUILD_JOBS:-2}
+
+for directory in "$build_dir" "$output_dir" "$pe32_output_dir"; do
+    case "$directory" in
+        /*) ;;
+        *) printf '%s\n' "Neptune build/output paths must be absolute: $directory" >&2; exit 1 ;;
+    esac
+done
+
+for command in docker git shasum file python3 cmp; do
+    command -v "$command" >/dev/null 2>&1 || {
+        printf '%s\n' "missing required command: $command" >&2
+        exit 1
+    }
+done
+test -x "$llvm_readobj" || {
+    printf '%s\n' 'Homebrew llvm@15 is required to audit ARM64EC Neptune DLLs' >&2
+    exit 1
+}
+case "$jobs" in
+    ''|*[!0-9]*|0)
+        printf '%s\n' 'LIMEN_BUILD_JOBS must be a positive integer' >&2
+        exit 1
+        ;;
+esac
+
+# Meson and the output install share this exact cache. Refuse a second build
+# rather than let two Docker jobs race over one build.ninja and mixed DLLs.
+mkdir -p "$(dirname "$lock_dir")"
+mkdir "$lock_dir" 2>/dev/null || {
+    printf '%s\n' "Neptune ARM64EC build already active: $lock_dir" >&2
+    exit 1
+}
+expected_inputs=
+patch_index=
+cleanup() {
+    test -z "$expected_inputs" || rm -f "$expected_inputs"
+    test -z "$patch_index" || rm -f "$patch_index"
+    rmdir "$lock_dir" 2>/dev/null || true
+}
+trap cleanup EXIT HUP INT TERM
+
+test -d "$source_dir/.git" || {
+    mkdir -p "$project_dir/build/upstream"
+    git clone https://github.com/osy/virtio-win-mesa.git "$source_dir"
+    git -C "$source_dir" checkout --detach "$mesa_revision"
+}
+actual_revision=$(git -C "$source_dir" rev-parse HEAD)
+test "$actual_revision" = "$mesa_revision" || {
+    printf '%s\n' "virtio-win-mesa is at $actual_revision, expected $mesa_revision" >&2
+    exit 1
+}
+test "$(shasum -a 256 "$present_telemetry_patch" | awk '{print $1}')" = "$present_telemetry_patch_sha256"
+patch_index=$(mktemp /tmp/limen-neptune-index.XXXXXX)
+rm -f "$patch_index"
+GIT_INDEX_FILE="$patch_index" git -C "$source_dir" read-tree HEAD
+for patch in "$arm64ec_patch" "$wsi_patch" "$wsi_sessions_patch" "$wow64_patch" "$lowva_patch" "$nullable_rtv_patch" "$timeline_sync_patch" "$release_points_patch" "$nullable_binding_patch" "$query_version_patch" "$feedback_pool_patch" "$present_telemetry_patch"; do
+    test -f "$patch" || {
+        printf '%s\n' "missing required Neptune patch: $patch" >&2
+        exit 1
+    }
+    # Apply to an isolated index so dependent patches are validated in order
+    # without modifying the pristine pinned source checkout.
+    GIT_INDEX_FILE="$patch_index" git -C "$source_dir" apply --cached "$patch"
+done
+rm -f "$patch_index"
+patch_index=
+test -z "$(git -C "$source_dir" status --short)" || {
+    printf '%s\n' 'virtio-win-mesa source tree has uncommitted changes' >&2
+    exit 1
+}
+
+for protocol_file in npt_protocol_defs.h npt_protocol_common_types.h; do
+    host_hash=$(shasum -a 256 "$host_protocol/$protocol_file" | awk '{print $1}')
+    guest_hash=$(shasum -a 256 "$guest_protocol/$protocol_file" | awk '{print $1}')
+    test "$host_hash" = "$guest_hash" || {
+        printf '%s\n' "Neptune host/guest protocol mismatch in $protocol_file" >&2
+        exit 1
+    }
+done
+
+ensure_pinned_container_image "$sdk_image"
+
+expected_inputs=$(mktemp /tmp/limen-neptune-inputs.XXXXXX)
+{
+    printf 'schema=7\n'
+    printf 'virtio_win_mesa_revision=%s\n' "$mesa_revision"
+    printf 'proton_sdk=%s\n' "$sdk_image"
+    printf 'windows_abi=arm64ec-chpe\n'
+    printf 'unix_abi=aarch64-linux-gnu\n'
+    shasum -a 256 \
+        "$arm64ec_patch" \
+        "$wsi_patch" \
+        "$wsi_sessions_patch" \
+        "$wow64_patch" \
+        "$lowva_patch" \
+        "$nullable_rtv_patch" \
+        "$timeline_sync_patch" \
+        "$release_points_patch" \
+        "$nullable_binding_patch" \
+        "$query_version_patch" \
+        "$feedback_pool_patch" \
+        "$present_telemetry_patch" \
+        "$project_dir/tools/tests/test_neptune_feedback_pool.py" \
+        "$project_dir/tools/neptune-build-arm64ec.ini" \
+        "$project_dir/tools/neptune-build-i686.ini" \
+        "$project_dir/tools/neptune-native-aarch64.ini"
+} >"$expected_inputs"
+
+if test -d "$build_dir" && { test ! -f "$build_dir/.limen-inputs" || ! cmp -s "$expected_inputs" "$build_dir/.limen-inputs"; }; then
+    # Generated project-local cache, keyed above. Never reuse an x86 Meson
+    # configure tree for an ARM64EC artifact.
+    if test -d "$patched_source_dir"; then
+        git -C "$source_dir" worktree remove --force "$patched_source_dir" || \
+            find "$patched_source_dir" -depth -delete
+    fi
+    find "$build_dir" -depth -delete
+fi
+mkdir -p "$build_dir" "$output_dir" "$pe32_output_dir"
+cp "$expected_inputs" "$build_dir/.limen-inputs"
+if ! test -f "$patched_source_dir/.git"; then
+    git -C "$source_dir" worktree add --detach "$patched_source_dir" "$mesa_revision"
+    git -C "$patched_source_dir" apply "$arm64ec_patch"
+    git -C "$patched_source_dir" apply "$wsi_patch"
+    git -C "$patched_source_dir" apply "$wsi_sessions_patch"
+    git -C "$patched_source_dir" apply "$wow64_patch"
+    git -C "$patched_source_dir" apply "$lowva_patch"
+    git -C "$patched_source_dir" apply "$nullable_rtv_patch"
+    git -C "$patched_source_dir" apply "$timeline_sync_patch"
+    git -C "$patched_source_dir" apply "$release_points_patch"
+    git -C "$patched_source_dir" apply "$nullable_binding_patch"
+    git -C "$patched_source_dir" apply "$query_version_patch"
+    git -C "$patched_source_dir" apply "$feedback_pool_patch"
+    git -C "$patched_source_dir" apply "$present_telemetry_patch"
+fi
+patch_index=$(mktemp /tmp/limen-neptune-verify-index.XXXXXX)
+rm -f "$patch_index"
+GIT_INDEX_FILE="$patch_index" git -C "$patched_source_dir" read-tree HEAD
+GIT_INDEX_FILE="$patch_index" git -C "$patched_source_dir" add -u
+GIT_INDEX_FILE="$patch_index" git -C "$patched_source_dir" add -f \
+    src/virtio/neptune/nptunix/npt_unix_wow64.c \
+    src/virtio/neptune/nptunix/npt_unix_wow64.h \
+    src/virtio/neptune/nptunix/npt_unix_lowva.c \
+    src/virtio/neptune/nptunix/npt_unix_lowva.h \
+    src/virtio/neptune/nptunix/npt_present_telemetry.c \
+    src/virtio/neptune/nptunix/npt_present_telemetry.h
+for patch in "$present_telemetry_patch" "$feedback_pool_patch" "$query_version_patch" "$nullable_binding_patch" "$release_points_patch" "$timeline_sync_patch" "$nullable_rtv_patch" "$lowva_patch" "$wow64_patch" "$wsi_sessions_patch" "$wsi_patch" "$arm64ec_patch"; do
+    GIT_INDEX_FILE="$patch_index" git -C "$patched_source_dir" \
+        apply --cached --reverse "$patch" || {
+        printf '%s\n' "Neptune source snapshot does not contain expected ordered patch: $patch" >&2
+        exit 1
+    }
+done
+base_tree=$(git -C "$patched_source_dir" rev-parse 'HEAD^{tree}')
+verified_tree=$(GIT_INDEX_FILE="$patch_index" git -C "$patched_source_dir" write-tree)
+test "$verified_tree" = "$base_tree" || {
+    printf '%s\n' 'Neptune patched source differs from the declared ordered patch stack' >&2
+    exit 1
+}
+rm -f "$patch_index"
+patch_index=
+
+python3 "$project_dir/tools/tests/test_neptune_nullable_command_size.py" \
+    --source-dir "$patched_source_dir"
+python3 "$project_dir/tools/tests/test_neptune_feedback_pool.py" \
+    --source-dir "$patched_source_dir"
+
+# Meson populates its untracked subproject package cache beside the pinned
+# source. This is an isolated generated worktree, never the clean upstream
+# checkout checked above.
+docker run --rm --platform linux/arm64 \
+    --volume "$patched_source_dir:/src" \
+    --volume "$meson_build_dir:/build" \
+    --volume "$output_dir:/out" \
+    --volume "$project_dir/tools:/config:ro" \
+    --env CFLAGS="-ffile-prefix-map=/src=/usr/src/neptune -ffile-prefix-map=/build=/usr/src/neptune-build" --env CXXFLAGS="-ffile-prefix-map=/src=/usr/src/neptune -ffile-prefix-map=/build=/usr/src/neptune-build" \
+    "$sdk_image" sh -ec '
+        rm -f /out/d3d11.dll /out/dxgi.dll /out/nptunix.dll /out/nptunix.so
+        if test -f /build/build.ninja; then
+            meson setup --reconfigure /build /src \
+                -Dc_args="$CFLAGS" -Dcpp_args="$CXXFLAGS" \
+                --cross-file /config/neptune-build-arm64ec.ini \
+                --native-file /config/neptune-native-aarch64.ini \
+                -Dneptune=true -Dnpt_wine=true -Dnpt_d3d12=false -Dnpt_umd=off \
+                -Dgallium-drivers= -Dvulkan-drivers= -Dplatforms= \
+                -Dglx=disabled -Db_lto=false
+        else
+            meson setup /build /src \
+                -Dc_args="$CFLAGS" -Dcpp_args="$CXXFLAGS" \
+                --cross-file /config/neptune-build-arm64ec.ini \
+                --native-file /config/neptune-native-aarch64.ini \
+                -Dneptune=true -Dnpt_wine=true -Dnpt_d3d12=false -Dnpt_umd=off \
+                -Dgallium-drivers= -Dvulkan-drivers= -Dplatforms= \
+                -Dglx=disabled -Db_lto=false
+        fi
+        meson compile -C /build -j "$1"
+        install -m 0644 /build/src/virtio/neptune/d3d11.dll /out/d3d11.dll
+        install -m 0644 /build/src/virtio/neptune/dxgi.dll /out/dxgi.dll
+        install -m 0644 /build/src/virtio/neptune/nptunix/nptunix.dll /out/nptunix.dll
+        install -m 0755 /build/src/virtio/neptune/nptunix/nptunix.so /out/nptunix.so
+        aarch64-linux-gnu-nm -D /out/nptunix.so | grep -q " __wine_unix_call_funcs$"
+        aarch64-linux-gnu-nm -D /out/nptunix.so | grep -q " __wine_unix_call_wow64_funcs$"
+        dpkg-query -W -f="${Package}\t${Version}\n" | sort > /out/builder-packages.lock
+    ' sh "$jobs"
+
+# Build the matching PE32/WoW64 client from the exact same patched source and
+# native AArch64 Unixlib sources. A separate Meson tree prevents target-machine
+# state from leaking between the ARM64EC and i686 configurations.
+docker run --rm --platform linux/arm64 \
+    --volume "$patched_source_dir:/src" \
+    --volume "$pe32_meson_build_dir:/build" \
+    --volume "$pe32_output_dir:/out" \
+    --volume "$project_dir/tools:/config:ro" \
+    --env CFLAGS="-ffile-prefix-map=/src=/usr/src/neptune -ffile-prefix-map=/build=/usr/src/neptune-build" --env CXXFLAGS="-ffile-prefix-map=/src=/usr/src/neptune -ffile-prefix-map=/build=/usr/src/neptune-build" \
+    "$sdk_image" sh -ec '
+        rm -f /out/d3d11.dll /out/dxgi.dll /out/nptunix.dll /out/nptunix.so
+        if test -f /build/build.ninja; then
+            meson setup --reconfigure /build /src \
+                -Dc_args="$CFLAGS" -Dcpp_args="$CXXFLAGS" \
+                --cross-file /config/neptune-build-i686.ini \
+                --native-file /config/neptune-native-aarch64.ini \
+                -Dneptune=true -Dnpt_wine=true -Dnpt_d3d12=false -Dnpt_umd=off \
+                -Dgallium-drivers= -Dvulkan-drivers= -Dplatforms= \
+                -Dglx=disabled -Db_lto=false
+        else
+            meson setup /build /src \
+                -Dc_args="$CFLAGS" -Dcpp_args="$CXXFLAGS" \
+                --cross-file /config/neptune-build-i686.ini \
+                --native-file /config/neptune-native-aarch64.ini \
+                -Dneptune=true -Dnpt_wine=true -Dnpt_d3d12=false -Dnpt_umd=off \
+                -Dgallium-drivers= -Dvulkan-drivers= -Dplatforms= \
+                -Dglx=disabled -Db_lto=false
+        fi
+        meson compile -C /build -j "$1"
+        install -m 0644 /build/src/virtio/neptune/d3d11.dll /out/d3d11.dll
+        install -m 0644 /build/src/virtio/neptune/dxgi.dll /out/dxgi.dll
+        install -m 0644 /build/src/virtio/neptune/nptunix/nptunix.dll /out/nptunix.dll
+        install -m 0755 /build/src/virtio/neptune/nptunix/nptunix.so /out/nptunix.so
+        aarch64-linux-gnu-nm -D /out/nptunix.so | grep -q " __wine_unix_call_funcs$"
+        aarch64-linux-gnu-nm -D /out/nptunix.so | grep -q " __wine_unix_call_wow64_funcs$"
+        dpkg-query -W -f="${Package}\t${Version}\n" | sort > /out/builder-packages.lock
+    ' sh "$jobs"
+
+test -z "$(git -C "$source_dir" status --short)" || {
+    printf '%s\n' 'virtio-win-mesa build modified tracked source files' >&2
+    exit 1
+}
+
+for artifact in d3d11.dll dxgi.dll nptunix.dll; do
+    test -s "$output_dir/$artifact" || {
+        printf '%s\n' "missing Neptune ARM64EC artifact: $artifact" >&2
+        exit 1
+    }
+    description=$(file -b "$output_dir/$artifact")
+    case "$description" in
+        PE32+*x86-64*|PE32+*x86_64*) ;;
+        *)
+            printf '%s\n' "unexpected Neptune PE description for $artifact: $description" >&2
+            exit 1
+            ;;
+    esac
+    load_config=$("$llvm_readobj" --coff-load-config "$output_dir/$artifact")
+    printf '%s\n' "$load_config" | grep -Eq \
+        'CHPEMetadataPointer: 0x[1-9A-Fa-f][0-9A-Fa-f]*' || {
+        printf '%s\n' "$artifact is not an ARM64EC/CHPE image" >&2
+        exit 1
+    }
+done
+
+test -s "$output_dir/nptunix.so"
+unix_description=$(file -b "$output_dir/nptunix.so")
+case "$unix_description" in
+    *ELF*64-bit*AArch64*|*ELF*64-bit*ARM*aarch64*) ;;
+    *)
+        printf '%s\n' "nptunix.so is not native AArch64 Linux: $unix_description" >&2
+        exit 1
+        ;;
+esac
+python3 - "$output_dir/nptunix.dll" <<'PY'
+import pathlib
+import sys
+
+payload = pathlib.Path(sys.argv[1]).read_bytes()
+if payload[0x40:0x50] != b"Wine builtin DLL":
+    raise SystemExit("nptunix.dll is missing the Wine builtin marker at DOS offset 0x40")
+PY
+
+for artifact in d3d11.dll dxgi.dll nptunix.dll; do
+    test -s "$pe32_output_dir/$artifact" || {
+        printf '%s\n' "missing Neptune PE32 artifact: $artifact" >&2
+        exit 1
+    }
+    description=$(file -b "$pe32_output_dir/$artifact")
+    case "$description" in
+        PE32*Intel*80386*|PE32*i386*) ;;
+        *)
+            printf '%s\n' "unexpected Neptune PE32 description for $artifact: $description" >&2
+            exit 1
+            ;;
+    esac
+done
+pe32_unix_description=$(file -b "$pe32_output_dir/nptunix.so")
+case "$pe32_unix_description" in
+    *ELF*64-bit*AArch64*|*ELF*64-bit*ARM*aarch64*) ;;
+    *)
+        printf '%s\n' "PE32 nptunix.so is not native AArch64 Linux: $pe32_unix_description" >&2
+        exit 1
+        ;;
+esac
+python3 - "$pe32_output_dir/nptunix.dll" <<'PY'
+import pathlib
+import sys
+
+payload = pathlib.Path(sys.argv[1]).read_bytes()
+if payload[0x40:0x50] != b"Wine builtin DLL":
+    raise SystemExit("PE32 nptunix.dll is missing the Wine builtin marker at DOS offset 0x40")
+PY
+cmp "$output_dir/nptunix.so" "$pe32_output_dir/nptunix.so" || {
+    printf '%s\n' 'ARM64EC and PE32 builds produced different native nptunix.so artifacts' >&2
+    exit 1
+}
+
+{
+    printf 'schema=7\n'
+    printf 'virtio_win_mesa_revision=%s\n' "$actual_revision"
+    printf 'proton_sdk=%s\n' "$sdk_image"
+    printf 'windows_abi=arm64ec-chpe\n'
+    printf 'unix_abi=aarch64-linux-gnu\n'
+    printf 'patch_0005_sha256=%s\n' "$(shasum -a 256 "$lowva_patch" | awk '{print $1}')"
+    printf 'patch_0006_sha256=%s\n' "$(shasum -a 256 "$nullable_rtv_patch" | awk '{print $1}')"
+    printf 'patch_0007_sha256=%s\n' "$(shasum -a 256 "$timeline_sync_patch" | awk '{print $1}')"
+    printf 'patch_0008_sha256=%s\n' "$(shasum -a 256 "$release_points_patch" | awk '{print $1}')"
+    printf 'patch_0009_sha256=%s\n' "$(shasum -a 256 "$nullable_binding_patch" | awk '{print $1}')"
+    printf 'patch_0010_sha256=%s\n' "$(shasum -a 256 "$query_version_patch" | awk '{print $1}')"
+    printf 'patch_0011_sha256=%s\n' "$(shasum -a 256 "$feedback_pool_patch" | awk '{print $1}')"
+    printf 'patch_0012_sha256=%s\n' "$present_telemetry_patch_sha256"
+    printf 'd3d11=%s\n' "$(file -b "$output_dir/d3d11.dll")"
+    printf 'dxgi=%s\n' "$(file -b "$output_dir/dxgi.dll")"
+    printf 'nptunix_dll=%s\n' "$(file -b "$output_dir/nptunix.dll")"
+    printf 'nptunix_so=%s\n' "$unix_description"
+} >"$output_dir/build.lock"
+shasum -a 256 \
+    "$output_dir/d3d11.dll" \
+    "$output_dir/dxgi.dll" \
+    "$output_dir/nptunix.dll" \
+    "$output_dir/nptunix.so" >"$output_dir/artifacts.sha256"
+
+{
+    printf 'schema=1\n'
+    printf 'virtio_win_mesa_revision=%s\n' "$actual_revision"
+    printf 'proton_sdk=%s\n' "$sdk_image"
+    printf 'windows_abi=i686-pe32\n'
+    printf 'unix_abi=aarch64-linux-gnu\n'
+    printf 'patch_0001_sha256=%s\n' "$(shasum -a 256 "$arm64ec_patch" | awk '{print $1}')"
+    printf 'patch_0002_sha256=%s\n' "$(shasum -a 256 "$wsi_patch" | awk '{print $1}')"
+    printf 'patch_0003_sha256=%s\n' "$(shasum -a 256 "$wsi_sessions_patch" | awk '{print $1}')"
+    printf 'patch_0004_sha256=%s\n' "$(shasum -a 256 "$wow64_patch" | awk '{print $1}')"
+    printf 'patch_0005_sha256=%s\n' "$(shasum -a 256 "$lowva_patch" | awk '{print $1}')"
+    printf 'patch_0006_sha256=%s\n' "$(shasum -a 256 "$nullable_rtv_patch" | awk '{print $1}')"
+    printf 'patch_0007_sha256=%s\n' "$(shasum -a 256 "$timeline_sync_patch" | awk '{print $1}')"
+    printf 'patch_0008_sha256=%s\n' "$(shasum -a 256 "$release_points_patch" | awk '{print $1}')"
+    printf 'patch_0009_sha256=%s\n' "$(shasum -a 256 "$nullable_binding_patch" | awk '{print $1}')"
+    printf 'patch_0010_sha256=%s\n' "$(shasum -a 256 "$query_version_patch" | awk '{print $1}')"
+    printf 'patch_0011_sha256=%s\n' "$(shasum -a 256 "$feedback_pool_patch" | awk '{print $1}')"
+    printf 'patch_0012_sha256=%s\n' "$present_telemetry_patch_sha256"
+    printf 'd3d11=%s\n' "$(file -b "$pe32_output_dir/d3d11.dll")"
+    printf 'dxgi=%s\n' "$(file -b "$pe32_output_dir/dxgi.dll")"
+    printf 'nptunix_dll=%s\n' "$(file -b "$pe32_output_dir/nptunix.dll")"
+    printf 'nptunix_so=%s\n' "$pe32_unix_description"
+} >"$pe32_output_dir/build.lock"
+shasum -a 256 \
+    "$pe32_output_dir/d3d11.dll" \
+    "$pe32_output_dir/dxgi.dll" \
+    "$pe32_output_dir/nptunix.dll" \
+    "$pe32_output_dir/nptunix.so" >"$pe32_output_dir/artifacts.sha256"
+
+cat "$output_dir/build.lock"
+cat "$output_dir/artifacts.sha256"
+cat "$pe32_output_dir/build.lock"
+cat "$pe32_output_dir/artifacts.sha256"
+printf '%s\n' "built native AArch64 Unix + ARM64EC Neptune artifacts in $output_dir"
+printf '%s\n' "built native AArch64 Unix + PE32 Neptune artifacts in $pe32_output_dir"
+
+trap - EXIT HUP INT TERM
+cleanup

@@ -1,0 +1,15 @@
+Generated-by: LLM
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_msc_vertex.h
++++ b/src/kosmickrisp/vulkan/kk_msc_vertex.h
+@@ -55,7 +55,8 @@
+ {
+    const struct util_format_description *desc =
+       util_format_description(vk_format_to_pipe_format(format));
+-   if (!desc || desc->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
++   if (!desc || (desc->layout != UTIL_FORMAT_LAYOUT_PLAIN &&
++                 format != VK_FORMAT_B10G11R11_UFLOAT_PACK32) ||
+        desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB ||
+        desc->block.bits > 128)
+       return false;

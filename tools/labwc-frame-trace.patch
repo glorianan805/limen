@@ -1,0 +1,96 @@
+From: Limen local diagnostics
+Subject: [LOCAL] labwc: opt-in output frame and callback tracing
+
+labwc 0.9.8 / wlroots 0.19.0, checked upstream 2026-10-15.
+LIMEN_FRAME_TRACE=1 records CLOCK_MONOTONIC alongside frame dispatch,
+scene commit return and frame-done dispatch. Combine with WAYLAND_DEBUG=server
+and DRM vblank/atomic diagnostics. This changes no scheduling or fences.
+No upstream submission. labwc bans AI-generated contributions.
+Assisted-by: LLM
+
+--- a/src/output.c
++++ b/src/output.c
+@@ -13,6 +13,7 @@
+ #include <wlr/backend/drm.h>
+ #include <wlr/backend/wayland.h>
++#include <wlr/types/wlr_compositor.h>
+ #include <wlr/types/wlr_cursor.h>
+ #include <wlr/types/wlr_drm_lease_v1.h>
+ #include <wlr/types/wlr_gamma_control_v1.h>
+ #include <wlr/types/wlr_output.h>
+@@ -38,6 +38,24 @@
+ #include "view.h"
+ #include "xwayland.h"
+ 
++static void
++limen_trace_frame(struct output *output, const char *stage)
++{
++	if (!getenv("LIMEN_FRAME_TRACE")) {
++		return;
++	}
++	struct timespec now;
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	struct view *view = output->server->active_view;
++	int callbacks = view && view->surface
++		? wl_list_length(&view->surface->current.frame_callback_list) : 0;
++	wlr_log(WLR_DEBUG,
++		"LIMEN_FRAME_TRACE:%ld.%09ld:%s:output=%s:pending=%d:needs=%d:callbacks=%d",
++		(long)now.tv_sec, now.tv_nsec, stage, output->wlr_output->name,
++		output->wlr_output->frame_pending, output->wlr_output->needs_frame,
++		callbacks);
++}
++
+ bool
+ output_get_tearing_allowance(struct output *output)
+ {
+@@ -118,6 +136,7 @@
+ 	 * frame - which is typically at 60 Hz.
+ 	 */
+ 	struct output *output = wl_container_of(listener, output, frame);
++	limen_trace_frame(output, "begin");
+ 	if (!output_is_usable(output)) {
+ 		return;
+ 	}
+@@ -144,11 +163,13 @@
+ 		pending->tearing_page_flip = output_get_tearing_allowance(output);
+ 
+ 		lab_wlr_scene_output_commit(scene_output, pending);
++		limen_trace_frame(output, "commit-return");
+ 	}
+ 
+ 	struct timespec now = { 0 };
+ 	clock_gettime(CLOCK_MONOTONIC, &now);
+ 	wlr_scene_output_send_frame_done(output->scene_output, &now);
++	limen_trace_frame(output, "frame-done-return");
+ }
+ 
+ static void
+--- a/src/xwayland.c
++++ b/src/xwayland.c
+@@ -5,6 +5,7 @@
+ #include <stdlib.h>
++#include <time.h>
+ #include <wlr/types/wlr_compositor.h>
+ #include <wlr/types/wlr_output_layout.h>
+ #include <wlr/types/wlr_scene.h>
+ #include <wlr/types/wlr_seat.h>
+ #include <wlr/types/wlr_xcursor_manager.h>
+@@ -271,6 +272,18 @@
+ 	struct wlr_surface_state *state = &view->surface->current;
+ 	struct wlr_box *current = &view->current;
+ 
++	if (getenv("LIMEN_FRAME_TRACE")) {
++		struct timespec now;
++		clock_gettime(CLOCK_MONOTONIC, &now);
++		wlr_log(WLR_DEBUG,
++			"LIMEN_SURFACE_TRACE:%ld.%09ld:window=%u:buffer=%d:callbacks=%d:size=%dx%d:fullscreen=%d",
++			(long)now.tv_sec, now.tv_nsec,
++			xwayland_surface_from_view(view)->window_id,
++			!!(state->committed & WLR_SURFACE_STATE_BUFFER),
++			wl_list_length(&state->frame_callback_list),
++			state->width, state->height, view->fullscreen);
++	}
++
+ 	/*
+ 	 * If there is a pending move/resize, wait until the surface
+ 	 * size changes to update geometry. The hope is to update both

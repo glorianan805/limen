@@ -1,0 +1,41 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+builder=limen-venus-smoke-builder:bookworm-arm64
+output_dir="$project_dir/build/guest/venus-smoke"
+
+docker build \
+    --platform linux/arm64 \
+    --file "$project_dir/tools/venus-smoke-builder/Dockerfile" \
+    --tag "$builder" \
+    "$project_dir/tools/venus-smoke-builder"
+mkdir -p "$output_dir"
+docker run --rm \
+    --platform linux/arm64 \
+    --entrypoint /bin/sh \
+    --env "LIMEN_HOST_UID=$(id -u)" \
+    --env "LIMEN_HOST_GID=$(id -g)" \
+    --volume "$project_dir:/workspace" \
+    "$builder" -c '
+        set -eu
+        glslangValidator -V \
+            /workspace/guest/venus-smoke/pixels.comp \
+            -o /workspace/build/guest/venus-smoke/venus-smoke.spv
+        musl-gcc -std=c11 -O2 -Wall -Wextra -Werror \
+            -idirafter /usr/include \
+            /workspace/guest/venus-smoke/venus-smoke.c \
+            -o /workspace/build/guest/venus-smoke/venus-smoke \
+            -ldl
+        musl-gcc -std=c11 -O2 -Wall -Wextra -Werror \
+            -idirafter /usr/include \
+            /workspace/guest/venus-shared-blob-smoke/venus-shared-blob-smoke.c \
+            -o /workspace/build/guest/venus-smoke/venus-shared-blob-smoke \
+            -ldl
+        chown "$LIMEN_HOST_UID:$LIMEN_HOST_GID" \
+            /workspace/build/guest/venus-smoke/venus-smoke \
+            /workspace/build/guest/venus-smoke/venus-shared-blob-smoke \
+            /workspace/build/guest/venus-smoke/venus-smoke.spv
+    '
+
+printf '%s\n' "built $output_dir/venus-smoke"

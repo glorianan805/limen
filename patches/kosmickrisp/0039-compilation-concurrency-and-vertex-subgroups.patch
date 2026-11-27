@@ -1,0 +1,60 @@
+KosmicKrisp: reject unsupported vertex subgroup operations and request concurrent Metal compilation.
+Upstream checked 2026-10-15: Mesa main 5f63d33f95d0fcd463d8f547f61de53b7d8e3748.
+See Mesa issue 15719 and its review: Detroit uses unadvertised vertex subgroup
+operations. Do not synthesize invalid lane IDs. Keep fragment/compute support and
+upstream shared-MTL4Compiler ownership (workaround 11). Apple ARM64/Metal4 only.
+LIMEN_KK_MAXIMIZE_COMPILATION=0 is an explicit diagnostic control.
+Local only; Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1209,6 +1209,32 @@
+                   struct kk_shader **shader_out)
+ {
+    assert(nir->info.io_lowered && "nir must have lowered io");
++   if (nir->info.stage != MESA_SHADER_COMPUTE &&
++       nir->info.stage != MESA_SHADER_FRAGMENT) {
++      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
++      bool unsupported =
++         BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SUBGROUP_INVOCATION) ||
++         BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SUBGROUP_SIZE) ||
++         BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SUBGROUP_EQ_MASK) ||
++         BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SUBGROUP_GE_MASK) ||
++         BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SUBGROUP_GT_MASK) ||
++         BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SUBGROUP_LE_MASK) ||
++         BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SUBGROUP_LT_MASK);
++      nir_foreach_function_impl(impl, nir) {
++         nir_foreach_block(block, impl) {
++            nir_foreach_instr(instr, block) {
++               if (instr->type == nir_instr_type_intrinsic &&
++                   nir_intrinsic_has_semantic(nir_instr_as_intrinsic(instr), NIR_INTRINSIC_SUBGROUP))
++                  unsupported = true;
++            }
++         }
++      }
++      if (unsupported) {
++         ralloc_free(nir);
++         return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
++            "Subgroup operations are supported only in compute and fragment stages");
++      }
++   }
+    struct kk_physical_device *pdev = kk_device_physical(dev);
+ 
+    struct kk_shader *shader;
+--- a/src/kosmickrisp/bridge/mtl_device.m
++++ b/src/kosmickrisp/bridge/mtl_device.m
+@@ -28,6 +28,14 @@
+       for (uint32_t i = 0u; i < device_count; ++i) {
+          if ([devs[i] supportsFamily:MTLGPUFamilyMetal4]) {
+             device = (mtl_device *)[devs[i] retain];
++            if ([devs[i] supportsFamily:MTLGPUFamilyApple1]) {
++               const char *maximize = getenv("LIMEN_KK_MAXIMIZE_COMPILATION");
++               [devs[i] setShouldMaximizeConcurrentCompilation:
++                  !maximize || strcmp(maximize, "0") != 0];
++               fprintf(stderr, "LIMEN_METAL_COMPILATION:maximize=%d tasks=%lu\n",
++                  [devs[i] shouldMaximizeConcurrentCompilation],
++                  (unsigned long)[devs[i] maximumConcurrentCompilationTaskCount]);
++            }
+             break;
+          }
+       }

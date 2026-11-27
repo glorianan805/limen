@@ -1,0 +1,40 @@
+#!/bin/sh
+# Experimental mesh geometry path. The ordinary host builder remains unchanged.
+set -eu
+root=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+out=${LIMEN_MOLTENVK_OUTPUT_DIR:?set a separate LIMEN_MOLTENVK_OUTPUT_DIR}
+test -z "${LIMEN_MOLTENVK_POST_PATCH:-}" || {
+    echo 'the Zink candidate owns the post-patch sequence' >&2; exit 2;
+}
+combined=$(mktemp "${TMPDIR:-/tmp}/limen-zink-mvk.XXXXXX")
+trap 'rm -f "$combined"' EXIT HUP INT TERM
+mkdir -p "$out"
+: > "$out/zink-candidate-patches.sha256"
+for name in 0025-descriptor-array-robustness 0026-indirect-geometry-draws \
+    0027-top-level-position-payload 0028-geometry-dynamic-vertex-strides \
+    0030-geometry-fan-assembly 0032-effective-geometry-topology-class \
+    0033-packed-vertex-formats 0034-rgb32-texel-buffers \
+    0035-depth-host-transfer-capability 0037-robust-aggregate-access \
+    0039-msl-wrapping-integer-arithmetic; do
+    patch="$root/patches/moltenvk/candidates/$name.patch"
+    cat "$patch" >> "$combined"
+    shasum -a 256 "$patch" >> "$out/zink-candidate-patches.sha256"
+done
+# Experimental XFB capture. Tessellation/general indirect remain unqualified.
+case "${LIMEN_MOLTENVK_XFB4:-0}" in
+    0|1) ;;
+    *) echo 'LIMEN_MOLTENVK_XFB4 must be 0 or 1' >&2; exit 2 ;;
+esac
+if test "${LIMEN_MOLTENVK_XFB4:-0}" = 1; then
+    for name in 0036-four-buffer-mesh-xfb 0038-ordered-mesh-xfb \
+        0040-recursive-xfb-aggregates 0041-upstream-indirect-count \
+        0042-paged-indirect-xfb 0043-gpu-created-xfb-commands \
+        0044-tessellation-xfb-visible-rejection \
+        0045-upstream-tessellation-patch-counts 0046-indirect-tcs-once \
+        0047-upstream-xfb-buffer-size; do
+        patch="$root/patches/moltenvk/candidates/$name.patch"
+        cat "$patch" >> "$combined"
+        shasum -a 256 "$patch" >> "$out/zink-candidate-patches.sha256"
+    done
+fi
+LIMEN_MOLTENVK_POST_PATCH="$combined" "$root/scripts/build-moltenvk-host"

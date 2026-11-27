@@ -1,0 +1,231 @@
+#!/usr/bin/python3
+"""Collect bounded native Linux cores in the Mac game-log share.
+
+The kernel ignores RLIMIT_CORE for pipe collectors. Enforce limits here:
+64 MiB/core, four records, one writer, 15 seconds reading the pipe. A capped
+ELF may be incomplete; metadata says why. Never claim it is a full minidump.
+No command lines or environments are collected.
+"""
+import fcntl
+import json
+import os
+from pathlib import Path
+import select
+import shutil
+import stat
+import sys
+import tempfile
+import time
+import struct
+import subprocess
+import runpy
+
+MAX_CORE_BYTES = 64 * 1024 * 1024
+MAX_RECORDS = 4
+PIPE_TIMEOUT = 15.0
+CORE_ROOT = Path('/mnt/mac/Shared/LimenLogs/cores')
+MAX_DIAGNOSTIC_BYTES = 4 * 1024 * 1024
+
+
+def core_notes(path):
+    """AArch64 ELF64 notes survive even when all stack PT_LOADs were capped."""
+    with path.open('rb') as core:
+        header = core.read(64)
+        if len(header) != 64 or header[:6] != b'\x7fELF\x02\x01':
+            raise ValueError('not a little-endian ELF64 core')
+        fields = struct.unpack('<16sHHIQQQIHHHHHH', header)
+        if fields[1:3] != (4, 183) or fields[9] != 56 or fields[10] > 8192:
+            raise ValueError('not a supported AArch64 core')
+        core.seek(fields[5])
+        headers = core.read(fields[9] * fields[10])
+        if len(headers) != fields[9] * fields[10]:
+            raise ValueError('truncated ELF program headers')
+        notes = bytearray()
+        for offset in range(0, len(headers), 56):
+            kind, _, start, _, _, length, _, _ = struct.unpack_from('<IIQQQQQQ', headers, offset)
+            if kind == 4:
+                if length > MAX_DIAGNOSTIC_BYTES - len(notes):
+                    raise ValueError('excessive ELF notes')
+                core.seek(start)
+                data = core.read(length)
+                if len(data) != length:
+                    raise ValueError('truncated ELF notes')
+                notes.extend(data)
+    threads = []
+    offset = 0
+    while offset < len(notes):
+        if offset + 12 > len(notes):
+            raise ValueError('truncated ELF note header')
+        namesz, descsz, kind = struct.unpack_from('<III', notes, offset)
+        start = offset + 12 + ((namesz + 3) & ~3)
+        end = start + descsz
+        if end > len(notes):
+            raise ValueError('truncated ELF note payload')
+        if kind == 1 and descsz == 392:  # Linux AArch64 NT_PRSTATUS
+            registers = struct.unpack_from('<34Q', notes, start + 112)
+            threads.append(dict(tid=struct.unpack_from('<i', notes, start + 32)[0],
+                                signal=struct.unpack_from('<h', notes, start + 12)[0],
+                                registers=list(registers), pc=registers[32], sp=registers[31],
+                                fp=registers[29], lr=registers[30]))
+        offset = (end + 3) & ~3
+    if not threads or len(threads) > 256:
+        raise ValueError('missing or excessive thread notes')
+    return bytes(notes), threads
+
+
+def diagnostic_core(record, process):
+    """Keep notes and user stacks ahead of heaps, in a compact usable ELF.
+
+    core_pipe_limit=1 holds the crashed process until this collector returns.
+    A separate, time-limited child reads /proc/PID/mem; a blocked read cannot
+    hold the collector indefinitely. Never attach a debugger to Steam.
+    """
+    notes, threads = core_notes(record / 'native.core')
+    (record / 'threads.json').write_text(json.dumps(threads, indent=2) + '\n')
+    if len(notes) > MAX_DIAGNOSTIC_BYTES - 16384:
+        raise ValueError('notes leave no diagnostic header budget')
+    segments = []
+    ranges = []
+    for line in (record / 'maps.txt').read_text().splitlines():
+        columns = line.split()
+        low, high = (int(v, 16) for v in columns[0].split('-'))
+        if columns[1].startswith('r'):
+            ranges.append((low, high))
+    budget = MAX_DIAGNOSTIC_BYTES - len(notes) - 16384
+    with (process / 'mem').open('rb', buffering=0) as memory:
+        for thread in threads:
+            # Notes are ordered with the faulting thread first. Its stack and
+            # instruction page get first claim on the fixed diagnostic budget.
+            for address, maximum in ((thread['sp'], 64 * 1024), (thread['pc'], 4096)):
+                start = address & ~4095
+                region = next(((low, high) for low, high in ranges if low <= start < high), None)
+                if region is None or any(low <= address < low + len(data) for low, data in segments):
+                    continue
+                length = min(maximum, region[1] - start, budget)
+                if length <= 0:
+                    continue
+                try:
+                    data = os.pread(memory.fileno(), length, start)
+                except OSError:
+                    continue
+                if data:
+                    segments.append((start, data))
+                    budget -= len(data)
+    count = len(segments) + 1
+    offset = 64 + count * 56
+    ident = b'\x7fELF\x02\x01\x01' + b'\0' * 9
+    header = struct.pack('<16sHHIQQQIHHHHHH', ident, 4, 183, 1, 0, 64, 0, 0, 64, 56, count, 0, 0, 0)
+    headers = [struct.pack('<IIQQQQQQ', 4, 0, offset, 0, 0, len(notes), 0, 4)]
+    data = bytearray(notes)
+    offset += len(notes)
+    for start, stack in segments:
+        headers.append(struct.pack('<IIQQQQQQ', 1, 4, offset, start, 0, len(stack), len(stack), 1))
+        data.extend(stack)
+        offset += len(stack)
+    with (record / 'diagnostic.core').open('xb') as output:
+        output.write(header + b''.join(headers) + data)
+    return dict(threads=len(threads), segments=len(segments), diagnostic_bytes=offset)
+
+
+def capture_pipe(fd, output, limit=MAX_CORE_BYTES, timeout=PIPE_TIMEOUT):
+    deadline = time.monotonic() + timeout
+    written = 0
+    while written < limit:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+            return written, 'pipe-timeout'
+        block = os.read(fd, min(64 * 1024, limit - written))
+        if not block:
+            return written, 'complete'
+        output.write(block)
+        written += len(block)
+    # Don't read a potentially blocked pipe just to distinguish exact-limit
+    # EOF. Conservatively label an exact-limit dump as capped too.
+    return written, 'size-limit'
+
+
+def owned_records(root):
+    return sorted((entry for entry in root.iterdir()
+                   if entry.name.startswith('core-') and entry.is_dir()
+                   and not entry.is_symlink()), key=lambda entry: entry.name)
+
+
+def collect(root, fd, fields, proc_root=Path('/proc'), limit=MAX_CORE_BYTES, timeout=PIPE_TIMEOUT):
+    if len(fields) != 5 or any(not field.isdecimal() for field in fields):
+        raise ValueError('expected kernel pid, uid, gid, signal and epoch')
+    root.mkdir(mode=0o700, exist_ok=True)
+    if root.is_symlink() or not stat.S_ISDIR(root.lstat().st_mode):
+        raise ValueError('core destination must be a directory, not a symlink')
+    lock_fd = os.open(root / '.collector.lock', os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(lock_fd, 'w') as lock:
+        # One crash writer; never hold a crashing process waiting for another
+        # core collector. core_pipe_limit=1 also makes /proc metadata stable.
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        budget = runpy.run_path(str(Path(__file__).with_name('limen-game-diagnostics')))
+        if not budget['diagnostics_room'](root.parent, incoming=limit + MAX_DIAGNOSTIC_BYTES + 1024 * 1024):
+            raise ValueError('diagnostics share full; skipping optional core copy')
+        records = owned_records(root)
+        for record in records[:max(0, len(records) - MAX_RECORDS + 1)]:
+            shutil.rmtree(record)
+        pid, uid, gid, signal, epoch = fields
+        record = Path(tempfile.mkdtemp(prefix=f'core-{int(epoch):020d}-{pid}-', dir=root))
+        metadata = dict(pid=int(pid), uid=int(uid), gid=int(gid), signal=int(signal),
+                        epoch=int(epoch), max_core_bytes=limit, status='collecting')
+        try:
+            process = proc_root / pid
+            for name in ('comm', 'status', 'maps', 'limits'):
+                try:
+                    with (process / name).open('rb') as source:
+                        payload = source.read(128 * 1024)
+                    (record / (name + '.txt')).write_bytes(payload)
+                except OSError as error:
+                    metadata[name + '_error'] = str(error)
+            for name in ('meminfo', 'pressure/memory'):
+                try:
+                    (record / name.replace('/', '-')).write_bytes((proc_root / name).read_bytes()[:16384])
+                except OSError:
+                    pass
+            try:
+                metadata['executable'] = os.readlink(process / 'exe')
+            except OSError:
+                metadata['executable'] = 'unavailable'
+            with (record / 'native.core').open('xb') as output:
+                metadata['bytes'], metadata['status'] = capture_pipe(fd, output, limit, timeout)
+            try:
+                _, threads = core_notes(record / 'native.core')
+                (record / 'threads.json').write_text(json.dumps(threads, indent=2) + '\n')
+                result = subprocess.run([sys.executable, __file__, '--stacks', str(record), str(process)],
+                                        capture_output=True, text=True, timeout=3, check=False)
+                metadata['diagnostic_status'] = 'complete' if result.returncode == 0 else 'stack-read-failed'
+                if result.returncode == 0:
+                    metadata.update(json.loads(result.stdout))
+            except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+                metadata['diagnostic_status'] = str(error)[:256]
+        except OSError as error:
+            metadata.update(status='write-error', error=str(error))
+        finally:
+            (record / 'metadata.json').write_text(json.dumps(metadata, indent=2) + '\n')
+        return record, metadata
+
+
+def main():
+    try:
+        # No guest-disk fallback: a missing Mac share must be visible at boot.
+        if not CORE_ROOT.parent.is_dir():
+            raise ValueError('game-log share unavailable')
+        record, metadata = collect(CORE_ROOT, sys.stdin.fileno(), sys.argv[1:])
+        message = f'LIMEN_NATIVE_CORE:{record.name}:status={metadata["status"]}:bytes={metadata.get("bytes", 0)}'
+    except (OSError, ValueError) as error:
+        message = f'LIMEN_NATIVE_CORE_FAILED:{error}'
+    try:
+        with open('/dev/kmsg', 'w') as kernel_log:
+            kernel_log.write(message + '\n')
+    except OSError:
+        print(message, file=sys.stderr)
+
+
+if __name__ == '__main__':
+    if len(sys.argv) == 4 and sys.argv[1] == '--stacks':
+        print(json.dumps(diagnostic_core(Path(sys.argv[2]), Path(sys.argv[3]))))
+    else:
+        main()

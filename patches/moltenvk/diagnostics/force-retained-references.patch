@@ -1,0 +1,13 @@
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
+@@ -168,7 +168,9 @@
+ 	uint64_t startTime = getPerformanceTimestamp();
+ 
+ 	MTLCommandBufferDescriptor* mtlCmdBuffDesc = [MTLCommandBufferDescriptor new];	// temp retain
+-	mtlCmdBuffDesc.retainedReferences = retainRefs;
++	// Diagnostic control: force Metal command buffers to retain all objects they
++	// reference until GPU execution completes.
++	mtlCmdBuffDesc.retainedReferences = true;
+ 	if (getMVKConfig().debugMode) {
+ 		mtlCmdBuffDesc.errorOptions |= MTLCommandBufferErrorOptionEncoderExecutionStatus;
+ 	}

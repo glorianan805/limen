@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+"""Compile and execute robust aggregate/pointer/store/atomic MSL fixtures.
+
+Uses the reproducible candidate's owned compiler, never an incidental build.
+This offscreen correctness check takes no focus and reports no timing.
+"""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+root = Path(__file__).resolve().parent.parent
+component = Path(os.environ.get("LIMEN_MOLTENVK_OUTPUT_DIR", root / "build/runtime/moltenvk")).resolve()
+if len(sys.argv) != 2:
+    raise SystemExit("usage: check-moltenvk-robust-aggregates NEW_RESULT_DIRECTORY")
+out = Path(sys.argv[1]).resolve()
+out.mkdir(parents=True, exist_ok=False)
+shutil.copy(component / "build.lock", out / "build.lock")
+compiler = out / "compiler"
+gpu = out / "gpu"
+subprocess.run(["clang++", "-std=c++17", "-arch", "arm64", "-DSPIRV_CROSS_NAMESPACE_OVERRIDE=MVK_spirv_cross",
+                "-I", str(component / "compiler/include"), str(root / "tools/tests/mesh_uniform_array.cpp"),
+                str(component / "compiler/libSPIRVCross.a"), "-o", str(compiler)], check=True)
+subprocess.run(["clang", "-arch", "arm64", "-Wall", "-Wextra", "-Werror", "-Wno-deprecated-declarations",
+                "-fobjc-arc", "-framework", "Foundation", "-framework", "Metal",
+                str(root / "tools/tests/msl_robust_aggregate.m"), "-o", str(gpu)], check=True)
+failed = []
+for name in ("aggregate", "nested", "struct", "matrix", "matrix-column", "atomic", "chain", "runtime-chain"):
+    assembly = name.endswith("chain")
+    source = root / "tools/tests" / ("msl_robust_" + (name if assembly else name.split('-')[0]) + (".spvasm" if assembly else ".comp"))
+    spv = out / (name + ".spv")
+    command = ["spirv-as", "--target-env", "vulkan1.0", str(source), "-o", str(spv)] if assembly else ["glslangValidator", "-V", str(source), "-o", str(spv)]
+    if name == "matrix-column":
+        command.insert(2, "-DCOLUMN_MAJOR=1")
+    subprocess.run(command, check=True)
+    subprocess.run(["spirv-val", "--target-env", "vulkan1.0", str(spv)], check=True)
+    with (out / (name + ".log")).open("w") as log:
+        metal = out / (name + ".metal")
+        status = subprocess.run([str(compiler), str(spv), str(metal), "--robust"], stdout=log, stderr=log).returncode
+        if not status:
+            status = subprocess.run([str(gpu), str(metal), name], stdout=log, stderr=log,
+                                    env=dict(os.environ, DYLD_PRINT_LIBRARIES="1")).returncode
+        print(f"{name}: {'FAIL' if status else 'PASS'}")
+        if status:
+            failed.append(name)
+raise SystemExit(bool(failed))

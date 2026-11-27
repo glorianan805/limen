@@ -1,0 +1,24 @@
+#!/bin/sh
+# The production runtime is normally interactive, so this service only opens
+# the host-control transport when the owning macOS app explicitly requested it.
+case " $(cat /proc/cmdline) " in
+    *" limen.control=1 "*) ;;
+    *) exit 0 ;;
+esac
+
+until exec 3<>/dev/hvc1 2>/dev/null; do
+    sleep 0.1
+done
+stty raw -echo <&3
+if test -c /dev/uinput && test -x /usr/local/sbin/limen-gamepads; then
+    /usr/local/sbin/limen-gamepads 2>/dev/console &
+    attempts=0
+    while test ! -S /run/limen/gamepads.sock && test "$attempts" -lt 20; do
+        sleep 0.01
+        attempts=$((attempts + 1))
+    done
+fi
+echo LIMEN_CONTROL_READY >/dev/console
+# The probe itself selects the declared ICD. Keeping that choice in the probe
+# makes the report independent of this service's inherited environment.
+exec /usr/local/bin/limen-agent <&3 >&3 2>/dev/console

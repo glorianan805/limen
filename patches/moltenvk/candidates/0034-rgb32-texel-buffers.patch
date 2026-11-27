@@ -1,0 +1,273 @@
+Subject: [LOCAL CANDIDATE] RGB32 uniform texel buffers through three R32 reads
+
+Upstream checked 2026-10-09: MoltenVK issue 2182, SPIRV-Cross PR 2204,
+and DXMT issue 228. No portable Metal RGB32 format; do not use undocumented
+macOS 27 pixel formats. Preserve 12-byte Vulkan layout and logical query size.
+Only uniform texel buffer support is advertised; no image/storage capabilities.
+The existing implicit offset buffer carries bit 31 as RGB32 metadata.
+Archive schema 4c4d0009; keep patch 0020 and reject old generated shaders.
+Assisted-by: LLM
+
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -7189,6 +7189,21 @@
+ // otherwise they will cause problems when linked together in a single Metallib.
+ void CompilerMSL::emit_custom_functions()
+ {
++	if (msl_options.texture_buffer_native && msl_options.add_texture_buffer_offsets && used_texture_buffer)
++	{
++		statement("template<typename T, access A> inline vec<T, 4> spvRGB32Read(texture_buffer<T, A> tex, uint i, uint metadata)");
++		begin_scope();
++		statement("uint offset = metadata & 0x7fffffffu;");
++		statement("if (metadata & 0x80000000u)");
++		begin_scope();
++		statement("if (i >= (tex.get_width() - offset) / 3u) return vec<T, 4>(0);");
++		statement("uint p = offset + i * 3u;");
++		statement("return vec<T, 4>(tex.read(p).x, tex.read(p + 1u).x, tex.read(p + 2u).x, T(1));");
++		end_scope();
++		statement("return tex.read(offset + i);");
++		end_scope();
++		statement("");
++	}
+ 	// Use when outputting overloaded functions to cover different address spaces.
+ 	static const char *texture_addr_spaces[] = { "device", "constant", "thread" };
+ 	static uint32_t texture_addr_space_count = sizeof(texture_addr_spaces) / sizeof(char*);
+@@ -11260,7 +11275,11 @@
+ 		expr += img_exp + ".get_width(" + lod + ")";
+ 
+ 		if (msl_options.add_texture_buffer_offsets && IsTextureBuffer(img_type))
+-			expr += " - " + to_texture_offset_expression(img_id);
++		{
++			string metadata = to_texture_offset_expression(img_id);
++			expr = type_to_glsl(rslt_type) + "((" + img_exp + ".get_width() - (" + metadata +
++			       " & 0x7fffffffu)) / ((" + metadata + " & 0x80000000u) ? 3u : 1u)";
++		}
+ 
+ 		if (img_dim == Dim2D || img_dim == DimCube || img_dim == Dim3D)
+ 			expr += ", " + img_exp + ".get_height(" + lod + ")";
+@@ -14627,6 +14646,10 @@
+ 	}
+ 
+ 	string inner_expr = CompilerGLSL::to_texture_op(i, sparse, forward, inherited_expressions);
++	if (op == OpImageFetch && imgtype.image.dim == DimBuffer &&
++	    msl_options.texture_buffer_native && msl_options.add_texture_buffer_offsets)
++		inner_expr = "spvRGB32Read(" + to_expression(img) + ", uint(" + to_expression(ops[3]) +
++		             "), " + to_texture_offset_expression(img) + ")";
+ 
+ 	if (constexpr_sampler && constexpr_sampler->ycbcr_conversion_enable && !is_dynamic_img_sampler)
+ 	{
+@@ -17393,7 +17416,14 @@
+ 					bool is_array_type = !type.array.empty();
+ 
+ 					uint32_t desc_set = get_decoration(var_id, DecorationDescriptorSet);
+-					if (descriptor_set_is_argument_buffer(desc_set))
++					auto rb = resource_bindings.find({get_execution_model(), desc_set, get_decoration(var_id, DecorationBinding)});
++					if (rb != resource_bindings.end() && rb->second.first.msl_texture_offset != ~0u)
++					{
++						statement("constant uint", is_array_type ? "* " : "& ", to_texture_offset_expression(var_id),
++						          is_array_type ? " = &" : " = ", to_name(texture_offset_buffer_id), "[",
++						          rb->second.first.msl_texture_offset, "];");
++					}
++					else if (descriptor_set_is_argument_buffer(desc_set))
+ 					{
+ 						statement("constant uint", is_array_type ? "* " : "& ", to_texture_offset_expression(var_id),
+ 						          is_array_type ? " = &" : " = ", to_name(argument_buffer_ids[desc_set]),
+@@ -22062,8 +22092,14 @@
+ 			}
+ 			else if (msl_options.add_texture_buffer_offsets && IsTextureBuffer(type))
+ 			{
+-				set_needs_texture_offsets[desc_set] = true;
+-				needs_additional_constants = true;
++				auto rb = resource_bindings.find({get_execution_model(), desc_set, get_decoration(var_id, DecorationBinding)});
++				// A global implicit buffer needs no extra pointer inside the argument
++				// buffer (and must not steal a texture's [[id(0)]] in texel-only sets).
++				if (rb == resource_bindings.end() || rb->second.first.msl_texture_offset == ~0u)
++				{
++					set_needs_texture_offsets[desc_set] = true;
++					needs_additional_constants = true;
++				}
+ 			}
+ 		}
+ 	});
+--- a/External/SPIRV-Cross/spirv_msl.hpp
++++ b/External/SPIRV-Cross/spirv_msl.hpp
+@@ -138,6 +138,8 @@
+ 	// components in the image format (1-4). Used by robustImageAccess2 to determine
+ 	// correct OOB zero value. 0 means unknown/use SPIR-V format if available.
+ 	uint32_t image_format_components = 0;
++	// Candidate: independent global implicit-buffer index, including argument buffers.
++	uint32_t msl_texture_offset = ~0u;
+ };
+ 
+ enum MSLSamplerCoord
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -97,6 +97,7 @@
+ 	rbb.count = count;
+ 	rbb.msl_buffer = binding.bufferIndex;
+ 	rbb.msl_texture = binding.textureIndex;
++	rbb.msl_texture_offset = binding.textureOffsetBufferIndex;
+ 	rbb.msl_sampler = binding.samplerIndex;
+ 	if (immutableSampler) { immutableSampler->getConstexprSampler(rb); }
+ 	return rb;
+@@ -2436,6 +2437,7 @@
+     shaderConfig.options.mslOptions.texel_buffer_texture_width = mtlFeats.maxTextureDimension;
+     shaderConfig.options.mslOptions.r32ui_linear_texture_alignment = (uint32_t)_device->getVkFormatTexelBufferAlignment(VK_FORMAT_R32_UINT, this);
+ 	shaderConfig.options.mslOptions.texture_buffer_native = true;
++	shaderConfig.options.mslOptions.add_texture_buffer_offsets = true;
+ 	shaderConfig.options.mslOptions.bitwise_not_causes_ice = mtlFeats.bitwiseNotCausesICE;
+ 
+ 	bool useMetalArgBuff = isUsingMetalArgumentBuffers();
+@@ -2881,6 +2883,7 @@
+     shaderConfig.options.mslOptions.texel_buffer_texture_width = mtlFeats.maxTextureDimension;
+     shaderConfig.options.mslOptions.r32ui_linear_texture_alignment = (uint32_t)_device->getVkFormatTexelBufferAlignment(VK_FORMAT_R32_UINT, this);
+ 	shaderConfig.options.mslOptions.texture_buffer_native = true;
++	shaderConfig.options.mslOptions.add_texture_buffer_offsets = true;
+ 	shaderConfig.options.mslOptions.dispatch_base = _allowsDispatchBase;
+ 	shaderConfig.options.mslOptions.texture_1D_as_2D = mvkCfg.texture1DAs2D;
+     shaderConfig.options.mslOptions.fixed_subgroup_size = mvkIsAnyFlagEnabled(pSS->flags, VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT) ? 0 : mtlFeats.maxSubgroupSize;
+@@ -3333,7 +3336,8 @@
+ 				rb.msl_buffer,
+ 				rb.msl_texture,
+ 				rb.msl_sampler,
+-				rb.image_format_components);
++				rb.image_format_components,
++				rb.msl_texture_offset);
+ 	}
+ 
+ 	template<class Archive>
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKBuffer.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKBuffer.h
+@@ -118,7 +118,9 @@
+     id<MTLTexture> getMTLTexture();
+ 
+ 	/** Returns the offset that must be added to this texture in the shader */
+-	uint32_t getTextureOffset() const { return _textureOffset; }
++	// Bit 31 is candidate-private RGB32 metadata in the implicit offset buffer.
++	// Byte offsets and Metal texture widths always use the unflagged R32 offset.
++	uint32_t getTextureOffset() const { return _textureOffset | (_rgb32 ? 0x80000000u : 0); }
+ 
+ 	/** Returns the offset that must be added to this texture's offset to get the start of the buffer */
+ 	uint32_t getTextureByteOffset() const { return _textureOffset * _bytesPerPixel; }
+@@ -144,6 +146,7 @@
+ 	NSUInteger _mtlBytesPerRow;
+ 	uint32_t _bytesPerPixel;
+ 	uint32_t _textureOffset = 0;
++	bool _rgb32 = false;
+ 	VkExtent2D _textureSize;
+ 	std::mutex _lock;
+ };
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKBuffer.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKBuffer.mm
+@@ -305,9 +305,22 @@
+ 	MVKPixelFormats* pixFmts = getPixelFormats();
+     _buffer = (MVKBuffer*)pCreateInfo->buffer;
+     _offset = pCreateInfo->offset;
+-    _mtlPixelFormat = pixFmts->getMTLPixelFormat(pCreateInfo->format);
++    VkFormat metalViewFormat = pCreateInfo->format;
++    if (metalViewFormat == VK_FORMAT_R32G32B32_SFLOAT) metalViewFormat = VK_FORMAT_R32_SFLOAT;
++    else if (metalViewFormat == VK_FORMAT_R32G32B32_UINT) metalViewFormat = VK_FORMAT_R32_UINT;
++    else if (metalViewFormat == VK_FORMAT_R32G32B32_SINT) metalViewFormat = VK_FORMAT_R32_SINT;
++    _mtlPixelFormat = pixFmts->getMTLPixelFormat(metalViewFormat);
+     VkExtent2D fmtBlockSize = pixFmts->getBlockTexelSize(pCreateInfo->format);  // Pixel size of format
+     size_t bytesPerBlock = pixFmts->getBytesPerBlock(pCreateInfo->format);
++	// Metal has no portable RGB32 texture format. Preserve the Vulkan 12-byte
++	// layout using three R32 elements; shader reads assemble RGB and alpha=1.
++	switch (pCreateInfo->format) {
++		case VK_FORMAT_R32G32B32_SFLOAT: _mtlPixelFormat = MTLPixelFormatR32Float; _rgb32 = true; break;
++		case VK_FORMAT_R32G32B32_UINT: _mtlPixelFormat = MTLPixelFormatR32Uint; _rgb32 = true; break;
++		case VK_FORMAT_R32G32B32_SINT: _mtlPixelFormat = MTLPixelFormatR32Sint; _rgb32 = true; break;
++		default: break;
++	}
++	if (_rgb32) { bytesPerBlock = 4; }
+ 	_bytesPerPixel = static_cast<uint32_t>(bytesPerBlock);
+ 	_mtlTexture = nil;
+ 	auto& mtlFeats = getMetalFeatures();
+@@ -340,11 +353,12 @@
+     // Layout texture as a 1D array of texel blocks (which are texels for non-compressed textures) that covers the bytes
+     VkDeviceSize byteCount = pCreateInfo->range;
+     if (byteCount == VK_WHOLE_SIZE) { byteCount = _buffer->getByteCount() - pCreateInfo->offset; }    // Remaining bytes in buffer
++    if (_rgb32) { byteCount = (byteCount / 12) * 12; }
+     size_t blockCount = byteCount / bytesPerBlock;
+ 
+ 	_textureSize.width = uint32_t(blockCount * fmtBlockSize.width);
+     _textureSize.height = 1;
+-    _mtlBytesPerRow = mvkAlignByteCount(byteCount, _device->getVkFormatTexelBufferAlignment(pCreateInfo->format, this));
++    _mtlBytesPerRow = mvkAlignByteCount(byteCount, _device->getVkFormatTexelBufferAlignment(metalViewFormat, this));
+ }
+ 
+ // Memory detached in destructor too, as a fail-safe.
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPixelFormats.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPixelFormats.mm
+@@ -1618,4 +1618,9 @@
+ 		enableFormatFeatures(Atomic, Buf, mtlPixFmtCaps, vkProps.bufferFeatures);
+ 		enableFormatFeatures(Vertex, Buf, getMTLVertexFormatDesc(vkDesc.mtlVertexFormat).mtlFmtCaps, vkProps.bufferFeatures);
+ 	}
+-}
++	if (vkDesc.vkFormat == VK_FORMAT_R32G32B32_SFLOAT ||
++	    vkDesc.vkFormat == VK_FORMAT_R32G32B32_UINT || vkDesc.vkFormat == VK_FORMAT_R32G32B32_SINT) {
++		// Uniform texel buffers only. Never advertise RGB32 image/storage support.
++		vkProps.bufferFeatures |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
++	}
++}
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDescriptorSet.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDescriptorSet.mm
+@@ -259,7 +259,7 @@
+ static MVKDescriptorResourceCount perDescriptorResourceCount(VkDescriptorType type, MVKDescriptorGPULayout argBufLayout, MVKArgumentBufferMode argBuf, MVKDevice* dev, ImmutableSamplerPlaneInfo planes) {
+ 	MVKDescriptorResourceCount count = {};
+ 	count.dynamicOffset = needsDynamicOffset(type);
+-	if (dev->getPhysicalDevice()->getMetalFeatures()->emulatedTexelBufferAlignment && (type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)) {
++	if (type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
+ 		count.textureOffset = 1;
+ 	}
+ 	if (argBuf != MVKArgumentBufferMode::Off) {
+@@ -351,8 +351,8 @@
+ 		case VK_DESCRIPTOR_TYPE_SAMPLER:                return planes.hasImmutableSamplers() ? MVKDescriptorCPULayout::None : MVKDescriptorCPULayout::OneID;
+ 		case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:          return MVKDescriptorCPULayout::OneID;
+ 		case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:          return nativeTAtomic ? MVKDescriptorCPULayout::OneID : MVKDescriptorCPULayout::TwoID2Meta;
+-		case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:   return MVKDescriptorCPULayout::OneID;
+-		case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:   return nativeTAtomic ? MVKDescriptorCPULayout::OneID : MVKDescriptorCPULayout::TwoID2Meta;
++		case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:   return MVKDescriptorCPULayout::TwoID2Meta;
++		case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:   return MVKDescriptorCPULayout::TwoID2Meta;
+ 		case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:         return MVKDescriptorCPULayout::OneID2Meta;
+ 		case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:         return MVKDescriptorCPULayout::OneID2Meta;
+ 		case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC: return MVKDescriptorCPULayout::OneID2Meta;
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -2921,7 +2921,8 @@
+ 
+ 	// Whether handled as a real texture buffer or a 2D texture, this value is likely nowhere near the size of a buffer,
+ 	// needs to fit in 32 bits, and some apps (I'm looking at you, CTS), assume it is low when doing 32-bit math.
+-	_properties.limits.maxTexelBufferElements = _properties.limits.maxImageDimension2D * (4 * KIBI);
++	// RGB32 views consume three Metal R32 elements per Vulkan element.
++	_properties.limits.maxTexelBufferElements = _properties.limits.maxImageDimension2D * (4 * KIBI) / 3;
+ 	if (supportsMTLGPUFamily(Apple1)) {
+ 		_properties.limits.maxUniformBufferRange = (uint32_t)min(_metalFeatures.maxMTLBufferSize, (VkDeviceSize)std::numeric_limits<uint32_t>::max());
+ 	} else {
+@@ -3298,7 +3299,7 @@
+ 	uuidComponentOffset += sizeof(mtlFeatures);
+ 
+ 	// Limen archive schema: reject caches missing fork/depth-clip options.
+-	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d0008);
++	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d0009);
+ }
+ 
+ // Combine OS major (8 bits), OS minor (8 bits), Mac GPU family (8 bits), and
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+@@ -485,10 +485,11 @@
+ 				mvkEnsureSize(target.bufferSizes, offsets.bufferIndex + stride.bufferIndex);
+ 				bindImplicitBufferData<ImplicitBufferData::BufferSize>(&target.bufferSizes[offsets.bufferIndex], setLayout, set->cpuBuffer, vkStage, varCount);
+ 			}
+-			if (stride.textureOffsetBufferIndex) {
+-				mvkEnsureSize(target.textureOffsets, offsets.textureOffsetBufferIndex + stride.textureOffsetBufferIndex);
+-				bindImplicitBufferData<ImplicitBufferData::TextureOffset>(&target.textureOffsets[offsets.textureOffsetBufferIndex], setLayout, set->cpuBuffer, vkStage, varCount);
+-			}
++		}
++		// RGB32 format metadata is global for both discrete and argument-buffer bindings.
++		if (stride.textureOffsetBufferIndex) {
++			mvkEnsureSize(target.textureOffsets, offsets.textureOffsetBufferIndex + stride.textureOffsetBufferIndex);
++			bindImplicitBufferData<ImplicitBufferData::TextureOffset>(&target.textureOffsets[offsets.textureOffsetBufferIndex], setLayout, set->cpuBuffer, vkStage, varCount);
+ 		}
+ 	}
+ 	assert(dynamicOffsets == dynamicOffsetsEnd && "All dynamic offsets should have been used, and no more than that");

@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+boot_dir="$project_dir/build/boot/alpine-3.24.2"
+guest_dir="$project_dir/build/guest"
+command_line='console=ttyAMA0 earlycon=pl011,mmio32,0x0b000000 root=/dev/vda rootfstype=ext4 rw modules=virtio_blk,virtio_gpu,ext4 init=/usr/local/sbin/limen-direct-root-init limen.gpu_smoke=1'
+
+cd "$project_dir"
+scripts/build-bootstrap-guest
+scripts/run-vmm hvf-boot \
+    --kernel "$boot_dir/Image-virt" \
+    --initrd "$boot_dir/initramfs-limen" \
+    --disk "$guest_dir/bootstrap-root.ext4" \
+    --gpu \
+    --command-line "$command_line" \
+    --success-marker LIMEN_VIRTIO_GPU_OK

@@ -1,0 +1,1885 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+. "$project_dir/scripts/lib/public-build-env"
+source_dir=${LIMEN_KOSMICKRISP_SOURCE_DIR:-"$project_dir/build/upstream/mesa-kosmickrisp-main"}
+output_dir=${LIMEN_KOSMICKRISP_OUTPUT_DIR:-"$project_dir/build/runtime/kosmickrisp"}
+upstream_pin_control=0
+packed_draw_candidate=0
+case "${1:-}" in
+    '') ;;
+    --upstream-pin-control)
+        test "$#" = 1 && test -n "${LIMEN_KOSMICKRISP_OUTPUT_DIR:-}" &&
+            test "$output_dir" != "$project_dir/build/runtime/kosmickrisp" || exit 2
+        test -z "${LIMEN_KOSMICKRISP_MSC_SDK:-}" || {
+            echo 'The pristine upstream control has no MSC patches.' >&2; exit 2;
+        }
+        upstream_pin_control=1 ;;
+    --packed-draw-candidate)
+        test "$#" = 1 && test -n "${LIMEN_KOSMICKRISP_MSC_SDK:-}" || {
+            echo 'The packed draw candidate needs the pinned Metal Shader Converter SDK.' >&2; exit 2;
+        }
+        packed_draw_candidate=1 ;;
+    *) echo 'usage: build-kosmickrisp-host [--upstream-pin-control | --packed-draw-candidate]' >&2; exit 2 ;;
+esac
+loader_dir="$output_dir/loader"
+export LIMEN_VULKAN_LOADER_OUTPUT_DIR="$loader_dir"
+mesa_revision=f5cb8ee032adabef599ae892ec4e42d796b84da9
+# Every new input defaults to codegen until explicitly reviewed.
+# codegen-class: patches/kosmickrisp/0001-mtlbuffer-import-export.patch codegen
+# codegen-class: patches/kosmickrisp/0003-triangle-line-rasterization.patch codegen
+# codegen-class: patches/kosmickrisp/0004-polygon-point-logical-nir.patch codegen
+# codegen-class: patches/kosmickrisp/0005-polygon-point-bounded-production.patch codegen
+# codegen-class: patches/kosmickrisp/0006-polygon-point-general-production.patch codegen
+# codegen-class: patches/kosmickrisp/0007-fill-mode-nonsolid-advertisement.patch codegen
+# codegen-class: patches/kosmickrisp/0008-msaa-sampled-view-residency.patch codegen
+# codegen-class: patches/kosmickrisp/0010-upstream-mr-44786-geometry-shader.patch codegen
+# codegen-class: patches/kosmickrisp/0011-transform-feedback.patch codegen
+# codegen-class: patches/kosmickrisp/0012-pipeline-statistics-query.patch codegen
+# codegen-class: patches/kosmickrisp/0013-dynamic-rendering-unused-attachments.patch codegen
+# codegen-class: patches/kosmickrisp/0014-placement-sparse-binding.patch codegen
+# codegen-class: patches/kosmickrisp/0015-single-texel-alignment.patch codegen
+# codegen-class: patches/kosmickrisp/0016-sparse-texel-buffers.patch codegen
+# codegen-class: patches/kosmickrisp/0020-legacy-metal-object-export.patch codegen
+# codegen-class: patches/kosmickrisp/0021-host-pointer-device-local.patch codegen
+# codegen-class: patches/kosmickrisp/0030-host-transfer-device-local-images.patch codegen
+# codegen-class: patches/kosmickrisp/0031-pad-dual-source-blend-color.patch codegen
+# codegen-class: patches/kosmickrisp/0032-batch-pipeline-statistics.patch codegen
+# codegen-class: patches/kosmickrisp/0033-rgb32-uniform-texel-buffers.patch codegen
+# codegen-class: patches/kosmickrisp/0034-command-pool-large-bo-reuse.patch codegen
+# codegen-class: patches/kosmickrisp/0035-defer-unsatisfied-semaphore-waits.patch codegen
+# codegen-class: patches/kosmickrisp/0036-skip-empty-submit-residency.patch codegen
+# codegen-class: patches/kosmickrisp/0037-upstream-linear-attachments.patch codegen
+# codegen-class: patches/kosmickrisp/0038-linear-input-typed-read.patch codegen
+# codegen-class: patches/kosmickrisp/0039-compilation-concurrency-and-vertex-subgroups.patch codegen
+# codegen-class: patches/kosmickrisp/0040-vertex-subgroup-compatibility.patch codegen
+# codegen-class: patches/kosmickrisp/0041-gpl-retained-state-opt-in.patch codegen
+# codegen-class: patches/kosmickrisp/0042-gpl-cache-feedback-and-interpolation.patch codegen
+# codegen-class: patches/kosmickrisp/0043-persistent-metal4-pipeline-archives.patch codegen
+# codegen-class: patches/kosmickrisp/0044-reserve-fragment-helper-varying.patch codegen
+# codegen-class: patches/kosmickrisp/0045-gpl-precompiled-stage-bodies.patch codegen
+# codegen-class: patches/kosmickrisp/0046-gpl-driver-integration.patch codegen
+# codegen-class: patches/kosmickrisp/0047-gpl-omit-unused-discard.patch codegen
+# codegen-class: patches/kosmickrisp/0048-gpl-preserve-outputless-fragment-effects.patch codegen
+# codegen-class: patches/kosmickrisp/0049-gpl-air-sample-position-and-body-archive-keys.patch codegen
+# codegen-class: patches/kosmickrisp/0050-steamac-kk-single-texel-alignment-for-texel-buffer-views.patch codegen
+# codegen-class: patches/kosmickrisp/0051-steamac-kk-sparse-residency-queries-in-shaders-OpImageSparse.patch codegen
+# codegen-class: patches/kosmickrisp/0052-steamac-kk-sparse-binding-and-residency-with-Metal-4-placeme.patch codegen
+# codegen-class: patches/kosmickrisp/0053-steamac-kk-emulate-sampler-min-max-reduction-before-Apple10.patch codegen
+# codegen-class: patches/kosmickrisp/0054-steamac-kk-apply-unmaps-of-sparse-buffer-pages.patch codegen
+# codegen-class: patches/kosmickrisp/0055-steamac-kk-texel-buffer-views-of-sparse-buffers.patch codegen
+# codegen-class: patches/kosmickrisp/0056-steamac-kk-sparse-sample-residency-for-LODs-past-the-last-le.patch codegen
+# codegen-class: patches/kosmickrisp/0057-steamac-kk-advertise-VK_EXT_image_view_min_lod-by-default.patch codegen
+# codegen-class: patches/kosmickrisp/0058-steamac-kk-residency-of-sparse-loads-through-texel-buffer-vi.patch codegen
+# codegen-class: patches/kosmickrisp/0059-steamac-kk-sparse-residency-through-views-with-baseMipLevel-.patch codegen
+# codegen-class: patches/kosmickrisp/0060-steamac-kk-R32G32B32-uniform-texel-buffers-views-of-formats-w.patch codegen
+# codegen-class: patches/kosmickrisp/0061-steamac-kk-split-timestamp-query-pools-over-Metal-counter-he.patch codegen
+# codegen-class: patches/kosmickrisp/0062-steamac-vulkan-runtime-kk-print-device-loss-in-release-builds.patch codegen
+# codegen-class: patches/kosmickrisp/0063-steamac-kk-query-pools-past-Metal-s-per-buffer-and-per-proce.patch codegen
+# codegen-class: patches/kosmickrisp/0064-steamac-kk-query-pools-without-per-device-occlusion-and-per-.patch codegen
+# codegen-class: patches/kosmickrisp/0065-steamac-kk-keep-KK_WORKAROUND_11-on-macOS-27-name-compiling-.patch codegen
+# codegen-class: patches/kosmickrisp/0066-steamac-base-texture-residency.patch codegen
+# codegen-class: patches/kosmickrisp/0067-sparse-depth-format-guard.patch codegen
+# codegen-class: patches/kosmickrisp/0068-steamac-pre-render-unroll.patch codegen
+# codegen-class: patches/kosmickrisp/0069-experimental-sparse-strict.patch codegen
+# codegen-class: patches/kosmickrisp/0070-metal-wsi-drain-threaded-submission.patch codegen
+# codegen-class: patches/kosmickrisp/0071-upstream-mip-tail-fixes-rebased.patch codegen
+# codegen-class: patches/kosmickrisp/0072-opt-in-metal-source-request-logs.patch diagnostic
+# codegen-class: patches/kosmickrisp/0073-opt-in-gpl-driver-request-logs.patch codegen
+# codegen-class: patches/kosmickrisp/0074-reject-unallocated-timeline-events.patch codegen
+# codegen-class: patches/kosmickrisp/0075-msc-compute-prototype.patch codegen
+# codegen-class: patches/kosmickrisp/0077-reuse-exact-source-metal-libraries.patch codegen
+# codegen-class: patches/kosmickrisp/0078-msc-graphics-pipelines.patch codegen
+# codegen-class: patches/kosmickrisp/0079-msc-descriptor-semantics.patch codegen
+# codegen-class: patches/kosmickrisp/0080-msc-persistent-cache.patch codegen
+# codegen-class: patches/kosmickrisp/0081-msc-active-graphics-io.patch codegen
+# codegen-class: patches/kosmickrisp/0082-msc-vertex-pulling.patch codegen
+# codegen-class: patches/kosmickrisp/0083-msc-sparse-resources.patch codegen
+# codegen-class: patches/kosmickrisp/0084-msc-native-buffer-address.patch codegen
+# codegen-class: patches/kosmickrisp/0085-msc-buffer-pointer-shapes.patch codegen
+# codegen-class: patches/kosmickrisp/0086-msc-buffer-coherence.patch codegen
+# codegen-class: patches/kosmickrisp/0087-msc-address-vector-lookup.patch codegen
+# codegen-class: patches/kosmickrisp/0088-msc-vertex-full-width.patch codegen
+# codegen-class: patches/kosmickrisp/0089-msc-address-prefix-search.patch codegen
+# codegen-class: patches/kosmickrisp/0090-msc-sparse-status.patch codegen
+# codegen-class: patches/kosmickrisp/0091-msc-clip-admission.patch codegen
+# codegen-class: patches/kosmickrisp/0092-msc-packed-ufloat-vertex.patch codegen
+# codegen-class: patches/kosmickrisp/0093-vertex-buffer-clamp-width.patch codegen
+# codegen-class: patches/kosmickrisp/0094-msc-failure-capture.patch codegen
+# codegen-class: patches/kosmickrisp/0095-msc-isolated-compilation.patch codegen
+# codegen-class: patches/kosmickrisp/0100-msc-image-view-min-lod.patch codegen
+# codegen-class: patches/kosmickrisp/0101-msc-sampler-image-view-lod-order.patch codegen
+# codegen-class: patches/kosmickrisp/0102-msc-preserve-cube-gradients-for-view-lod.patch codegen
+# codegen-class: patches/kosmickrisp/0104-msc-sparse-texel-residency-mirror.patch codegen
+# codegen-class: patches/kosmickrisp/0105-msc-null-texel-residency-policy.patch codegen
+# codegen-class: patches/kosmickrisp/0106-msc-live-custom-border.patch codegen
+# codegen-class: patches/kosmickrisp/0120-msc-worker-fault-containment.patch codegen
+# codegen-class: patches/kosmickrisp/0121-msc-worker-validate-rejection.patch codegen
+# codegen-class: patches/kosmickrisp/0122-msc-worker-qos-and-profiling.patch codegen
+# codegen-class: patches/kosmickrisp/0123-msc-retain-vertex-layout-metadata.patch codegen
+# codegen-class: patches/kosmickrisp/0124-msc-keep-worker-after-rejection.patch codegen
+# codegen-class: patches/kosmickrisp/0125-gpl-library-push-constant-ranges.patch codegen
+# codegen-class: patches/kosmickrisp/0126-msc-custom-border-shadow-parity.patch codegen
+# codegen-class: patches/kosmickrisp/0127-msc-no-blend-on-integer-targets.patch codegen
+# codegen-class: patches/kosmickrisp/0128-msc-scalarize-derivatives.patch codegen
+# codegen-class: patches/kosmickrisp/0129-msc-vertex-clip-distances.patch codegen
+# codegen-class: patches/kosmickrisp/0130-msc-keep-vk-meta-on-msl.patch codegen
+# codegen-class: patches/kosmickrisp/0131-msc-shared-worker-pool.patch codegen
+# codegen-class: patches/kosmickrisp/0132-msc-skip-dxil-loop-unroll.patch codegen
+# codegen-class: patches/kosmickrisp/0133-msc-preserve-transform-feedback.patch codegen
+# codegen-class: patches/kosmickrisp/0134-upstream-texture-usage-45226.patch codegen
+# codegen-class: patches/kosmickrisp/0135-msc-exclude-diagnostics-from-cache-key.patch codegen
+# codegen-class: patches/kosmickrisp/0136-defer-render-restart-after-barrier.patch codegen
+# codegen-class: patches/kosmickrisp/0137-msc-lean-texture-emulation.patch codegen
+# codegen-class: patches/kosmickrisp/0138-msc-descriptor-table-arena.patch codegen
+# codegen-class: patches/kosmickrisp/0139-kk-pending-semaphore-waits-off-ring.patch codegen
+# codegen-class: patches/kosmickrisp/0140-precompile-internal-metal-libraries.patch codegen
+# codegen-class: patches/kosmickrisp/0141-msc-command-slot-blocks.patch codegen
+# codegen-class: patches/kosmickrisp/0142-kk-upgrade-lean-shaders-for-late-emulation.patch codegen
+# codegen-class: patches/kosmickrisp/0143-kk-same-queue-submitted-waits.patch codegen
+# codegen-class: patches/kosmickrisp/0144-vulkan-skip-declined-cache-objects-before-headers.patch codegen
+# codegen-class: patches/kosmickrisp/0145-kk-route-vertex-image-stores-through-msl.patch codegen
+# codegen-class: patches/kosmickrisp/0146-kk-enable-repaired-lean-by-default.patch codegen
+# codegen-class: patches/kosmickrisp/0147-compiler-path-events.patch diagnostic
+# codegen-class: patches/kosmickrisp/0148-complete-graphics-state-cache-key.patch codegen
+# codegen-class: patches/kosmickrisp/0149-msc-pipeline-futures.patch codegen
+# codegen-class: patches/kosmickrisp/0150-msc-ready-worker-pool.patch codegen
+# codegen-class: patches/kosmickrisp/0151-msc-pipeline-audit.patch diagnostic
+# codegen-class: patches/kosmickrisp/0152-msc-prune-disabled-emulation.patch codegen
+# codegen-class: patches/kosmickrisp/0153-warframe-pending-draw-policy.patch codegen
+# codegen-class: patches/kosmickrisp/0154-end-to-end-compile-qos.patch codegen
+# codegen-class: patches/kosmickrisp/0155-observed-emulation-and-submit-guard.patch codegen
+# codegen-class: patches/kosmickrisp/0156-prewarm-completion-barrier.patch codegen
+# codegen-class: patches/kosmickrisp/0157-title-gpl-policy.patch codegen
+# codegen-class: patches/kosmickrisp/0158-first-use-wait-reasons.patch diagnostic
+# codegen-class: patches/kosmickrisp/0159-warframe-occlusion-draw-opt-in.patch codegen
+# codegen-class: patches/kosmickrisp/0160-msc-bundle-relative-converter-and-worker.patch codegen
+# codegen-class: patches/kosmickrisp/0161-host-hot-path-and-lazy-workers.patch codegen
+# codegen-class: patches/kosmickrisp/0162-msc-descriptor-capacity.patch codegen
+# codegen-class: patches/kosmickrisp/0163-msc-dynamic-depth-clip-control.patch codegen
+# codegen-class: patches/kosmickrisp/0164-msc-clip-control-feature-scope.patch codegen
+# codegen-class: patches/kosmickrisp/0165-msc-idle-worker-retirement.patch codegen
+# codegen-class: patches/kosmickrisp/0166-frame-timeline.patch diagnostic
+# codegen-class: patches/kosmickrisp/0167-buffer-backed-float-uploads.patch codegen
+# codegen-class: patches/kosmickrisp/0168-declared-codegen-identity.patch codegen
+# codegen-class: tools/kk_compile_qos.h codegen
+# codegen-class: tools/kk_draw_skip.h codegen
+# codegen-class: tools/kk_msc_audit.h diagnostic
+# codegen-class: tools/kk_msc_futures.h codegen
+# codegen-class: tools/kk_pipeline_future.h codegen
+# codegen-class: tools/limen_frame_timeline.h diagnostic
+# codegen-class: tools/limen_metal4_cache.h codegen
+# codegen-class: tools/limen_metal4_capture.h diagnostic
+# codegen-class: tools/limen_metal4_source_disk.h diagnostic
+# codegen-class: tools/limen_metal4_flexible.h codegen
+# codegen-class: tools/msc_compile_worker.c codegen
+codegen_patch="$project_dir/patches/kosmickrisp/0168-declared-codegen-identity.patch"
+# codegen-class: patches/kosmickrisp/0169-portable-air-cache-identity.patch codegen
+portable_air_patch="$project_dir/patches/kosmickrisp/0169-portable-air-cache-identity.patch"
+# Runtime selection of an emulation mask that is already part of every key.
+# codegen-class: patches/kosmickrisp/0171-msc-remember-observed-emulation.patch diagnostic
+observed_memory_patch="$project_dir/patches/kosmickrisp/0171-msc-remember-observed-emulation.patch"
+# codegen-class: patches/kosmickrisp/0172-encoder-stats.patch diagnostic
+encoder_stats_patch="$project_dir/patches/kosmickrisp/0172-encoder-stats.patch"
+encoder_stats_patch_sha256=3806ebff1b1ad271a23f77ce1d31f9c47cad03269ef164f7b0ad17c51c2e79df
+# Diagnostic test only; applied when LIMEN_KOSMICKRISP_TEST_SKIP_INDEX_UNROLL=1.
+# codegen-class: patches/kosmickrisp/0173-skip-indirect-index-unroll-test.patch diagnostic
+index_unroll_test_patch="$project_dir/patches/kosmickrisp/0173-skip-indirect-index-unroll-test.patch"
+index_unroll_test_patch_sha256=08302004575f5415297deda413a2676224d2eae11a1df70a97005b7dae2d6490
+index_unroll_test=${LIMEN_KOSMICKRISP_TEST_SKIP_INDEX_UNROLL:-0}
+# Admission runs before any MSC cache lookup; unaffected keys stay byte-identical.
+# codegen-class: patches/kosmickrisp/0183-msc-long-vertex-ssbo-loops.patch shader-local
+msc_loop_patch="$project_dir/patches/kosmickrisp/0183-msc-long-vertex-ssbo-loops.patch"
+msc_loop_patch_sha256=283c4a18ce2aae3d8d30bf4a7ca9a230a5e260a04eb0b37e4a593fbd829eaf59
+# codegen-class: patches/kosmickrisp/0184-msc-draw-upload-reuse.patch diagnostic
+msc_draw_upload_patch="$project_dir/patches/kosmickrisp/0184-msc-draw-upload-reuse.patch"
+msc_draw_upload_patch_sha256=96048c465ec0b557621d9480961559d580b30c3400131e656d4ed880716d5455
+# codegen-class: patches/kosmickrisp/0185-in-pass-index-unroll.patch diagnostic
+unroll_vertex_patch="$project_dir/patches/kosmickrisp/0185-in-pass-index-unroll.patch"
+unroll_vertex_patch_sha256=82e6c0007b1755affec98aa2f52866ad83a91f698ff9e58c7b17b634e1c5b54d
+# codegen-class: patches/kosmickrisp/0186-in-pass-list-restart-unroll.patch diagnostic
+unroll_restart_patch="$project_dir/patches/kosmickrisp/0186-in-pass-list-restart-unroll.patch"
+unroll_restart_patch_sha256=8285fdd0e907c2b5ae42541679c6a227b4b29ff9edc886f05008a544a45bc884
+# codegen-class: patches/kosmickrisp/0187-msc-observed-emulation-default.patch diagnostic
+msc_observed_patch="$project_dir/patches/kosmickrisp/0187-msc-observed-emulation-default.patch"
+msc_observed_patch_sha256=4d42097c293890715130fc760c1ff9e5837272117070e8b3379a1ea61b0acc16
+# codegen-class: patches/kosmickrisp/0188-msc-shared-address-lookups.patch codegen
+address_share_patch="$project_dir/patches/kosmickrisp/0188-msc-shared-address-lookups.patch"
+address_share_patch_sha256=e7ef9d9834f5e6979168e29ec29c0832fbf75e49fc89446cf77c7f0d98922139
+# codegen-class: patches/kosmickrisp/0190-msc-coherent-buffers-on-demand.patch codegen
+coherent_patch="$project_dir/patches/kosmickrisp/0190-msc-coherent-buffers-on-demand.patch"
+coherent_patch_sha256=380af3bbe40c7c51be6afeeae13ba73ecb921469067a2e2f440665f3f4730751
+# Runtime scheduling only: async Metal compiles, background archive capture,
+# more pipeline-future threads. Generated code and cache keys are unchanged.
+# codegen-class: patches/kosmickrisp/0191-metal-async-compile-background-capture.patch diagnostic
+metal_async_patch="$project_dir/patches/kosmickrisp/0191-metal-async-compile-background-capture.patch"
+metal_async_patch_sha256=74611435560712a32c5440850617673a31f77a4c4d3382a7d75d539e646ef1ba
+# MSL results of deferred pipelines are stored and reloaded by the future job.
+# Generated code and existing cache keys are unchanged.
+# codegen-class: patches/kosmickrisp/0192-future-msl-results-in-msc-cache.patch diagnostic
+future_msl_cache_patch="$project_dir/patches/kosmickrisp/0192-future-msl-results-in-msc-cache.patch"
+future_msl_cache_patch_sha256=efdf29d73f2d34bab2d63e3adba387fe89035f987b7f8b6fdd9d54312b6d9417
+# Memory only: the 448 MiB MSC descriptor heap is backed on first touch, and
+# the converter's verification copies are mapped and drained. Every renderer
+# process charged ~570 MiB before it drew anything (memory-fit, 2026-11-15).
+# Generated code and cache keys are unchanged.
+# codegen-class: patches/kosmickrisp/0193-msc-lazy-descriptor-heap.patch diagnostic
+lazy_descriptor_patch="$project_dir/patches/kosmickrisp/0193-msc-lazy-descriptor-heap.patch"
+lazy_descriptor_patch_sha256=04d449a6008f2bcc701fe341d8dd33e6431f3471b40f60f16b64e1b279f1c8d8
+# codegen-class: patches/kosmickrisp/0194-msc-loader-autorelease-pool.patch diagnostic
+loader_pool_patch="$project_dir/patches/kosmickrisp/0194-msc-loader-autorelease-pool.patch"
+loader_pool_patch_sha256=d916cb55882fafdf292deab50711a56caf212fe90a3df43a7d6ba845aa7c9220
+# Application MSL keeps infs and NaNs (relaxed, not fast): D3D9 float
+# emulation's FLT_MAX clamps survive (black-pixel fix, 2026-11-17).
+# codegen-class: patches/kosmickrisp/0198-msl-relaxed-math-preserve-inf-nan.patch codegen
+relaxed_math_patch="$project_dir/patches/kosmickrisp/0198-msl-relaxed-math-preserve-inf-nan.patch"
+relaxed_math_patch_sha256=60428a4518359b4a775eddf09c0c511e13c96b5ad685db97f69e064c7741c30c
+# Pre-Apple10 min/max reduction samplers use the converter's lean emulation
+# instead of sending every textured shader to MSL (M1/M2 GPU cost,
+# 2026-11-18). Routing and sampler slots only; converter keys already carry
+# the emulation mask. LIMEN_KK_MSC_SOFTWARE_REDUCTION=0 restores the old
+# routing; LIMEN_KK_GPU_FAMILY is a test hook.
+# codegen-class: patches/kosmickrisp/0199-msc-lean-software-sampler-reduction.patch diagnostic
+lean_reduction_patch="$project_dir/patches/kosmickrisp/0199-msc-lean-software-sampler-reduction.patch"
+lean_reduction_patch_sha256=cdbd643d662c8358f18cd9500db59bbc1d49238a512a31863dbc3234a8a91d49
+# Converted vertex shaders use the pipeline's vertex layout as constants
+# instead of reading it from a buffer for every vertex (GPU cost, 2026-11-19).
+# Changes vertex code and converter keys. LIMEN_KK_MSC_STATIC_VERTEX=0
+# restores run-time layouts.
+# codegen-class: patches/kosmickrisp/0200-msc-static-vertex-layout.patch codegen
+static_vertex_patch="$project_dir/patches/kosmickrisp/0200-msc-static-vertex-layout.patch"
+static_vertex_patch_sha256=494768fa3ef8b8e72b7b845714d995b1795f9982512e2c60e3da5d18b88a4de1
+# Buffer bounds checks only where the pipeline asked for robust access, and
+# branch-free load checks where it did (GPU cost, 2026-11-21). Buffers report
+# 32 bytes of tail padding. LIMEN_KK_MSC_BOUNDS_CHECK=always with
+# LIMEN_KK_MSC_SSBO_BOUNDS=component restores the old checks.
+# codegen-class: patches/kosmickrisp/0202-msc-buffer-checks-follow-robustness.patch codegen
+buffer_checks_patch="$project_dir/patches/kosmickrisp/0202-msc-buffer-checks-follow-robustness.patch"
+buffer_checks_patch_sha256=cdced73d82697c4a2af0d584ef09fb7cd6c65390497fcf04b2d84956d61a30ab
+# Run-time only; no shader or cache key changes. 2 MiB command upload blocks
+# after a command buffer's first 128 KiB one (LIMEN_KK_CMD_BIG_BO=0 restores),
+# and residency-set commits only after a change (LIMEN_KK_RESIDENCY_LAZY=0
+# restores). Outskirts uncapped 69 -> 79 fps, 2026-11-22.
+# codegen-class: patches/kosmickrisp/0203-command-upload-big-blocks.patch diagnostic
+upload_blocks_patch="$project_dir/patches/kosmickrisp/0203-command-upload-big-blocks.patch"
+upload_blocks_patch_sha256=d589ad2c3b38c6e01b5e0d62392cbc22f08d4dbc4b2b7448a3b38c9a828be528
+# codegen-class: patches/kosmickrisp/0204-residency-commit-on-change.patch diagnostic
+residency_change_patch="$project_dir/patches/kosmickrisp/0204-residency-commit-on-change.patch"
+residency_change_patch_sha256=d1f4c700926bfc3844401557eff4c67653a5c23c18b3df66053eb28600faa2f1
+# codegen-class: patches/kosmickrisp/0205-msc-defer-unused-draw-root.patch diagnostic
+draw_root_patch="$project_dir/patches/kosmickrisp/0205-msc-defer-unused-draw-root.patch"
+draw_root_patch_sha256=b7231ba2a5bd4e274abac7852e73942cc421efe1017561ea63635c43debc1af1
+# Park the CPU until the producer publishes a pending semaphore signal (0139).
+# codegen-class: patches/kosmickrisp/0206-park-pending-semaphore-waits.patch diagnostic
+pending_park_patch="$project_dir/patches/kosmickrisp/0206-park-pending-semaphore-waits.patch"
+pending_park_patch_sha256=4c9bc401fe32d36ec609ed002681e79fd33c0027c6201c80f7ac9377e798a603
+# Opt-in runtime draw caches; all six switches default off. Keep the
+# packed-record candidate separate because it changes the MSC draw ABI.
+# codegen-class: patches/kosmickrisp/0207-msc-runtime-bind-state-cache.patch diagnostic
+msc_bind_cache_patch="$project_dir/patches/kosmickrisp/0207-msc-runtime-bind-state-cache.patch"
+msc_bind_cache_patch_sha256=6106d2ce10c96aad8b2cdfe9890700208058bf67641c3674609b803128e28a97
+# codegen-class: patches/kosmickrisp/0208-msc-partial-draw-binding.patch diagnostic
+msc_partial_bind_patch="$project_dir/patches/kosmickrisp/0208-msc-partial-draw-binding.patch"
+msc_partial_bind_patch_sha256=ee2ef695c1b71ffae4b0f42c4bddee89c74b4b861abbec2b94423fe6f6941689
+# Conservative overlap experiment, default off; runtime resource tracking only.
+# codegen-class: patches/kosmickrisp/0209-guarded-compute-render-overlap.patch diagnostic
+compute_overlap_patch="$project_dir/patches/kosmickrisp/0209-guarded-compute-render-overlap.patch"
+compute_overlap_patch_sha256=f55ae38111989c4086bdbc2e3c1323b829e5bd423f46287924cd5306a7f4a0dc
+# Default-off reuse of unchanged raster state between ordinary MSC pipelines.
+# codegen-class: patches/kosmickrisp/0210-msc-raster-state-reuse.patch diagnostic
+msc_raster_reuse_patch="$project_dir/patches/kosmickrisp/0210-msc-raster-state-reuse.patch"
+msc_raster_reuse_patch_sha256=8025a289b1d19cf0009d0d5b8a698fe649f72e9bfd359c6c75c8dffd981d192c
+# Grouped vertex fetch changes lowering and descriptor coverage; default off.
+# codegen-class: patches/kosmickrisp/0211-msc-grouped-static-vertex-fetch.patch codegen
+msc_grouped_vertex_patch="$project_dir/patches/kosmickrisp/0211-msc-grouped-static-vertex-fetch.patch"
+msc_grouped_vertex_patch_sha256=b096a20eaed7952000a6e3dbd7fb5fa4c1c397bc1d19a5070b2be8a63081c883
+# Defer unused generic vertex clamps until a graphics-root consumer needs them.
+# codegen-class: patches/kosmickrisp/0212-msc-defer-generic-vertex-root.patch diagnostic
+msc_defer_vertex_root_patch="$project_dir/patches/kosmickrisp/0212-msc-defer-generic-vertex-root.patch"
+msc_defer_vertex_root_patch_sha256=844387e843e225eafa7bced58e1f68344c7213d27b24ac75923701ea95575269
+# Keep the cheaper push-only path when no descriptor, vertex or DrawID changed.
+# codegen-class: patches/kosmickrisp/0213-msc-push-only-reuse.patch diagnostic
+msc_push_only_reuse_patch="$project_dir/patches/kosmickrisp/0213-msc-push-only-reuse.patch"
+msc_push_only_reuse_patch_sha256=ea010d6350b2b75e1bba02c923e9d87d2d9db0c3375a01f562f6387e6f338ac5
+# Leave later vertex stages out of an encoder's end barrier when they cannot read what it wrote.
+# codegen-class: patches/kosmickrisp/0214-vertex-stage-release.patch diagnostic
+vertex_stage_release_patch="$project_dir/patches/kosmickrisp/0214-vertex-stage-release.patch"
+vertex_stage_release_patch_sha256=54e8b694496da6ba9d987cf52ab251b72fd42bfbfbe6a062c397492354472a33
+# codegen-class: patches/kosmickrisp/0215-defer-query-writes.patch diagnostic
+defer_query_writes_patch="$project_dir/patches/kosmickrisp/0215-defer-query-writes.patch"
+defer_query_writes_patch_sha256=8ab39b41705591e3ffd5ee252cd08f42b3fbcc08b9a31aa2fcc2bd7612d98aff
+# codegen-class: patches/kosmickrisp/candidates/packed-msc-draw-record.patch codegen
+packed_draw_patch="$project_dir/patches/kosmickrisp/candidates/packed-msc-draw-record.patch"
+packed_draw_patch_sha256=1d29d6132499140857896df81c314b000597ced42ef02432cb1830391da504a8
+# Runtime batching only; the tessellation shaders and their keys are unchanged.
+# codegen-class: patches/kosmickrisp/0174-batch-tessellated-draws.patch diagnostic
+tess_batch_patch="$project_dir/patches/kosmickrisp/0174-batch-tessellated-draws.patch"
+tess_batch_patch_sha256=d195a42eb3b6913ba4949d2f929241496f71b75771fff3f247dc2132d80de9c3
+# Runtime default only; product builds batch 64 tessellated draws.
+# codegen-class: patches/kosmickrisp/0189-tess-batch-64-default.patch diagnostic
+tess_batch64_patch="$project_dir/patches/kosmickrisp/0189-tess-batch-64-default.patch"
+tess_batch64_patch_sha256=a7ebabdc58d60b55864cd1b2783d0fd035d3d4f9cff6f4a6af27e3b67a6200d1
+# codegen-class: patches/kosmickrisp/0175-completed-heap-samples.patch diagnostic
+heap_samples_patch="$project_dir/patches/kosmickrisp/0175-completed-heap-samples.patch"
+heap_samples_patch_sha256=62b93133fc5f0fbfd81d235a831214875625838e4b1a116ec888c2be453bf792
+# codegen-class: patches/kosmickrisp/0176-triggered-gpu-capture.patch diagnostic
+gpu_trigger_patch="$project_dir/patches/kosmickrisp/0176-triggered-gpu-capture.patch"
+gpu_trigger_patch_sha256=9d3d078766b26037b009a79ad4c674ece27fe4e1d535c0fa28a5eae23082fa4f
+# codegen-class: tools/limen_gpu_trigger.h diagnostic
+gpu_trigger_header="$project_dir/tools/limen_gpu_trigger.h"
+gpu_trigger_header_sha256=316ba724c8492e2d10baec6967e2fc8dca6290028914a3c8f77a62a239beb6a1
+gpu_trigger_test=${LIMEN_KOSMICKRISP_TEST_GPU_TRIGGER:-0}
+# codegen-class: patches/kosmickrisp/0177-capture-test-single-tess-draw.patch diagnostic
+tess_capture_patch="$project_dir/patches/kosmickrisp/0177-capture-test-single-tess-draw.patch"
+# codegen-class: patches/kosmickrisp/0178-capture-test-no-counter-heaps.patch diagnostic
+counter_capture_patch="$project_dir/patches/kosmickrisp/0178-capture-test-no-counter-heaps.patch"
+# codegen-class: patches/kosmickrisp/0179-capture-test-no-metal-archives.patch diagnostic
+archive_capture_patch="$project_dir/patches/kosmickrisp/0179-capture-test-no-metal-archives.patch"
+archive_capture_patch_sha256=c580951bdc9509bf88b1d98628edda2b2f90c6f6fb9704e004d54caf671db6cd
+counter_capture_patch_sha256=5b81d83ec0ca9fcbbfee8145f4af77a0744af5794fc99fa244942eb5c97e5140
+tess_capture_patch_sha256=5e61bf05ff641e45279b942e66525e3a3de21dca27f5ad0bd4e8514b20b96664
+# Only internal dispatch arguments/scheduling change; cached game AIR/MSL and
+# its ABI are unchanged. The precompiled libkk is rebuilt into this driver.
+# codegen-class: patches/kosmickrisp/0180-tess-indirect-thread-grids.patch diagnostic
+tess_indirect_patch="$project_dir/patches/kosmickrisp/0180-tess-indirect-thread-grids.patch"
+tess_indirect_patch_sha256=cca063a6f852734fdece2d2d6c3ab07407a4ddc16f2639299a5aac6c94e36b67
+# Internal GPU command arguments and scheduling; game shaders are unchanged.
+# codegen-class: patches/kosmickrisp/0181-vertex-indirect-count.patch diagnostic
+count_vertex_patch="$project_dir/patches/kosmickrisp/0181-vertex-indirect-count.patch"
+count_vertex_patch_sha256=434c68c55a2b4b229f6d2141584966bea943b7ad70209a11598c990d36d8f3a4
+msc_sdk=${LIMEN_KOSMICKRISP_MSC_SDK:-}
+msc_patch="$project_dir/patches/kosmickrisp/0075-msc-compute-prototype.patch"
+msc_patch_sha256=c7994264fff9f1d3439c5be511b51267ad0c578aa8c69e3282f4cb33a048c3f5
+msc_graphics_patch="$project_dir/patches/kosmickrisp/0078-msc-graphics-pipelines.patch"
+msc_graphics_patch_sha256=ede4a70ac4ff431303ac4f7e414e9098b23506e27069a3aad68fa58943638871
+msc_descriptor_patch="$project_dir/patches/kosmickrisp/0079-msc-descriptor-semantics.patch"
+msc_descriptor_patch_sha256=1a32393e3656ce7b22d71496bdd59a790b14f4de7eab60da8841253a4bc83466
+msc_cache_patch="$project_dir/patches/kosmickrisp/0080-msc-persistent-cache.patch"
+msc_cache_patch_sha256=ce793e683740f288e18fe0895e4dfb3ecf784c97580f9a9f95cf641f5406ebf5
+msc_graphics_io_patch="$project_dir/patches/kosmickrisp/0081-msc-active-graphics-io.patch"
+msc_graphics_io_patch_sha256=0c0fdd72c8683f1cacd6bcab3b9e19956b3fdcdcc408b986219dafdf3285384b
+msc_vertex_patch="$project_dir/patches/kosmickrisp/0082-msc-vertex-pulling.patch"
+msc_vertex_patch_sha256=4156dc44f173c712069444e4363ff9c03d7a26a1c9999cb2cc64c79f4d9a20c9
+msc_sparse_patch="$project_dir/patches/kosmickrisp/0083-msc-sparse-resources.patch"
+msc_sparse_patch_sha256=26ff9ec1fd2241ab85a35ec2ad57dc260b1d3521270113c9d1ca14bc74786adb
+msc_address_patch="$project_dir/patches/kosmickrisp/0084-msc-native-buffer-address.patch"
+msc_address_patch_sha256=dee231469282951f616b9276d5b35fef42dd2a51f8b0c3051933c5d526ecfc7e
+msc_pointer_patch="$project_dir/patches/kosmickrisp/0085-msc-buffer-pointer-shapes.patch"
+msc_pointer_patch_sha256=b9c602b303754d7c5a91c5367542eba53fbc7af929cd0105b083f84541c10e75
+msc_coherence_patch="$project_dir/patches/kosmickrisp/0086-msc-buffer-coherence.patch"
+msc_coherence_patch_sha256=d26ec8e1715c7cbfd8561f55e196ab91235f0da2aa56fc3e4cce45ab2f65a831
+msc_address_vector_patch="$project_dir/patches/kosmickrisp/0087-msc-address-vector-lookup.patch"
+msc_address_vector_patch_sha256=c3f900f8c4f083086797bf479c246c2aaa1cf7a99b949585d6e1cc05c613f3c5
+msc_vertex_width_patch="$project_dir/patches/kosmickrisp/0088-msc-vertex-full-width.patch"
+msc_vertex_width_patch_sha256=adcede8ba4852671e1466ee32acea944677f089a3b1fe861bfae7ce4d91d94c3
+msc_address_search_patch="$project_dir/patches/kosmickrisp/0089-msc-address-prefix-search.patch"
+msc_address_search_patch_sha256=0c2cbc62569a6ddcf3241362a01b4325ec6cac27d1f3367c0efbb3e1427ad416
+msc_sparse_status_patch="$project_dir/patches/kosmickrisp/0090-msc-sparse-status.patch"
+msc_sparse_status_patch_sha256=dc607cb3f8ed91a09bdbb3509abbf9ed24378fe947f577d6f0c1a99a2df92066
+msc_clip_admission_patch="$project_dir/patches/kosmickrisp/0091-msc-clip-admission.patch"
+msc_clip_admission_patch_sha256=50f7efd9003612fcd55d1f54ce01cf496a746342ebbc7a37fcb304b05d8a8fc9
+msc_packed_vertex_patch="$project_dir/patches/kosmickrisp/0092-msc-packed-ufloat-vertex.patch"
+msc_packed_vertex_patch_sha256=f131e9965b03635907189861a96c8ea722ffa3d0fa7c2f092ce500ed5e327c0a
+msc_vertex_clamp_patch="$project_dir/patches/kosmickrisp/0093-vertex-buffer-clamp-width.patch"
+msc_vertex_clamp_patch_sha256=430a39158fde09ed12142202b0d3f4c7bcc7deda2bf04d078b2ce9f7aaa2c76a
+msc_dump_patch="$project_dir/patches/kosmickrisp/0094-msc-failure-capture.patch"
+msc_dump_patch_sha256=ff75f0f0528e5076e5ba3892a6ff63b9f5aebabed03625590dc93ae359169e72
+msc_worker_patch="$project_dir/patches/kosmickrisp/0095-msc-isolated-compilation.patch"
+msc_worker_patch_sha256=82b037cdbb92bff52d9ae9fb4715aa7b606b1dc63c50245003666080378d5aee
+msc_worker_source="$project_dir/tools/msc_compile_worker.c"
+msc_worker_semantic_sha256=493185d6af158dd5f664b55a894b26495d20bdd6bc8a38a8cc2d253464586fce
+msc_worker_source_sha256=dd77578c39ae5c25fccc8fc4f1be93963eba848e65d480aec51aad3d17419628
+msc_min_lod_patch="$project_dir/patches/kosmickrisp/0100-msc-image-view-min-lod.patch"
+msc_min_lod_patch_sha256=88fbc70d45409cf7fbb0aaf32a1b6f8b48912bf1cc3a2f846b52ee878ac622df
+msc_sampler_lod_patch="$project_dir/patches/kosmickrisp/0101-msc-sampler-image-view-lod-order.patch"
+msc_sampler_lod_patch_sha256=7c68bf693c832cc1e554106ac947e44e59056a798f295eefa1851288253b80e3
+msc_cube_gradient_patch="$project_dir/patches/kosmickrisp/0102-msc-preserve-cube-gradients-for-view-lod.patch"
+msc_cube_gradient_patch_sha256=63ad64cf5f863e8deacbf15f5eaf629d9c9be43b7fdf2923c7e87097cbe89c23
+msc_sparse_texel_patch="$project_dir/patches/kosmickrisp/0104-msc-sparse-texel-residency-mirror.patch"
+msc_sparse_texel_patch_sha256=8262f12ed61599ea68b94426a5b9170bba5f229b33fdba8577304d6ab88ba05c
+msc_null_texel_patch="$project_dir/patches/kosmickrisp/0105-msc-null-texel-residency-policy.patch"
+msc_null_texel_patch_sha256=4aa7efadbd1d7ea2ecfa4c449bf3beedadd0cbfe6af57e6d6f38e9a9a7f041e3
+msc_custom_border_patch="$project_dir/patches/kosmickrisp/0106-msc-live-custom-border.patch"
+msc_custom_border_patch_sha256=c2565da16e07beec31a581703baa29956b58ef57008d6a0c51728184e62b0c5a
+msc_worker_fault_patch="$project_dir/patches/kosmickrisp/0120-msc-worker-fault-containment.patch"
+msc_worker_fault_patch_sha256=62a6ee8b89f0e0c7f3268183cf8378af2cba05138ad17f4a2c46875a59e1f821
+msc_worker_rejection_patch="$project_dir/patches/kosmickrisp/0121-msc-worker-validate-rejection.patch"
+msc_worker_rejection_patch_sha256=0d72594e58aaa2e1c6a111df6b651b0e9f329586f99ec1a77dd823757f34621d
+msc_worker_profile_patch="$project_dir/patches/kosmickrisp/0122-msc-worker-qos-and-profiling.patch"
+msc_worker_profile_patch_sha256=c26bbb7b878a9c59c056fdf559e26b174852bb1bf1e4393a30516d9bc82afe5a
+msc_vertex_recording_patch="$project_dir/patches/kosmickrisp/0123-msc-retain-vertex-layout-metadata.patch"
+msc_vertex_recording_patch_sha256=5bc82c398352be8ee763d9230bf1855c3de43adf62a5df4f86c254b6ebabf346
+msc_worker_reuse_patch="$project_dir/patches/kosmickrisp/0124-msc-keep-worker-after-rejection.patch"
+msc_worker_reuse_patch_sha256=11abd018b6cb6bc9ddad7ae1a6753c3538af2b23d347570950036b6dcdb1e9ef
+msc_gpl_push_patch="$project_dir/patches/kosmickrisp/0125-gpl-library-push-constant-ranges.patch"
+msc_gpl_push_patch_sha256=c29185410dbf80f8c022ed58069c3aa006f1a38c1f307839b907c4105d868132
+msc_shadow_parity_patch="$project_dir/patches/kosmickrisp/0126-msc-custom-border-shadow-parity.patch"
+msc_shadow_parity_patch_sha256=8b5ca6c4ac11450662ec5749c51c04d9f314cd5b6562feb0e5eaffaacb9a140d
+msc_integer_blend_patch="$project_dir/patches/kosmickrisp/0127-msc-no-blend-on-integer-targets.patch"
+msc_integer_blend_patch_sha256=9daccf3a6948b45b0581ccf7d09f1506888f6bf9f2c7498541ddc9d96fc751c8
+msc_derivative_patch="$project_dir/patches/kosmickrisp/0128-msc-scalarize-derivatives.patch"
+msc_derivative_patch_sha256=30900d75f6b5db0a02fd9f1dc6aeb0e32e80092437f257f2ee15294b867ac0ff
+msc_clip_distance_patch="$project_dir/patches/kosmickrisp/0129-msc-vertex-clip-distances.patch"
+msc_clip_distance_patch_sha256=0f634cdbbd69e6d7ad9ec9e2386db308d2ca61adfc411cddf0ab17feeaec25ce
+msc_meta_msl_patch="$project_dir/patches/kosmickrisp/0130-msc-keep-vk-meta-on-msl.patch"
+msc_meta_msl_patch_sha256=1f75fe7f6341b46c84a765a959b9486775f5451d3c0381e8242d55dbbbbac887
+msc_worker_pool_patch="$project_dir/patches/kosmickrisp/0131-msc-shared-worker-pool.patch"
+msc_worker_pool_patch_sha256=f2af24f1955fdfa35fbc1873c6d3a451df1f61a95a70af2d59ef7c5be4468e4b
+msc_warm_workers_patch="$project_dir/patches/kosmickrisp/0150-msc-ready-worker-pool.patch"
+msc_warm_workers_patch_sha256=7b9074830bd85fe26b4cfb2704539ab12be4011a0e86d8375b078a189fb17915
+msc_audit_patch="$project_dir/patches/kosmickrisp/0151-msc-pipeline-audit.patch"
+msc_audit_patch_sha256=8691a6d1ed5f74aa51230906a6a7dcc976994a0d1d4c260ac7278537439c99dd
+msc_audit_source="$project_dir/tools/kk_msc_audit.h"
+msc_audit_source_sha256=d99e4db74f6a6a92488d9aabb2b607325589718f43165d0323944f158a08ce1b
+msc_prune_patch="$project_dir/patches/kosmickrisp/0152-msc-prune-disabled-emulation.patch"
+msc_prune_patch_sha256=9ddd9fa653eb0dcf680d0e6b28b2a4363d119a7ccf2c03e0896eee321e1e63fa
+msc_no_unroll_patch="$project_dir/patches/kosmickrisp/0132-msc-skip-dxil-loop-unroll.patch"
+msc_no_unroll_patch_sha256=09173c883f4fc543c27a2d88f1d95e839cca2ebaafb042815dfed3716a03a23a
+msc_xfb_patch="$project_dir/patches/kosmickrisp/0133-msc-preserve-transform-feedback.patch"
+msc_xfb_patch_sha256=8292c7da841a873bec88674222a381aaf55ae3c6a3382778224555f967dd8c06
+msc_key_diagnostics_patch="$project_dir/patches/kosmickrisp/0135-msc-exclude-diagnostics-from-cache-key.patch"
+msc_key_diagnostics_patch_sha256=7337cf454e9296f3787051e045d241178a7db0d184af3207ac2ac1d2d683e701
+msc_lean_patch="$project_dir/patches/kosmickrisp/0137-msc-lean-texture-emulation.patch"
+msc_lean_patch_sha256=f8f543c44a0bbe72e2d15ab5b717f578db6bb78e610ad1dac7df1cc1dddc9830
+msc_descriptor_arena_patch="$project_dir/patches/kosmickrisp/0138-msc-descriptor-table-arena.patch"
+msc_descriptor_arena_patch_sha256=8a3781bfe94a7f4a0bda3810ebed9dd2a21da49c76b1c43fafa64b553ae4b074
+msc_pending_waits_patch="$project_dir/patches/kosmickrisp/0139-kk-pending-semaphore-waits-off-ring.patch"
+msc_pending_waits_patch_sha256=027ff5c7a65c0fbdabe2eeb9fd787e8bf7b478da35c454734224d98c1d965903
+msc_slot_blocks_patch="$project_dir/patches/kosmickrisp/0141-msc-command-slot-blocks.patch"
+msc_slot_blocks_patch_sha256=c85ffad8c37e5210fb5c44507d4fee59899108cd0452918a2b3884b7eb343a31
+msc_lean_upgrade_patch="$project_dir/patches/kosmickrisp/0142-kk-upgrade-lean-shaders-for-late-emulation.patch"
+msc_lean_upgrade_patch_sha256=bd01f461f6d7ed9ab773230450baea916e89495c4306c40dc89377e7862314a5
+msc_same_queue_patch="$project_dir/patches/kosmickrisp/0143-kk-same-queue-submitted-waits.patch"
+msc_same_queue_patch_sha256=a3bcea65597519179c0a6fec889891d4e59db50adb1393767bf01ed08eed523e
+pipeline_cache_export_patch="$project_dir/patches/kosmickrisp/0144-vulkan-skip-declined-cache-objects-before-headers.patch"
+pipeline_cache_export_patch_sha256=2c883a4db6cf553b474f4cf9cbd6c213a3542c7de1cf6b5e6934899a042504ac
+msc_vertex_image_store_patch="$project_dir/patches/kosmickrisp/0145-kk-route-vertex-image-stores-through-msl.patch"
+msc_vertex_image_store_patch_sha256=ca019208fbb1c97d94715b32f683c62d1053f01bb96f865fa5d3f0aa08ad0a16
+msc_lean_default_patch="$project_dir/patches/kosmickrisp/0146-kk-enable-repaired-lean-by-default.patch"
+msc_lean_default_patch_sha256=156a7aecde9d5eb5cb745121184b922d3b9f8540245582fc3accc651df9c23e7
+compiler_events_patch="$project_dir/patches/kosmickrisp/0147-compiler-path-events.patch"
+compiler_events_patch_sha256=fd57f83d296ee4b1f412c0bb23565e056ed8a4016a765c5bf55db300b3e1831c
+graphics_key_patch="$project_dir/patches/kosmickrisp/0148-complete-graphics-state-cache-key.patch"
+graphics_key_patch_sha256=293d93eac35953350744a2d8365818e46f0152d8b96b8241cc61b05272cac876
+pipeline_futures_patch="$project_dir/patches/kosmickrisp/0149-msc-pipeline-futures.patch"
+pipeline_futures_patch_sha256=5ebb596e6c47b49e4f178e51caba8d2163125d4dd7157b6a136210b4cce6e882
+pipeline_future_source="$project_dir/tools/kk_pipeline_future.h"
+pipeline_future_source_sha256=91f8f1e3096f82e24de082621fd5a23d88f548307dd1ab6ccf0af65e4f6f7232
+msc_futures_source="$project_dir/tools/kk_msc_futures.h"
+msc_futures_source_sha256=035445637249962978004a656d50bffad262535585dba9b0b59d459a18def097
+draw_skip_patch="$project_dir/patches/kosmickrisp/0153-warframe-pending-draw-policy.patch"
+draw_skip_patch_sha256=68545b2a60cf005c9260c345923f7fbe58a811d74d7d38405ff8b4769917ee69
+draw_skip_source="$project_dir/tools/kk_draw_skip.h"
+draw_skip_source_sha256=1fe89bab04ec975efada095291673986bb75b71e6cd1e622aa8cde5feb70d483
+compile_qos_patch="$project_dir/patches/kosmickrisp/0154-end-to-end-compile-qos.patch"
+compile_qos_patch_sha256=69af90f0558fd8512c562429ad022c31ee91af0427f254f84c2bfa5cef11e6b4
+compile_qos_source="$project_dir/tools/kk_compile_qos.h"
+compile_qos_source_sha256=050e60968e66b47c53bee94012b5d566b395f368d233858511aaeb177bc8d96c
+observed_emulation_patch="$project_dir/patches/kosmickrisp/0155-observed-emulation-and-submit-guard.patch"
+observed_emulation_patch_sha256=b41d0ce252e021c0fe356b396095e5d1756edbc5282f44b645b65e0d00463228
+prewarm_completion_patch="$project_dir/patches/kosmickrisp/0156-prewarm-completion-barrier.patch"
+prewarm_completion_patch_sha256=15a41e1e653bfc2ffdb2b73aa76b933f03a06cb70f77f1c54c9414423d40a47a
+title_gpl_patch="$project_dir/patches/kosmickrisp/0157-title-gpl-policy.patch"
+title_gpl_patch_sha256=12767cdd9abf520e15eaa5972e71790f1ac8bf537e08b08cd8b5dce6a76b21a2
+wait_reasons_patch="$project_dir/patches/kosmickrisp/0158-first-use-wait-reasons.patch"
+wait_reasons_patch_sha256=e2d06b254281b6608fd0674421dc1b68a4b271e198cea992f082503db88cf34d
+occlusion_skip_patch="$project_dir/patches/kosmickrisp/0159-warframe-occlusion-draw-opt-in.patch"
+occlusion_skip_patch_sha256=c460e79d97a174aa34df2b60cb940b0613566b3012c807fc51c063420bc112ce
+msc_bundle_patch="$project_dir/patches/kosmickrisp/0160-msc-bundle-relative-converter-and-worker.patch"
+msc_bundle_patch_sha256=9502167e4204f07cce8f94296687b3a41da17ad588c5953076e5c9e46671b7a2
+host_hot_path_patch="$project_dir/patches/kosmickrisp/0161-host-hot-path-and-lazy-workers.patch"
+host_hot_path_patch_sha256=7f035e5f727e7afebc9b1f54575987ebfb7d2a5b70061a76a5be0ad7ca90144c
+msc_capacity_patch="$project_dir/patches/kosmickrisp/0162-msc-descriptor-capacity.patch"
+msc_capacity_patch_sha256=b23f6f4197ae0baf096c5c8ff426522e2e0084dbe344eab17344261906128356
+msc_depth_clip_patch="$project_dir/patches/kosmickrisp/0163-msc-dynamic-depth-clip-control.patch"
+msc_depth_clip_patch_sha256=186d234c62639bcfafa839ae77779de2dd0bdab85d3eb330753a23505dedff25
+msc_depth_clip_scope_patch="$project_dir/patches/kosmickrisp/0164-msc-clip-control-feature-scope.patch"
+msc_depth_clip_scope_patch_sha256=ab53b9a840d5ba8cb86444dcc57ca92a0f378a0c03303872f8af0c461611c5d3
+msc_idle_workers_patch="$project_dir/patches/kosmickrisp/0165-msc-idle-worker-retirement.patch"
+msc_idle_workers_patch_sha256=384148d3e353545b678c0100666dd2ad7d416e748ab5a467c47ff62cdbc90215
+msc_bundler="$project_dir/tools/msc_bundle.py"
+msc_bundler_sha256=a240e564ba365c0de071f3c044461498b0dcfdc92b45dbbf9763e4e2dd544ddd
+msc_bundle_notice="$project_dir/docs/third-party/metal-shader-converter/NOTICE"
+msc_bundle_notice_sha256=376d9168ae482f49c1bea29eb83a1246a26d41bd2a85f9b55009d3327754f579
+msc_sdk_verifier="$project_dir/tools/msc_sdk.py"
+msc_sdk_verifier_sha256=81bbfc35e62f10335a9b499f6fb12aef0ad288227e3f2b4029e7f1894f83991a
+msc_sdk_manifest="$project_dir/config/metal-shader-converter.json"
+msc_sdk_manifest_sha256=f58472711f37c631efa17f075fc93eea7a425ad012024e2e502dfdf218ae97a2
+if test -n "$msc_sdk"; then
+    case "$source_dir" in "$project_dir"/build/results/*/source) ;; *) echo 'MSC requires a separate build/results/*/source' >&2; exit 2;; esac
+    case "$output_dir" in "$project_dir"/build/results/*/driver) ;; *) echo 'MSC requires a separate build/results/*/driver' >&2; exit 2;; esac
+    test "$(shasum -a 256 "$msc_sdk_verifier" | awk '{print $1}')" = "$msc_sdk_verifier_sha256"
+    test "$(shasum -a 256 "$msc_sdk_manifest" | awk '{print $1}')" = "$msc_sdk_manifest_sha256"
+    test "$(shasum -a 256 "$msc_bundler" | awk '{print $1}')" = "$msc_bundler_sha256"
+    test "$(shasum -a 256 "$msc_bundle_notice" | awk '{print $1}')" = "$msc_bundle_notice_sha256"
+    # Staging preserves an existing distribution; choose a fresh output root.
+    for payload in "$output_dir/msc-bundle.json" "$output_dir/lib/libmetalirconverter.dylib" "$output_dir/licenses/metal-shader-converter"; do
+        if test -e "$payload" || test -L "$payload"; then
+            printf '%s\n' "MSC distribution already exists; use a new output directory: $payload" >&2
+            exit 2
+        fi
+    done
+    msc_sdk=$(python3 "$msc_sdk_verifier" path --sdk "$msc_sdk")
+fi
+patch41="$project_dir/patches/kosmickrisp/0041-gpl-retained-state-opt-in.patch"
+patch41_sha256=fa9185a93638983ec47412f7570fd0840809051b22d51d9a89f21f9d22c88915
+patch42="$project_dir/patches/kosmickrisp/0042-gpl-cache-feedback-and-interpolation.patch"
+patch42_sha256=29c9c6e217fc04971f9237fb9c045814473e01931d4d68a6823c23f90905508d
+patch43="$project_dir/patches/kosmickrisp/0043-persistent-metal4-pipeline-archives.patch"
+patch43_sha256=d949ba1e0f8b5f866978df16ccf75d9df7e9136b42acfd80d4d01b299e9d1b4b
+patch44="$project_dir/patches/kosmickrisp/0044-reserve-fragment-helper-varying.patch"
+patch44_sha256=d9c6ddb2d54e74ef3fdfdd330a88a50f7228acb78e2850b8051fbc6f1cfbdd26
+patch45="$project_dir/patches/kosmickrisp/0045-gpl-precompiled-stage-bodies.patch"
+patch45_sha256=1bd638bf1ec25504bfe47ab4e0de6debcd694b7b80eaa5c25dd516c55ad1c7d7
+patch46="$project_dir/patches/kosmickrisp/0046-gpl-driver-integration.patch"
+patch46_sha256=afd2be30b2bd3e81aa1e1897ea0131223f639a3306498d708f8afd19108fadd2
+patch47="$project_dir/patches/kosmickrisp/0047-gpl-omit-unused-discard.patch"
+patch47_sha256=00bab6af38d5e24c4b223104d051c4fa09a56527fc25e983fe3c9ab8fd794123
+patch48="$project_dir/patches/kosmickrisp/0048-gpl-preserve-outputless-fragment-effects.patch"
+patch48_sha256=3ba46edd376b3194acd86deb7e37fe19a3b86ac514bebf74ef96d8461f6b7539
+patch49="$project_dir/patches/kosmickrisp/0049-gpl-air-sample-position-and-body-archive-keys.patch"
+patch49_sha256=e89a9f24d621ff45f8ddb82c79ee36619ffb839ed7ac29b9f0a18c25313d1576
+patch50="$project_dir/patches/kosmickrisp/0050-steamac-kk-single-texel-alignment-for-texel-buffer-views.patch"
+patch50_sha256=c695c2ad47e7bb1c3a1a44bc5f8cf7672230b3752a1e5bb60cc6c59dfe9d0f27
+patch51="$project_dir/patches/kosmickrisp/0051-steamac-kk-sparse-residency-queries-in-shaders-OpImageSparse.patch"
+patch51_sha256=caafb25c7416d2fa62f193c8fd6f7c3800393df7c12946dffec28a913ff7fdf9
+patch52="$project_dir/patches/kosmickrisp/0052-steamac-kk-sparse-binding-and-residency-with-Metal-4-placeme.patch"
+patch52_sha256=34c6f5065875a2893ffa439584a42e34ade3263d8400878d88b43aeaad650805
+patch53="$project_dir/patches/kosmickrisp/0053-steamac-kk-emulate-sampler-min-max-reduction-before-Apple10.patch"
+patch53_sha256=3a132a7ff510e6bc4c61f0da961435211f5a594408660be705cfe398fe08e338
+patch54="$project_dir/patches/kosmickrisp/0054-steamac-kk-apply-unmaps-of-sparse-buffer-pages.patch"
+patch54_sha256=fb98ee2b3e7fae7671f16b64e14ed2f94cb2a89cc67000c5a034510dea9f36f7
+patch55="$project_dir/patches/kosmickrisp/0055-steamac-kk-texel-buffer-views-of-sparse-buffers.patch"
+patch55_sha256=9556823b3a63eaf1abe88ce91566f65953564e9b9030cfc67a05d79cca11d32c
+patch56="$project_dir/patches/kosmickrisp/0056-steamac-kk-sparse-sample-residency-for-LODs-past-the-last-le.patch"
+patch56_sha256=2e13a498a44306a141ee2aa2e10bf19c48ba58d2ef5fb1bcb09c7a6bc679f7ca
+patch57="$project_dir/patches/kosmickrisp/0057-steamac-kk-advertise-VK_EXT_image_view_min_lod-by-default.patch"
+patch57_sha256=1abec7ff7726a029e3e2ef46fc2692e92dd01ec05ddd264253dfe44ab8837d37
+patch58="$project_dir/patches/kosmickrisp/0058-steamac-kk-residency-of-sparse-loads-through-texel-buffer-vi.patch"
+patch58_sha256=720e343a223166a6fb2327c09a5de724f96c4f97120c83122630aa5e70061a8b
+patch59="$project_dir/patches/kosmickrisp/0059-steamac-kk-sparse-residency-through-views-with-baseMipLevel-.patch"
+patch59_sha256=61f2d956ff5db3a6d668f12ee201e009095a5b77606ddbfec6d42060448df4ce
+patch60="$project_dir/patches/kosmickrisp/0060-steamac-kk-R32G32B32-uniform-texel-buffers-views-of-formats-w.patch"
+patch60_sha256=1311c5a29d9ba5da539e1a2deabe7d9ed02dc7322b87266f6a6e5c4f31c15873
+patch61="$project_dir/patches/kosmickrisp/0061-steamac-kk-split-timestamp-query-pools-over-Metal-counter-he.patch"
+patch61_sha256=d1d3579456f8a999fb4e9d7f4f30587e155296b612277ff4b5596e4261ebf80a
+patch62="$project_dir/patches/kosmickrisp/0062-steamac-vulkan-runtime-kk-print-device-loss-in-release-builds.patch"
+patch62_sha256=78b41b0a951719d1c42ad24520c8b63ea466bb4df69ae00394da2cd57bdc693c
+patch63="$project_dir/patches/kosmickrisp/0063-steamac-kk-query-pools-past-Metal-s-per-buffer-and-per-proce.patch"
+patch63_sha256=c4fc44397b507c959fb07249e028b998ce7e50961a3a09edc0fcd68c76a753de
+patch64="$project_dir/patches/kosmickrisp/0064-steamac-kk-query-pools-without-per-device-occlusion-and-per-.patch"
+patch64_sha256=c8c525f9828f86d3ca22ce7e4942d09a938deba5d16d503a3b8ab73b5e52e56f
+patch65="$project_dir/patches/kosmickrisp/0065-steamac-kk-keep-KK_WORKAROUND_11-on-macOS-27-name-compiling-.patch"
+patch65_sha256=2ba09d122c7fc3a901e09dab77d8d6f120641db34df348f57f98ddfc3846ff3e
+patch66="$project_dir/patches/kosmickrisp/0066-steamac-base-texture-residency.patch"
+patch66_sha256=eba7162dee56ada15cd11e69f603a6ea96e852ce7dbf36ae27fdaed8c666333e
+patch67="$project_dir/patches/kosmickrisp/0067-sparse-depth-format-guard.patch"
+patch67_sha256=bf58fa9aafe85b5dc890a06eac3be8ee01125ee7df2f8e8f0a5ff2e7a1e883f6
+patch68="$project_dir/patches/kosmickrisp/0068-steamac-pre-render-unroll.patch"
+patch68_sha256=315b55aec4e3ff49eadc810055d296c075b5a1e852ed1d742a6ea669a88c86b5
+patch69="$project_dir/patches/kosmickrisp/0069-experimental-sparse-strict.patch"
+patch69_sha256=8521735aa8d16919d62eec1e7c4c5eae4b85c9aa39e1e75032577b81fd97dcd8
+patch70="$project_dir/patches/kosmickrisp/0070-metal-wsi-drain-threaded-submission.patch"
+patch70_sha256=2c711ca58bb0f2d7df33bf5cda7ce6459c0a34a927f66b265fe7967424588ff9
+render_restart_patch="$project_dir/patches/kosmickrisp/0136-defer-render-restart-after-barrier.patch"
+render_restart_patch_sha256=bdb918cb96b1622daa7f2aa0493020ec16e2cef4e5d4eb51c4ed5d6f8a678f89
+metal_cache_header="$project_dir/tools/limen_metal4_cache.h"
+metal_cache_header_sha256=5be4a8fe5daacb5ecee9214073237208ebcbffc6bc8d19f5cff121232e067b4a
+metal_source_header="$project_dir/tools/limen_metal4_source_disk.h"
+metal_source_header_sha256=2720941bcf04e00f4704682f55e394628e09bc5bab6a852fdfefdd6eeeb2308e
+metal_capture_header="$project_dir/tools/limen_metal4_capture.h"
+metal_capture_header_sha256=1dd661e0702e48292a766d27f90030157d373035bed833532389f5e8a87b7ea2
+metal_flexible_header="$project_dir/tools/limen_metal4_flexible.h"
+metal_flexible_header_sha256=0ecb7137867bab72bf0311a4552669de6c66560d7e92c553e932c104433b37c6
+patch72="$project_dir/patches/kosmickrisp/0072-opt-in-metal-source-request-logs.patch"
+patch72_sha256=7b92ecb725e9226e9eb52acc3ae0b570b12830b85dfd856d20611cdeb16e3d9e
+patch73="$project_dir/patches/kosmickrisp/0073-opt-in-gpl-driver-request-logs.patch"
+patch73_sha256=0de087b4bb0148d0e1e1f6a626527a48ed5f5838e3ce52e6b67ee2e441ad904e
+patch74="$project_dir/patches/kosmickrisp/0074-reject-unallocated-timeline-events.patch"
+patch74_sha256=faf5d88fe49559566b8f8c1b1c17f58394f4a22df459f56da35ef553a164d792
+patch77="$project_dir/patches/kosmickrisp/0077-reuse-exact-source-metal-libraries.patch"
+patch77_sha256=0da10b6111da910b40c00ea46f23aab73b6a594d7c332bfc18732f54a5ad85a5
+internal_metallib_patch="$project_dir/patches/kosmickrisp/0140-precompile-internal-metal-libraries.patch"
+internal_metallib_patch_sha256=d8d5f4b624f6ce80bdaf6fd45b9799c6a4ba932302af537b3351397132c8fbed
+texture_usage_patch="$project_dir/patches/kosmickrisp/0134-upstream-texture-usage-45226.patch"
+texture_usage_patch_sha256=050fce4a6e149dc418b0b854e77b26050e14547e47eb31c900485001453777ff
+patch1="$project_dir/patches/kosmickrisp/0001-mtlbuffer-import-export.patch"
+patch1_name=0001-mtlbuffer-import-export.patch
+patch1_sha256=f2b22ba36b446febee3dee317564202766d86ee3c51b295f7e7065d8171d76ff
+patch20="$project_dir/patches/kosmickrisp/0020-legacy-metal-object-export.patch"
+patch20_name=0020-legacy-metal-object-export.patch
+patch20_sha256=d0754bd88eccdcd805bc6e16a418934af9cdbd40cfde5bcd82a6187196dc965d
+patch21="$project_dir/patches/kosmickrisp/0021-host-pointer-device-local.patch"
+patch21_name=0021-host-pointer-device-local.patch
+patch21_sha256=31583ffa1af48a786915b1f155675969e6b729a581d03b02642f87c9005b766a
+patch3="$project_dir/patches/kosmickrisp/0003-triangle-line-rasterization.patch"
+patch3_name=0003-triangle-line-rasterization.patch
+patch3_sha256=2b1e8af2f6a4ddd646915567e6a5bd49ab3c9df62805fda2a29b709617c21546
+patch4="$project_dir/patches/kosmickrisp/0004-polygon-point-logical-nir.patch"
+patch4_name=0004-polygon-point-logical-nir.patch
+patch4_sha256=a7cb040dd9bc987f1f1cc704e855be06d92ef29b2c92d37eae490c889b24309a
+patch5="$project_dir/patches/kosmickrisp/0005-polygon-point-bounded-production.patch"
+patch5_name=0005-polygon-point-bounded-production.patch
+patch5_sha256=dce4dbf63adbd2a18f9441aa93b6ea0a5523a7a6517b34a5197ba41c89e5ace8
+patch6="$project_dir/patches/kosmickrisp/0006-polygon-point-general-production.patch"
+patch6_name=0006-polygon-point-general-production.patch
+patch6_sha256=4a20ceb09b5b222f3421d1e7d2c32f28222d412a91680e1d4aa5eba1d5b18505
+patch7="$project_dir/patches/kosmickrisp/0007-fill-mode-nonsolid-advertisement.patch"
+patch7_name=0007-fill-mode-nonsolid-advertisement.patch
+patch7_sha256=be16ea1832efc76a08837849806bc63f6042c5291ecb89ffef857cf736b9e85e
+patch8="$project_dir/patches/kosmickrisp/0008-msaa-sampled-view-residency.patch"
+patch8_name=0008-msaa-sampled-view-residency.patch
+patch8_sha256=457c9c79ada1377a0a4786d679fee2900c84c86e3482347e9515b5e287bf034a
+patch10="$project_dir/patches/kosmickrisp/0010-upstream-mr-44786-geometry-shader.patch"
+patch10_name=0010-upstream-mr-44786-geometry-shader.patch
+patch10_sha256=de4702a695ff494496e72f8147e0b29cb54fc890c69397fd26ff8cfe950f24f1
+patch11="$project_dir/patches/kosmickrisp/0011-transform-feedback.patch"
+patch11_name=0011-transform-feedback.patch
+patch11_sha256=5fc9601c9cc47dd44532061d95f79d7fe1d89d885332e52c52bc1e922c36d421
+patch12="$project_dir/patches/kosmickrisp/0012-pipeline-statistics-query.patch"
+patch12_name=0012-pipeline-statistics-query.patch
+patch12_sha256=7c045845c5799a6a8aab9d8f1e57e3b8c363c166265c325631813812796336ae
+patch13="$project_dir/patches/kosmickrisp/0013-dynamic-rendering-unused-attachments.patch"
+patch13_name=0013-dynamic-rendering-unused-attachments.patch
+patch13_sha256=71e7a175bae1379b399e8509ba87feaa722dacb2c10af0a490f52a7e6fefedea
+patch14="$project_dir/patches/kosmickrisp/0014-placement-sparse-binding.patch"
+patch14_name=0014-placement-sparse-binding.patch
+patch14_sha256=4374537336715a6800a46c0e844b84b8d6f8c0276babf0112c609469de2bdef2
+patch15="$project_dir/patches/kosmickrisp/0015-single-texel-alignment.patch"
+patch15_name=0015-single-texel-alignment.patch
+patch15_sha256=9250ab09659036c8998f502ed84229f3d0405d2e93bc23a56e79d178c12e7167
+patch16="$project_dir/patches/kosmickrisp/0016-sparse-texel-buffers.patch"
+patch16_name=0016-sparse-texel-buffers.patch
+patch16_sha256=1def8e93e72d7332c75f57258b129a0aacd63f55509267121505b0d6fd32c420
+patch30="$project_dir/patches/kosmickrisp/0030-host-transfer-device-local-images.patch"
+patch30_name=0030-host-transfer-device-local-images.patch
+patch30_sha256=cbc371bd14482bd2444e3caa075077c56c7b103d40fd27d51396310ea5eb4dd2
+patch31="$project_dir/patches/kosmickrisp/0031-pad-dual-source-blend-color.patch"
+patch31_name=0031-pad-dual-source-blend-color.patch
+patch31_sha256=841b90b3ca166aa83da1ca7349a9b534ccfd7ddb0d3711a33db32126833a95a9
+patch32="$project_dir/patches/kosmickrisp/0032-batch-pipeline-statistics.patch"
+patch32_name=0032-batch-pipeline-statistics.patch
+patch32_sha256=3569d3af986f90b3cd517cccedf905e4e9b5fcc33e3b7ffd56d7693786176812
+patch33="$project_dir/patches/kosmickrisp/0033-rgb32-uniform-texel-buffers.patch"
+patch33_name=0033-rgb32-uniform-texel-buffers.patch
+patch33_sha256=e2212bb4d556347f89994aa28dd23bf29ed3379200a5620f8752f9c97e9b59a3
+patch34="$project_dir/patches/kosmickrisp/0034-command-pool-large-bo-reuse.patch"
+patch34_name=0034-command-pool-large-bo-reuse.patch
+patch34_sha256=6b3478941e77e847cf57c48a51d80e03369f476d29a95760264260c0450bf8d7
+patch35="$project_dir/patches/kosmickrisp/0035-defer-unsatisfied-semaphore-waits.patch"
+patch35_name=0035-defer-unsatisfied-semaphore-waits.patch
+patch35_sha256=6782b070a9c6d3eaeec230e24a9241569bbee1db9d42e5cf570e14ad60d9b06d
+patch36="$project_dir/patches/kosmickrisp/0036-skip-empty-submit-residency.patch"
+patch36_name=0036-skip-empty-submit-residency.patch
+patch36_sha256=6eb4ba2d673b5764328816c696e80d6dfb581395928766ba3cd58b1195058c05
+patch39="$project_dir/patches/kosmickrisp/0039-compilation-concurrency-and-vertex-subgroups.patch"
+patch39_sha256=1d3ad4314165c8dc7bdb2632496083e344f071c60dd66b0121dfd3f810e73c44
+patch40="$project_dir/patches/kosmickrisp/0040-vertex-subgroup-compatibility.patch"
+patch40_sha256=a5b1d26d469463f1fe7cff6b12d3afb7c555d2e6e94aeb3fb1a728dab6617277
+# codegen-class: patches/kosmickrisp/0201-upstream-native-integer-subgroup-reductions.patch codegen
+native_integer_subgroups_patch="$project_dir/patches/kosmickrisp/0201-upstream-native-integer-subgroup-reductions.patch"
+native_integer_subgroups_patch_sha256=481dc01410f568aefc1ac2c048fc2f189eb04a2c30893d108e0566ef5a16009b
+pre_render_unroll=${LIMEN_KOSMICKRISP_PRE_RENDER_UNROLL:-0}
+case "$pre_render_unroll" in 0|1) ;; *) echo 'LIMEN_KOSMICKRISP_PRE_RENDER_UNROLL must be 0 or 1' >&2; exit 2 ;; esac
+if test "$pre_render_unroll" = 1 && test "$output_dir" = "$project_dir/build/runtime/kosmickrisp"; then
+    echo 'pre-render unroll candidate requires an explicit isolated output directory' >&2
+    exit 2
+fi
+linear_attachments=${LIMEN_KOSMICKRISP_LINEAR_ATTACHMENTS:-0}
+case "$linear_attachments" in 0|1) ;; *) echo 'LIMEN_KOSMICKRISP_LINEAR_ATTACHMENTS must be 0 or 1' >&2; exit 2 ;; esac
+patch37="$project_dir/patches/kosmickrisp/0037-upstream-linear-attachments.patch"
+patch37_sha256=93a883aa8feb6848355609818fcf5e921680c9d24a8647757c00329f0ca7f99f
+patch38="$project_dir/patches/kosmickrisp/0038-linear-input-typed-read.patch"
+patch38_sha256=286eb3bc17a64d0a22ef0c840410d6e633cc0e39fb32bab0973c68faf635ff5f
+if test "$linear_attachments" = 1 && test "$output_dir" = "$project_dir/build/runtime/kosmickrisp"; then
+    echo 'linear attachment candidate requires an explicit isolated output directory' >&2
+    exit 2
+fi
+# Two upstream mip-tail fixes merged after this pin, carried verbatim as a
+# candidate lead for the reported banding on steeply angled surfaces. Opt-in
+# and isolated: adopting them or moving the pin is a separate decision.
+mip_tail=${LIMEN_KOSMICKRISP_MIP_TAIL:-0}
+case "$mip_tail" in 0|1) ;; *) echo 'LIMEN_KOSMICKRISP_MIP_TAIL must be 0 or 1' >&2; exit 2 ;; esac
+patch71="$project_dir/patches/kosmickrisp/0071-upstream-mip-tail-fixes-rebased.patch"
+patch71_sha256=ca7ba7bdc3f2ae6b6ef888ae2807b23ca8853f3a717166c44ebeb62baf9b03e3
+if test "$mip_tail" = 1 && test "$output_dir" = "$project_dir/build/runtime/kosmickrisp"; then
+    echo 'mip-tail candidate requires an explicit isolated output directory' >&2
+    exit 2
+fi
+expected_changed_files='docs/drivers/kosmickrisp.rst
+docs/drivers/kosmickrisp/workarounds.rst
+docs/features.txt
+src/compiler/nir/nir_divergence_analysis.c
+src/compiler/nir/nir_intrinsics.py
+src/compiler/nir/nir_lower_blend.c
+src/kosmickrisp/bridge/limen_metal4_cache.h
+src/kosmickrisp/bridge/limen_metal4_flexible.h
+src/kosmickrisp/bridge/limen_metal4_capture.h
+src/kosmickrisp/bridge/limen_metal4_source_disk.h
+src/kosmickrisp/bridge/mtl_command_queue.h
+src/kosmickrisp/bridge/mtl_command_queue.m
+src/kosmickrisp/bridge/mtl_compiler.h
+src/kosmickrisp/bridge/mtl_compiler.m
+src/kosmickrisp/bridge/mtl_device.h
+src/kosmickrisp/bridge/mtl_device.m
+src/kosmickrisp/bridge/mtl_encoder.h
+src/kosmickrisp/bridge/mtl_encoder.m
+src/kosmickrisp/bridge/mtl_heap.h
+src/kosmickrisp/bridge/mtl_heap.m
+src/kosmickrisp/bridge/mtl_texture.h
+src/kosmickrisp/bridge/mtl_texture.m
+src/kosmickrisp/bridge/mtl_types.h
+src/kosmickrisp/bridge/stubs/mtl_command_queue.c
+src/kosmickrisp/bridge/stubs/mtl_compiler.c
+src/kosmickrisp/bridge/stubs/mtl_device.c
+src/kosmickrisp/bridge/stubs/mtl_encoder.c
+src/kosmickrisp/bridge/stubs/mtl_heap.c
+src/kosmickrisp/bridge/stubs/mtl_texture.c
+src/kosmickrisp/bridge/vk_to_mtl_map.c
+src/kosmickrisp/compiler/msl_iomap.c
+src/kosmickrisp/compiler/msl_private.h
+src/kosmickrisp/compiler/msl_type_inference.c
+src/kosmickrisp/compiler/nir_to_msl.c
+src/kosmickrisp/compiler/nir_to_msl.h
+src/kosmickrisp/libkk/kk_draws.cl
+src/kosmickrisp/libkk/kk_geometry.cl
+src/kosmickrisp/libkk/kk_query.cl
+src/kosmickrisp/libkk/kk_query.h
+src/kosmickrisp/libkk/meson.build
+src/kosmickrisp/libkk/precompile_libkk.py
+src/kosmickrisp/vulkan/kk_bo.c
+src/kosmickrisp/vulkan/kk_bo.h
+src/kosmickrisp/vulkan/kk_buffer.c
+src/kosmickrisp/vulkan/kk_buffer.h
+src/kosmickrisp/vulkan/kk_buffer_view.c
+src/kosmickrisp/vulkan/kk_buffer_view.h
+src/kosmickrisp/vulkan/kk_cmd_buffer.c
+src/kosmickrisp/vulkan/kk_cmd_buffer.h
+src/kosmickrisp/vulkan/kk_cmd_draw.c
+src/kosmickrisp/vulkan/kk_cmd_pool.c
+src/kosmickrisp/vulkan/kk_cmd_pool.h
+src/kosmickrisp/vulkan/kk_debug.c
+src/kosmickrisp/vulkan/kk_debug.h
+src/kosmickrisp/vulkan/kk_descriptor_set.c
+src/kosmickrisp/vulkan/kk_descriptor_set_layout.c
+src/kosmickrisp/vulkan/kk_descriptor_types.h
+src/kosmickrisp/vulkan/kk_device.c
+src/kosmickrisp/vulkan/kk_device.h
+src/kosmickrisp/vulkan/kk_device_lib.c
+src/kosmickrisp/vulkan/kk_device_memory.c
+src/kosmickrisp/vulkan/kk_device_memory.h
+src/kosmickrisp/vulkan/kk_image.c
+src/kosmickrisp/vulkan/kk_image.h
+src/kosmickrisp/vulkan/kk_image_layout.c
+src/kosmickrisp/vulkan/kk_image_view.c
+src/kosmickrisp/vulkan/kk_image_view.h
+src/kosmickrisp/vulkan/kk_nir_lower_custom_border.c
+src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+src/kosmickrisp/vulkan/kk_nir_lower_sampler_minmax.c
+src/kosmickrisp/vulkan/kk_nir_polygon_point.c
+src/kosmickrisp/vulkan/kk_nir_polygon_point.h
+src/kosmickrisp/vulkan/kk_nir_polygon_point_test.c
+src/kosmickrisp/vulkan/kk_physical_device.c
+src/kosmickrisp/vulkan/kk_physical_device.h
+src/kosmickrisp/vulkan/kk_private.h
+src/kosmickrisp/vulkan/kk_query_pool.c
+src/kosmickrisp/vulkan/kk_query_pool.h
+src/kosmickrisp/vulkan/kk_query_table.c
+src/kosmickrisp/vulkan/kk_query_table.h
+src/kosmickrisp/vulkan/kk_queue.c
+src/kosmickrisp/vulkan/kk_queue.h
+src/kosmickrisp/vulkan/kk_sampler.c
+src/kosmickrisp/vulkan/kk_sampler.h
+src/kosmickrisp/vulkan/kk_shader.c
+src/kosmickrisp/vulkan/kk_shader.h
+src/kosmickrisp/vulkan/kk_shader_gpl.h
+src/kosmickrisp/vulkan/kk_sparse.c
+src/kosmickrisp/vulkan/kk_sparse.h
+src/kosmickrisp/vulkan/kk_sync.c
+src/kosmickrisp/vulkan/kk_sync.h
+src/kosmickrisp/vulkan/kk_wsi.c
+src/kosmickrisp/vulkan/meson.build
+src/poly/cl/geometry.cl
+src/poly/cl/tessellator.h
+src/poly/geometry.h
+src/poly/nir/poly_nir_lower_gs.c
+src/poly/tessellator.h
+src/vulkan/runtime/vk_device.c
+src/vulkan/runtime/vk_pipeline.c
+src/vulkan/runtime/vk_queue.c
+src/vulkan/runtime/vk_queue.h
+src/vulkan/runtime/vk_shader.h
+src/vulkan/wsi/wsi_common_metal.c'
+toolchain_dir=${LIMEN_KOSMICKRISP_TOOLCHAIN_DIR:-"$project_dir/build/toolchains/kosmickrisp-test"}
+llvm_prefix=/opt/homebrew/opt/llvm
+spirv_tools_prefix=/opt/homebrew/opt/spirv-tools
+jobs=${LIMEN_BUILD_JOBS:-2}
+case "$jobs" in ''|*[!0-9]*|0) echo 'LIMEN_BUILD_JOBS must be a positive integer' >&2; exit 2;; esac
+# NIR validation is compiled out of release builds. Keep an explicit diagnostic
+# build mode so real-game compiler failures can identify the first invalid pass.
+build_type=${LIMEN_KOSMICKRISP_BUILD_TYPE:-release}
+case "$build_type" in
+    release|debugoptimized) ;;
+    *) echo 'LIMEN_KOSMICKRISP_BUILD_TYPE must be release or debugoptimized' >&2; exit 2 ;;
+esac
+
+test "$(uname -m)" = arm64 || { printf '%s\n' 'KosmicKrisp requires an ARM64 macOS host' >&2; exit 1; }
+command -v git >/dev/null 2>&1 || { printf '%s\n' 'missing required command: git' >&2; exit 1; }
+
+checkout() {
+    directory=$1
+    repository=$2
+    revision=$3
+    if test ! -d "$directory/.git"; then
+        mkdir -p "$directory"
+        git -C "$directory" init -q
+        git -C "$directory" remote add origin "$repository"
+        git -C "$directory" fetch --depth 1 origin "$revision"
+        git -C "$directory" -c advice.detachedHead=false checkout --detach FETCH_HEAD
+    fi
+    test "$(git -C "$directory" rev-parse HEAD)" = "$revision" || { printf '%s\n' "unexpected revision in $directory; refusing to reset it" >&2; exit 1; }
+    if test -n "$(git -C "$directory" status --porcelain --untracked-files=no)"; then
+        printf '%s\n' "modified dependency source: $directory" >&2
+        exit 1
+    fi
+}
+
+case "${LIMEN_KOSMICKRISP_REUSE_LOADER:-0}" in
+    0) "$project_dir/scripts/build-vulkan-loader-host" ;;
+    1)
+        grep -qx 'vulkan_loader_revision=5f157b62e333c63260d05d81bf66faa216ab0fb8' "$loader_dir/build.lock"
+        grep -qx 'vulkan_headers_revision=e3b1eec08173d6b825cd3ac88c885a63b621504a' "$loader_dir/build.lock"
+        (cd "$loader_dir" && shasum -a 256 -c artifacts.sha256)
+        ;;
+    *) echo 'LIMEN_KOSMICKRISP_REUSE_LOADER must be 0 or 1' >&2; exit 2 ;;
+esac
+case "${LIMEN_KOSMICKRISP_REUSE_TOOLCHAIN:-0}" in
+    0) "$project_dir/scripts/build-kosmickrisp-toolchain" ;;
+    1)
+        test -f "$toolchain_dir/build.lock"
+        requirements_sha256=$(shasum -a 256 "$project_dir/tools/requirements-kosmickrisp-host.txt" | awk '{print $1}')
+        grep -qx "requirements_sha256=$requirements_sha256" "$toolchain_dir/build.lock"
+        grep -qx 'spirv_llvm_translator_revision=c808623558686b7b285cabfa71542a93a5390f55' "$toolchain_dir/build.lock"
+        test "$("$toolchain_dir/python/bin/python3" --version 2>&1)" = 'Python 3.14.9'
+        test "$("$llvm_prefix/bin/llvm-config" --version)" = 23.1.4
+        grep -qx 'python=Python 3.14.9' "$toolchain_dir/build.lock"
+        grep -qx 'llvm=23.1.4' "$toolchain_dir/build.lock"
+        ;;
+    *) echo 'LIMEN_KOSMICKRISP_REUSE_TOOLCHAIN must be 0 or 1' >&2; exit 2 ;;
+esac
+checkout "$source_dir" https://gitlab.freedesktop.org/mesa/mesa.git "$mesa_revision"
+for patch_record in "$patch1|$patch1_sha256" "$patch20|$patch20_sha256" "$patch21|$patch21_sha256" "$patch3|$patch3_sha256" "$patch4|$patch4_sha256" "$patch5|$patch5_sha256" "$patch6|$patch6_sha256" "$patch7|$patch7_sha256" "$patch8|$patch8_sha256" "$patch10|$patch10_sha256" "$patch11|$patch11_sha256" "$patch12|$patch12_sha256" "$patch13|$patch13_sha256" "$patch15|$patch15_sha256" "$patch50|$patch50_sha256" "$patch51|$patch51_sha256" "$patch52|$patch52_sha256" "$patch53|$patch53_sha256" "$patch54|$patch54_sha256" "$patch55|$patch55_sha256" "$patch56|$patch56_sha256" "$patch57|$patch57_sha256" "$patch58|$patch58_sha256" "$patch59|$patch59_sha256" "$patch30|$patch30_sha256" "$patch31|$patch31_sha256" "$patch32|$patch32_sha256"; do
+    patch_path=${patch_record%%|*}
+    expected_sha256=${patch_record#*|}
+    test -f "$patch_path" || { printf '%s\n' "missing KosmicKrisp patch: $patch_path" >&2; exit 1; }
+    actual_patch_sha256=$(shasum -a 256 "$patch_path" | awk '{print $1}')
+    test "$actual_patch_sha256" = "$expected_sha256" || {
+        printf '%s\n' "KosmicKrisp patch checksum mismatch for $patch_path: $actual_patch_sha256" >&2
+        exit 1
+    }
+done
+
+# The development toolchain is pinned below so the build does not inherit an
+# accidental Meson/Python/pkg-config mix from the caller's shell.  These tools
+# are build-only inputs; the staged driver remains relocatable and app-local.
+test -x "$toolchain_dir/python/bin/python3" || { printf '%s\n' "missing pinned Python: $toolchain_dir/python/bin/python3" >&2; exit 1; }
+test -x "$toolchain_dir/python/bin/meson" || { printf '%s\n' "missing pinned Meson: $toolchain_dir/python/bin/meson" >&2; exit 1; }
+test -x "$toolchain_dir/python/bin/ninja" || { printf '%s\n' "missing pinned Ninja: $toolchain_dir/python/bin/ninja" >&2; exit 1; }
+test -x "$llvm_prefix/bin/llvm-config" || { printf '%s\n' "missing pinned LLVM: $llvm_prefix/bin/llvm-config" >&2; exit 1; }
+test -x "$spirv_tools_prefix/bin/spirv-as" || { printf '%s\n' "missing pinned SPIR-V Tools: $spirv_tools_prefix/bin/spirv-as" >&2; exit 1; }
+export PATH="$toolchain_dir/python/bin:$toolchain_dir/spirv-llvm-translator/bin:$llvm_prefix/bin:$spirv_tools_prefix/bin:$PATH"
+export PKG_CONFIG_PATH="$loader_dir/lib/pkgconfig:$toolchain_dir/spirv-llvm-translator/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+
+build_source_dir=$(mktemp -d "$project_dir/build/upstream/kosmickrisp-build-source.XXXXXX")
+build_dir=$(mktemp -d "$project_dir/build/upstream/kosmickrisp-build.XXXXXX")
+stage_dir=$(mktemp -d "$project_dir/build/runtime/kosmickrisp-stage.XXXXXX")
+cleanup() {
+    git -C "$source_dir" worktree remove --force "$build_source_dir" >/dev/null 2>&1 || true
+    rm -rf "$build_dir" "$stage_dir"
+}
+trap cleanup EXIT HUP INT TERM
+git -C "$source_dir" worktree add --detach "$build_source_dir" "$mesa_revision" >/dev/null
+if test "$upstream_pin_control" = 0; then
+git -C "$build_source_dir" apply --check "$codegen_patch"
+git -C "$build_source_dir" apply "$codegen_patch"
+expected_changed_files=$(printf '%s\n' "$expected_changed_files" src/kosmickrisp/vulkan/kk_instance.c | LC_ALL=C sort -u)
+for patch_path in "$patch1" "$patch20" "$patch21" "$patch3" "$patch4" "$patch5" "$patch6" "$patch7" "$patch8" "$patch10" "$patch11" "$patch12" "$patch13" "$patch15" "$patch50" "$patch51" "$patch52" "$patch53" "$patch54" "$patch55" "$patch56" "$patch57" "$patch58" "$patch59" "$patch30" "$patch31" "$patch32"; do
+    git -C "$build_source_dir" apply --check "$patch_path"
+    git -C "$build_source_dir" apply "$patch_path"
+done
+git -C "$build_source_dir" diff --check
+test "$(shasum -a 256 "$patch34" | awk '{print $1}')" = "$patch34_sha256" || {
+    printf '%s\n' 'KosmicKrisp large BO reuse patch checksum mismatch' >&2
+    exit 1
+}
+git -C "$build_source_dir" apply --check "$patch34"
+git -C "$build_source_dir" apply "$patch34"
+test "$(shasum -a 256 "$patch35" | awk '{print $1}')" = "$patch35_sha256" || {
+    printf '%s\n' 'KosmicKrisp semaphore dependency patch checksum mismatch' >&2
+    exit 1
+}
+git -C "$build_source_dir" apply --check "$patch35"
+git -C "$build_source_dir" apply "$patch35"
+test "$(shasum -a 256 "$patch36" | awk '{print $1}')" = "$patch36_sha256" || {
+    printf '%s\n' 'KosmicKrisp empty-submit residency patch checksum mismatch' >&2
+    exit 1
+}
+git -C "$build_source_dir" apply --check "$patch36"
+git -C "$build_source_dir" apply "$patch36"
+test "$(shasum -a 256 "$patch39" | awk '{print $1}')" = "$patch39_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch39"
+git -C "$build_source_dir" apply "$patch39"
+test "$(shasum -a 256 "$patch40" | awk '{print $1}')" = "$patch40_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch40"
+git -C "$build_source_dir" apply "$patch40"
+test "$(shasum -a 256 "$native_integer_subgroups_patch" | awk '{print $1}')" = "$native_integer_subgroups_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$native_integer_subgroups_patch"
+git -C "$build_source_dir" apply "$native_integer_subgroups_patch"
+expected_changed_files=$(printf '%s\n' "$expected_changed_files" src/kosmickrisp/compiler/msl_nir_lower_subgroups.c | LC_ALL=C sort -u)
+test "$(shasum -a 256 "$patch41" | awk '{print $1}')" = "$patch41_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch41"
+git -C "$build_source_dir" apply "$patch41"
+test "$(shasum -a 256 "$patch42" | awk '{print $1}')" = "$patch42_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch42"
+git -C "$build_source_dir" apply "$patch42"
+test "$(shasum -a 256 "$patch43" | awk '{print $1}')" = "$patch43_sha256" || exit 1
+test "$(shasum -a 256 "$metal_cache_header" | awk '{print $1}')" = "$metal_cache_header_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch43"
+git -C "$build_source_dir" apply "$patch43"
+cp "$metal_cache_header" "$build_source_dir/src/kosmickrisp/bridge/limen_metal4_cache.h"
+test "$(shasum -a 256 "$metal_source_header" | awk '{print $1}')" = "$metal_source_header_sha256" || exit 1
+cp "$metal_source_header" "$build_source_dir/src/kosmickrisp/bridge/limen_metal4_source_disk.h"
+test "$(shasum -a 256 "$metal_capture_header" | awk '{print $1}')" = "$metal_capture_header_sha256" || exit 1
+cp "$metal_capture_header" "$build_source_dir/src/kosmickrisp/bridge/limen_metal4_capture.h"
+test "$(shasum -a 256 "$metal_flexible_header" | awk '{print $1}')" = "$metal_flexible_header_sha256" || exit 1
+cp "$metal_flexible_header" "$build_source_dir/src/kosmickrisp/bridge/limen_metal4_flexible.h"
+test "$(shasum -a 256 "$patch44" | awk '{print $1}')" = "$patch44_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch44"
+git -C "$build_source_dir" apply "$patch44"
+test "$(shasum -a 256 "$patch45" | awk '{print $1}')" = "$patch45_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch45"
+git -C "$build_source_dir" apply "$patch45"
+test "$(shasum -a 256 "$patch46" | awk '{print $1}')" = "$patch46_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch46"
+git -C "$build_source_dir" apply "$patch46"
+test "$(shasum -a 256 "$patch47" | awk '{print $1}')" = "$patch47_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch47"
+git -C "$build_source_dir" apply "$patch47"
+test "$(shasum -a 256 "$patch48" | awk '{print $1}')" = "$patch48_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch48"
+git -C "$build_source_dir" apply "$patch48"
+test "$(shasum -a 256 "$patch49" | awk '{print $1}')" = "$patch49_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch49"
+git -C "$build_source_dir" apply "$patch49"
+test "$(shasum -a 256 "$patch60" | awk '{print $1}')" = "$patch60_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch60"
+git -C "$build_source_dir" apply "$patch60"
+test "$(shasum -a 256 "$patch61" | awk '{print $1}')" = "$patch61_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch61"
+git -C "$build_source_dir" apply "$patch61"
+test "$(shasum -a 256 "$patch62" | awk '{print $1}')" = "$patch62_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch62"
+git -C "$build_source_dir" apply "$patch62"
+test "$(shasum -a 256 "$patch63" | awk '{print $1}')" = "$patch63_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch63"
+git -C "$build_source_dir" apply "$patch63"
+test "$(shasum -a 256 "$patch64" | awk '{print $1}')" = "$patch64_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch64"
+git -C "$build_source_dir" apply "$patch64"
+test "$(shasum -a 256 "$patch65" | awk '{print $1}')" = "$patch65_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch65"
+git -C "$build_source_dir" apply "$patch65"
+test "$(shasum -a 256 "$patch66" | awk '{print $1}')" = "$patch66_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch66"
+git -C "$build_source_dir" apply "$patch66"
+test "$(shasum -a 256 "$patch67" | awk '{print $1}')" = "$patch67_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch67"
+git -C "$build_source_dir" apply "$patch67"
+test "$(shasum -a 256 "$patch69" | awk '{print $1}')" = "$patch69_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch69"
+git -C "$build_source_dir" apply "$patch69"
+test "$(shasum -a 256 "$patch70" | awk '{print $1}')" = "$patch70_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch70"
+git -C "$build_source_dir" apply "$patch70"
+test "$(shasum -a 256 "$patch72" | awk '{print $1}')" = "$patch72_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch72"
+git -C "$build_source_dir" apply "$patch72"
+test "$(shasum -a 256 "$patch73" | awk '{print $1}')" = "$patch73_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch73"
+git -C "$build_source_dir" apply "$patch73"
+test "$(shasum -a 256 "$patch74" | awk '{print $1}')" = "$patch74_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch74"
+git -C "$build_source_dir" apply "$patch74"
+test "$(shasum -a 256 "$patch77" | awk '{print $1}')" = "$patch77_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$patch77"
+git -C "$build_source_dir" apply "$patch77"
+# Fixed internal kernels use build-time Metal IR for both compiler paths.
+test "$(shasum -a 256 "$internal_metallib_patch" | awk '{print $1}')" = "$internal_metallib_patch_sha256" || exit 1
+git -C "$build_source_dir" apply --check "$internal_metallib_patch"
+git -C "$build_source_dir" apply "$internal_metallib_patch"
+if test "$pre_render_unroll" = 1; then
+    test "$(shasum -a 256 "$patch68" | awk '{print $1}')" = "$patch68_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$patch68"
+    git -C "$build_source_dir" apply "$patch68"
+fi
+if test "$linear_attachments" = 1; then
+    test "$(shasum -a 256 "$patch37" | awk '{print $1}')" = "$patch37_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$patch37"
+    git -C "$build_source_dir" apply "$patch37"
+    test "$(shasum -a 256 "$patch38" | awk '{print $1}')" = "$patch38_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$patch38"
+    git -C "$build_source_dir" apply "$patch38"
+    expected_changed_files=$(printf '%s\n' "$expected_changed_files" \
+        src/kosmickrisp/vulkan/kk_image_layout.c \
+        src/kosmickrisp/vulkan/kk_image_view.h \
+        src/kosmickrisp/vulkan/kk_descriptor_set.c \
+        src/kosmickrisp/vulkan/kk_descriptor_types.h \
+        src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c | LC_ALL=C sort -u)
+fi
+if test "$mip_tail" = 1; then
+    # Applied after the local series, so a conflict names the local patch that
+    # moved the same lines rather than failing inside upstream's own diff.
+    test "$(shasum -a 256 "$patch71" | awk '{print $1}')" = "$patch71_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$patch71"
+    git -C "$build_source_dir" apply "$patch71"
+    # No addition to expected_changed_files: the rebased patch touches only
+    # mtl_texture.{h,m}, stubs/mtl_texture.c and kk_image_layout.c, which the
+    # local series already changes. The audit tests set equality, so naming a
+    # file the patch does not touch fails the build.
+fi
+if test -n "$msc_sdk"; then
+    test "$(shasum -a 256 "$msc_patch" | awk '{print $1}')" = "$msc_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_patch"
+    git -C "$build_source_dir" apply "$msc_patch"
+    test "$(shasum -a 256 "$msc_graphics_patch" | awk '{print $1}')" = "$msc_graphics_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_graphics_patch"
+    git -C "$build_source_dir" apply "$msc_graphics_patch"
+    test "$(shasum -a 256 "$msc_descriptor_patch" | awk '{print $1}')" = "$msc_descriptor_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_descriptor_patch"
+    git -C "$build_source_dir" apply "$msc_descriptor_patch"
+    test "$(shasum -a 256 "$msc_cache_patch" | awk '{print $1}')" = "$msc_cache_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_cache_patch"
+    git -C "$build_source_dir" apply "$msc_cache_patch"
+    test "$(shasum -a 256 "$msc_graphics_io_patch" | awk '{print $1}')" = "$msc_graphics_io_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_graphics_io_patch"
+    git -C "$build_source_dir" apply "$msc_graphics_io_patch"
+    test "$(shasum -a 256 "$msc_vertex_patch" | awk '{print $1}')" = "$msc_vertex_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_vertex_patch"
+    git -C "$build_source_dir" apply "$msc_vertex_patch"
+    test "$(shasum -a 256 "$msc_sparse_patch" | awk '{print $1}')" = "$msc_sparse_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_sparse_patch"
+    git -C "$build_source_dir" apply "$msc_sparse_patch"
+    test "$(shasum -a 256 "$msc_address_patch" | awk '{print $1}')" = "$msc_address_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_address_patch"
+    git -C "$build_source_dir" apply "$msc_address_patch"
+    test "$(shasum -a 256 "$msc_pointer_patch" | awk '{print $1}')" = "$msc_pointer_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_pointer_patch"
+    git -C "$build_source_dir" apply "$msc_pointer_patch"
+    test "$(shasum -a 256 "$msc_coherence_patch" | awk '{print $1}')" = "$msc_coherence_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_coherence_patch"
+    git -C "$build_source_dir" apply "$msc_coherence_patch"
+    test "$(shasum -a 256 "$msc_address_vector_patch" | awk '{print $1}')" = "$msc_address_vector_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_address_vector_patch"
+    git -C "$build_source_dir" apply "$msc_address_vector_patch"
+    test "$(shasum -a 256 "$msc_vertex_width_patch" | awk '{print $1}')" = "$msc_vertex_width_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_vertex_width_patch"
+    git -C "$build_source_dir" apply "$msc_vertex_width_patch"
+    test "$(shasum -a 256 "$msc_address_search_patch" | awk '{print $1}')" = "$msc_address_search_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_address_search_patch"
+    git -C "$build_source_dir" apply "$msc_address_search_patch"
+    test "$(shasum -a 256 "$msc_sparse_status_patch" | awk '{print $1}')" = "$msc_sparse_status_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_sparse_status_patch"
+    git -C "$build_source_dir" apply "$msc_sparse_status_patch"
+    test "$(shasum -a 256 "$msc_clip_admission_patch" | awk '{print $1}')" = "$msc_clip_admission_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_clip_admission_patch"
+    git -C "$build_source_dir" apply "$msc_clip_admission_patch"
+    test "$(shasum -a 256 "$msc_packed_vertex_patch" | awk '{print $1}')" = "$msc_packed_vertex_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_packed_vertex_patch"
+    git -C "$build_source_dir" apply "$msc_packed_vertex_patch"
+    test "$(shasum -a 256 "$msc_vertex_clamp_patch" | awk '{print $1}')" = "$msc_vertex_clamp_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_vertex_clamp_patch"
+    git -C "$build_source_dir" apply "$msc_vertex_clamp_patch"
+    test "$(shasum -a 256 "$msc_dump_patch" | awk '{print $1}')" = "$msc_dump_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_dump_patch"
+    git -C "$build_source_dir" apply "$msc_dump_patch"
+    test "$(shasum -a 256 "$msc_worker_patch" | awk '{print $1}')" = "$msc_worker_patch_sha256"
+    test "$(shasum -a 256 "$msc_worker_source" | awk '{print $1}')" = "$msc_worker_source_sha256"
+    git -C "$build_source_dir" apply --check "$msc_worker_patch"
+    git -C "$build_source_dir" apply "$msc_worker_patch"
+    test "$(shasum -a 256 "$msc_min_lod_patch" | awk '{print $1}')" = "$msc_min_lod_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_min_lod_patch"
+    git -C "$build_source_dir" apply "$msc_min_lod_patch"
+    test "$(shasum -a 256 "$msc_sampler_lod_patch" | awk '{print $1}')" = "$msc_sampler_lod_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_sampler_lod_patch"
+    git -C "$build_source_dir" apply "$msc_sampler_lod_patch"
+    test "$(shasum -a 256 "$msc_cube_gradient_patch" | awk '{print $1}')" = "$msc_cube_gradient_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_cube_gradient_patch"
+    git -C "$build_source_dir" apply "$msc_cube_gradient_patch"
+    test "$(shasum -a 256 "$msc_sparse_texel_patch" | awk '{print $1}')" = "$msc_sparse_texel_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_sparse_texel_patch"
+    git -C "$build_source_dir" apply "$msc_sparse_texel_patch"
+    test "$(shasum -a 256 "$msc_null_texel_patch" | awk '{print $1}')" = "$msc_null_texel_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_null_texel_patch"
+    git -C "$build_source_dir" apply "$msc_null_texel_patch"
+    test "$(shasum -a 256 "$msc_worker_fault_patch" | awk '{print $1}')" = "$msc_worker_fault_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_worker_fault_patch"
+    git -C "$build_source_dir" apply "$msc_worker_fault_patch"
+    test "$(shasum -a 256 "$msc_worker_rejection_patch" | awk '{print $1}')" = "$msc_worker_rejection_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_worker_rejection_patch"
+    git -C "$build_source_dir" apply "$msc_worker_rejection_patch"
+    test "$(shasum -a 256 "$msc_worker_profile_patch" | awk '{print $1}')" = "$msc_worker_profile_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_worker_profile_patch"
+    git -C "$build_source_dir" apply "$msc_worker_profile_patch"
+    test "$(shasum -a 256 "$msc_vertex_recording_patch" | awk '{print $1}')" = "$msc_vertex_recording_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_vertex_recording_patch"
+    git -C "$build_source_dir" apply "$msc_vertex_recording_patch"
+    test "$(shasum -a 256 "$msc_worker_reuse_patch" | awk '{print $1}')" = "$msc_worker_reuse_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_worker_reuse_patch"
+    git -C "$build_source_dir" apply "$msc_worker_reuse_patch"
+    test "$(shasum -a 256 "$msc_gpl_push_patch" | awk '{print $1}')" = "$msc_gpl_push_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_gpl_push_patch"
+    git -C "$build_source_dir" apply "$msc_gpl_push_patch"
+    test "$(shasum -a 256 "$msc_bundle_patch" | awk '{print $1}')" = "$msc_bundle_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_bundle_patch"
+    git -C "$build_source_dir" apply "$msc_bundle_patch"
+    test "$(shasum -a 256 "$msc_custom_border_patch" | awk '{print $1}')" = "$msc_custom_border_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_custom_border_patch"
+    git -C "$build_source_dir" apply "$msc_custom_border_patch"
+    test "$(shasum -a 256 "$msc_shadow_parity_patch" | awk '{print $1}')" = "$msc_shadow_parity_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_shadow_parity_patch"
+    git -C "$build_source_dir" apply "$msc_shadow_parity_patch"
+    test "$(shasum -a 256 "$msc_integer_blend_patch" | awk '{print $1}')" = "$msc_integer_blend_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_integer_blend_patch"
+    git -C "$build_source_dir" apply "$msc_integer_blend_patch"
+    test "$(shasum -a 256 "$msc_derivative_patch" | awk '{print $1}')" = "$msc_derivative_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_derivative_patch"
+    git -C "$build_source_dir" apply "$msc_derivative_patch"
+    test "$(shasum -a 256 "$msc_clip_distance_patch" | awk '{print $1}')" = "$msc_clip_distance_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_clip_distance_patch"
+    git -C "$build_source_dir" apply "$msc_clip_distance_patch"
+    test "$(shasum -a 256 "$msc_meta_msl_patch" | awk '{print $1}')" = "$msc_meta_msl_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_meta_msl_patch"
+    git -C "$build_source_dir" apply "$msc_meta_msl_patch"
+    test "$(shasum -a 256 "$msc_worker_pool_patch" | awk '{print $1}')" = "$msc_worker_pool_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_worker_pool_patch"
+    git -C "$build_source_dir" apply "$msc_worker_pool_patch"
+    test "$(shasum -a 256 "$msc_no_unroll_patch" | awk '{print $1}')" = "$msc_no_unroll_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_no_unroll_patch"
+    git -C "$build_source_dir" apply "$msc_no_unroll_patch"
+    test "$(shasum -a 256 "$msc_xfb_patch" | awk '{print $1}')" = "$msc_xfb_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_xfb_patch"
+    git -C "$build_source_dir" apply "$msc_xfb_patch"
+    test "$(shasum -a 256 "$msc_key_diagnostics_patch" | awk '{print $1}')" = "$msc_key_diagnostics_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_key_diagnostics_patch"
+    git -C "$build_source_dir" apply "$msc_key_diagnostics_patch"
+    # Keep the gameplay stack ordered after 0136; 0146 enables repaired lean.
+    test "$(shasum -a 256 "$render_restart_patch" | awk '{print $1}')" = "$render_restart_patch_sha256"
+    git -C "$build_source_dir" apply "$render_restart_patch"
+    test "$(shasum -a 256 "$msc_lean_patch" | awk '{print $1}')" = "$msc_lean_patch_sha256"
+    git -C "$build_source_dir" apply "$msc_lean_patch"
+    test "$(shasum -a 256 "$msc_descriptor_arena_patch" | awk '{print $1}')" = "$msc_descriptor_arena_patch_sha256"
+    git -C "$build_source_dir" apply "$msc_descriptor_arena_patch"
+    test "$(shasum -a 256 "$msc_pending_waits_patch" | awk '{print $1}')" = "$msc_pending_waits_patch_sha256"
+    git -C "$build_source_dir" apply "$msc_pending_waits_patch"
+    test "$(shasum -a 256 "$msc_slot_blocks_patch" | awk '{print $1}')" = "$msc_slot_blocks_patch_sha256"
+    git -C "$build_source_dir" apply "$msc_slot_blocks_patch"
+    test "$(shasum -a 256 "$msc_lean_upgrade_patch" | awk '{print $1}')" = "$msc_lean_upgrade_patch_sha256"
+    git -C "$build_source_dir" apply "$msc_lean_upgrade_patch"
+    test "$(shasum -a 256 "$msc_same_queue_patch" | awk '{print $1}')" = "$msc_same_queue_patch_sha256"
+    git -C "$build_source_dir" apply "$msc_same_queue_patch"
+    test "$(shasum -a 256 "$pipeline_cache_export_patch" | awk '{print $1}')" = "$pipeline_cache_export_patch_sha256"
+    git -C "$build_source_dir" apply "$pipeline_cache_export_patch"
+    test "$(shasum -a 256 "$msc_vertex_image_store_patch" | awk '{print $1}')" = "$msc_vertex_image_store_patch_sha256"
+    git -C "$build_source_dir" apply "$msc_vertex_image_store_patch"
+    test "$(shasum -a 256 "$msc_lean_default_patch" | awk '{print $1}')" = "$msc_lean_default_patch_sha256"
+    git -C "$build_source_dir" apply "$msc_lean_default_patch"
+    test "$(shasum -a 256 "$compiler_events_patch" | awk '{print $1}')" = "$compiler_events_patch_sha256"
+    git -C "$build_source_dir" apply --check "$compiler_events_patch"
+    git -C "$build_source_dir" apply "$compiler_events_patch"
+    test "$(shasum -a 256 "$graphics_key_patch" | awk '{print $1}')" = "$graphics_key_patch_sha256"
+    git -C "$build_source_dir" apply --check "$graphics_key_patch"
+    git -C "$build_source_dir" apply "$graphics_key_patch"
+    test "$(shasum -a 256 "$pipeline_futures_patch" | awk '{print $1}')" = "$pipeline_futures_patch_sha256"
+    git -C "$build_source_dir" apply --check "$pipeline_futures_patch"
+    git -C "$build_source_dir" apply "$pipeline_futures_patch"
+    test "$(shasum -a 256 "$pipeline_future_source" | awk '{print $1}')" = "$pipeline_future_source_sha256"
+    test "$(shasum -a 256 "$msc_futures_source" | awk '{print $1}')" = "$msc_futures_source_sha256"
+    cp "$pipeline_future_source" "$build_source_dir/src/kosmickrisp/vulkan/kk_pipeline_future.h"
+    cp "$msc_futures_source" "$build_source_dir/src/kosmickrisp/vulkan/kk_msc_futures.h"
+    test "$(shasum -a 256 "$msc_warm_workers_patch" | awk '{print $1}')" = "$msc_warm_workers_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_warm_workers_patch"
+    git -C "$build_source_dir" apply "$msc_warm_workers_patch"
+    test "$(shasum -a 256 "$msc_audit_patch" | awk '{print $1}')" = "$msc_audit_patch_sha256"
+    test "$(shasum -a 256 "$msc_audit_source" | awk '{print $1}')" = "$msc_audit_source_sha256"
+    git -C "$build_source_dir" apply --check "$msc_audit_patch"
+    git -C "$build_source_dir" apply "$msc_audit_patch"
+    cp "$msc_audit_source" "$build_source_dir/src/kosmickrisp/vulkan/kk_msc_audit.h"
+    test "$(shasum -a 256 "$msc_prune_patch" | awk '{print $1}')" = "$msc_prune_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_prune_patch"
+    git -C "$build_source_dir" apply "$msc_prune_patch"
+    test "$(shasum -a 256 "$draw_skip_patch" | awk '{print $1}')" = "$draw_skip_patch_sha256"
+    test "$(shasum -a 256 "$draw_skip_source" | awk '{print $1}')" = "$draw_skip_source_sha256"
+    git -C "$build_source_dir" apply --check "$draw_skip_patch"
+    git -C "$build_source_dir" apply "$draw_skip_patch"
+    cp "$draw_skip_source" "$build_source_dir/src/kosmickrisp/vulkan/kk_draw_skip.h"
+    test "$(shasum -a 256 "$compile_qos_patch" | awk '{print $1}')" = "$compile_qos_patch_sha256"
+    test "$(shasum -a 256 "$compile_qos_source" | awk '{print $1}')" = "$compile_qos_source_sha256"
+    git -C "$build_source_dir" apply --check "$compile_qos_patch"
+    git -C "$build_source_dir" apply "$compile_qos_patch"
+    cp "$compile_qos_source" "$build_source_dir/src/kosmickrisp/vulkan/kk_compile_qos.h"
+    test "$(shasum -a 256 "$observed_emulation_patch" | awk '{print $1}')" = "$observed_emulation_patch_sha256"
+    git -C "$build_source_dir" apply --check "$observed_emulation_patch"
+    git -C "$build_source_dir" apply "$observed_emulation_patch"
+    test "$(shasum -a 256 "$prewarm_completion_patch" | awk '{print $1}')" = "$prewarm_completion_patch_sha256"
+    git -C "$build_source_dir" apply --check "$prewarm_completion_patch"
+    git -C "$build_source_dir" apply "$prewarm_completion_patch"
+    test "$(shasum -a 256 "$title_gpl_patch" | awk '{print $1}')" = "$title_gpl_patch_sha256"
+    git -C "$build_source_dir" apply --check "$title_gpl_patch"
+    git -C "$build_source_dir" apply "$title_gpl_patch"
+    test "$(shasum -a 256 "$wait_reasons_patch" | awk '{print $1}')" = "$wait_reasons_patch_sha256"
+    git -C "$build_source_dir" apply --check "$wait_reasons_patch"
+    git -C "$build_source_dir" apply "$wait_reasons_patch"
+    test "$(shasum -a 256 "$occlusion_skip_patch" | awk '{print $1}')" = "$occlusion_skip_patch_sha256"
+    git -C "$build_source_dir" apply --check "$occlusion_skip_patch"
+    git -C "$build_source_dir" apply "$occlusion_skip_patch"
+    test "$(shasum -a 256 "$host_hot_path_patch" | awk '{print $1}')" = "$host_hot_path_patch_sha256"
+    git -C "$build_source_dir" apply --check "$host_hot_path_patch"
+    git -C "$build_source_dir" apply "$host_hot_path_patch"
+    test "$(shasum -a 256 "$msc_capacity_patch" | awk '{print $1}')" = "$msc_capacity_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_capacity_patch"
+    git -C "$build_source_dir" apply "$msc_capacity_patch"
+    test "$(shasum -a 256 "$msc_depth_clip_patch" | awk '{print $1}')" = "$msc_depth_clip_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_depth_clip_patch"
+    git -C "$build_source_dir" apply "$msc_depth_clip_patch"
+    test "$(shasum -a 256 "$msc_depth_clip_scope_patch" | awk '{print $1}')" = "$msc_depth_clip_scope_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_depth_clip_scope_patch"
+    git -C "$build_source_dir" apply "$msc_depth_clip_scope_patch"
+    test "$(shasum -a 256 "$msc_idle_workers_patch" | awk '{print $1}')" = "$msc_idle_workers_patch_sha256"
+    git -C "$build_source_dir" apply --check "$msc_idle_workers_patch"
+    git -C "$build_source_dir" apply "$msc_idle_workers_patch"
+    git -C "$build_source_dir" apply --check "$portable_air_patch"
+    git -C "$build_source_dir" apply "$portable_air_patch"
+    git -C "$build_source_dir" apply --check "$observed_memory_patch"
+    git -C "$build_source_dir" apply "$observed_memory_patch"
+    # Worker preparation changes scheduling only, not AIR identity.
+    # Observability doesn't change shader semantics. Pin 0147 in build.lock
+    # without invalidating existing converted stages solely for new logging.
+    msc_compiler_sha256=$(cat "$msc_patch" "$msc_graphics_patch" "$msc_descriptor_patch" "$msc_cache_patch" "$msc_graphics_io_patch" "$msc_vertex_patch" "$msc_sparse_patch" "$msc_address_patch" "$msc_pointer_patch" "$msc_coherence_patch" "$msc_address_vector_patch" "$msc_vertex_width_patch" "$msc_address_search_patch" "$msc_sparse_status_patch" "$msc_clip_admission_patch" "$msc_packed_vertex_patch" "$msc_vertex_clamp_patch" "$msc_dump_patch" | shasum -a 256 | awk '{print $1}')
+    msc_compiler_sha256=$(printf '%s\n' "$msc_compiler_sha256" "$msc_worker_patch_sha256" "$msc_worker_semantic_sha256" "$msc_min_lod_patch_sha256" "$msc_sampler_lod_patch_sha256" "$msc_cube_gradient_patch_sha256" "$msc_sparse_texel_patch_sha256" "$msc_null_texel_patch_sha256" "$msc_worker_fault_patch_sha256" "$msc_worker_rejection_patch_sha256" "$msc_worker_profile_patch_sha256" "$msc_vertex_recording_patch_sha256" "$msc_worker_reuse_patch_sha256" "$msc_gpl_push_patch_sha256" "$msc_shadow_parity_patch_sha256" "$msc_integer_blend_patch_sha256" "$msc_derivative_patch_sha256" "$msc_clip_distance_patch_sha256" "$msc_meta_msl_patch_sha256" "$msc_worker_pool_patch_sha256" "$msc_no_unroll_patch_sha256" "$msc_xfb_patch_sha256" "$msc_key_diagnostics_patch_sha256" "$msc_lean_patch_sha256" "$msc_descriptor_arena_patch_sha256" "$msc_pending_waits_patch_sha256" "$msc_slot_blocks_patch_sha256" "$msc_lean_upgrade_patch_sha256" "$msc_same_queue_patch_sha256" "$pipeline_cache_export_patch_sha256" "$msc_vertex_image_store_patch_sha256" "$msc_lean_default_patch_sha256" "$msc_prune_patch_sha256" "$observed_emulation_patch_sha256" "$msc_bundle_patch_sha256" "$msc_custom_border_patch_sha256" "$internal_metallib_patch_sha256" "$msc_sdk_manifest_sha256" | shasum -a 256 | awk '{print $1}')
+    # Heap region offsets are embedded in converted shaders.
+    msc_compiler_sha256=$(printf '%s\n' "$msc_compiler_sha256" "$msc_capacity_patch_sha256" | shasum -a 256 | awk '{print $1}')
+    # Dynamic clip conversion changes vertex DXIL/AIR semantics and runtime ABI.
+    msc_compiler_sha256=$(printf '%s\n' "$msc_compiler_sha256" "$msc_depth_clip_patch_sha256" | shasum -a 256 | awk '{print $1}')
+    msc_compiler_sha256=$(printf '%s\n' "$msc_compiler_sha256" "$msc_depth_clip_scope_patch_sha256" | shasum -a 256 | awk '{print $1}')
+    expected_changed_files=$(printf '%s\n' "$expected_changed_files" \
+        src/compiler/shader_info.h \
+        src/compiler/nir/nir.h src/compiler/nir/nir_clone.c src/compiler/nir/nir_serialize.c \
+        src/compiler/nir/nir_serialize.h \
+        src/vulkan/runtime/vk_nir.c src/vulkan/runtime/vk_pipeline_cache.c \
+        src/kosmickrisp/vulkan/kk_msc_lean.h src/kosmickrisp/vulkan/kk_msc_dump.h \
+        src/kosmickrisp/vulkan/kk_pipeline_future.h src/kosmickrisp/vulkan/kk_msc_futures.h \
+        src/kosmickrisp/vulkan/kk_msc_audit.h src/kosmickrisp/vulkan/kk_draw_skip.h \
+        src/kosmickrisp/vulkan/kk_compile_qos.h \
+        src/kosmickrisp/vulkan/kk_cmd_meta.c \
+        src/kosmickrisp/vulkan/kk_msc_worker.h src/kosmickrisp/vulkan/kk_msc_push.h \
+        src/kosmickrisp/vulkan/kk_msc_worker_transport.h \
+        src/kosmickrisp/compiler/msl_nir_lower_common.c \
+        src/kosmickrisp/vulkan/kk_nir_view_lod.h \
+        src/kosmickrisp/vulkan/kk_nir_lower_image_view_min_lod.c \
+        src/microsoft/compiler/dxil_internal.h \
+        src/microsoft/compiler/dxil_signature.c \
+        src/compiler/nir/nir_lower_readonly_images_to_tex.c \
+        src/microsoft/compiler/dxil_function.c src/microsoft/compiler/dxil_module.c \
+        src/microsoft/compiler/dxil_nir.c src/microsoft/compiler/nir_to_dxil.c \
+        src/microsoft/compiler/dxil_module.h src/microsoft/compiler/nir_to_dxil.h \
+        src/microsoft/spirv_to_dxil/dxil_spirv_nir.h \
+        src/microsoft/spirv_to_dxil/dxil_spirv_nir_lower_bindless.c \
+        src/kosmickrisp/vulkan/kk_descriptor_set.h \
+        src/kosmickrisp/vulkan/kk_cmd_dispatch.c \
+        src/kosmickrisp/vulkan/kk_msc.h src/kosmickrisp/vulkan/kk_msc.m \
+        src/kosmickrisp/vulkan/kk_msc_cache.h src/kosmickrisp/vulkan/kk_msc_vertex.h \
+        src/kosmickrisp/vulkan/kk_msc_sparse.h \
+        src/kosmickrisp/vulkan/kk_msc_custom_minmax.h \
+        src/kosmickrisp/vulkan/kk_msc_buffer_pointers.h \
+        src/kosmickrisp/vulkan/kk_msc_address_runtime.h src/kosmickrisp/vulkan/kk_msc_address_nir.h \
+        src/util/disk_cache.c src/util/disk_cache.h \
+        src/util/disk_cache_os.c src/util/disk_cache_os.h | LC_ALL=C sort -u)
+fi
+test "$(shasum -a 256 "$texture_usage_patch" | awk '{print $1}')" = "$texture_usage_patch_sha256"
+git -C "$build_source_dir" apply --check "$texture_usage_patch"
+git -C "$build_source_dir" apply "$texture_usage_patch"
+if test -z "$msc_sdk"; then
+    test "$(shasum -a 256 "$render_restart_patch" | awk '{print $1}')" = "$render_restart_patch_sha256"
+    git -C "$build_source_dir" apply "$render_restart_patch"
+fi
+timeline_patch="$project_dir/patches/kosmickrisp/0166-frame-timeline.patch"
+timeline_header="$project_dir/tools/limen_frame_timeline.h"
+test "$(shasum -a 256 "$timeline_patch" | awk '{print $1}')" = 83097c59790f89a67059f8542154a09a66e63f3147cb6d9f46424852883c18af || exit 1
+test "$(shasum -a 256 "$timeline_header" | awk '{print $1}')" = 50bf2905a9ec210cd42b4cc27753365f396cece5a743b72652e39663629eb126 || exit 1
+git -C "$build_source_dir" apply "$timeline_patch"
+cp "$timeline_header" "$build_source_dir/src/kosmickrisp/bridge/limen_frame_timeline.h"
+float_upload_patch="$project_dir/patches/kosmickrisp/0167-buffer-backed-float-uploads.patch"
+float_upload_patch_sha256=1a7c1f0f7ad8ce2ffedd9753c410b287e5f1df59c6a554cf54581c1d9220e0bc
+test "$(shasum -a 256 "$float_upload_patch" | awk '{print $1}')" = "$float_upload_patch_sha256" || exit 1
+# 0038 already keeps buffer-backed views 2D in the optional linear-input
+# profile. Its descriptor ABI stays intact; only the upload layout is shared.
+if test "$linear_attachments" = 1; then
+    git -C "$build_source_dir" apply --exclude=src/kosmickrisp/vulkan/kk_image_view.c --check "$float_upload_patch"
+    git -C "$build_source_dir" apply --exclude=src/kosmickrisp/vulkan/kk_image_view.c "$float_upload_patch"
+else
+    git -C "$build_source_dir" apply --check "$float_upload_patch"
+    git -C "$build_source_dir" apply "$float_upload_patch"
+fi
+# 0172 is rebased on the MSC patch set, which every product build uses.
+if test -n "$msc_sdk"; then
+    test "$(shasum -a 256 "$encoder_stats_patch" | awk '{print $1}')" = "$encoder_stats_patch_sha256" || {
+        printf '%s\n' 'KosmicKrisp encoder stats patch checksum mismatch' >&2
+        exit 1
+    }
+    git -C "$build_source_dir" apply --check "$encoder_stats_patch"
+    git -C "$build_source_dir" apply "$encoder_stats_patch"
+    if test "$index_unroll_test" = 1; then
+        test "$(shasum -a 256 "$index_unroll_test_patch" | awk '{print $1}')" = "$index_unroll_test_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$index_unroll_test_patch"
+        git -C "$build_source_dir" apply "$index_unroll_test_patch"
+    fi
+    test "$(shasum -a 256 "$tess_batch_patch" | awk '{print $1}')" = "$tess_batch_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$tess_batch_patch"
+    git -C "$build_source_dir" apply "$tess_batch_patch"
+    test "$(shasum -a 256 "$heap_samples_patch" | awk '{print $1}')" = "$heap_samples_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$heap_samples_patch"
+    git -C "$build_source_dir" apply "$heap_samples_patch"
+    test "$(shasum -a 256 "$tess_indirect_patch" | awk '{print $1}')" = "$tess_indirect_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$tess_indirect_patch"
+    git -C "$build_source_dir" apply "$tess_indirect_patch"
+    test "$(shasum -a 256 "$count_vertex_patch" | awk '{print $1}')" = "$count_vertex_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$count_vertex_patch"
+    git -C "$build_source_dir" apply "$count_vertex_patch"
+    test "$(shasum -a 256 "$msc_loop_patch" | awk '{print $1}')" = "$msc_loop_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$msc_loop_patch"
+    git -C "$build_source_dir" apply "$msc_loop_patch"
+    test "$(shasum -a 256 "$msc_draw_upload_patch" | awk '{print $1}')" = "$msc_draw_upload_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$msc_draw_upload_patch"
+    git -C "$build_source_dir" apply "$msc_draw_upload_patch"
+    test "$(shasum -a 256 "$unroll_vertex_patch" | awk '{print $1}')" = "$unroll_vertex_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$unroll_vertex_patch"
+    git -C "$build_source_dir" apply "$unroll_vertex_patch"
+    test "$(shasum -a 256 "$unroll_restart_patch" | awk '{print $1}')" = "$unroll_restart_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$unroll_restart_patch"
+    git -C "$build_source_dir" apply "$unroll_restart_patch"
+    test "$(shasum -a 256 "$msc_observed_patch" | awk '{print $1}')" = "$msc_observed_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$msc_observed_patch"
+    git -C "$build_source_dir" apply "$msc_observed_patch"
+    test "$(shasum -a 256 "$address_share_patch" | awk '{print $1}')" = "$address_share_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$address_share_patch"
+    git -C "$build_source_dir" apply "$address_share_patch"
+    test "$(shasum -a 256 "$coherent_patch" | awk '{print $1}')" = "$coherent_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$coherent_patch"
+    git -C "$build_source_dir" apply "$coherent_patch"
+    test "$(shasum -a 256 "$metal_async_patch" | awk '{print $1}')" = "$metal_async_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$metal_async_patch"
+    git -C "$build_source_dir" apply "$metal_async_patch"
+    test "$(shasum -a 256 "$future_msl_cache_patch" | awk '{print $1}')" = "$future_msl_cache_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$future_msl_cache_patch"
+    git -C "$build_source_dir" apply "$future_msl_cache_patch"
+    test "$(shasum -a 256 "$lazy_descriptor_patch" | awk '{print $1}')" = "$lazy_descriptor_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$lazy_descriptor_patch"
+    git -C "$build_source_dir" apply "$lazy_descriptor_patch"
+    test "$(shasum -a 256 "$loader_pool_patch" | awk '{print $1}')" = "$loader_pool_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$loader_pool_patch"
+    git -C "$build_source_dir" apply "$loader_pool_patch"
+    test "$(shasum -a 256 "$relaxed_math_patch" | awk '{print $1}')" = "$relaxed_math_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$relaxed_math_patch"
+    git -C "$build_source_dir" apply "$relaxed_math_patch"
+    test "$(shasum -a 256 "$lean_reduction_patch" | awk '{print $1}')" = "$lean_reduction_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$lean_reduction_patch"
+    git -C "$build_source_dir" apply "$lean_reduction_patch"
+    test "$(shasum -a 256 "$static_vertex_patch" | awk '{print $1}')" = "$static_vertex_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$static_vertex_patch"
+    git -C "$build_source_dir" apply "$static_vertex_patch"
+    test "$(shasum -a 256 "$buffer_checks_patch" | awk '{print $1}')" = "$buffer_checks_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$buffer_checks_patch"
+    git -C "$build_source_dir" apply "$buffer_checks_patch"
+    test "$(shasum -a 256 "$upload_blocks_patch" | awk '{print $1}')" = "$upload_blocks_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$upload_blocks_patch"
+    git -C "$build_source_dir" apply "$upload_blocks_patch"
+    test "$(shasum -a 256 "$residency_change_patch" | awk '{print $1}')" = "$residency_change_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$residency_change_patch"
+    git -C "$build_source_dir" apply "$residency_change_patch"
+    test "$(shasum -a 256 "$draw_root_patch" | awk '{print $1}')" = "$draw_root_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$draw_root_patch"
+    git -C "$build_source_dir" apply "$draw_root_patch"
+    test "$(shasum -a 256 "$pending_park_patch" | awk '{print $1}')" = "$pending_park_patch_sha256" || exit 1
+    git -C "$build_source_dir" apply --check "$pending_park_patch"
+    git -C "$build_source_dir" apply "$pending_park_patch"
+    if test "$packed_draw_candidate" = 1; then
+        test "$(shasum -a 256 "$packed_draw_patch" | awk '{print $1}')" = "$packed_draw_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$packed_draw_patch"
+        git -C "$build_source_dir" apply "$packed_draw_patch"
+    fi
+    expected_changed_files=$(printf '%s\n' "$expected_changed_files" src/kosmickrisp/vulkan/kk_event.c | LC_ALL=C sort -u)
+    expected_changed_files=$(printf '%s\n' "$expected_changed_files" src/kosmickrisp/libkk/kk_tessellation.cl | LC_ALL=C sort -u)
+    if test "$gpu_trigger_test" = 1; then
+        test "$(shasum -a 256 "$gpu_trigger_patch" | awk '{print $1}')" = "$gpu_trigger_patch_sha256" || exit 1
+        test "$(shasum -a 256 "$gpu_trigger_header" | awk '{print $1}')" = "$gpu_trigger_header_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$gpu_trigger_patch"
+        git -C "$build_source_dir" apply "$gpu_trigger_patch"
+        test "$(shasum -a 256 "$tess_capture_patch" | awk '{print $1}')" = "$tess_capture_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$tess_capture_patch"
+        git -C "$build_source_dir" apply "$tess_capture_patch"
+        test "$(shasum -a 256 "$counter_capture_patch" | awk '{print $1}')" = "$counter_capture_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$counter_capture_patch"
+        git -C "$build_source_dir" apply "$counter_capture_patch"
+        test "$(shasum -a 256 "$archive_capture_patch" | awk '{print $1}')" = "$archive_capture_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$archive_capture_patch"
+        git -C "$build_source_dir" apply "$archive_capture_patch"
+        cp "$gpu_trigger_header" "$build_source_dir/src/kosmickrisp/bridge/limen_gpu_trigger.h"
+        expected_changed_files=$(printf '%s\n' "$expected_changed_files" src/kosmickrisp/bridge/limen_gpu_trigger.h src/kosmickrisp/bridge/mtl_device.m src/kosmickrisp/bridge/mtl_command_buffer.m | LC_ALL=C sort -u)
+        OBJCFLAGS="${OBJCFLAGS:-} -DLIMEN_KK_TEST_GPU_TRIGGER=1"
+    else
+        test "$(shasum -a 256 "$tess_batch64_patch" | awk '{print $1}')" = "$tess_batch64_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$tess_batch64_patch"
+        git -C "$build_source_dir" apply "$tess_batch64_patch"
+    fi
+    if test "$packed_draw_candidate" = 0; then
+        test "$(shasum -a 256 "$msc_bind_cache_patch" | awk '{print $1}')" = "$msc_bind_cache_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$msc_bind_cache_patch"
+        git -C "$build_source_dir" apply "$msc_bind_cache_patch"
+        test "$(shasum -a 256 "$msc_partial_bind_patch" | awk '{print $1}')" = "$msc_partial_bind_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$msc_partial_bind_patch"
+        git -C "$build_source_dir" apply "$msc_partial_bind_patch"
+        test "$(shasum -a 256 "$compute_overlap_patch" | awk '{print $1}')" = "$compute_overlap_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$compute_overlap_patch"
+        git -C "$build_source_dir" apply "$compute_overlap_patch"
+        test "$(shasum -a 256 "$msc_raster_reuse_patch" | awk '{print $1}')" = "$msc_raster_reuse_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$msc_raster_reuse_patch"
+        git -C "$build_source_dir" apply "$msc_raster_reuse_patch"
+        test "$(shasum -a 256 "$msc_grouped_vertex_patch" | awk '{print $1}')" = "$msc_grouped_vertex_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$msc_grouped_vertex_patch"
+        git -C "$build_source_dir" apply "$msc_grouped_vertex_patch"
+        test "$(shasum -a 256 "$msc_defer_vertex_root_patch" | awk '{print $1}')" = "$msc_defer_vertex_root_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$msc_defer_vertex_root_patch"
+        git -C "$build_source_dir" apply "$msc_defer_vertex_root_patch"
+        test "$(shasum -a 256 "$msc_push_only_reuse_patch" | awk '{print $1}')" = "$msc_push_only_reuse_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$msc_push_only_reuse_patch"
+        git -C "$build_source_dir" apply "$msc_push_only_reuse_patch"
+        test "$(shasum -a 256 "$vertex_stage_release_patch" | awk '{print $1}')" = "$vertex_stage_release_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$vertex_stage_release_patch"
+        git -C "$build_source_dir" apply "$vertex_stage_release_patch"
+        test "$(shasum -a 256 "$defer_query_writes_patch" | awk '{print $1}')" = "$defer_query_writes_patch_sha256" || exit 1
+        git -C "$build_source_dir" apply --check "$defer_query_writes_patch"
+        git -C "$build_source_dir" apply "$defer_query_writes_patch"
+        expected_changed_files=$(printf '%s\n' "$expected_changed_files" \
+            src/kosmickrisp/vulkan/kk_buffer.c src/kosmickrisp/vulkan/kk_buffer.h \
+            src/kosmickrisp/vulkan/kk_cmd_buffer.c src/kosmickrisp/vulkan/kk_cmd_buffer.h \
+            src/kosmickrisp/vulkan/kk_cmd_dispatch.c src/kosmickrisp/vulkan/kk_compute_overlap_runtime.h \
+            src/kosmickrisp/vulkan/kk_device.c src/kosmickrisp/vulkan/kk_device.h \
+            src/kosmickrisp/vulkan/kk_image_view.c src/kosmickrisp/vulkan/kk_image_view.h \
+            src/kosmickrisp/vulkan/kk_query_pool.c | LC_ALL=C sort -u)
+    fi
+    expected_changed_files=$(printf '%s\n' "$expected_changed_files" src/kosmickrisp/vulkan/kk_encoder_stats.h src/kosmickrisp/vulkan/kk_cmd_dispatch.c)
+fi
+expected_changed_files=$(printf '%s\n' "$expected_changed_files" src/kosmickrisp/bridge/mtl_command_queue.m src/kosmickrisp/bridge/limen_frame_timeline.h src/vulkan/runtime/vk_queue.c | LC_ALL=C sort -u)
+git -C "$build_source_dir" diff --check
+actual_changed_files=$(
+    {
+        git -C "$build_source_dir" diff --name-only
+        git -C "$build_source_dir" ls-files --others --exclude-standard
+    } | LC_ALL=C sort
+)
+test "$actual_changed_files" = "$expected_changed_files" || {
+    printf '%s\n' 'KosmicKrisp patch changed an unexpected Mesa file' >&2
+    exit 1
+}
+else
+    test -z "$(git -C "$build_source_dir" status --porcelain)" || exit 1
+fi
+
+missing=''
+for command in cmake pkg-config python3; do
+    command -v "$command" >/dev/null 2>&1 || missing="$missing $command"
+done
+command -v meson >/dev/null 2>&1 || missing="$missing meson>=1.9.1"
+command -v ninja >/dev/null 2>&1 || missing="$missing ninja"
+command -v llvm-config >/dev/null 2>&1 || missing="$missing llvm-config>=20.1.8"
+command -v spirv-as >/dev/null 2>&1 || missing="$missing spirv-tools"
+pkg-config --exists LLVMSPIRVLib 2>/dev/null || missing="$missing spirv-llvm-translator"
+for module in mako packaging yaml; do
+    python3 -c "import $module" >/dev/null 2>&1 || missing="$missing python:$module"
+done
+if test -n "$missing"; then
+    printf '%s\n' 'KosmicKrisp build is intentionally fail-closed: missing pinned build prerequisites:' >&2
+    printf '  %s\n' "$missing" >&2
+    printf '%s\n' 'Mesa requires LLVM and spirv-llvm-translator for this driver; Limen does not install Homebrew packages or use system Vulkan state.' >&2
+    exit 1
+fi
+
+mkdir -p "$output_dir"
+limen_native_flags "$build_source_dir" "$build_dir"
+set -- --output "$output_dir/codegen-identity.json"
+if test "$packed_draw_candidate" = 1; then set -- "$@" --packed-draw-candidate; fi
+codegen_identity=$(python3 "$project_dir/tools/kk_codegen_identity.py" "$@")
+if test "$upstream_pin_control" = 1; then
+    codegen_identity=upstream-pin-control
+    printf '{"profile":"upstream-pin-control","mesa_revision":"%s","local_patches":[]}\n' "$mesa_revision" > "$output_dir/codegen-identity.json"
+fi
+CFLAGS="$CFLAGS -DLIMEN_KK_CODEGEN_ID=$codegen_identity"
+OBJCFLAGS="$OBJCFLAGS -DLIMEN_KK_CODEGEN_ID=$codegen_identity"
+# AIR and PSO namespaces share one declared compatibility boundary.
+msc_compiler_sha256=$codegen_identity
+set --
+if test -n "$msc_sdk"; then
+    set -- -Dspirv-to-dxil=true "-Dobjc_args=$OBJCFLAGS -I$msc_sdk/include" \
+        "-Dc_args=$CFLAGS -DLIMEN_KK_MSC_PATCH_SHA256=$msc_compiler_sha256"
+fi
+meson setup "$build_dir" "$build_source_dir" \
+    -Dc_args="$CFLAGS" -Dcpp_args="$CXXFLAGS" -Dobjc_args="$OBJCFLAGS" \
+    --buildtype="$build_type" -Dplatforms=macos -Dvulkan-drivers=kosmickrisp \
+    -Dgallium-drivers= -Dopengl=false -Dzstd=disabled --prefer-static \
+    --prefix "$stage_dir" "$@"
+meson compile -C "$build_dir" -j "$jobs"
+meson install -C "$build_dir"
+
+manifest=$(find "$stage_dir" -type f -name '*kosmickrisp*.json' -print | head -n 1)
+test -n "$manifest" || { printf '%s\n' 'KosmicKrisp build did not install an ICD manifest' >&2; exit 1; }
+driver=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["ICD"]["library_path"])' "$manifest")
+case "$driver" in *MoltenVK*|*moltenvk*) printf '%s\n' 'refusing a KosmicKrisp build whose ICD points at MoltenVK' >&2; exit 1;; esac
+manifest_dir=$(dirname "$manifest")
+case "$driver" in /*) driver_path=$driver;; *) driver_path="$manifest_dir/$driver";; esac
+test -f "$driver_path" || { printf '%s\n' "KosmicKrisp ICD library is missing: $driver_path" >&2; exit 1; }
+test "$(lipo -archs "$driver_path")" = arm64 || { printf '%s\n' 'KosmicKrisp ICD is not ARM64-only' >&2; exit 1; }
+
+spirv_tools_dependency=$(otool -L "$driver_path" | awk '$1 ~ /\/libSPIRV-Tools\.dylib$/ { print $1; exit }')
+test -n "$spirv_tools_dependency" || { printf '%s\n' 'KosmicKrisp ICD does not declare the expected SPIR-V Tools dependency' >&2; exit 1; }
+test -f "$spirv_tools_dependency" || { printf '%s\n' "SPIR-V Tools dependency is missing: $spirv_tools_dependency" >&2; exit 1; }
+test "$(lipo -archs "$spirv_tools_dependency")" = arm64 || { printf '%s\n' 'SPIR-V Tools dependency is not ARM64-only' >&2; exit 1; }
+
+final_lib_dir="$output_dir/lib"
+final_manifest="$output_dir/icd.d/kosmickrisp_mesa_icd.aarch64.json"
+final_driver="$final_lib_dir/$(basename "$driver_path")"
+final_spirv_tools="$final_lib_dir/libSPIRV-Tools.dylib"
+rm -rf "$final_lib_dir" "$output_dir/icd.d"
+rm -f "$output_dir/$(basename "$driver_path")"
+mkdir -p "$final_lib_dir" "$output_dir/icd.d"
+install -m 0755 "$driver_path" "$final_driver"
+install -m 0755 "$spirv_tools_dependency" "$final_spirv_tools"
+
+install_name_tool -id '@rpath/libSPIRV-Tools.dylib' "$final_spirv_tools"
+install_name_tool -id '@rpath/libvulkan_kosmickrisp.dylib' "$final_driver"
+install_name_tool -change "$spirv_tools_dependency" '@loader_path/libSPIRV-Tools.dylib' "$final_driver"
+codesign --force --sign - "$final_spirv_tools" >/dev/null
+codesign --force --sign - "$final_driver" >/dev/null
+
+python3 - "$manifest" "$final_manifest" "../lib/$(basename "$driver_path")" <<'PY'
+import json
+import sys
+source, destination, relative_driver = sys.argv[1:]
+data = json.load(open(source, encoding="utf-8"))
+data["ICD"]["library_path"] = relative_driver
+with open(destination, "w", encoding="utf-8") as stream:
+    json.dump(data, stream, indent=4, sort_keys=True)
+    stream.write("\n")
+PY
+
+case "$(cat "$final_manifest")" in *MoltenVK*|*moltenvk*|*kosmickrisp-stage*) printf '%s\n' 'refusing a non-relocatable or fallback KosmicKrisp manifest' >&2; exit 1;; esac
+if otool -L "$final_driver" | grep -E '/opt/homebrew|kosmickrisp-stage' >/dev/null; then
+    printf '%s\n' 'KosmicKrisp ICD retains a build-machine dependency' >&2
+    otool -L "$final_driver" >&2
+    exit 1
+fi
+codesign --verify --strict "$final_spirv_tools"
+codesign --verify --strict "$final_driver"
+
+if test -n "$msc_sdk"; then
+    mkdir -p "$output_dir/bin"
+    cc $CFLAGS -arch arm64 -O2 -Wall -Wextra -Werror "$msc_worker_source" -o "$output_dir/bin/limen-msc-compile-worker"
+    test "$(lipo -archs "$output_dir/bin/limen-msc-compile-worker")" = arm64
+    codesign --force --sign - "$output_dir/bin/limen-msc-compile-worker"
+    codesign --verify --strict "$output_dir/bin/limen-msc-compile-worker"
+    # The converter is copied after relocation and our own signing passes.
+    python3 "$msc_bundler" stage-driver --sdk "$msc_sdk" --root "$output_dir"
+fi
+if test "$upstream_pin_control" = 1; then
+    {
+        printf 'mesa_revision=%s\nprofile=upstream-pin-control\nlocal_patches=none\narchitecture=arm64\n' "$mesa_revision"
+        printf 'builder_sha256=%s\n' "$(shasum -a 256 "$0" | awk '{print $1}')"
+    } > "$output_dir/build.lock"
+    (cd "$output_dir" && shasum -a 256 icd.d/*.json lib/*.dylib codegen-identity.json > artifacts.sha256)
+    exit 0
+fi
+# Retain the generated program/toolchain identities before the temporary build exits.
+cp "$build_dir/src/kosmickrisp/libkk/libkk_metallib.json" "$output_dir/libkk-metallib.json"
+
+{
+    printf 'mesa_revision=%s\n' "$mesa_revision"
+    printf 'meson_buildtype=%s\n' "$build_type"
+    printf 'frame_timeline_patch_sha256=%s\n' "$(shasum -a 256 "$timeline_patch" | awk '{print $1}')"
+    printf 'frame_timeline_header_sha256=%s\n' "$(shasum -a 256 "$timeline_header" | awk '{print $1}')"
+    printf 'buffer_backed_float_upload_patch_sha256=%s\n' "$float_upload_patch_sha256"
+    printf 'buffer_backed_float_upload_default=off\n'
+    printf 'kosmickrisp_patch_set=%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' "$patch1_name" "$patch20_name" "$patch21_name" "$patch3_name" "$patch4_name" "$patch5_name" "$patch6_name" "$patch7_name" "$patch8_name" "$patch10_name" "$patch11_name" "$patch12_name" "$patch13_name" "$patch15_name" "$patch30_name" "$patch31_name" "$patch32_name" "$patch34_name" "$patch35_name" "$patch36_name"
+    printf 'steamac_patch_set=0050,0051,0052,0053,0054,0055,0056,0057,0058,0059,0060,0061,0062,0063,0064,0065,0066\n'
+    printf 'kosmickrisp_mtlbuffer_patch_sha256=%s\n' "$patch1_sha256"
+    printf 'kosmickrisp_legacy_metal_export_patch_sha256=%s\n' "$patch20_sha256"
+    printf 'kosmickrisp_host_pointer_device_local_patch_sha256=%s\n' "$patch21_sha256"
+    printf 'kosmickrisp_triangle_line_patch_sha256=%s\n' "$patch3_sha256"
+    printf 'kosmickrisp_polygon_point_patch_sha256=%s\n' "$patch4_sha256"
+    printf 'kosmickrisp_polygon_point_bounded_patch_sha256=%s\n' "$patch5_sha256"
+    printf 'kosmickrisp_polygon_point_general_patch_sha256=%s\n' "$patch6_sha256"
+    printf 'kosmickrisp_fill_mode_nonsolid_advertisement_patch_sha256=%s\n' "$patch7_sha256"
+    printf 'kosmickrisp_msaa_sampled_view_residency_patch_sha256=%s\n' "$patch8_sha256"
+    printf 'kosmickrisp_geometry_shader_upstream_mr_44786_patch_sha256=%s\n' "$patch10_sha256"
+    printf 'kosmickrisp_transform_feedback_patch_sha256=%s\n' "$patch11_sha256"
+    printf 'kosmickrisp_pipeline_statistics_query_patch_sha256=%s\n' "$patch12_sha256"
+    printf 'kosmickrisp_dynamic_rendering_unused_attachments_patch_sha256=%s\n' "$patch13_sha256"
+    printf 'kosmickrisp_single_texel_alignment_patch_sha256=%s\n' "$patch15_sha256"
+    printf 'kosmickrisp_host_transfer_device_local_images_patch_sha256=%s\n' "$patch30_sha256"
+    printf 'kosmickrisp_pad_dual_source_blend_color_patch_sha256=%s\n' "$patch31_sha256"
+    printf 'kosmickrisp_batch_pipeline_statistics_patch_sha256=%s\n' "$patch32_sha256"
+    printf 'kosmickrisp_large_bo_reuse_patch_sha256=%s\n' "$patch34_sha256"
+    printf 'kosmickrisp_semaphore_dependency_patch_sha256=%s\n' "$patch35_sha256"
+    printf 'kosmickrisp_empty_submit_residency_patch_sha256=%s\n' "$patch36_sha256"
+    printf 'kosmickrisp_compilation_patch=0039-compilation-concurrency-and-vertex-subgroups.patch\n'
+    printf 'kosmickrisp_compilation_patch_sha256=%s\n' "$patch39_sha256"
+    printf 'kosmickrisp_vertex_subgroup_patch=0040-vertex-subgroup-compatibility.patch\n'
+    printf 'kosmickrisp_vertex_subgroup_patch_sha256=%s\n' "$patch40_sha256"
+    printf 'kosmickrisp_native_integer_subgroups_patch_sha256=%s\n' "$native_integer_subgroups_patch_sha256"
+    printf 'kosmickrisp_gpl_patch=0041-gpl-retained-state-opt-in.patch\n'
+    printf 'kosmickrisp_gpl_patch_sha256=%s\n' "$patch41_sha256"
+    printf 'kosmickrisp_gpl_policy=opt-in-LIMEN_KK_GPL-1-binary-bodies-counted-fallback-no-fast-link\n'
+    printf 'kosmickrisp_gpl_feedback_patch=0042-gpl-cache-feedback-and-interpolation.patch\n'
+    printf 'kosmickrisp_gpl_feedback_patch_sha256=%s\n' "$patch42_sha256"
+    printf 'kosmickrisp_metal_cache_patch_sha256=%s\n' "$patch43_sha256"
+    printf 'kosmickrisp_metal_cache_header_sha256=%s\n' "$metal_cache_header_sha256"
+    printf 'kosmickrisp_metal_capture_header_sha256=%s\n' "$metal_capture_header_sha256"
+    printf 'kosmickrisp_metal_source_header_sha256=%s\n' "$metal_source_header_sha256"
+    printf 'kosmickrisp_metal_flexible_header_sha256=%s\n' "$metal_flexible_header_sha256"
+    printf 'kosmickrisp_fragment_helper_varying_patch_sha256=%s\n' "$patch44_sha256"
+    printf 'kosmickrisp_gpl_body_abi_patch_sha256=%s\n' "$patch45_sha256"
+    printf 'kosmickrisp_gpl_driver_integration_patch_sha256=%s\n' "$patch46_sha256"
+    printf 'kosmickrisp_gpl_discard_wrapper_patch_sha256=%s\n' "$patch47_sha256"
+    printf 'kosmickrisp_gpl_outputless_effects_patch_sha256=%s\n' "$patch48_sha256"
+    printf 'kosmickrisp_gpl_sample_position_archive_keys_patch_sha256=%s\n' "$patch49_sha256"
+    printf 'kosmickrisp_gpl_binary_bodies_policy=opt-in-counted-fallback-no-fast-link\n'
+    printf 'kosmickrisp_linear_attachments=%s\n' "$linear_attachments"
+    if test "$linear_attachments" = 1; then
+        printf 'kosmickrisp_extra_patch_set=0037-upstream-linear-attachments.patch,0038-linear-input-typed-read.patch\n'
+        printf 'kosmickrisp_linear_attachments_patch_sha256=%s\n' "$patch37_sha256"
+        printf 'kosmickrisp_linear_attachments_upstream_commit=7047961ada881301fc35a3a2c605b79a73dce23b\n'
+        printf 'kosmickrisp_linear_input_read_patch_sha256=%s\n' "$patch38_sha256"
+    fi
+    printf 'kosmickrisp_mip_tail=%s\n' "$mip_tail"
+    if test "$mip_tail" = 1; then
+        printf 'kosmickrisp_mip_tail_patch=0071-upstream-mip-tail-fixes-rebased.patch\n'
+        printf 'kosmickrisp_mip_tail_patch_sha256=%s\n' "$patch71_sha256"
+        printf 'kosmickrisp_mip_tail_upstream_commits=1b75efe0014c0d71163a01589bafb510460e7049,335d5698dca1d1b9d11ef18cf5f523cc0f7f58fb\n'
+    fi
+    printf 'steamac_patch_50_sha256=%s\n' "$patch50_sha256"
+    printf 'steamac_patch_51_sha256=%s\n' "$patch51_sha256"
+    printf 'steamac_patch_52_sha256=%s\n' "$patch52_sha256"
+    printf 'steamac_patch_53_sha256=%s\n' "$patch53_sha256"
+    printf 'steamac_patch_54_sha256=%s\n' "$patch54_sha256"
+    printf 'steamac_patch_55_sha256=%s\n' "$patch55_sha256"
+    printf 'steamac_patch_56_sha256=%s\n' "$patch56_sha256"
+    printf 'steamac_patch_57_sha256=%s\n' "$patch57_sha256"
+    printf 'steamac_patch_58_sha256=%s\n' "$patch58_sha256"
+    printf 'steamac_patch_59_sha256=%s\n' "$patch59_sha256"
+    printf 'steamac_patch_60_sha256=%s\n' "$patch60_sha256"
+    printf 'steamac_patch_61_sha256=%s\n' "$patch61_sha256"
+    printf 'steamac_patch_62_sha256=%s\n' "$patch62_sha256"
+    printf 'steamac_patch_63_sha256=%s\n' "$patch63_sha256"
+    printf 'steamac_patch_64_sha256=%s\n' "$patch64_sha256"
+    printf 'steamac_patch_65_sha256=%s\n' "$patch65_sha256"
+    printf 'steamac_patch_66_sha256=%s\n' "$patch66_sha256"
+    printf 'kosmickrisp_pre_render_unroll=%s\n' "$pre_render_unroll"
+    if test "$pre_render_unroll" = 1; then
+        printf 'pre_render_unroll_patch_sha256=%s\n' "$patch68_sha256"
+    fi
+    printf 'sparse_strict_guard_sha256=%s\n' "$patch69_sha256"
+    printf 'metal_wsi_submit_handoff_patch_sha256=%s\n' "$patch70_sha256"
+    printf 'render_restart_patch_sha256=%s\n' "$render_restart_patch_sha256"
+    printf 'metal_cache_request_logging_patch_sha256=%s\n' "$patch72_sha256"
+    printf 'gpl_driver_request_logging_patch_sha256=%s\n' "$patch73_sha256"
+    printf 'timeline_allocation_failure_patch_sha256=%s\n' "$patch74_sha256"
+    printf 'source_library_reuse_patch_sha256=%s\n' "$patch77_sha256"
+    printf 'texture_usage_45226_patch_sha256=%s\n' "$texture_usage_patch_sha256"
+    printf 'internal_metallib_patch_sha256=%s\n' "$internal_metallib_patch_sha256"
+    printf 'internal_metallib_manifest_sha256=%s\n' "$(shasum -a 256 "$output_dir/libkk-metallib.json" | awk '{print $1}')"
+    printf 'internal_metallib_policy=build-time-metal4.0-macos26.0-no-runtime-source-fallback\n'
+    printf 'sparse_strict_policy=experimental-only-MESA_KK_EXPERIMENTAL-sparse_non_resident_strict\n'
+    printf 'sparse_depth_guard_sha256=%s\n' "$patch67_sha256"
+    printf 'steamac_origin=fxgl/steamac@6ef3992d869e41291bb2841bef2e71ae318d2a02\n'
+    printf 'retired_patch_set=0014,0016,0033\n'
+    if test -n "$msc_sdk"; then
+        printf 'msc_prototype_patch_sha256=%s\n' "$msc_patch_sha256"
+        printf 'msc_graphics_patch_sha256=%s\n' "$msc_graphics_patch_sha256"
+        printf 'msc_descriptor_patch_sha256=%s\n' "$msc_descriptor_patch_sha256"
+        printf 'msc_cache_patch_sha256=%s\n' "$msc_cache_patch_sha256"
+        printf 'msc_graphics_io_patch_sha256=%s\n' "$msc_graphics_io_patch_sha256"
+        printf 'msc_vertex_pulling_patch_sha256=%s\n' "$msc_vertex_patch_sha256"
+        printf 'msc_sparse_resources_patch_sha256=%s\n' "$msc_sparse_patch_sha256"
+        printf 'msc_buffer_address_patch_sha256=%s\n' "$msc_address_patch_sha256"
+        printf 'msc_buffer_pointer_shapes_patch_sha256=%s\n' "$msc_pointer_patch_sha256"
+        printf 'msc_buffer_coherence_patch_sha256=%s\n' "$msc_coherence_patch_sha256"
+        printf 'msc_address_vector_lookup_patch_sha256=%s\n' "$msc_address_vector_patch_sha256"
+        printf 'msc_vertex_full_width_patch_sha256=%s\n' "$msc_vertex_width_patch_sha256"
+        printf 'msc_address_prefix_search_patch_sha256=%s\n' "$msc_address_search_patch_sha256"
+        printf 'msc_sparse_status_patch_sha256=%s\n' "$msc_sparse_status_patch_sha256"
+        printf 'msc_clip_admission_patch_sha256=%s\n' "$msc_clip_admission_patch_sha256"
+        printf 'msc_packed_ufloat_vertex_patch_sha256=%s\n' "$msc_packed_vertex_patch_sha256"
+        printf 'msc_vertex_clamp_width_patch_sha256=%s\n' "$msc_vertex_clamp_patch_sha256"
+        printf 'msc_failure_capture_patch_sha256=%s\n' "$msc_dump_patch_sha256"
+        printf 'msc_isolated_compilation_patch_sha256=%s\n' "$msc_worker_patch_sha256"
+        printf 'msc_worker_fault_containment_patch_sha256=%s\n' "$msc_worker_fault_patch_sha256"
+        printf 'msc_worker_rejection_validation_patch_sha256=%s\n' "$msc_worker_rejection_patch_sha256"
+        printf 'msc_worker_qos_profile_patch_sha256=%s\n' "$msc_worker_profile_patch_sha256"
+        printf 'msc_vertex_recording_patch_sha256=%s\n' "$msc_vertex_recording_patch_sha256"
+        printf 'msc_worker_reuse_patch_sha256=%s\n' "$msc_worker_reuse_patch_sha256"
+        printf 'msc_gpl_push_patch_sha256=%s\n' "$msc_gpl_push_patch_sha256"
+        printf 'msc_shadow_parity_patch_sha256=%s\n' "$msc_shadow_parity_patch_sha256"
+        printf 'msc_integer_blend_patch_sha256=%s\n' "$msc_integer_blend_patch_sha256"
+        printf 'msc_derivative_patch_sha256=%s\n' "$msc_derivative_patch_sha256"
+        printf 'msc_clip_distance_patch_sha256=%s\n' "$msc_clip_distance_patch_sha256"
+        printf 'msc_meta_msl_patch_sha256=%s\n' "$msc_meta_msl_patch_sha256"
+        printf 'msc_worker_pool_patch_sha256=%s\n' "$msc_worker_pool_patch_sha256"
+        printf 'msc_warm_workers_patch_sha256=%s\n' "$msc_warm_workers_patch_sha256"
+        printf 'msc_audit_patch_sha256=%s\n' "$msc_audit_patch_sha256"
+        printf 'msc_audit_source_sha256=%s\n' "$msc_audit_source_sha256"
+        printf 'msc_prune_patch_sha256=%s\n' "$msc_prune_patch_sha256"
+        printf 'msc_no_unroll_patch_sha256=%s\n' "$msc_no_unroll_patch_sha256"
+        printf 'msc_xfb_admission_patch_sha256=%s\n' "$msc_xfb_patch_sha256"
+        printf 'msc_key_diagnostics_patch_sha256=%s\n' "$msc_key_diagnostics_patch_sha256"
+        printf 'msc_lean_emulation_patch_sha256=%s\n' "$msc_lean_patch_sha256"
+        printf 'msc_descriptor_arena_patch_sha256=%s\n' "$msc_descriptor_arena_patch_sha256"
+        printf 'msc_pending_waits_patch_sha256=%s\n' "$msc_pending_waits_patch_sha256"
+        printf 'msc_slot_blocks_patch_sha256=%s\n' "$msc_slot_blocks_patch_sha256"
+        printf 'msc_lean_upgrade_patch_sha256=%s\n' "$msc_lean_upgrade_patch_sha256"
+        printf 'msc_same_queue_patch_sha256=%s\n' "$msc_same_queue_patch_sha256"
+        printf 'pipeline_cache_export_patch_sha256=%s\n' "$pipeline_cache_export_patch_sha256"
+        printf 'msc_vertex_image_store_patch_sha256=%s\n' "$msc_vertex_image_store_patch_sha256"
+        printf 'msc_lean_default_patch_sha256=%s\n' "$msc_lean_default_patch_sha256"
+        printf 'msc_lean_default=1\n'
+        printf 'compiler_events_patch_sha256=%s\n' "$compiler_events_patch_sha256"
+        printf 'graphics_key_patch_sha256=%s\n' "$graphics_key_patch_sha256"
+        printf 'pipeline_futures_patch_sha256=%s\n' "$pipeline_futures_patch_sha256"
+        printf 'pipeline_future_source_sha256=%s\n' "$pipeline_future_source_sha256"
+        printf 'msc_futures_source_sha256=%s\n' "$msc_futures_source_sha256"
+        printf 'draw_skip_patch_sha256=%s\n' "$draw_skip_patch_sha256"
+        printf 'draw_skip_source_sha256=%s\n' "$draw_skip_source_sha256"
+        printf 'compile_qos_patch_sha256=%s\n' "$compile_qos_patch_sha256"
+        printf 'compile_qos_source_sha256=%s\n' "$compile_qos_source_sha256"
+        printf 'observed_emulation_patch_sha256=%s\n' "$observed_emulation_patch_sha256"
+        printf 'prewarm_completion_patch_sha256=%s\n' "$prewarm_completion_patch_sha256"
+        printf 'title_gpl_patch_sha256=%s\n' "$title_gpl_patch_sha256"
+        printf 'wait_reasons_patch_sha256=%s\n' "$wait_reasons_patch_sha256"
+        printf 'occlusion_skip_patch_sha256=%s\n' "$occlusion_skip_patch_sha256"
+        printf 'host_hot_path_patch_sha256=%s\n' "$host_hot_path_patch_sha256"
+        printf 'msc_capacity_patch_sha256=%s\n' "$msc_capacity_patch_sha256"
+        printf 'msc_depth_clip_patch_sha256=%s\n' "$msc_depth_clip_patch_sha256"
+        printf 'msc_depth_clip_scope_patch_sha256=%s\n' "$msc_depth_clip_scope_patch_sha256"
+        printf 'msc_idle_workers_patch_sha256=%s\n' "$msc_idle_workers_patch_sha256"
+        printf 'msc_idle_workers_policy=45-seconds-idle-only-demand-restart\n'
+        printf 'msc_worker_start_policy=compile-demand\n'
+        printf 'msc_worker_source_sha256=%s\n' "$msc_worker_source_sha256"
+        printf 'msc_image_view_min_lod_patch_sha256=%s\n' "$msc_min_lod_patch_sha256"
+        printf 'msc_sampler_view_lod_order_patch_sha256=%s\n' "$msc_sampler_lod_patch_sha256"
+        printf 'msc_cube_gradient_order_patch_sha256=%s\n' "$msc_cube_gradient_patch_sha256"
+        printf 'msc_sparse_texel_residency_patch_sha256=%s\n' "$msc_sparse_texel_patch_sha256"
+        printf 'msc_null_texel_residency_policy_patch_sha256=%s\n' "$msc_null_texel_patch_sha256"
+        printf 'msc_live_custom_border_patch_sha256=%s\n' "$msc_custom_border_patch_sha256"
+        printf 'msc_compiler_patches_sha256=%s\n' "$msc_compiler_sha256"
+        printf 'msc_sdk_path=%s\n' "$msc_sdk"
+        printf 'msc_sdk_manifest_sha256=%s\n' "$msc_sdk_manifest_sha256"
+        printf 'msc_sdk_verifier_sha256=%s\n' "$msc_sdk_verifier_sha256"
+        printf 'msc_sdk_header_sha256=%s\n' "$(shasum -a 256 "$msc_sdk/include/metal_irconverter/metal_irconverter.h" | awk '{print $1}')"
+        printf 'msc_bundle_patch_sha256=%s\n' "$msc_bundle_patch_sha256"
+        printf 'msc_bundler_sha256=%s\n' "$msc_bundler_sha256"
+        printf 'msc_bundle_notice_sha256=%s\n' "$msc_bundle_notice_sha256"
+        printf 'msc_bundle_record_sha256=%s\n' "$(shasum -a 256 "$output_dir/msc-bundle.json" | awk '{print $1}')"
+        printf 'msc_dylib_policy=adjacent-unmodified-adr0012-explicit-absolute-override\n'
+        printf 'msc_converter_architecture_policy=adr0012-unmodified-universal-arm64-execution\n'
+        printf 'msc_status=experimental-graphics-host-qualification-in-progress\n'
+    fi
+    printf 'builder_sha256=%s\n' "$(shasum -a 256 "$0" | awk '{print $1}')"
+    printf 'vulkan_loader_revision=%s\n' 5f157b62e333c63260d05d81bf66faa216ab0fb8
+    printf 'vulkan_headers_revision=%s\n' e3b1eec08173d6b825cd3ac88c885a63b621504a
+    printf 'meson_version=%s\n' "$(meson --version)"
+    printf 'ninja_version=%s\n' "$(ninja --version)"
+    printf 'llvm_version=%s\n' "$(llvm-config --version)"
+    printf 'python_version=%s\n' "$(python3 --version)"
+    printf 'xcode_version=%s\n' "$(xcodebuild -version | tr '\n' ' ' | sed 's/ $//')"
+    printf 'macos_sdk_version=%s\n' "$(xcrun --sdk macosx --show-sdk-version)"
+    printf 'architecture=arm64\nminimum_macos=26.0\n'
+    printf 'driver_layout=app-local-relative-manifest\n'
+    printf 'spirv_tools_dependency=app-local\n'
+} > "$output_dir/build.lock"
+codegen_key_format=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["key_format"])' "$output_dir/codegen-identity.json")
+printf 'codegen_identity=%s\ncodegen_key_format=%s\n' "$codegen_identity" "$codegen_key_format" >> "$output_dir/build.lock"
+printf 'codegen_identity_patch_sha256=%s\n' "$(shasum -a 256 "$codegen_patch" | awk '{print $1}')" >> "$output_dir/build.lock"
+if test -n "$msc_sdk"; then
+    printf 'portable_air_patch_sha256=%s\n' "$(shasum -a 256 "$portable_air_patch" | awk '{print $1}')" >> "$output_dir/build.lock"
+    printf 'observed_memory_patch_sha256=%s\n' "$(shasum -a 256 "$observed_memory_patch" | awk '{print $1}')" >> "$output_dir/build.lock"
+fi
+test -z "$msc_sdk" || printf 'encoder_stats_patch_sha256=%s\n' "$encoder_stats_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'heap_samples_patch_sha256=%s\ngpu_trigger_test=%s\n' "$heap_samples_patch_sha256" "$gpu_trigger_test" >> "$output_dir/build.lock"
+if test "$gpu_trigger_test" = 1; then
+    printf 'gpu_trigger_patch_sha256=%s\ngpu_trigger_header_sha256=%s\n' "$gpu_trigger_patch_sha256" "$gpu_trigger_header_sha256" >> "$output_dir/build.lock"
+    printf 'counter_capture_patch_sha256=%s\narchive_capture_patch_sha256=%s\n' "$counter_capture_patch_sha256" "$archive_capture_patch_sha256" >> "$output_dir/build.lock"
+    printf 'tess_capture_patch_sha256=%s\n' "$tess_capture_patch_sha256" >> "$output_dir/build.lock"
+fi
+test -z "$msc_sdk" || printf 'tess_batch_patch_sha256=%s\n' "$tess_batch_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'tess_indirect_patch_sha256=%s\n' "$tess_indirect_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'count_vertex_patch_sha256=%s\n' "$count_vertex_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'msc_loop_patch_sha256=%s\n' "$msc_loop_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'msc_draw_upload_patch_sha256=%s\n' "$msc_draw_upload_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'unroll_vertex_patch_sha256=%s\n' "$unroll_vertex_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'unroll_restart_patch_sha256=%s\n' "$unroll_restart_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'msc_observed_patch_sha256=%s\n' "$msc_observed_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'address_share_patch_sha256=%s\n' "$address_share_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'coherent_patch_sha256=%s\n' "$coherent_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'metal_async_patch_sha256=%s\n' "$metal_async_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'future_msl_cache_patch_sha256=%s\n' "$future_msl_cache_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'lazy_descriptor_patch_sha256=%s\n' "$lazy_descriptor_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'loader_pool_patch_sha256=%s\n' "$loader_pool_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'relaxed_math_patch_sha256=%s\n' "$relaxed_math_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'lean_reduction_patch_sha256=%s\n' "$lean_reduction_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'static_vertex_patch_sha256=%s\n' "$static_vertex_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'buffer_checks_patch_sha256=%s\n' "$buffer_checks_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'upload_blocks_patch_sha256=%s\n' "$upload_blocks_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'residency_change_patch_sha256=%s\n' "$residency_change_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'draw_root_patch_sha256=%s\n' "$draw_root_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || printf 'pending_park_patch_sha256=%s\n' "$pending_park_patch_sha256" >> "$output_dir/build.lock"
+if test -n "$msc_sdk" && test "$packed_draw_candidate" = 0; then
+    printf 'msc_bind_cache_patch_sha256=%s\n' "$msc_bind_cache_patch_sha256" >> "$output_dir/build.lock"
+    printf 'msc_partial_bind_patch_sha256=%s\n' "$msc_partial_bind_patch_sha256" >> "$output_dir/build.lock"
+    printf 'compute_overlap_patch_sha256=%s\n' "$compute_overlap_patch_sha256" >> "$output_dir/build.lock"
+    printf 'msc_raster_reuse_patch_sha256=%s\n' "$msc_raster_reuse_patch_sha256" >> "$output_dir/build.lock"
+    printf 'msc_grouped_vertex_patch_sha256=%s\n' "$msc_grouped_vertex_patch_sha256" >> "$output_dir/build.lock"
+    printf 'msc_defer_vertex_root_patch_sha256=%s\n' "$msc_defer_vertex_root_patch_sha256" >> "$output_dir/build.lock"
+    printf 'msc_push_only_reuse_patch_sha256=%s\n' "$msc_push_only_reuse_patch_sha256" >> "$output_dir/build.lock"
+    printf 'vertex_stage_release_patch_sha256=%s\n' "$vertex_stage_release_patch_sha256" >> "$output_dir/build.lock"
+    printf 'defer_query_writes_patch_sha256=%s\n' "$defer_query_writes_patch_sha256" >> "$output_dir/build.lock"
+fi
+if test "$packed_draw_candidate" = 1; then
+    printf 'packed_draw_candidate_patch_sha256=%s\n' "$packed_draw_patch_sha256" >> "$output_dir/build.lock"
+fi
+test -z "$msc_sdk" || test "$gpu_trigger_test" = 1 || printf 'tess_batch64_patch_sha256=%s\n' "$tess_batch64_patch_sha256" >> "$output_dir/build.lock"
+test -z "$msc_sdk" || test "$index_unroll_test" != 1 || printf 'index_unroll_test_patch_sha256=%s\n' "$index_unroll_test_patch_sha256" >> "$output_dir/build.lock"
+printf 'codegen_inputs_sha256=%s\n' "$(shasum -a 256 "$output_dir/codegen-identity.json" | awk '{print $1}')" >> "$output_dir/build.lock"
+(cd "$output_dir" && shasum -a 256 \
+    icd.d/kosmickrisp_mesa_icd.aarch64.json \
+    lib/libvulkan_kosmickrisp.dylib \
+    lib/libSPIRV-Tools.dylib \
+    libkk-metallib.json codegen-identity.json > artifacts.sha256)
+if test -n "$msc_sdk"; then
+    (cd "$output_dir" && shasum -a 256 \
+        bin/limen-msc-compile-worker \
+        lib/libmetalirconverter.dylib \
+        licenses/metal-shader-converter/LICENSE-EA1844.txt \
+        licenses/metal-shader-converter/SDK-LICENSE.txt \
+        licenses/metal-shader-converter/Acknowledgements.rtf \
+        licenses/metal-shader-converter/NOTICE \
+        msc-bundle.json >> artifacts.sha256)
+fi
+printf '%s\n' 'KosmicKrisp ARM64 host driver built, relocated, and staged'

@@ -1,0 +1,73 @@
+#!/bin/sh
+# Exercise the KosmicKrisp host prerequisite from a signed Limen.app.
+# This never boots a guest or opens a user disk.
+set -eu
+
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+bundle=${1:?usage: scripts/run-bundled-kosmickrisp-host-smoke /path/to/Limen.app}
+test $# = 1 || { printf '%s\n' 'expected exactly one app bundle path' >&2; exit 2; }
+
+frameworks="$bundle/Contents/Frameworks"
+loader="$frameworks/libvulkan.1.dylib"
+driver="$frameworks/libvulkan_kosmickrisp.dylib"
+spirv_tools="$frameworks/libSPIRV-Tools.dylib"
+manifest="$bundle/Contents/Resources/kosmickrisp/icd.d/kosmickrisp_mesa_icd.aarch64.json"
+vmm="$bundle/Contents/MacOS/limen-vmm"
+server="$bundle/Contents/MacOS/virgl_render_server"
+headers="$project_dir/build/runtime/kosmickrisp/loader"
+
+test "$(uname -m)" = arm64 || { printf '%s\n' 'KosmicKrisp host smoke requires an ARM64 macOS host' >&2; exit 1; }
+command -v gtimeout >/dev/null 2>&1 || { printf '%s\n' 'missing gtimeout; install coreutils for the bounded VMM smoke' >&2; exit 1; }
+for artifact in "$loader" "$driver" "$spirv_tools" "$manifest" "$vmm" "$server"; do
+    test -f "$artifact" || { printf '%s\n' "missing bundled artifact: $artifact" >&2; exit 1; }
+done
+test -d "$headers/vulkan" || { printf '%s\n' 'missing pinned Vulkan loader headers; run scripts/build-vulkan-loader-host' >&2; exit 1; }
+codesign --verify --strict "$bundle"
+test "$(lipo -archs "$loader")" = arm64 || { printf '%s\n' 'bundled Vulkan loader is not ARM64-only' >&2; exit 1; }
+test "$(lipo -archs "$driver")" = arm64 || { printf '%s\n' 'bundled KosmicKrisp ICD is not ARM64-only' >&2; exit 1; }
+case "$(cat "$manifest")" in
+    *'../../../Frameworks/libvulkan_kosmickrisp.dylib'*) ;;
+    *) printf '%s\n' 'bundled KosmicKrisp manifest does not name the relocated ICD' >&2; exit 1 ;;
+esac
+case "$(cat "$manifest")" in
+    *MoltenVK*|*moltenvk*) printf '%s\n' 'bundled KosmicKrisp manifest names MoltenVK' >&2; exit 1 ;;
+esac
+
+temporary=$(mktemp -d "$project_dir/build/kosmickrisp-bundle-smoke.XXXXXX")
+cleanup() { rm -rf "$temporary"; }
+trap cleanup EXIT HUP INT TERM
+binary="$temporary/kosmickrisp-bundle-host-smoke"
+device_log="$temporary/device.log"
+vmm_log="$temporary/vmm.log"
+clang=$(/usr/bin/xcrun --sdk macosx --find clang)
+sdk=$(/usr/bin/xcrun --sdk macosx --show-sdk-path)
+
+"$clang" -isysroot "$sdk" -std=c11 -Wall -Wextra -Werror -arch arm64 \
+    -I"$headers" "$project_dir/tools/kosmickrisp_host_smoke.c" "$loader" \
+    -Wl,-rpath,"$frameworks" -o "$binary"
+test "$(lipo -archs "$binary")" = arm64 || { printf '%s\n' 'bundle host smoke is not ARM64-only' >&2; exit 1; }
+
+/usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin \
+    DYLD_PRINT_LIBRARIES=1 \
+    VK_LOADER_DEBUG=error,warn,driver \
+    VK_DRIVER_FILES="$manifest" \
+    "$binary" >"$device_log" 2>&1
+cat "$device_log"
+grep -Fq "$loader" "$device_log" || { printf '%s\n' 'device smoke did not load the bundled Vulkan loader' >&2; exit 1; }
+grep -Fq "$driver" "$device_log" || { printf '%s\n' 'device smoke did not load the bundled KosmicKrisp ICD' >&2; exit 1; }
+grep -Fq "$spirv_tools" "$device_log" || { printf '%s\n' 'device smoke did not load bundled SPIR-V Tools' >&2; exit 1; }
+if grep -Ei 'MoltenVK|kosmickrisp-stage|/opt/homebrew/.*/libSPIRV-Tools' "$device_log" >/dev/null; then
+    printf '%s\n' 'device smoke loaded a fallback or build-machine dependency' >&2
+    exit 1
+fi
+grep -Fq KOSMICKRISP_DEVICE_CREATE_OK "$device_log" || exit 1
+grep -Fq KOSMICKRISP_HOST_SMOKE_OK "$device_log" || exit 1
+
+VIRGL_VULKAN_LIBRARY="$loader" \
+VK_DRIVER_FILES="$manifest" \
+RENDER_SERVER_EXEC_PATH="$server" \
+gtimeout 15 "$vmm" venus-host-smoke >"$vmm_log" 2>&1
+cat "$vmm_log"
+grep -Fq 'Venus render worker context lifecycle passed' "$vmm_log" || exit 1
+grep -Fq 'Neptune render worker context lifecycle passed' "$vmm_log" || exit 1
+printf '%s\n' 'KOSMICKRISP_BUNDLED_LOADER_ICD_AND_VENUS_CONTEXT_OK'

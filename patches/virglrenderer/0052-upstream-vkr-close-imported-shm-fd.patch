@@ -1,0 +1,66 @@
+From: Yiwei Zhang <zzyiwei@chromium.org>
+Date: Tue, 20 Oct 2026 17:09:03 -0700
+Subject: [PATCH] vkr: avoid leaking shm fd on the import path
+
+..also fix a stale assert.
+
+Fixes: 26393fb8 ("venus: Implement VIRGL_RESOURCE_FD_SHM resource import path")
+Part-of: <https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1698>
+
+Limen backport of an upstream virglrenderer hardening commit.
+Upstream MR: https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1698 (merged 2026-10-21)
+Upstream commit: https://gitlab.freedesktop.org/virgl/virglrenderer/-/commit/e18f8c00a9969d41f1cde6b2c7a73af8f518e660
+Checked 2026-11-02: merged on main (head e0a1caf3b147); no revert, follow-up or
+objection in the MR discussion.
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e plus
+patches 0001-0051.
+Adaptation: upstream adds close(fd) at the end of
+vkr_context_import_resource_from_shm(). Here 0015 also calls that helper
+from vkr_context_create_resource_from_shm() and the SHM branch of
+vkr_context_create_resource_from_device_memory(), which return the same fd
+to the caller in out_blob, and 0015 already keeps its own dup in
+vkr_resource::shm_fd. Closing inside the helper would close the fd those
+two paths hand back. The close therefore moves to the SHM branch of
+vkr_context_import_resource(), the only path that owns the fd it was
+given (the server closes it only when the import fails). The assert
+change in vkr_renderer.c is upstream's.
+Assisted-by: LLM (backport integration)
+---
+ src/venus/vkr_context.c  | 9 +++++++--
+ src/venus/vkr_renderer.c | 3 ++-
+ 2 files changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index 03bd8c04..f2ff8ef6 100644
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -395,8 +395,13 @@ vkr_context_import_resource(struct vkr_context *ctx,
+                             int fd,
+                             uint64_t size)
+ {
+-   if (fd_type == VIRGL_RESOURCE_FD_SHM)
+-      return vkr_context_import_resource_from_shm(ctx, res_id, size, fd);
++   if (fd_type == VIRGL_RESOURCE_FD_SHM) {
++      if (!vkr_context_import_resource_from_shm(ctx, res_id, size, fd))
++         return false;
++
++      close(fd);
++      return true;
++   }
+ 
+    return vkr_context_import_resource_internal(ctx, res_id, size, fd_type, fd, NULL);
+ }
+diff --git a/src/venus/vkr_renderer.c b/src/venus/vkr_renderer.c
+index 0b3a7e67..2c0afec3 100644
+--- a/src/venus/vkr_renderer.c
++++ b/src/venus/vkr_renderer.c
+@@ -226,7 +226,8 @@ vkr_renderer_import_resource(uint32_t ctx_id,
+    TRACE_FUNC();
+ 
+    assert(res_id);
+-   assert(fd_type == VIRGL_RESOURCE_FD_DMABUF || fd_type == VIRGL_RESOURCE_FD_OPAQUE);
++   assert(fd_type == VIRGL_RESOURCE_FD_DMABUF || fd_type == VIRGL_RESOURCE_FD_OPAQUE ||
++          fd_type == VIRGL_RESOURCE_FD_SHM);
+    assert(fd >= 0);
+    assert(size);
+ 

@@ -1,0 +1,94 @@
+Assisted-by: LLM
+
+Keep optional failure-capture source bytes in ordinary NIR serialization, but
+exclude them from the canonical MSC stage-key serialization. The original
+SPIR-V, entrypoint, and specialization already determine the specialized NIR;
+whether diagnostic capture was enabled must not partition identical compiled
+stages. No mutation or clone of the caller's NIR is needed.
+
+diff --git a/src/compiler/nir/nir_serialize.h b/src/compiler/nir/nir_serialize.h
+--- a/src/compiler/nir/nir_serialize.h
++++ b/src/compiler/nir/nir_serialize.h
+@@ -33,6 +33,10 @@ extern "C" {
+ #endif
+ 
+ void nir_serialize(struct blob *blob, const nir_shader *nir, bool strip);
++/* Canonical MSC key input: retain semantic NIR and omit failure-capture source.
++ * Ordinary serialization keeps that source for retry and diagnostic dumps.
++ */
++void nir_serialize_for_msc_cache_key(struct blob *blob, const nir_shader *nir);
+ nir_shader *nir_deserialize(void *mem_ctx,
+                             const struct nir_shader_compiler_options *options,
+                             struct blob_reader *blob);
+diff --git a/src/compiler/nir/nir_serialize.c b/src/compiler/nir/nir_serialize.c
+--- a/src/compiler/nir/nir_serialize.c
++++ b/src/compiler/nir/nir_serialize.c
+@@ -2205,7 +2205,8 @@ nir_serialize_function(struct blob *blob, const nir_function *fxn)
+ }
+ 
+ static void
+-serialize_internal(struct blob *blob, const nir_shader *nir, bool strip, bool serialize_info)
++serialize_internal(struct blob *blob, const nir_shader *nir, bool strip,
++                   bool serialize_info, bool serialize_debug_source)
+ {
+    write_ctx ctx = { 0 };
+    _mesa_pointer_hash_table_init(&ctx.remap_table, NULL);
+@@ -2261,9 +2262,11 @@ serialize_internal(struct blob *blob, const nir_shader *nir, bool strip, bool serialize_info)
+    if (nir->constant_data_size > 0)
+       blob_write_bytes(blob, nir->constant_data, nir->constant_data_size);
+ 
+-   blob_write_uint32(blob, nir->limen_msc_source_size);
+-   if (nir->limen_msc_source_size)
+-      blob_write_bytes(blob, nir->limen_msc_source, nir->limen_msc_source_size);
++   const uint32_t debug_source_size =
++      serialize_debug_source ? nir->limen_msc_source_size : 0;
++   blob_write_uint32(blob, debug_source_size);
++   if (debug_source_size)
++      blob_write_bytes(blob, nir->limen_msc_source, debug_source_size);
+ 
+    write_xfb_info(&ctx, nir->xfb_info);
+ 
+@@ -2286,7 +2289,13 @@ serialize_internal(struct blob *blob, const nir_shader *nir, bool strip, bool serialize_info)
+ void
+ nir_serialize(struct blob *blob, const nir_shader *nir, bool strip)
+ {
+-   serialize_internal(blob, nir, strip, true);
++   serialize_internal(blob, nir, strip, true, true);
++}
++
++void
++nir_serialize_for_msc_cache_key(struct blob *blob, const nir_shader *nir)
++{
++   serialize_internal(blob, nir, true, true, false);
+ }
+ 
+ nir_shader *
+@@ -2422,7 +2431,7 @@ nir_validate_progress_setup(nir_shader *shader)
+ 
+    struct blob blob_before;
+    blob_init(&blob_before);
+-   serialize_internal(&blob_before, shader, false, false);
++   serialize_internal(&blob_before, shader, false, false, true);
+    return blob_before;
+ }
+ 
+@@ -2435,7 +2444,7 @@ nir_validate_progress_finish(nir_shader *shader, struct blob *setup_blob, bool progress, const char *when)
+    if (!progress) {
+       struct blob blob_after;
+       blob_init(&blob_after);
+-      serialize_internal(&blob_after, shader, false, false);
++      serialize_internal(&blob_after, shader, false, false, true);
+       if (setup_blob->size != blob_after.size ||
+           memcmp(setup_blob->data, blob_after.data, setup_blob->size)) {
+          fprintf(stderr, "NIR changed but no progress reported %s\n", when);
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -359,6 +359,6 @@ msc_cache_key(KKMSCCache *cache, const struct vk_shader_compile_info *info,
+    if (!nonce) nonce = "";
+    if (strnlen(nonce, 81) > 80) { blob_finish(&b); return false; }
+    blob_write_bytes(&b, nonce, strlen(nonce) + 1);
+-   nir_serialize(&b, info->nir, true);
++   nir_serialize_for_msc_cache_key(&b, info->nir);
+    bool ok = !b.out_of_memory && b.size <= UINT32_MAX;
+    if (ok) CC_SHA256(b.data, (CC_LONG)b.size, key);

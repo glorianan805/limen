@@ -1,0 +1,16 @@
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, std140) uniform Input {
+    uint header;
+    uint words[12];
+} inputs[2];
+layout(set = 0, binding = 2, std430) buffer Output {
+    uint values[];
+} output_data;
+void main() {
+    uint lane = gl_GlobalInvocationID.x;
+    uint descriptor = lane / 4u;
+    uint indices[4] = uint[4](0u, 11u, 12u, 0xffffffffu);
+    uint index = indices[lane % 4u];
+    output_data.values[lane] = inputs[descriptor].words[index];
+}

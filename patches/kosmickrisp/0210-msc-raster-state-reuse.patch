@@ -1,0 +1,196 @@
+Subject: [PATCH 0210] kk: retain unchanged MSC raster state across pipeline binds
+
+What: stop treating every ordinary MSC vertex-shader change as a change of
+cull/fill/winding/depth-bias/clip state. Continue using Vulkan dynamic dirty
+bits. Restore viewport/scissor state after front-and-back cull, but do not
+re-encode it solely because front/back cull selection changed.
+
+Why: the pipeline-switch suite profile spends about 20% inclusive in graphics
+state flush and repeatedly enters Metal viewport/raster setters. Ordinary
+MSC shaders do not alter this derived state. The generic path's shader-dirty
+triggers also handle point and geometry/tessellation emulation; those paths
+must retain their original behavior.
+
+Switch: LIMEN_KK_MSC_RASTER_STATE_REUSE=1. Default OFF. Only the literal 1
+activates the change. Apply after 0208 (and compatible with 0209 disabled).
+The cache becomes valid only after a normal MSC flush. Non-MSC, point,
+geometry or tessellation draws clear eligibility. New render encoders,
+meta restoration and dirty-all clear it before the next draw.
+
+Classification: runtime only. No shader/compiler output, graphics ABI,
+feature exposure or cache key is changed. No frame or timing acceptance
+is claimed by this source patch; the integration run must measure it.
+
+Upstream checked 2026-11-24 through GitLab API: main
+ afcfe21a2b90a78192e944777e0c9d3797d0af31; local pin
+ f5cb8ee032adabef599ae892ec4e42d796b84da9.
+https://gitlab.freedesktop.org/mesa/mesa/-/commit/afcfe21a2b90a78192e944777e0c9d3797d0af31
+Open KK MRs and the 12 most recently updated merged KK MRs contain no
+matching ordinary-MSC raster-state fix. Feature wish list #14209 checked.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests?scope=all&state=opened&search=kk%3A
+https://gitlab.freedesktop.org/mesa/mesa/-/issues/14209
+Read public discussions of !45831 (linked vertex prologs; prior inline-decode
+NAK), !46361 (indirect ICBs depend on !46247), !46247 (barriers) and !46515
+(pass stitching). This patch changes none of those paths or designs.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45831
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46361
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46247
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46515
+Local review only. No upstream submission or comment was made. The human
+submitter must review the code and write any published prose personally.
+
+Generated-by: LLM
+---
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -322,6 +322,7 @@
+    uint32_t arg_shadow_valid;
+    /* Render encoder that last received arg/blend state from kk_msc_bind_draw. */
+    bool msc_blend_valid;
++   bool msc_raster_state_valid;
+    /* Bumped whenever an input of kk_msc_bind_draw may have changed. */
+    uint32_t msc_bind_gen;
+    /* Bumped when only graphics push constants changed. */
+@@ -495,6 +496,7 @@
+    cmd->state.gfx.descriptors.root_dirty = true;
+    kk_msc_bind_invalidate(cmd);
+    cmd->msc_vertex_layout_gen++;
++   cmd->msc_raster_state_valid = false;
+ 
+    /* We just flushed out the heap use. If we want to use it again, we'll need
+     * to queue a free for it again.
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1833,6 +1833,19 @@
+    return kk_pool_upload(cmd, &params, sizeof(params), 8).gpu;
+ }
+ 
++static bool
++kk_msc_raster_state_reuse_enabled(void)
++{
++   static int cached_mode = -1;
++   int mode = __atomic_load_n(&cached_mode, __ATOMIC_RELAXED);
++   if (mode < 0) {
++      const char *value = getenv("LIMEN_KK_MSC_RASTER_STATE_REUSE");
++      mode = value && !strcmp(value, "1");
++      __atomic_store_n(&cached_mode, mode, __ATOMIC_RELAXED);
++   }
++   return mode;
++}
++
+ static void
+ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+ {
+@@ -1845,6 +1858,11 @@
+    mtl_render_encoder *enc = cs_get_render(cmd);
+    struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+    const bool polygon_point = vs && vs->info.vs.polygon_point;
++   const bool ordinary_msc = vs && vs->uses_msc && !polygon_point &&
++      !cmd->state.shaders[MESA_SHADER_TESS_EVAL] && !kk_effective_gs_info(cmd);
++   const bool reuse_raster = kk_msc_raster_state_reuse_enabled() &&
++      cmd->msc_raster_state_valid && ordinary_msc;
++   const bool raster_vertex_dirty = IS_SHADER_DIRTY(VERTEX) && !reuse_raster;
+ 
+    if (IS_DIRTY(VI_BINDING_STRIDES)) {
+       u_foreach_bit(ndx, dyn->vi->bindings_valid) {
+@@ -1863,8 +1881,9 @@
+    }
+ 
+    if (IS_DIRTY(RS_CULL_MODE) || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) ||
+-       IS_SHADER_DIRTY(VERTEX) || IS_SHADER_DIRTY(GEOMETRY)) {
++       raster_vertex_dirty || IS_SHADER_DIRTY(GEOMETRY)) {
+       /* Only disable rendering if primitive type is culled. */
++      const bool was_cull_front_and_back = gfx->is_cull_front_and_back;
+       gfx->is_cull_front_and_back =
+          !polygon_point && dyn->rs.cull_mode == VK_CULL_MODE_FRONT_AND_BACK &&
+          u_reduced_prim(kk_rast_prim(cmd)) == MESA_PRIM_TRIANGLES;
+@@ -1875,11 +1894,12 @@
+                                               : vk_front_face_to_mtl_cull_mode(
+                                                    dyn->rs.cull_mode));
+          /* Enforce setting the correct scissors */
+-         BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT);
+-      }
+-   }
+-
+-   if (IS_DIRTY(RS_POLYGON_MODE) || IS_SHADER_DIRTY(VERTEX)) {
++         if (!reuse_raster || was_cull_front_and_back)
++            BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT);
++      }
++   }
++
++   if (IS_DIRTY(RS_POLYGON_MODE) || raster_vertex_dirty) {
+       switch (dyn->rs.polygon_mode) {
+       case VK_POLYGON_MODE_FILL:
+          mtl_set_triangle_fill_mode(enc, MTL_TRIANGLE_FILL_MODE_FILL);
+@@ -1903,7 +1923,7 @@
+         IS_DIRTY(VP_SCISSOR_COUNT) || IS_DIRTY(VP_SCISSORS) ||
+         IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) || IS_DIRTY(RS_DEPTH_CLIP_ENABLE)))
+       kk_flush_vp_state(cmd);
+-   else if (polygon_point && IS_SHADER_DIRTY(VERTEX))
++   else if (polygon_point && raster_vertex_dirty)
+       kk_flush_vp_state(cmd);
+ 
+    if (IS_DIRTY(VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE)) {
+@@ -1914,7 +1934,7 @@
+ 
+    if (IS_DIRTY(RS_FRONT_FACE) || IS_DIRTY(TS_DOMAIN_ORIGIN) ||
+        IS_SHADER_DIRTY(TESS_CTRL) || IS_SHADER_DIRTY(TESS_EVAL) ||
+-       IS_SHADER_DIRTY(VERTEX)) {
++       raster_vertex_dirty) {
+       if (polygon_point) {
+          /* Source facing is encoded into triangle-surrogate winding. */
+          mtl_set_front_face_winding(enc, MTL_WINDING_COUNTER_CLOCKWISE);
+@@ -1932,7 +1952,7 @@
+    }
+ 
+    if (IS_DIRTY(RS_DEPTH_BIAS_FACTORS) || IS_DIRTY(RS_DEPTH_BIAS_ENABLE) ||
+-       IS_SHADER_DIRTY(VERTEX)) {
++       raster_vertex_dirty) {
+       if (dyn->rs.depth_bias.enable && !polygon_point)
+          mtl_set_depth_bias(enc, dyn->rs.depth_bias.constant_factor,
+                             dyn->rs.depth_bias.slope_factor,
+@@ -1943,7 +1963,7 @@
+ 
+    if (IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) || IS_DIRTY(RS_DEPTH_CLIP_ENABLE) ||
+        IS_DIRTY(VP_VIEWPORT_COUNT) || IS_DIRTY(VP_VIEWPORTS) ||
+-       IS_SHADER_DIRTY(VERTEX)) {
++       raster_vertex_dirty) {
+       /* Mapping of Vulkan clamp/clip combinations to Metal:
+        * - Clamp Off, Clip Off:
+        *     Use Metal's clamp mode with the viewport depth range set to [0, 1],
+@@ -2040,6 +2060,7 @@
+       mtl_set_visibility_result_mode(enc, gfx->occlusion.mode,
+                                      gfx->occlusion.index * sizeof(uint64_t));
+    }
++   cmd->msc_raster_state_valid = ordinary_msc;
+ }
+ 
+ static void
+--- a/src/kosmickrisp/vulkan/kk_cmd_meta.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_meta.c
+@@ -94,6 +94,7 @@
+               VkPipelineBindPoint bind_point, const char *debug_label)
+ {
+    kk_msc_bind_invalidate(cmd);
++   cmd->msc_raster_state_valid = false;
+    ++cmd->msc_meta_depth;
+    struct kk_descriptor_state *desc = kk_get_descriptors_state(cmd, bind_point);
+ 
+@@ -147,6 +148,7 @@
+             VkPipelineBindPoint bind_point)
+ {
+    kk_msc_bind_invalidate(cmd);
++   cmd->msc_raster_state_valid = false;
+    assert(cmd->msc_meta_depth);
+    --cmd->msc_meta_depth;
+    struct kk_descriptor_state *desc = kk_get_descriptors_state(cmd, bind_point);
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -212,6 +212,7 @@
+    memset(&cmd->state, 0, sizeof(cmd->state));
+    memset(&cmd->unroll_cache, 0, sizeof(cmd->unroll_cache));
+    memset(&cmd->overlap, 0, sizeof(cmd->overlap));
++   cmd->msc_raster_state_valid = false;
+    cmd->uses_heap = false;
+ }
+ 

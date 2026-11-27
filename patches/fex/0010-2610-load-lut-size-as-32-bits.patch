@@ -1,0 +1,20 @@
+Subject: [LOCAL ONLY] FEX 2610: load NtDllRedirectionLUTSize as 32 bits
+
+Imported unchanged from tarikbc/ageofempires-android
+patches/fex/0015-load-lut-size-as-32-bits.patch at d7749d907c394d200ec376f423cb41086712b59a (MIT License,
+Copyright (c) 2026 Tarik Caramanico). Written for FEX 7d3090f; its author
+checked it against FEX-2610 (14c92681f). Applied after Limen 0002/0003.
+Upstream: FEX PR 6021 merged 2026-10-12 as 94ff2b0c6 (after FEX-2610)
+Not authored by Limen; do not submit upstream from this file.
+
+--- a/Source/Windows/ARM64EC/Module.S
++++ b/Source/Windows/ARM64EC/Module.S
+@@ -191,7 +191,7 @@
+   subs x16, x11, x9
+   b.lo end
+   adrp x17, NtDllRedirectionLUTSize
+-  ldr x17, [x17, #:lo12:NtDllRedirectionLUTSize]
++  ldr w17, [x17, #:lo12:NtDllRedirectionLUTSize]
+   cmp x16, x17
+   b.hi end
+   adrp x17, NtDllRedirectionLUT

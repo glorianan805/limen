@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Build/run native ARM64 controls. Does not boot or change a VM.
+
+Guest execution uses the same C/GLSL sources; compare its readbacks with
+tools/tests/compare_angled_plane.py. Native controls do not qualify Venus.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[1]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("output", type=Path)
+parser.add_argument("--frameworks", type=Path, required=True,
+                    help="pinned directory containing both drivers and libSPIRV-Tools")
+parser.add_argument("--loader", type=Path, default=ROOT / "build/runtime/kosmickrisp/loader")
+args = parser.parse_args()
+out, frameworks, loader = (p.resolve() for p in (args.output, args.frameworks, args.loader))
+out.mkdir(parents=True, exist_ok=True)
+if (out / "probe").exists():
+    parser.error("use a fresh output directory")
+subprocess.run(["xcrun", "clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-arch", "arm64",
+                f"-I{loader}", f"-L{frameworks}", "-lvulkan.1",
+                str(ROOT / "tools/tests/angled_plane.c"), "-o", str(out / "probe")], check=True)
+for stage in ("vert", "frag"):
+    subprocess.run(["glslangValidator", "-V", "--target-env", "vulkan1.2",
+                    str(ROOT / f"tools/tests/angled_plane.{stage}"),
+                    "-o", str(out / f"{stage}.spv")], check=True)
+hashes = {}
+for path in [frameworks / name for name in ("libvulkan.1.dylib", "libMoltenVK.dylib",
+             "libvulkan_kosmickrisp.dylib", "libSPIRV-Tools.dylib")] + [out / "probe", out / "vert.spv", out / "frag.spv"]:
+    hashes[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
+(out / "sha256.json").write_text(json.dumps(hashes, indent=2) + "\n")
+for lane, library, expected in (("kk", "libvulkan_kosmickrisp.dylib", "KosmicKrisp"),
+                                ("mvk", "libMoltenVK.dylib", "MoltenVK")):
+    dest = out / lane
+    dest.mkdir()
+    manifest = dest / "icd.json"
+    manifest.write_text(json.dumps({"file_format_version": "1.0.0", "ICD": {
+        "library_path": str(frameworks / library), "api_version": "1.2.0"}}, indent=2) + "\n")
+    # Clean environment: no inherited loader layers, ICDs or Homebrew libraries.
+    env = {"HOME": os.environ["HOME"], "PATH": "/usr/bin:/bin",
+           "DYLD_LIBRARY_PATH": str(frameworks), "DYLD_PRINT_LIBRARIES": "1",
+           "VK_DRIVER_FILES": str(manifest), "VK_LOADER_DEBUG": "driver",
+           "MESA_SHADER_CACHE_DIR": str(dest / "shader-cache")}
+    (dest / "environment.json").write_text(json.dumps(env, indent=2) + "\n")
+    with (dest / "stdout.txt").open("w") as stdout, (dest / "dyld.txt").open("w") as stderr:
+        subprocess.run([str(out / "probe"), str(out / "vert.spv"), str(out / "frag.spv"),
+                        expected, str(dest)], env=env, stdout=stdout, stderr=stderr,
+                       check=True, timeout=180)
+    trace = (dest / "dyld.txt").read_text()
+    loaded = [s for s in trace.splitlines() if s.startswith("dyld[")]
+    for name in [library, "libvulkan.1.dylib"] + (["libSPIRV-Tools.dylib"] if lane == "kk" else []):
+        matches = [s for s in loaded if name in s]
+        if not matches or any(str(frameworks / name) not in s for s in matches):
+            raise SystemExit(f"{lane}: pinned library not proven: {name}: {matches}")
+    if any("/opt/homebrew/" in s for s in loaded):
+        raise SystemExit(f"{lane}: unexpected Homebrew dynamic library")
+subprocess.run(["python3", str(ROOT / "tools/tests/compare_angled_plane.py"),
+                str(out / "mvk"), str(out / "kk"), "--output", str(out / "comparison")], check=True)

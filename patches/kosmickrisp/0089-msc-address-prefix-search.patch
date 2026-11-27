@@ -1,0 +1,80 @@
+Generated-by: LLM
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_msc_address_nir.h
++++ b/src/kosmickrisp/vulkan/kk_msc_address_nir.h
+@@ -31,7 +31,7 @@
+ 
+ static nir_def *
+ msc_address_lookup(nir_builder *b, nir_def *address, unsigned bytes,
+-                     nir_def **offset)
++                      nir_def **offset)
+ {
+    nir_def *runtime_index = nir_vulkan_resource_index(b, 2, 32,
+       nir_imm_int(b, 0), .desc_set = 31, .binding = 0,
+@@ -45,14 +45,16 @@
+       nir_descriptor_type_uniform_buffer);
+    nir_def *header = nir_load_ubo(b, 2, 32, root, nir_imm_int(b, 0),
+       .align_mul = 8, .range = 8);
++   nir_def *count = nir_channel(b, header, 0);
+    nir_def *directory = msc_address_heap_descriptor(b,
+       nir_channel(b, header, 1), nir_descriptor_type_storage_buffer);
++   nir_def *needed_end = nir_iadd_imm(b, address, bytes);
+    nir_variable *lo = nir_local_variable_create(b->impl, glsl_uint_type(), "bda_lo");
+    nir_variable *hi = nir_local_variable_create(b->impl, glsl_uint_type(), "bda_hi");
+    nir_variable *result = nir_local_variable_create(b->impl, glsl_uint_type(), "bda_heap");
+    nir_variable *result_offset = nir_local_variable_create(b->impl, glsl_uint_type(), "bda_offset");
+    nir_store_var(b, lo, nir_imm_int(b, 0), 1);
+-   nir_store_var(b, hi, nir_channel(b, header, 0), 1);
++   nir_store_var(b, hi, count, 1);
+    nir_store_var(b, result, nir_imm_int(b, 0), 1);
+    nir_store_var(b, result_offset, nir_imm_int(b, 0), 1);
+    nir_push_loop(b);
+@@ -61,37 +63,27 @@
+    nir_jump(b, nir_jump_break);
+    nir_pop_if(b, NULL);
+    nir_def *mid = nir_iadd(b, low, nir_ushr_imm(b, nir_isub(b, high, low), 1));
+-   nir_def *record = msc_address_record_load(b, directory, mid, 0);
+-   nir_push_if(b, nir_uge(b, address, msc_address_u64(b, record, 0)));
++   nir_def *tail = msc_address_record_load(b, directory, mid, 16);
++   nir_push_if(b, nir_uge(b, msc_address_u64(b, tail, 0), needed_end));
++   nir_store_var(b, hi, mid, 1);
++   nir_push_else(b, NULL);
+    nir_store_var(b, lo, nir_iadd_imm(b, mid, 1), 1);
+-   nir_push_else(b, NULL);
+-   nir_store_var(b, hi, mid, 1);
+    nir_pop_if(b, NULL);
+    nir_pop_loop(b, NULL);
+ 
+-   nir_def *needed_end = nir_iadd_imm(b, address, bytes);
+-   nir_push_loop(b);
+-   nir_def *upper = nir_load_var(b, lo);
+-   nir_push_if(b, nir_ieq_imm(b, upper, 0));
+-   nir_jump(b, nir_jump_break);
+-   nir_pop_if(b, NULL);
+-   nir_def *index = nir_iadd_imm(b, upper, -1);
+-   nir_def *tail = msc_address_record_load(b, directory, index, 16);
+-   nir_push_if(b, nir_ult(b, msc_address_u64(b, tail, 0), needed_end));
+-   nir_jump(b, nir_jump_break);
+-   nir_pop_if(b, NULL);
+-   record = msc_address_record_load(b, directory, index, 0);
++   nir_def *index = nir_load_var(b, lo);
++   nir_push_if(b, nir_ult(b, index, count));
++   nir_def *record = msc_address_record_load(b, directory, index, 0);
+    nir_def *base = msc_address_u64(b, record, 0);
+    nir_def *end = msc_address_u64(b, record, 2);
+    nir_def *fits = nir_iand(b, nir_uge(b, address, base),
+       nir_iand(b, nir_uge(b, end, needed_end), nir_uge(b, needed_end, address)));
+    nir_push_if(b, fits);
++   tail = msc_address_record_load(b, directory, index, 16);
+    nir_store_var(b, result, nir_channel(b, tail, 2), 1);
+    nir_store_var(b, result_offset, nir_u2u32(b, nir_isub(b, address, base)), 1);
+-   nir_jump(b, nir_jump_break);
+-   nir_pop_if(b, NULL);
+-   nir_store_var(b, lo, index, 1);
+-   nir_pop_loop(b, NULL);
++   nir_pop_if(b, NULL);
++   nir_pop_if(b, NULL);
+    *offset = nir_load_var(b, result_offset);
+    return msc_address_heap_descriptor(b, nir_load_var(b, result),
+       nir_descriptor_type_storage_buffer);

@@ -1,0 +1,167 @@
+Subject: [PATCH] kk: prepare MSC workers before shader requests
+
+Opt-in LIMEN_KK_MSC_WARM_WORKERS=1 prepares the bounded pool at device
+creation. A framed readiness handshake confirms driver and converter loading
+has completed before a worker enters the idle pool. Old lazy behavior remains
+available when off. A failed handshake retires the child without publishing it.
+This moves normal startup cost to device creation; fault replacement can still
+require a new worker. No shader semantic or cache-key change.
+
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc_worker.h b/src/kosmickrisp/vulkan/kk_msc_worker.h
+--- a/src/kosmickrisp/vulkan/kk_msc_worker.h
++++ b/src/kosmickrisp/vulkan/kk_msc_worker.h
+@@ -20,11 +20,23 @@
+  * one converter process per host thread: that saturates the host while the
+  * game itself needs the CPU. Requests beyond the limit wait for a worker. */
+ #define MSC_WORKER_POOL_MAX 16
++/* Opt-in preparation at device creation, before shader jobs can be submitted.
++ * The handshake proves dlopen and converter initialization have completed. */
++static bool
++msc_worker_warm_enabled(void)
++{
++   const char *value = getenv("LIMEN_KK_MSC_WARM_WORKERS");
++   return value && !strcmp(value, "1");
++}
++
++#define MSC_WORKER_READY 0x4d534352u
++
+ static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t available;
+    struct msc_worker *idle[MSC_WORKER_POOL_MAX];
+    unsigned idle_count, live, limit, devices;
++   bool warming, warm_ready;
+ } msc_pool = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER };
+ 
+ static unsigned
+@@ -41,7 +53,7 @@
+ }
+ 
+ static struct msc_worker *
+-msc_worker_spawn(void)
++msc_worker_spawn(int64_t deadline)
+ {
+    struct msc_worker *w = NULL;
+    Dl_info image;
+@@ -110,6 +122,16 @@
+    close(child_input); close(child_output);
+    close(input[0]); close(output[1]);
+    w->input = input[1]; w->output = output[0];
++   if (msc_worker_warm_enabled()) {
++      uint32_t bytes = 0;
++      uint32_t *ready = msc_worker_receive(w->output, &bytes, deadline);
++      bool ok = ready && bytes == sizeof(*ready) && *ready == MSC_WORKER_READY;
++      free(ready);
++      if (!ok) {
++         msc_worker_destroy(w);
++         return NULL;
++      }
++   }
+    return w;
+ failed:
+    if (attributes_ready) posix_spawnattr_destroy(&attributes);
+@@ -144,7 +166,7 @@
+    }
+    msc_pool.live++;
+    pthread_mutex_unlock(&msc_pool.lock);
+-   struct msc_worker *w = msc_worker_spawn();
++   struct msc_worker *w = msc_worker_spawn(deadline);
+    if (!w) {
+       pthread_mutex_lock(&msc_pool.lock);
+       msc_pool.live--;
+@@ -171,14 +193,22 @@
+ 
+ /* Devices hold the pool; the last MSC device to finish retires idle workers so
+  * none outlives the API objects that used it. */
+-static void
++static bool
+ msc_worker_pool_hold(bool hold)
+ {
+    struct msc_worker *retired[MSC_WORKER_POOL_MAX];
+    unsigned count = 0;
++   bool warm = false;
+    pthread_mutex_lock(&msc_pool.lock);
+    if (hold) {
+-      msc_pool.devices++;
++      warm = !msc_pool.devices++ && msc_worker_warm_enabled();
++      if (warm) {
++         msc_pool.warming = true;
++         msc_pool.warm_ready = false;
++      } else {
++         while (msc_pool.warming)
++            pthread_cond_wait(&msc_pool.available, &msc_pool.lock);
++      }
+    } else if (msc_pool.devices && !--msc_pool.devices) {
+       count = msc_pool.idle_count;
+       memcpy(retired, msc_pool.idle, count * sizeof(*retired));
+@@ -188,6 +218,31 @@
+    pthread_mutex_unlock(&msc_pool.lock);
+    for (unsigned i = 0; i < count; i++)
+       msc_worker_destroy(retired[i]);
++   if (warm) {
++      int64_t started = msc_worker_now();
++      /* Keep each acquired worker out of the idle list until all are ready;
++       * otherwise each iteration would reacquire the same worker. */
++      struct msc_worker *ready[MSC_WORKER_POOL_MAX];
++      unsigned wanted = msc_worker_pool_limit(), loaded = 0;
++      for (; loaded < wanted; ++loaded) {
++         ready[loaded] = msc_worker_get(msc_worker_now() + 5000000000ll);
++         if (!ready[loaded])
++            break;
++      }
++      for (unsigned i = 0; i < loaded; ++i)
++         msc_worker_put(ready[i], false);
++      fprintf(stderr, "LIMEN_KK_MSC worker_pool_ready pid=%d loaded=%u wanted=%u elapsed_ns=%lld\n",
++              getpid(), loaded, wanted, (long long)(msc_worker_now() - started));
++      pthread_mutex_lock(&msc_pool.lock);
++      msc_pool.warm_ready = loaded == wanted;
++      msc_pool.warming = false;
++      pthread_cond_broadcast(&msc_pool.available);
++      pthread_mutex_unlock(&msc_pool.lock);
++   }
++   pthread_mutex_lock(&msc_pool.lock);
++   bool ready = msc_pool.warm_ready;
++   pthread_mutex_unlock(&msc_pool.lock);
++   return !hold || !msc_worker_warm_enabled() || ready;
+ }
+ 
+ static uint32_t
+@@ -342,6 +397,12 @@
+    pthread_once(&msc_once, msc_load);
+    if (!msc_available) return 2;
+    glsl_type_singleton_init_or_ref();
++   if (msc_worker_warm_enabled()) {
++      uint32_t ready = MSC_WORKER_READY;
++      if (!msc_worker_send(output, &ready, sizeof(ready),
++                           msc_worker_now() + 5000000000ll))
++         return 2;
++   }
+    if (profile)
+       fprintf(stderr, "LIMEN_KK_MSC_WORKER_PROFILE phase=ready pid=%d "
+               "converter_load_ns=%lld requested_qos=%u\n", getpid(),
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -627,7 +627,7 @@
+    return ok;
+ }
+ 
+-static void msc_worker_pool_hold(bool hold);
++static bool msc_worker_pool_hold(bool hold);
+ static bool msc_future_pool_init(struct kk_device *dev);
+ static void msc_future_pool_finish(struct kk_device *dev);
+ 
+@@ -667,7 +667,10 @@
+    list_inithead(&msc->address_buffers);
+    dev->msc = msc;
+    @autoreleasepool { msc->cache = [[KKMSCCache alloc] initWithDevice:dev]; }
+-   msc_worker_pool_hold(true);
++   if (!msc_worker_pool_hold(true)) {
++      kk_msc_device_finish(dev);
++      return VK_ERROR_INITIALIZATION_FAILED;
++   }
+    if (!msc_future_pool_init(dev)) {
+       kk_msc_device_finish(dev);
+       return VK_ERROR_OUT_OF_HOST_MEMORY;

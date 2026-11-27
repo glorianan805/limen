@@ -1,0 +1,126 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+runtime_dir=${LIMEN_KOSMICKRISP_RUNTIME_DIR:-"$project_dir/build/runtime/kosmickrisp"}
+loader_dir=${LIMEN_KOSMICKRISP_LOADER_DIR:-"$project_dir/build/runtime/kosmickrisp/loader"}
+manifest="$runtime_dir/icd.d/kosmickrisp_mesa_icd.aarch64.json"
+driver="$runtime_dir/lib/libvulkan_kosmickrisp.dylib"
+spirv_tools="$runtime_dir/lib/libSPIRV-Tools.dylib"
+result_dir=${LIMEN_KOSMICKRISP_POLYGON_RESULTS_DIR:-"$project_dir/build/results/kosmickrisp-polygon-modes"}
+binary="$result_dir/kosmickrisp-polygon-modes"
+vertex_spv="$result_dir/kosmickrisp-polygon-modes.vert.spv"
+fragment_spv="$result_dir/kosmickrisp-polygon-modes.frag.spv"
+point_meta_fragment_spv="$result_dir/kosmickrisp-polygon-modes-point-meta.frag.spv"
+sample_mask_fragment_spv="$result_dir/kosmickrisp-polygon-modes-sample-mask.frag.spv"
+expect_supported=$(printenv LIMEN_EXPECT_FILL_MODE_NONSOLID 2>/dev/null || true)
+record=$(printenv LIMEN_RECORD_POLYGON_HASHES 2>/dev/null || true)
+internal_point=$(printenv LIMEN_INTERNAL_POINT_DIAGNOSTIC 2>/dev/null || true)
+test -n "$expect_supported" || expect_supported=1
+test -n "$record" || record=0
+test -n "$internal_point" || internal_point=0
+
+mkdir -p "$result_dir"
+
+test "$(uname -m)" = arm64 || {
+    printf '%s\n' 'KosmicKrisp polygon-mode regression requires ARM64' >&2
+    exit 1
+}
+test -f "$loader_dir/lib/libvulkan.1.dylib" || {
+    printf '%s\n' 'missing app-local Vulkan loader; run scripts/build-vulkan-loader-host' >&2
+    exit 1
+}
+test -f "$manifest" || {
+    printf '%s\n' 'missing KosmicKrisp ICD; run scripts/build-kosmickrisp-host' >&2
+    exit 1
+}
+test -f "$driver" || {
+    printf '%s\n' 'missing app-local KosmicKrisp driver; run scripts/build-kosmickrisp-host' >&2
+    exit 1
+}
+test -f "$spirv_tools" || {
+    printf '%s\n' 'missing app-local SPIR-V Tools dependency; run scripts/build-kosmickrisp-host' >&2
+    exit 1
+}
+case "$(cat "$manifest")" in
+    *MoltenVK*|*moltenvk*)
+        printf '%s\n' 'KosmicKrisp manifest names MoltenVK; refusing fallback' >&2
+        exit 1
+        ;;
+esac
+(cd "$runtime_dir" && shasum -a 256 -c artifacts.sha256)
+
+glslang=$(printenv GLSLANG_VALIDATOR 2>/dev/null || true)
+test -n "$glslang" || glslang=/opt/homebrew/bin/glslangValidator
+test -x "$glslang" || {
+    printf '%s\n' "missing glslangValidator: $glslang" >&2
+    exit 1
+}
+"$glslang" -V --target-env vulkan1.1 \
+    -o "$vertex_spv" "$project_dir/tools/tests/kosmickrisp_polygon_modes.vert" >/dev/null
+"$glslang" -V --target-env vulkan1.1 \
+    -o "$fragment_spv" "$project_dir/tools/tests/kosmickrisp_polygon_modes.frag" >/dev/null
+"$glslang" -V --target-env vulkan1.1 \
+    -o "$point_meta_fragment_spv" \
+    "$project_dir/tools/tests/kosmickrisp_polygon_modes_point_meta.frag" >/dev/null
+"$glslang" -V --target-env vulkan1.1 \
+    -o "$sample_mask_fragment_spv" \
+    "$project_dir/tools/tests/kosmickrisp_polygon_modes_sample_mask.frag" >/dev/null
+
+clang=$(/usr/bin/xcrun --sdk macosx --find clang)
+sdk=$(/usr/bin/xcrun --sdk macosx --show-sdk-path)
+"$clang" -isysroot "$sdk" -std=c11 -Wall -Wextra -Werror -arch arm64 \
+    -I"$loader_dir" -L"$loader_dir/lib" \
+    -Wl,-rpath,@loader_path/../../runtime/kosmickrisp/loader/lib -lvulkan \
+    "$project_dir/tools/tests/kosmickrisp_polygon_modes.c" -o "$binary"
+test "$(lipo -archs "$binary")" = arm64 || {
+    printf '%s\n' 'polygon-mode regression is not ARM64-only' >&2
+    exit 1
+}
+
+log="$result_dir/run.log"
+: >"$log"
+set +e
+/usr/bin/env -i \
+    HOME="$HOME" \
+    PATH=/usr/bin:/bin \
+    DYLD_LIBRARY_PATH="$loader_dir/lib:$runtime_dir/lib" \
+    DYLD_PRINT_LIBRARIES=1 \
+    VK_LOADER_DEBUG=error,warn,driver \
+    VK_DRIVER_FILES="$manifest" \
+    MTL_DEBUG_LAYER=1 \
+    MTL_SHADER_VALIDATION=1 \
+    "$binary" "$vertex_spv" "$fragment_spv" "$point_meta_fragment_spv" \
+    "$sample_mask_fragment_spv" \
+    "$expect_supported" "$record" \
+    "$internal_point" \
+    >"$log" 2>&1
+status=$?
+set -e
+cat "$log"
+test "$status" = 0 || exit "$status"
+
+grep -Fq "$loader_dir/lib/libvulkan.1.dylib" "$log" || {
+    printf '%s\n' 'polygon-mode regression did not load the app-local Vulkan loader' >&2
+    exit 1
+}
+grep -Fq "$driver" "$log" || {
+    printf '%s\n' 'polygon-mode regression did not load the app-local KosmicKrisp ICD' >&2
+    exit 1
+}
+grep -Fq "$spirv_tools" "$log" || {
+    printf '%s\n' 'polygon-mode regression did not load app-local SPIR-V Tools' >&2
+    exit 1
+}
+if grep -Ei 'MoltenVK|kosmickrisp-stage|/opt/homebrew/.*/libSPIRV-Tools' "$log" >/dev/null; then
+    printf '%s\n' 'polygon-mode regression loaded a fallback or build-machine dependency' >&2
+    exit 1
+fi
+
+if test "$internal_point" = 1; then
+    grep -Fq 'KOSMICKRISP_INTERNAL_POINT_OK' "$log"
+elif test "$expect_supported" = 0; then
+    grep -Fq 'KOSMICKRISP_FILL_MODE_NONSOLID_UNSUPPORTED_OK' "$log"
+else
+    grep -Fq 'KOSMICKRISP_POLYGON_MODES_OK' "$log"
+fi

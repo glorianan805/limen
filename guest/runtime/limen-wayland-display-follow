@@ -1,0 +1,234 @@
+#!/usr/bin/python3
+"""Follow the virtio DRM connector's requested mode in labwc.
+
+The host changes the virtio display info. Linux updates the connector's first
+mode and emits a DRM change event, but wlroots 0.19 keeps its old output mode.
+Only the connector supplies a target; this helper never guesses a resolution.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import selectors
+import signal
+import socket
+import subprocess
+import time
+
+SETTLE_SECONDS = 0.12
+MODE = re.compile(r"(\d+)x(\d+)")
+CONNECTOR = re.compile(r"card\d+-(.+)")
+CURRENT = re.compile(r"^\s*(\d+x\d+)\s+px\b.*\bcurrent\b")
+CURRENT_RATE = re.compile(r"^\s*(\d+x\d+)\s+px,\s*([\d.]+)\s+Hz.*\bcurrent\b")
+
+
+def preferred_timing(edid: bytes) -> str | None:
+    """Read Limen's preferred Type-I timing, including both checksum layers."""
+    if len(edid) < 128 or edid[:8] != bytes([0, 255, 255, 255, 255, 255, 255, 0]):
+        return None
+    if len(edid) != (edid[126] + 1) * 128 or any(sum(edid[i:i+128]) % 256 for i in range(0, len(edid), 128)):
+        return None
+    for offset in range(128, len(edid), 128):
+        block = edid[offset:offset+128]
+        if block[:2] != b'\x70\x13' or block[2] > 121 or sum(block[1:6+block[2]]) % 256:
+            continue
+        pos = 5
+        while pos + 3 <= 5 + block[2]:
+            tag, _, length = block[pos:pos+3]
+            if pos + 3 + length > 5 + block[2]:
+                break
+            if tag == 3 and length % 20 == 0:
+                for start in range(pos + 3, pos + 3 + length, 20):
+                    timing = block[start:start+20]
+                    if not timing[3] & 128:
+                        continue
+                    value = lambda i: int.from_bytes(timing[i:i+2], 'little') + 1
+                    width, height = value(4), value(12)
+                    hz = (int.from_bytes(timing[:3], 'little') + 1) * 10000 / ((width + value(6)) * (height + value(14)))
+                    if 0 < width <= 16384 and 0 < height <= 16384 and 29.9 <= hz <= 120.1:
+                        return f'{width}x{height}@{hz:.3f}'
+            pos += 3 + length
+    return None
+
+
+def same_mode(actual: str | None, wanted: str) -> bool:
+    if actual is None:
+        return False
+    if '@' not in wanted:
+        return actual.split('@')[0] == wanted
+    if '@' not in actual:
+        return False
+    size, hz = actual.split('@')
+    target, target_hz = wanted.split('@')
+    return size == target and abs(float(hz) - float(target_hz)) <= 0.1
+
+
+def requested_modes(drm_root: Path = Path("/sys/class/drm")) -> dict[str, str]:
+    """Read the kernel's preferred mode for each connected DRM connector."""
+    requested = {}
+    for connector in sorted(drm_root.glob("card[0-9]*-*")):
+        name = CONNECTOR.fullmatch(connector.name)
+        if name is None:
+            continue
+        try:
+            if (connector / "status").read_text(encoding="ascii").strip() != "connected":
+                continue
+            mode = (connector / "modes").read_text(encoding="ascii").splitlines()[0]
+        except (OSError, IndexError):
+            continue
+        match = MODE.fullmatch(mode)
+        if match is None or not all(0 < int(value) <= 16384 for value in match.groups()):
+            continue
+        try:
+            timing = preferred_timing((connector / 'edid').read_bytes())
+        except OSError:
+            timing = None
+        requested[name[1]] = timing or mode
+    return requested
+
+
+def current_modes(query: str) -> dict[str, str]:
+    """Parse output names and active modes from wlr-randr's control view."""
+    current = {}
+    output = None
+    for line in query.splitlines():
+        if line and not line[0].isspace():
+            output = line.split(maxsplit=1)[0]
+            continue
+        match = CURRENT.search(line)
+        if output and match:
+            current[output] = match[1]
+    return current
+
+
+def query_current_modes() -> dict[str, str]:
+    result = subprocess.run(["wlr-randr"], capture_output=True, text=True,
+                            timeout=3, check=True)
+    return current_modes(result.stdout)
+
+
+def query_current_timings() -> dict[str, str]:
+    result = subprocess.run(["wlr-randr"], capture_output=True, text=True, timeout=3, check=True)
+    current = current_modes(result.stdout)
+    output = None
+    for line in result.stdout.splitlines():
+        if line and not line[0].isspace():
+            output = line.split(maxsplit=1)[0]
+        match = CURRENT_RATE.search(line)
+        if output and match:
+            current[output] = f'{match[1]}@{float(match[2]):.3f}'
+    return current
+
+
+def display_mode_owned() -> bool | None:
+    """Ask the compositor bridge afresh; absent observations never permit a modeset."""
+    try:
+        endpoint = Path(os.environ['XDG_RUNTIME_DIR']) / 'limen-windows.sock'
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(1)
+            client.connect(str(endpoint))
+            client.sendall(b'{"action":"list"}\n')
+            data = client.makefile('rb').readline(1024 * 1024 + 1)
+        if len(data) > 1024 * 1024:
+            return None
+        report = json.loads(data)
+        if not isinstance(report, dict) or report.get('error'):
+            return None
+        owned = report.get('display_mode_owned')
+        return owned if type(owned) is bool else None
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def reconcile() -> bool | None:
+    if display_mode_owned() is not False:
+        return None
+    targets = requested_modes()
+    if not targets:
+        print("LIMEN_WAYLAND_DISPLAY_MODE_FAILED:no connected DRM mode", flush=True)
+        return False
+    query = query_current_timings if any('@' in mode for mode in targets.values()) else query_current_modes
+    for attempt in range(3):
+        if attempt and display_mode_owned() is not False:
+            return None
+        try:
+            current = query()
+            pending = {name: mode for name, mode in targets.items()
+                       if name in current and not same_mode(current[name], mode)}
+            if not pending and all(name in current for name in targets):
+                return True
+            for name, mode in pending.items():
+                result = subprocess.run(
+                    ["wlr-randr", "--output", name, "--custom-mode", mode],
+                    capture_output=True, text=True, timeout=3, check=False,
+                )
+                if result.returncode:
+                    detail = result.stderr.strip().replace("\n", " ")[:300]
+                    print(f"LIMEN_WAYLAND_DISPLAY_MODE_RETRY:{attempt + 1}:{name}:{mode}:{detail}",
+                          flush=True)
+            after = query()
+            if all(same_mode(after.get(name), mode) for name, mode in targets.items()):
+                for name, mode in pending.items():
+                    print(f"LIMEN_WAYLAND_DISPLAY_MODE_CONFIRMED:{name}:{current[name]}->{mode}",
+                          flush=True)
+                return True
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"LIMEN_WAYLAND_DISPLAY_MODE_RETRY:{attempt + 1}:{error}", flush=True)
+        time.sleep(SETTLE_SECONDS)
+    print("LIMEN_WAYLAND_DISPLAY_MODE_FAILED:requested DRM mode not adopted", flush=True)
+    return False
+
+
+def watch() -> None:
+    # Kernel uevents work without a guest udev daemon. Subscribe before the
+    # startup pass so a mode change cannot fall between setup and monitoring.
+    events = subprocess.Popen(
+        ["stdbuf", "-oL", "udevadm", "monitor", "--kernel",
+         "--subsystem-match=drm", "--property"],
+        stdout=subprocess.PIPE, bufsize=0,
+    )
+    assert events.stdout is not None
+    stopping = False
+
+    def stop(_signal, _frame):
+        nonlocal stopping
+        stopping = True
+        events.terminate()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
+    selector = selectors.DefaultSelector()
+    selector.register(events.stdout, selectors.EVENT_READ)
+    due = time.monotonic() + SETTLE_SECONDS
+    try:
+        while not stopping:
+            timeout = None if due is None else max(0.0, due - time.monotonic())
+            ready = selector.select(timeout)
+            if ready:
+                chunk = os.read(events.stdout.fileno(), 65536)
+                if not chunk:
+                    if not stopping:
+                        raise RuntimeError("DRM event subscription exited")
+                    break
+                due = time.monotonic() + SETTLE_SECONDS
+            elif due is not None:
+                # Ownership changes do not emit DRM events. Retry a deferred
+                # request after fullscreen exits, keeping only the latest EDID.
+                result = reconcile()
+                due = time.monotonic() + 0.5 if result is None else None
+    finally:
+        selector.close()
+        events.stdout.close()
+        if events.poll() is None:
+            events.terminate()
+        try:
+            events.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            events.kill()
+            events.wait()
+
+
+if __name__ == "__main__":
+    watch()

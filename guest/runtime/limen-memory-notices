@@ -1,0 +1,65 @@
+#!/usr/bin/python3 -I
+"""Show memory recovery through the desktop's existing GTK notice style.
+
+Runs in the player's graphical session, never as root. Keep the explanation on
+screen until dismissed, without requesting keyboard focus. Logs survive reboot.
+"""
+import json
+from pathlib import Path
+import gi
+
+gi.require_version('Gtk', '3.0')
+from gi.repository import GLib, Gtk
+
+notices = Path('/run/limen/memory-notices')
+seen = set()
+dialog = None
+messages = []
+
+
+def dismiss(window, _response):
+    global dialog
+    window.destroy()
+    dialog = None
+    messages.clear()
+
+
+def poll():
+    global dialog
+    try:
+        events = []
+        for notice in sorted(notices.glob('*.json')):
+            if notice.name in seen:
+                continue
+            event = json.loads(notice.read_text())
+            events.append(event)
+            seen.add(notice.name)
+        if not events:
+            return True
+        for event in events:
+            verb = 'was asked to quit' if event['action'] == 'asked to stop' else 'was closed'
+            messages.append(f"{event['program']} {verb} to free memory.")
+        del messages[:-8]
+        # The persistent log (/var/log/limen/memory.log) keeps every event,
+        # including the PID and reason; the dialog stays short.
+        message = '\n'.join(messages) + '\n\nClose other apps before trying again.'
+        if dialog is not None:
+            dialog.destroy()
+        dialog = Gtk.MessageDialog(text='Running Low on Memory', secondary_text=message,
+                                   message_type=Gtk.MessageType.WARNING,
+                                   buttons=Gtk.ButtonsType.CLOSE)
+        dialog.set_focus_on_map(False)
+        dialog.connect('response', dismiss)
+        dialog.show_all()
+        for event in events:
+            print(f"LIMEN_MEMORY_NOTICE_VISIBLE:pid={event['pid']}", flush=True)
+    except (OSError, ValueError, KeyError):
+        pass
+    return True
+
+
+if __name__ == '__main__':
+    if not Gtk.init_check()[0]:
+        raise SystemExit('LIMEN_MEMORY_NOTICE_FAILED:no-graphical-session')
+    GLib.timeout_add(500, poll)
+    Gtk.main()

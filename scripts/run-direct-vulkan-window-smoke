@@ -1,0 +1,90 @@
+#!/bin/sh
+# Validate native ARM64 Vulkan WSI through Xorg/DRI3/VirGL + Venus without rebuilding artifacts.
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+kernel="$project_dir/build/boot/linux-6.18.52-4k/Image"
+initrd="$project_dir/build/boot/alpine-3.24.2/initramfs-limen"
+# A caller may supply a separately built candidate image. The harness always
+# copies it into its result directory before booting, so it cannot mount or
+# mutate either the baseline or the candidate source disk.
+source_disk=${LIMEN_VULKAN_WINDOW_SOURCE_DISK:-"$project_dir/build/guest/runtime-dev.ext4"}
+binary=${LIMEN_VULKAN_WINDOW_BINARY:-"$project_dir/target/release/limen-vmm"}
+renderer_dir="$project_dir/build/upstream/virglrenderer/build-limen"
+server="$renderer_dir/server/virgl_render_server"
+lib_dir="$renderer_dir/src"
+vulkan_library=${LIMEN_VULKAN_WINDOW_VULKAN_LIBRARY:-"$project_dir/build/runtime/moltenvk/libMoltenVK.dylib"}
+vulkan_runtime_path=${LIMEN_VULKAN_WINDOW_RUNTIME_PATH:-"$project_dir/build/runtime/moltenvk"}
+vulkan_driver_files=${LIMEN_VULKAN_WINDOW_DRIVER_FILES:-}
+command_line=${LIMEN_VULKAN_WINDOW_COMMAND_LINE:-'console=ttyAMA0 loglevel=3 root=/dev/vda rootfstype=ext4 rw init=/sbin/limen-runtime-init arm64.nosve arm64.nosme limen.vulkan_window=1'}
+e2fsck="$project_dir/build/runtime/ext4-tools/bin/e2fsck"
+log_dir=${LIMEN_VULKAN_WINDOW_RESULTS_DIR:-"$project_dir/build/results/vulkan-window-smoke"}
+
+for artifact in \
+    "$kernel" \
+    "$initrd" \
+    "$source_disk" \
+    "$binary" \
+    "$server" \
+    "$vulkan_library" \
+    "$e2fsck" \
+    "$project_dir/build/runtime/epoxy-angle/lib/libepoxy.0.dylib" \
+    "$project_dir/build/runtime/angle/lib/libEGL.dylib" \
+    "$project_dir/build/runtime/angle/lib/libGLESv2.dylib"; do
+    test -s "$artifact" || {
+        printf '%s\n' "missing prepared artifact: $artifact" >&2
+        printf '%s\n' 'run scripts/prepare-proton-validation --build-runtime first' >&2
+        exit 1
+    }
+done
+
+codesign --force --sign - --entitlements "$project_dir/config/limen-vmm.entitlements" "$binary" >/dev/null
+
+rm -rf "$log_dir"
+mkdir -p "$log_dir"
+disk="$log_dir/runtime.ext4"
+source_sha256=$(shasum -a 256 "$source_disk" | awk '{print $1}')
+printf '%s  %s\n' "$source_sha256" "$source_disk" >"$log_dir/source.sha256"
+cp -c "$source_disk" "$disk" 2>/dev/null || cp "$source_disk" "$disk"
+
+if test -n "$vulkan_driver_files"; then
+    export VK_DRIVER_FILES="$vulkan_driver_files"
+else
+    unset VK_DRIVER_FILES 2>/dev/null || true
+fi
+
+VIRGL_VULKAN_LIBRARY="$vulkan_library" \
+RENDER_SERVER_EXEC_PATH="$server" \
+DYLD_LIBRARY_PATH="$vulkan_runtime_path:$project_dir/build/runtime/angle/lib:$project_dir/build/runtime/epoxy-angle/lib:$lib_dir:/opt/homebrew/opt/libslirp/lib:/opt/homebrew/opt/glib/lib:/opt/homebrew/opt/gettext/lib:/opt/homebrew/opt/pcre2/lib" \
+    python3 "$project_dir/tools/run_bounded.py" \
+        --timeout 60 \
+        --log "$log_dir/run.log" \
+        --stderr-log "$log_dir/host.log" \
+        -- "$binary" hvf-boot \
+            --kernel "$kernel" \
+            --initrd "$initrd" \
+            --disk "$disk" \
+            --gpu --graphics --display \
+            --cpus 4 --memory-mib 4096 \
+            --command-line "$command_line" \
+            --success-marker LIMEN_RUNTIME_COMPLETE \
+            --wait-for-poweroff
+
+grep -q '^LIMEN_VULKAN_WINDOW_X11_READY' "$log_dir/run.log"
+grep -q '^LIMEN_VULKAN_WINDOW_OK' "$log_dir/run.log"
+grep -q '^LIMEN_RUNTIME_ROOT_READONLY' "$log_dir/run.log"
+grep -q '^LIMEN_RUNTIME_COMPLETE' "$log_dir/run.log"
+if grep -q 'gpu command end: command=0x104.*success=false' "$log_dir/host.log"; then
+    printf '%s\n' 'native Vulkan WSI emitted a failed RESOURCE_FLUSH' >&2
+    exit 1
+fi
+if test -e "$disk.limen-unclean"; then
+    printf '%s\n' 'native Vulkan WSI left an unclean-disk marker' >&2
+    exit 1
+fi
+python3 "$project_dir/tools/ext4_image.py" "$disk" --e2fsck "$e2fsck" --log "$log_dir/e2fsck.log"
+if test "$source_sha256" != "$(shasum -a 256 "$source_disk" | awk '{print $1}')"; then
+    printf '%s\n' 'native Vulkan WSI unexpectedly modified its source disk' >&2
+    exit 1
+fi
+printf '%s\n' 'native ARM64 Vulkan X11/DRI3/Venus window smoke passed'

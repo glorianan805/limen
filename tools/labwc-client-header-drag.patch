@@ -1,0 +1,128 @@
+diff --git a/include/window-rules.h b/include/window-rules.h
+index 624f3b8..4f551d3 100644
+--- a/include/window-rules.h
++++ b/include/window-rules.h
+@@ -38,6 +38,7 @@ struct window_rule {
+ 	enum property skip_window_switcher;
+ 	enum property ignore_focus_request;
+ 	enum property ignore_configure_request;
++	enum property client_header_drag;
+ 	enum property fixed_position;
+ 	enum property icon_prefer_client;
+ 	enum property allow_always_on_top;
+diff --git a/src/config/rcxml.c b/src/config/rcxml.c
+index 4509378..79c7c88 100644
+--- a/src/config/rcxml.c
++++ b/src/config/rcxml.c
+@@ -298,6 +298,8 @@ fill_window_rule(xmlNode *node)
+ 			set_property(content, &window_rule->ignore_focus_request);
+ 		} else if (!strcasecmp(key, "ignoreConfigureRequest")) {
+ 			set_property(content, &window_rule->ignore_configure_request);
++		} else if (!strcasecmp(key, "clientHeaderDrag")) {
++			set_property(content, &window_rule->client_header_drag);
+ 		} else if (!strcasecmp(key, "fixedPosition")) {
+ 			set_property(content, &window_rule->fixed_position);
+ 		} else if (!strcasecmp(key, "allowAlwaysOnTop")) {
+diff --git a/src/input/cursor.c b/src/input/cursor.c
+index 9867956..a07b385 100644
+--- a/src/input/cursor.c
++++ b/src/input/cursor.c
+@@ -2,6 +2,7 @@
+ #define _POSIX_C_SOURCE 200809L
+ #include "input/cursor.h"
+ #include <assert.h>
++#include <linux/input-event-codes.h>
+ #include <time.h>
+ #include <wlr/backend/libinput.h>
+ #include <wlr/types/wlr_cursor.h>
+@@ -36,8 +37,34 @@
+ #include "resize-outlines.h"
+ #include "ssd.h"
+ #include "view.h"
++#include "window-rules.h"
+ #include "xwayland.h"
+ 
++/*
++ * Limen: some clients (the ARM64 Steam client) draw their own titlebar
++ * but never send a move request when it is dragged. For views with the
++ * clientHeaderDrag window rule, a left-button drag that starts in the top
++ * strip of the client surface and travels past a small threshold becomes
++ * an interactive move. The press still reaches the client, so clicks on
++ * its own menus and buttons keep working.
++ */
++#define CLIENT_HEADER_DRAG_HEIGHT 40
++#define CLIENT_HEADER_DRAG_THRESHOLD 6
++static bool client_header_drag_armed;
++
++static bool
++client_header_drag_wanted(struct seat *seat, struct cursor_context *ctx,
++		uint32_t button)
++{
++	struct view *view = ctx->view;
++	return button == BTN_LEFT && view && ctx->type == LAB_NODE_CLIENT
++		&& view->ssd_mode != LAB_SSD_MODE_FULL && !view->fullscreen
++		&& !keyboard_get_all_modifiers(seat)
++		&& seat->cursor->y - view->current.y < CLIENT_HEADER_DRAG_HEIGHT
++		&& window_rules_get_property(view, "clientHeaderDrag")
++			== LAB_PROP_TRUE;
++}
++
+ #define LAB_CURSOR_SHAPE_V1_VERSION 1
+ 
+ struct constraint {
+@@ -664,6 +691,21 @@ cursor_process_motion(struct server *server, uint32_t time, double *sx, double *
+ 		}
+ 	}
+ 
++	if (client_header_drag_armed && server->grabbed_view) {
++		double dx = seat->cursor->x - server->grab_x;
++		double dy = seat->cursor->y - server->grab_y;
++		if (dx * dx + dy * dy >= CLIENT_HEADER_DRAG_THRESHOLD
++				* CLIENT_HEADER_DRAG_THRESHOLD) {
++			client_header_drag_armed = false;
++			interactive_begin(server->grabbed_view,
++				LAB_INPUT_STATE_MOVE, LAB_EDGE_NONE);
++			if (server->input_mode == LAB_INPUT_STATE_MOVE) {
++				process_cursor_move(server, time);
++				return false;
++			}
++		}
++	}
++
+ 	/*
+ 	 * Cursor context that is actually interacting with cursor and should
+ 	 * be notified to the client. E.g. it is cleared when menu is open,
+@@ -1149,6 +1191,9 @@ cursor_process_button_press(struct seat *seat, uint32_t button, uint32_t time_ms
+ 		cursor_context_save(&seat->pressed, &ctx);
+ 		interactive_set_grab_context(&ctx);
+ 	}
++	client_header_drag_armed = server->input_mode == LAB_INPUT_STATE_PASSTHROUGH
++		&& server->grabbed_view == ctx.view
++		&& client_header_drag_wanted(seat, &ctx, button);
+ 
+ 	if (server->input_mode == LAB_INPUT_STATE_MENU) {
+ 		/*
+@@ -1214,6 +1259,8 @@ cursor_process_button_release(struct seat *seat, uint32_t button,
+ 	struct cursor_context ctx = get_cursor_context(server);
+ 	struct wlr_surface *pressed_surface = seat->pressed.ctx.surface;
+ 
++	client_header_drag_armed = false;
++
+ 	/* Always notify button release event when it's not bound */
+ 	const bool notify = !lab_set_contains(&seat->bound_buttons, button);
+ 
+diff --git a/src/window-rules.c b/src/window-rules.c
+index bfeacfe..7d262f1 100644
+--- a/src/window-rules.c
++++ b/src/window-rules.c
+@@ -102,6 +102,10 @@ window_rules_get_property(struct view *view, const char *property)
+ 					&& !strcasecmp(property, "ignoreConfigureRequest")) {
+ 				return rule->ignore_configure_request;
+ 			}
++			if (rule->client_header_drag
++					&& !strcasecmp(property, "clientHeaderDrag")) {
++				return rule->client_header_drag;
++			}
+ 			if (rule->fixed_position
+ 					&& !strcasecmp(property, "fixedPosition")) {
+ 				return rule->fixed_position;

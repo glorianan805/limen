@@ -1,0 +1,560 @@
+From: Limen contributors
+Subject: [PATCH] kk: count encoder starts, render-pass breaks and their call sites
+
+Diagnostic only. Counts render encoders by why they started (BeginRendering,
+restart after a compute interruption, after a splitting barrier, or after a
+state change), empty and single-draw render encoders, compute encoders and
+the call sites that open them or interrupt a render encoder, barriers by the
+encoder open at the time and split reason, draws and dispatches. For each BeginRendering, records whether it is the
+first pass of its command buffer (and whether it matches the last pass of the
+previous one), or targets the same attachments as the pass before it with
+nothing, only barriers, or compute/copy work in between, or different ones;
+plus RESUMING/SUSPENDING flags, all-LOAD and any-CLEAR load ops, and command
+buffers with no or one render pass; tessellation and geometry draws, and
+which rule made a draw unroll through compute (fan, index promotion,
+robustness, restart, flat shading, adjacency). Prints one
+LIMEN_KK_ENCODERS line per process every 5 s at command buffer end.
+LIMEN_KK_ENCODER_STATS=0 turns it off. No codegen or GPU behaviour change.
+
+Assisted-by: LLM
+---
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index d3fb9d1..c534fad 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -7,6 +7,8 @@
+ 
+ #include "kk_cmd_buffer.h"
+ 
++struct kk_es_state kk_es;
++
+ #include "kk_buffer.h"
+ #include "kk_cmd_pool.h"
+ #include "kk_descriptor_set_layout.h"
+@@ -79,6 +81,17 @@ end_recording(struct kk_cmd_buffer *cmd)
+       return;
+ 
+    cs_end(cmd);
++   kk_es_add(KK_ES_CMD_BUFFERS);
++   if (cmd->es_passes == 0)
++      kk_es_add(KK_ES_CB_NO_PASS);
++   else if (cmd->es_passes == 1)
++      kk_es_add(KK_ES_CB_ONE_PASS);
++   if (cmd->es_passes)
++      atomic_store_explicit(&kk_es.last_cb_sig, cmd->es_prev_sig, memory_order_relaxed);
++   cmd->es_passes = 0;
++   cmd->es_prev_sig = 0;
++   cmd->es_between = 0;
++   kk_es_maybe_print();
+    mtl_end_command_buffer(cmd->metal.cmd_buf);
+    kk_cmd_pool_return_allocator(kk_cmd_buffer_pool(cmd), cmd->metal.allocator);
+    cmd->metal.allocator = NULL;
+@@ -315,6 +328,14 @@ cs_start_render(struct kk_cmd_buffer *cmd)
+ 
+    cmd->metal.render = mtl_new_render_command_encoder_with_descriptor(
+       cmd->metal.cmd_buf, state->render_pass_descriptor);
++   kk_es_add(KK_ES_RENDER_ENCODERS);
++   kk_es_add(cmd->es_render_from_begin ? KK_ES_RENDER_FROM_BEGIN :
++             cmd->es_restart == KK_ES_RESTART_COMPUTE ? KK_ES_RENDER_AFTER_COMPUTE :
++             cmd->es_restart == KK_ES_RESTART_BARRIER ? KK_ES_RENDER_AFTER_BARRIER :
++             KK_ES_RENDER_AFTER_STATE);
++   cmd->es_render_from_begin = false;
++   cmd->es_restart = KK_ES_RESTART_NONE;
++   cmd->es_render_draws = 0;
+ 
+    kk_encoder_update_debug(cmd, cmd->metal.render);
+    kk_encoder_wait_for_sparse_binds(cmd, cmd->metal.render);
+@@ -358,17 +379,24 @@ cs_get_render(struct kk_cmd_buffer *cmd)
+ }
+ 
+ mtl_compute_encoder *
+-cs_get_compute(struct kk_cmd_buffer *cmd)
++cs_get_compute_at(struct kk_cmd_buffer *cmd, const char *site)
+ {
++   bool interrupted = cmd->metal.render != NULL;
+    /* If we are inside render, we need to force a restart later */
+    if (cmd->metal.render) {
++      kk_es_add(KK_ES_COMPUTE_INTERRUPTS);
+       kk_apply_attachment_store_ops(cmd, true);
+       cs_end(cmd);
+       kk_cmd_buffer_dirty_all_gfx(cmd);
+       cmd->state.gfx.need_to_start_render_pass = true;
++      cmd->es_restart = KK_ES_RESTART_COMPUTE;
+    }
+ 
++   kk_es_site(site, interrupted, cmd->metal.compute == NULL);
++   if (!interrupted)
++      cmd->es_between |= KK_ES_BETWEEN_COMPUTE;
+    if (cmd->metal.compute == NULL) {
++      kk_es_add(KK_ES_COMPUTE_ENCODERS);
+       cmd->metal.compute = mtl_new_compute_command_encoder(cmd->metal.cmd_buf);
+       mtl_compute_set_argument_table(cmd->metal.compute, cmd->argument_table);
+       kk_encoder_update_debug(cmd, cmd->metal.compute);
+@@ -417,6 +445,7 @@ flush_post_render_writes(struct kk_cmd_buffer *cmd)
+ 
+    struct kk_ptr writes = kk_pool_upload(cmd, cmd->post_render_writes.data,
+                                          cmd->post_render_writes.size, 8);
++   kk_es_add(KK_ES_POST_RENDER_WRITES);
+    if (writes.gpu)
+       libkk_write_u32_sequence(cmd, kk_grid_1d(1), true, writes.gpu, count);
+ 
+@@ -430,6 +459,10 @@ cs_end(struct kk_cmd_buffer *cmd)
+ 
+    /* Render first as it may open a compute encoder for post render writes. */
+    if (cmd->metal.render) {
++      if (!cmd->es_render_draws)
++         kk_es_add(KK_ES_RENDER_EMPTY);
++      else if (cmd->es_render_draws == 1)
++         kk_es_add(KK_ES_RENDER_ONE_DRAW);
+       end_encoder(cmd, cmd->metal.render);
+       cmd->metal.render = NULL;
+ 
+@@ -510,11 +543,16 @@ kk_barrier_requires_encoder_split(struct kk_cmd_buffer *cmd,
+    if (src & storage_write_access)
+       render->storage_write_available = true;
+ 
+-   if (render->write_available && (dst & texture_read_access))
++   if (render->write_available && (dst & texture_read_access)) {
++      kk_es_add(KK_ES_SPLIT_READ);
+       return true;
++   }
+ 
+-   return (render->ds_write_available || render->storage_write_available) &&
+-          (dst & VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT);
++   bool split = (render->ds_write_available || render->storage_write_available) &&
++                (dst & VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT);
++   if (split)
++      kk_es_add(KK_ES_SPLIT_INPUT);
++   return split;
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+@@ -526,6 +564,11 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+    /* TODO_KOSMICKRISP Lighten barriers according to the actual requested
+     * barrier. To take advantage of this we need to remove the chaining of
+     * encoders. */
++   cmd->es_between |= KK_ES_BETWEEN_BARRIER;
++   kk_es_add(cmd->metal.render ? KK_ES_BARRIERS_RENDER :
++             cmd->metal.compute ? KK_ES_BARRIERS_COMPUTE : KK_ES_BARRIERS_IDLE);
++   if (cmd->metal.render && cmd->state.gfx.render.samples > 1)
++      kk_es_add(KK_ES_SPLIT_MSAA);
+    if (cmd->metal.render) {
+       /* Multisample attachments require render pass split always. Then based on
+        * the barrier and if we are using depth/stencil or not, we may have to
+@@ -541,6 +584,7 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+           */
+          kk_cmd_buffer_dirty_all_gfx(cmd);
+          cmd->state.gfx.need_to_start_render_pass = true;
++         cmd->es_restart = KK_ES_RESTART_BARRIER;
+       } else
+          mtl_barrier_after_encoder_stages(cmd->metal.render, MTL_STAGE_VERTEX,
+                                           MTL_STAGE_FRAGMENT);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index ad960b6..4740131 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -18,6 +18,7 @@
+ #include "kosmickrisp/bridge/mtl_types.h"
+ 
+ #include "kosmickrisp/libkk/kk_query.h"
++#include "kk_encoder_stats.h"
+ 
+ #include "util/u_dynarray.h"
+ 
+@@ -300,6 +301,13 @@ struct kk_cmd_buffer {
+ 
+    void *drawable;
+    mtl_argument_table *argument_table;
++   uint8_t es_restart;
++   bool es_render_from_begin;
++   uint32_t es_render_draws;
++   uint64_t es_pass_sig;
++   uint64_t es_prev_sig;
++   uint32_t es_passes;
++   uint8_t es_between;
+ 
+    struct {
+       struct kk_graphics_state gfx;
+@@ -380,7 +388,11 @@ kk_get_descriptors_state(struct kk_cmd_buffer *cmd,
+ 
+ void cs_start_render(struct kk_cmd_buffer *cmd);
+ mtl_render_encoder *cs_get_render(struct kk_cmd_buffer *cmd);
+-mtl_compute_encoder *cs_get_compute(struct kk_cmd_buffer *cmd);
++mtl_compute_encoder *cs_get_compute_at(struct kk_cmd_buffer *cmd,
++                                       const char *site);
++#define KK_ES_STR2(x) #x
++#define KK_ES_STR(x) KK_ES_STR2(x)
++#define cs_get_compute(cmd) cs_get_compute_at((cmd), __FILE__ ":" KK_ES_STR(__LINE__))
+ void cs_end(struct kk_cmd_buffer *cmd);
+ void kk_cmd_bind_root_to_argument_table(struct kk_cmd_buffer *cmd,
+                                         uint64_t addr);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
+index 1175a94..6a02207 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
+@@ -91,6 +91,7 @@ kk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
+       return;
+ 
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
++   kk_es_add(KK_ES_DISPATCHES);
+ 
+    if (!kk_resolve_compute_future(cmd))
+       return;
+@@ -149,6 +150,7 @@ kk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
+                            const VkDispatchIndirect2InfoKHR *pInfo)
+ {
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
++   kk_es_add(KK_ES_DISPATCHES);
+    if (!kk_resolve_compute_future(cmd))
+       return;
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 22a4f08..48c7dea 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -443,6 +443,54 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+    /* Rendering with no attachments requires pushing the start of the render
+     * pass to first pipeline binding to know sample count. */
+    cmd->state.gfx.render_pass_descriptor = pass_descriptor;
++   kk_es_add(KK_ES_BEGIN_RENDERING);
++   cmd->es_render_from_begin = true;
++   if (kk_es_enabled()) {
++      uint64_t sig = 1469598103934665603ull;
++#define KK_ES_MIX(v) sig = (sig ^ (uint64_t)(v)) * 1099511628211ull
++      for (uint32_t i = 0; i < render->color_att_count; i++)
++         KK_ES_MIX((uintptr_t)render->color_att[i].iview);
++      KK_ES_MIX((uintptr_t)render->depth_att.iview);
++      KK_ES_MIX((uintptr_t)render->stencil_att.iview);
++      KK_ES_MIX(render->area.offset.x); KK_ES_MIX(render->area.offset.y);
++      KK_ES_MIX(render->area.extent.width); KK_ES_MIX(render->area.extent.height);
++      KK_ES_MIX(render->layer_count); KK_ES_MIX(render->view_mask);
++#undef KK_ES_MIX
++      if (cmd->es_passes == 0) {
++         kk_es_add(KK_ES_PASS_FIRST_IN_CB);
++         if (sig == atomic_load_explicit(&kk_es.last_cb_sig, memory_order_relaxed))
++            kk_es_add(KK_ES_PASS_FIRST_SAME_PREV_CB);
++      } else if (sig != cmd->es_prev_sig)
++         kk_es_add(KK_ES_PASS_DIFFERENT);
++      else
++         kk_es_add(cmd->es_between & KK_ES_BETWEEN_COMPUTE ? KK_ES_PASS_SAME_COMPUTE :
++                   cmd->es_between & KK_ES_BETWEEN_BARRIER ? KK_ES_PASS_SAME_BARRIER :
++                   KK_ES_PASS_SAME_NOTHING);
++      if (pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT)
++         kk_es_add(KK_ES_PASS_RESUMING);
++      bool load_all = true, clear = false;
++      for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
++         const VkRenderingAttachmentInfo *a = &pRenderingInfo->pColorAttachments[i];
++         if (a->imageView == VK_NULL_HANDLE)
++            continue;
++         load_all &= a->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
++         clear |= a->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
++      }
++      const VkRenderingAttachmentInfo *ds[2] = {pRenderingInfo->pDepthAttachment,
++                                                pRenderingInfo->pStencilAttachment};
++      for (unsigned i = 0; i < 2; i++) {
++         if (!ds[i] || ds[i]->imageView == VK_NULL_HANDLE)
++            continue;
++         load_all &= ds[i]->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
++         clear |= ds[i]->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
++      }
++      if (load_all)
++         kk_es_add(KK_ES_PASS_LOAD_ALL);
++      if (clear)
++         kk_es_add(KK_ES_PASS_CLEAR);
++      cmd->es_pass_sig = sig;
++      cmd->es_passes++;
++   }
+    if (!no_framebuffer)
+       cs_start_render(cmd);
+ 
+@@ -630,6 +678,10 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
+       .pStencilAttachment = &vk_stencil_att,
+    };
+ 
++   if (render->flags & VK_RENDERING_SUSPENDING_BIT)
++      kk_es_add(KK_ES_PASS_SUSPENDING);
++   cmd->es_prev_sig = cmd->es_pass_sig;
++   cmd->es_between = 0;
+    kk_apply_attachment_store_ops(cmd, false);
+ 
+    /* Clean up previous encoder */
+@@ -1199,6 +1251,7 @@ kk_flush_render_pass(struct kk_cmd_buffer *cmd)
+       cs_end(cmd);
+       kk_cmd_buffer_dirty_all_gfx(cmd);
+       cmd->state.gfx.need_to_start_render_pass = true;
++      cmd->es_restart = KK_ES_RESTART_STATE;
+    }
+ }
+ 
+@@ -1969,6 +2022,8 @@ kk_flush_gfx_state(struct kk_cmd_buffer *cmd)
+ 
+    kk_flush_render_pass(cmd);
+    kk_flush_pipeline(cmd);
++   kk_es_add(KK_ES_DRAWS);
++   cmd->es_render_draws++;
+ 
+    if (desc->push_dirty)
+       kk_cmd_buffer_flush_push_descriptors(cmd, desc);
+@@ -2525,14 +2580,28 @@ requires_unroll(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+       return false;
+ 
+    /* Metal does not support triangle fans */
+-   if (data->prim == MESA_PRIM_TRIANGLE_FAN)
++   if (data->prim == MESA_PRIM_TRIANGLE_FAN) {
++      kk_es_add(KK_ES_UNROLL_FAN);
+       return true;
++   }
+ 
+-   /* Check for remaining unroll conditions */
+-   return requires_unroll_index_promotion(data) ||
+-          requires_unroll_robustness(cmd, data) ||
+-          requires_unroll_restart(cmd, data) ||
+-          requires_unroll_flatshade(cmd, data);
++   if (requires_unroll_index_promotion(data)) {
++      kk_es_add(KK_ES_UNROLL_PROMOTE);
++      return true;
++   }
++   if (requires_unroll_robustness(cmd, data)) {
++      kk_es_add(KK_ES_UNROLL_ROBUST);
++      return true;
++   }
++   if (requires_unroll_restart(cmd, data)) {
++      kk_es_add(KK_ES_UNROLL_RESTART);
++      return true;
++   }
++   if (requires_unroll_flatshade(cmd, data)) {
++      kk_es_add(KK_ES_UNROLL_FLATSHADE);
++      return true;
++   }
++   return false;
+ }
+ 
+ static uint64_t
+@@ -3105,6 +3174,12 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+ 
+    bool tess = cmd->state.shaders[MESA_SHADER_TESS_EVAL];
+    bool geom = kk_effective_gs_info(cmd) != NULL;
++   if (tess)
++      kk_es_add(KK_ES_DRAW_TESS);
++   if (geom)
++      kk_es_add(KK_ES_DRAW_GS);
++   if (!geom && mesa_prim_has_adjacency(data->prim))
++      kk_es_add(KK_ES_UNROLL_ADJACENCY);
+ 
+    if (!kk_count_pipeline_stats(cmd, data))
+       return;
+diff --git a/src/kosmickrisp/vulkan/kk_encoder_stats.h b/src/kosmickrisp/vulkan/kk_encoder_stats.h
+new file mode 100644
+index 0000000..49b37d8
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_encoder_stats.h
+@@ -0,0 +1,209 @@
++#ifndef KK_ENCODER_STATS_H
++#define KK_ENCODER_STATS_H
++
++#include <errno.h>
++#include <stdatomic.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include "util/os_time.h"
++
++enum kk_es {
++   KK_ES_CMD_BUFFERS,
++   KK_ES_BEGIN_RENDERING,
++   KK_ES_RENDER_ENCODERS,
++   KK_ES_RENDER_FROM_BEGIN,
++   KK_ES_RENDER_AFTER_COMPUTE,
++   KK_ES_RENDER_AFTER_BARRIER,
++   KK_ES_RENDER_AFTER_STATE,
++   KK_ES_RENDER_EMPTY,
++   KK_ES_RENDER_ONE_DRAW,
++   KK_ES_COMPUTE_ENCODERS,
++   KK_ES_COMPUTE_INTERRUPTS,
++   KK_ES_POST_RENDER_WRITES,
++   KK_ES_BARRIERS_RENDER,
++   KK_ES_SPLIT_MSAA,
++   KK_ES_SPLIT_READ,
++   KK_ES_SPLIT_INPUT,
++   KK_ES_BARRIERS_COMPUTE,
++   KK_ES_BARRIERS_IDLE,
++   KK_ES_DRAWS,
++   KK_ES_DISPATCHES,
++   KK_ES_PASS_FIRST_IN_CB,
++   KK_ES_PASS_FIRST_SAME_PREV_CB,
++   KK_ES_PASS_SAME_NOTHING,
++   KK_ES_PASS_SAME_BARRIER,
++   KK_ES_PASS_SAME_COMPUTE,
++   KK_ES_PASS_DIFFERENT,
++   KK_ES_PASS_RESUMING,
++   KK_ES_PASS_SUSPENDING,
++   KK_ES_PASS_LOAD_ALL,
++   KK_ES_PASS_CLEAR,
++   KK_ES_CB_NO_PASS,
++   KK_ES_CB_ONE_PASS,
++   KK_ES_DRAW_TESS,
++   KK_ES_DRAW_GS,
++   KK_ES_UNROLL_FAN,
++   KK_ES_UNROLL_PROMOTE,
++   KK_ES_UNROLL_ROBUST,
++   KK_ES_UNROLL_RESTART,
++   KK_ES_UNROLL_FLATSHADE,
++   KK_ES_UNROLL_ADJACENCY,
++   KK_ES_ROBUST_INDIRECT_SKIPPED,
++   KK_ES_COUNT
++};
++
++enum kk_es_restart {
++   KK_ES_RESTART_NONE,
++   KK_ES_RESTART_COMPUTE,
++   KK_ES_RESTART_BARRIER,
++   KK_ES_RESTART_STATE,
++};
++
++#define KK_ES_SITES 48
++#define KK_ES_BETWEEN_BARRIER 1
++#define KK_ES_BETWEEN_COMPUTE 2
++
++struct kk_es_site {
++   _Atomic(const char *) site;
++   _Atomic uint64_t interrupts;
++   _Atomic uint64_t encoders;
++   uint64_t printed_interrupts;
++   uint64_t printed_encoders;
++};
++
++struct kk_es_state {
++   _Atomic uint64_t counts[KK_ES_COUNT];
++   uint64_t printed[KK_ES_COUNT];
++   _Atomic int64_t last_ns;
++   _Atomic uint64_t last_cb_sig;
++   struct kk_es_site sites[KK_ES_SITES];
++};
++
++extern struct kk_es_state kk_es;
++
++static inline bool
++kk_es_enabled(void)
++{
++   static int enabled = -1;
++   if (enabled < 0) {
++      const char *value = getenv("LIMEN_KK_ENCODER_STATS");
++      enabled = !(value && !strcmp(value, "0"));
++   }
++   return enabled;
++}
++
++static inline bool
++kk_es_index_unroll(void)
++{
++   static int enabled = -1;
++   if (enabled < 0) {
++      const char *value = getenv("LIMEN_KK_INDEX_UNROLL");
++      enabled = value && !strcmp(value, "1");
++   }
++   return enabled;
++}
++
++static inline void
++kk_es_add(enum kk_es counter)
++{
++   if (kk_es_enabled())
++      atomic_fetch_add_explicit(&kk_es.counts[counter], 1, memory_order_relaxed);
++}
++
++static inline void
++kk_es_site(const char *site, bool interrupt, bool encoder)
++{
++   if (!kk_es_enabled() || (!interrupt && !encoder))
++      return;
++   for (unsigned i = 0; i < KK_ES_SITES; i++) {
++      struct kk_es_site *slot = &kk_es.sites[i];
++      const char *current = atomic_load_explicit(&slot->site, memory_order_acquire);
++      if (!current) {
++         const char *expected = NULL;
++         if (!atomic_compare_exchange_strong(&slot->site, &expected, site))
++            current = expected;
++         else
++            current = site;
++      }
++      if (current != site)
++         continue;
++      if (interrupt)
++         atomic_fetch_add_explicit(&slot->interrupts, 1, memory_order_relaxed);
++      if (encoder)
++         atomic_fetch_add_explicit(&slot->encoders, 1, memory_order_relaxed);
++      return;
++   }
++}
++
++static inline void
++kk_es_maybe_print(void)
++{
++   static const char *names[KK_ES_COUNT] = {
++      "cmd_buffers", "begin_rendering", "render_encoders", "render_from_begin",
++      "render_after_compute", "render_after_barrier", "render_after_state",
++      "render_empty", "render_one_draw", "compute_encoders", "compute_interrupts",
++      "post_render_writes", "barriers_in_render", "split_msaa", "split_read",
++      "split_input", "barriers_in_compute", "barriers_idle", "draws", "dispatches",
++      "pass_first_in_cb", "pass_first_same_prev_cb", "pass_same_nothing",
++      "pass_same_barrier", "pass_same_compute", "pass_different", "pass_resuming",
++      "pass_suspending", "pass_load_all", "pass_clear", "cb_no_pass", "cb_one_pass",
++      "draw_tess", "draw_gs", "unroll_fan", "unroll_promote", "unroll_robust",
++      "unroll_restart", "unroll_flatshade", "unroll_adjacency",
++      "robust_indirect_skipped",
++   };
++   if (!kk_es_enabled())
++      return;
++   int64_t now = os_time_get_nano();
++   int64_t last = atomic_load_explicit(&kk_es.last_ns, memory_order_relaxed);
++   if (!last) {
++      atomic_compare_exchange_strong(&kk_es.last_ns, &last, now);
++      return;
++   }
++   if (now - last < 5000000000ll ||
++       !atomic_compare_exchange_strong(&kk_es.last_ns, &last, now))
++      return;
++   char line[4096];
++   int size = snprintf(line, sizeof(line), "LIMEN_KK_ENCODERS:{\"worker\":%d,\"seconds\":%.2f",
++                       (int)getpid(), (now - last) / 1e9);
++   for (unsigned i = 0; i < KK_ES_COUNT && size < (int)sizeof(line); i++) {
++      uint64_t value = atomic_load_explicit(&kk_es.counts[i], memory_order_relaxed);
++      size += snprintf(line + size, sizeof(line) - size, ",\"%s\":%llu", names[i],
++                       (unsigned long long)(value - kk_es.printed[i]));
++      kk_es.printed[i] = value;
++   }
++   if (size < (int)sizeof(line))
++      size += snprintf(line + size, sizeof(line) - size, ",\"sites\":{");
++   bool first = true;
++   for (unsigned i = 0; i < KK_ES_SITES && size < (int)sizeof(line); i++) {
++      struct kk_es_site *slot = &kk_es.sites[i];
++      const char *site = atomic_load_explicit(&slot->site, memory_order_acquire);
++      if (!site)
++         break;
++      uint64_t interrupts = atomic_load_explicit(&slot->interrupts, memory_order_relaxed);
++      uint64_t encoders = atomic_load_explicit(&slot->encoders, memory_order_relaxed);
++      uint64_t di = interrupts - slot->printed_interrupts, de = encoders - slot->printed_encoders;
++      slot->printed_interrupts = interrupts;
++      slot->printed_encoders = encoders;
++      if (!di && !de)
++         continue;
++      const char *base = strrchr(site, '/');
++      size += snprintf(line + size, sizeof(line) - size, "%s\"%s\":[%llu,%llu]",
++                       first ? "" : ",", base ? base + 1 : site,
++                       (unsigned long long)di, (unsigned long long)de);
++      first = false;
++   }
++   if (size < (int)sizeof(line) - 3)
++      size += snprintf(line + size, sizeof(line) - size, "}}\n");
++   else
++      size = sizeof(line) - 1;
++   ssize_t written;
++   do {
++      written = write(STDERR_FILENO, line, size);
++   } while (written < 0 && errno == EINTR);
++}
++
++#endif

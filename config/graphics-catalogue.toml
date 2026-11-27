@@ -1,0 +1,1651 @@
+schema_version = 2
+default_stack = "dxvk-moltenvk"
+venus_descriptor_batch = false
+venus_descriptor_batch_apps = {}
+venus_loader_trace = false
+presentation_defaults = { present_wait = false, d3d12_overlap = true } # GPU-completion latency capped at two frames.
+presentation_apps = {} # Steam AppID -> { present_wait = bool, d3d12_overlap = bool }; per-title A/B overrides.
+
+[compilation_defaults]
+faster_shader_preparation = true
+warframe_skip_occlusion = true
+[compilation_defaults.cold_draws]
+mode = "skip-until-ready"
+wait_ms = 10
+repeated_targets_only = false
+skip_occlusion = false
+
+# Only APIs with a complete product launch contract get an implicit default.
+# D3D12 requires explicit qualified selection.
+[default_api_stacks]
+d3d11 = "dxvk-moltenvk"
+open-gl = "wined3d-zink-kosmickrisp"
+vulkan = "venus-kosmickrisp"
+
+# This is the single user-facing graphics catalogue.  It describes named,
+# complete paths rather than individual component versions.  The runtime
+# manifest records the exact pinned artifacts behind each entry.
+
+[options.drawable-count]
+label = "Frame buffering"
+description = "Two can feel more responsive · three is the default"
+kind = "integer"
+values = [2, 3]
+default = 3
+restart_required = true
+
+[options.frame-rate-limit]
+label = "Frame rate"
+description = "Matching the display saves power and heat · Unlimited draws as fast as it can"
+kind = "choice"
+values = ["display", "unlimited"]
+default = "display"
+restart_required = false
+
+[options.graphics-debug]
+label = "Graphics debug logs"
+description = "Collects graphics logs to help fix problems"
+kind = "boolean"
+default = false
+restart_required = false
+
+[options.d3d12-feature-level-12]
+label = "Direct3D 12 compatibility"
+description = "Helps some Direct3D 12 apps start"
+kind = "boolean"
+default = true
+restart_required = false
+
+# A game that refuses an Apple GPU can be told it has a common PC card.
+# DXVK already does this for D3D9; these cover D3D11/D3D12 through DXGI.
+[options.reported-gpu]
+label = "Report a different GPU"
+description = "For apps that won’t start on an Apple GPU"
+kind = "choice"
+values = ["actual", "amd-rx-6800", "nvidia-rtx-3070", "intel-arc-a770"]
+default = "actual"
+restart_required = false
+
+[options.d3d12-shader-model-66]
+label = "Direct3D 12 shader model 6.6"
+description = "Needed by some apps · a few effects may not work"
+kind = "boolean"
+default = false
+restart_required = false
+
+# VKD3D-Proton's own feature-level override claims ROVs and conservative
+# rasterization tier 1 whatever the driver reports, so a claimed level is a
+# spoof, not a capability. 12_2 is deliberately absent: it would also claim
+# raytracing and mesh shaders, which have no implementation behind them.
+[options.d3d12-claimed-feature-level]
+label = "Direct3D 12 feature level"
+description = "Claims more than the GPU supports"
+kind = "choice"
+values = ["actual", "12_0", "12_1"]
+default = "actual"
+restart_required = false
+
+# Host Vulkan lane metadata is owned here rather than repeated in Python.
+# Exact revisions, patch hashes, toolchains, and artifact hashes remain build /
+# runtime-manifest provenance, not user-facing catalogue identity.
+
+[host_vulkan_lanes.moltenvk]
+driver_name = "patched MoltenVK"
+library = "build/runtime/moltenvk/libMoltenVK.dylib"
+library_directories = ["build/runtime/moltenvk"]
+artifact_manifests = [
+  { base = "build/runtime/moltenvk", manifest = "artifacts.sha256" },
+]
+identity_artifacts = [
+  "build/runtime/moltenvk/libMoltenVK.dylib",
+  "build/runtime/moltenvk/build.inputs",
+  "build/runtime/moltenvk/artifacts.sha256",
+]
+
+[host_vulkan_lanes.kosmickrisp]
+driver_name = "KosmicKrisp"
+shader_compiler = "msc"
+msc_workers = 0 # Auto: online CPUs / 4, clamped to 2..8; 1..16 for diagnostics.
+msc_lean = true
+msc_warm_workers = true
+msc_prune = true
+msc_observed = true
+compile_qos = true
+query_audit = false # Diagnostic query scopes and command-buffer draw counts.
+draw_skip = "skip-until-ready"
+draw_skip_wait_ms = 10
+draw_skip_min_frames = 0
+draw_skip_occlusion = false # Warframe-only explicit opt-in; visibility results may omit draws.
+maximize_compilation = true
+metal_async = true # KK 0191: requests compile async on a serializer-free compiler; archives are captured on a second one.
+metal_inflight = 0 # No explicit limit; async mode uses the device's advertised count.
+metal_capture = true # Save metal-tt inputs (pipelines script + libraries) beside the archive cache; <0.5% replay cost.
+indirect_count_vertex = true
+indirect_count_vertex_apps = {} # Exact Vulkan app name -> boolean; private per-game A/B, no UI.
+draw_upload_reuse = true
+draw_upload_reuse_apps = {}
+unroll_vertex = true # In-pass index unroll for flat/fan/promoted direct draws (KK 0185).
+unroll_vertex_apps = {} # Exact Vulkan app name -> boolean; private per-game A/B, no UI.
+flexible_pipelines = false # Experimental shared colour-state bases; Part 6 qualification.
+pipeline_futures = true
+pipeline_threads = 0 # Automatic CPU budget; 1..16 for diagnostics.
+pipeline_promote = true
+pipeline_dedupe = true
+pipeline_guest_creation = "tracked"
+library = "build/runtime/kosmickrisp/loader/lib/libvulkan.1.dylib"
+library_directories = [
+  "build/runtime/kosmickrisp/loader/lib",
+  "build/runtime/kosmickrisp/lib",
+]
+manifest = "build/runtime/kosmickrisp/icd.d/kosmickrisp_mesa_icd.aarch64.json"
+manifest_driver = "build/runtime/kosmickrisp/lib/libvulkan_kosmickrisp.dylib"
+artifact_manifests = [
+  { base = "build/runtime/kosmickrisp/loader", manifest = "artifacts.sha256" },
+  { base = "build/runtime/kosmickrisp", manifest = "artifacts.sha256" },
+]
+identity_artifacts = [
+  "build/runtime/kosmickrisp/loader/lib/libvulkan.1.dylib",
+  "build/runtime/kosmickrisp/loader/build.lock",
+  "build/runtime/kosmickrisp/loader/artifacts.sha256",
+  "build/runtime/kosmickrisp/icd.d/kosmickrisp_mesa_icd.aarch64.json",
+  "build/runtime/kosmickrisp/lib/libvulkan_kosmickrisp.dylib",
+  "build/runtime/kosmickrisp/lib/libSPIRV-Tools.dylib",
+  "build/runtime/kosmickrisp/build.lock",
+  "build/runtime/kosmickrisp/artifacts.sha256",
+]
+
+
+# Candidate-only capability contracts. These do not expose a stack or change
+# product defaults. The keys bind each requirement set to the source revision
+# audited by the qualification lane; artifact identity remains in build/runtime
+# manifests.
+[qualification_contracts."dxvk-3.1.1-b1a1c99a"]
+minimum_vulkan_api = "1.3.204"
+vulkan_features = [
+  "bufferDeviceAddress",
+  "computeFullSubgroups",
+  "depthBiasClamp",
+  "depthClamp",
+  "depthClipEnable",
+  "descriptorBindingPartiallyBound",
+  "descriptorBindingSampledImageUpdateAfterBind",
+  "descriptorBindingUpdateUnusedWhilePending",
+  "descriptorIndexing",
+  "drawIndirectFirstInstance",
+  "dualSrcBlend",
+  "dynamicRendering",
+  "fillModeNonSolid",
+  "fragmentStoresAndAtomics",
+  "fullDrawIndexUint32",
+  "geometryShader",
+  "geometryStreams",
+  "hostQueryReset",
+  "imageCubeArray",
+  "imagelessFramebuffer",
+  "independentBlend",
+  "inlineUniformBlock",
+  "maintenance4",
+  "maintenance5",
+  "maintenance6",
+  "multiDrawIndirect",
+  "multiViewport",
+  "multiview",
+  "nullDescriptor",
+  "occlusionQueryPrecise",
+  "pipelineCreationCacheControl",
+  "robustBufferAccess",
+  "robustBufferAccess2",
+  "robustImageAccess",
+  "runtimeDescriptorArray",
+  "sampleRateShading",
+  "samplerAnisotropy",
+  "samplerMirrorClampToEdge",
+  "separateDepthStencilLayouts",
+  "shaderClipDistance",
+  "shaderCullDistance",
+  "shaderDemoteToHelperInvocation",
+  "shaderDrawParameters",
+  "shaderImageGatherExtended",
+  "shaderInt16",
+  "shaderInt8",
+  "shaderIntegerDotProduct",
+  "shaderSampledImageArrayDynamicIndexing",
+  "shaderSubgroupExtendedTypes",
+  "shaderTerminateInvocation",
+  "shaderZeroInitializeWorkgroupMemory",
+  "storageBuffer16BitAccess",
+  "storageBuffer8BitAccess",
+  "subgroupBroadcastDynamicId",
+  "subgroupSizeControl",
+  "synchronization2",
+  "tessellationShader",
+  "textureCompressionBC",
+  "timelineSemaphore",
+  "transformFeedback",
+  "uniformBufferStandardLayout",
+  "vulkanMemoryModel",
+  "vulkanMemoryModelDeviceScope",
+]
+vulkan_extensions = [
+  "VK_EXT_depth_clip_enable",
+  "VK_EXT_robustness2",
+  "VK_EXT_transform_feedback",
+  "VK_KHR_load_store_op_none",
+  "VK_KHR_maintenance5",
+  "VK_KHR_maintenance6",
+  "VK_KHR_swapchain",
+]
+
+[qualification_contracts."dxvk-3.1.1-b1a1c99a".minimum_vulkan_limits]
+maxBufferSize = 1073741824
+maxDescriptorSetInlineUniformBlocks = 4
+maxDescriptorSetUpdateAfterBindInlineUniformBlocks = 4
+maxInlineUniformBlockSize = 256
+maxInlineUniformTotalSize = 4
+maxMultiviewInstanceIndex = 134217727
+maxMultiviewViewCount = 6
+maxPerStageDescriptorInlineUniformBlocks = 4
+maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 4
+maxPushConstantsSize = 256
+maxTimelineSemaphoreValueDifference = 2147483647
+
+# Pinned Proton 11.0-2c VKD3D-Proton submodule 212991fc... minimum FL11.0
+# device-creation contract, sourced from its own VP_D3D12 profile plus the hard
+# checks in device.c/state.c. Higher feature levels / shader models are separate
+# optional qualification contracts, not implied by this baseline.
+# Custom borders are optional: resource.c:7511 (212991fc) and :7543 (3b10bd7a)
+# fall back when customBorderColorWithoutFormat is false. Their extension,
+# features and sampler limit are not device-creation requirements. The hard
+# single-texel checks remain (3b10bd7a device.c:3177-3189).
+[qualification_contracts."vkd3d-proton-212991fc"]
+minimum_vulkan_api = "1.3.204"
+vulkan_features = [
+  "bufferDeviceAddress",
+  "depthBiasClamp",
+  "depthClamp",
+  "depthClipEnable",
+  "descriptorBindingPartiallyBound",
+  "descriptorBindingSampledImageUpdateAfterBind",
+  "descriptorBindingStorageBufferUpdateAfterBind",
+  "descriptorBindingStorageImageUpdateAfterBind",
+  "descriptorBindingStorageTexelBufferUpdateAfterBind",
+  "descriptorBindingUniformTexelBufferUpdateAfterBind",
+  "descriptorBindingUpdateUnusedWhilePending",
+  "descriptorBindingVariableDescriptorCount",
+  "descriptorIndexing",
+  "drawIndirectCount",
+  "drawIndirectFirstInstance",
+  "dualSrcBlend",
+  "dynamicRendering",
+  "dynamicRenderingUnusedAttachments",
+  "fillModeNonSolid",
+  "fragmentStoresAndAtomics",
+  "fullDrawIndexUint32",
+  "geometryShader",
+  "geometryStreams",
+  "hostQueryReset",
+  "imageCubeArray",
+  "independentBlend",
+  "maintenance4",
+  "multiDrawIndirect",
+  "multiViewport",
+  "nullDescriptor",
+  "occlusionQueryPrecise",
+  "pipelineStatisticsQuery",
+  "robustBufferAccess",
+  "robustBufferAccess2",
+  "robustImageAccess2",
+  "runtimeDescriptorArray",
+  "sampleRateShading",
+  "samplerAnisotropy",
+  "samplerMirrorClampToEdge",
+  "separateDepthStencilLayouts",
+  "shaderClipDistance",
+  "shaderCullDistance",
+  "shaderDemoteToHelperInvocation",
+  "shaderDrawParameters",
+  "shaderImageGatherExtended",
+  "shaderInt16",
+  "shaderSampledImageArrayDynamicIndexing",
+  "shaderSampledImageArrayNonUniformIndexing",
+  "shaderStorageBufferArrayDynamicIndexing",
+  "shaderStorageBufferArrayNonUniformIndexing",
+  "shaderStorageImageArrayDynamicIndexing",
+  "shaderStorageImageArrayNonUniformIndexing",
+  "shaderStorageImageExtendedFormats",
+  "shaderStorageImageWriteWithoutFormat",
+  "shaderStorageTexelBufferArrayDynamicIndexing",
+  "shaderStorageTexelBufferArrayNonUniformIndexing",
+  "shaderUniformBufferArrayDynamicIndexing",
+  "shaderUniformTexelBufferArrayDynamicIndexing",
+  "shaderUniformTexelBufferArrayNonUniformIndexing",
+  "synchronization2",
+  "tessellationShader",
+  "textureCompressionBC",
+  "timelineSemaphore",
+  "transformFeedback",
+  "vertexAttributeInstanceRateDivisor",
+  "vertexAttributeInstanceRateZeroDivisor",
+  "vulkanMemoryModel",
+  "vulkanMemoryModelDeviceScope",
+]
+vulkan_extensions = [
+  "VK_EXT_depth_clip_enable",
+  "VK_EXT_dynamic_rendering_unused_attachments",
+  "VK_EXT_robustness2",
+  "VK_EXT_transform_feedback",
+  "VK_EXT_vertex_attribute_divisor",
+  "VK_KHR_calibrated_timestamps",
+  "VK_KHR_push_descriptor",
+  "VK_KHR_swapchain",
+]
+vulkan_properties = [
+  "robustBufferAccessUpdateAfterBind",
+  "storageTexelBufferOffsetSingleTexelAlignment",
+  "transformFeedbackQueries",
+  "uniformTexelBufferOffsetSingleTexelAlignment",
+]
+
+[qualification_contracts."vkd3d-proton-212991fc".minimum_vulkan_limits]
+maxPerStageDescriptorUpdateAfterBindSampledImages = 1000000
+maxPerStageDescriptorUpdateAfterBindStorageBuffers = 1000000
+maxPerStageDescriptorUpdateAfterBindStorageImages = 1000000
+maxPushDescriptors = 32
+# Upstream VKD3D-Proton 3.0.1 keeps the same FL11.0 device-creation floor
+# as Proton 11.0-2c's pinned 212991fc submodule. It remains a separate
+# candidate identity so an implementation update cannot inherit qualification
+# evidence from the bundled baseline merely because the capability floor is
+# unchanged.
+[qualification_contracts."vkd3d-proton-3.0.1-3b10bd7a"]
+minimum_vulkan_api = "1.3.204"
+vulkan_features = [
+  "bufferDeviceAddress",
+  "depthBiasClamp",
+  "depthClamp",
+  "depthClipEnable",
+  "descriptorBindingPartiallyBound",
+  "descriptorBindingSampledImageUpdateAfterBind",
+  "descriptorBindingStorageBufferUpdateAfterBind",
+  "descriptorBindingStorageImageUpdateAfterBind",
+  "descriptorBindingStorageTexelBufferUpdateAfterBind",
+  "descriptorBindingUniformTexelBufferUpdateAfterBind",
+  "descriptorBindingUpdateUnusedWhilePending",
+  "descriptorBindingVariableDescriptorCount",
+  "descriptorIndexing",
+  "drawIndirectCount",
+  "drawIndirectFirstInstance",
+  "dualSrcBlend",
+  "dynamicRendering",
+  "dynamicRenderingUnusedAttachments",
+  "fillModeNonSolid",
+  "fragmentStoresAndAtomics",
+  "fullDrawIndexUint32",
+  "geometryShader",
+  "geometryStreams",
+  "hostQueryReset",
+  "imageCubeArray",
+  "independentBlend",
+  "maintenance4",
+  "multiDrawIndirect",
+  "multiViewport",
+  "nullDescriptor",
+  "occlusionQueryPrecise",
+  "pipelineStatisticsQuery",
+  "robustBufferAccess",
+  "robustBufferAccess2",
+  "robustImageAccess2",
+  "runtimeDescriptorArray",
+  "sampleRateShading",
+  "samplerAnisotropy",
+  "samplerMirrorClampToEdge",
+  "separateDepthStencilLayouts",
+  "shaderClipDistance",
+  "shaderCullDistance",
+  "shaderDemoteToHelperInvocation",
+  "shaderDrawParameters",
+  "shaderImageGatherExtended",
+  "shaderInt16",
+  "shaderSampledImageArrayDynamicIndexing",
+  "shaderSampledImageArrayNonUniformIndexing",
+  "shaderStorageBufferArrayDynamicIndexing",
+  "shaderStorageBufferArrayNonUniformIndexing",
+  "shaderStorageImageArrayDynamicIndexing",
+  "shaderStorageImageArrayNonUniformIndexing",
+  "shaderStorageImageExtendedFormats",
+  "shaderStorageImageWriteWithoutFormat",
+  "shaderStorageTexelBufferArrayDynamicIndexing",
+  "shaderStorageTexelBufferArrayNonUniformIndexing",
+  "shaderUniformBufferArrayDynamicIndexing",
+  "shaderUniformTexelBufferArrayDynamicIndexing",
+  "shaderUniformTexelBufferArrayNonUniformIndexing",
+  "synchronization2",
+  "tessellationShader",
+  "textureCompressionBC",
+  "timelineSemaphore",
+  "transformFeedback",
+  "vertexAttributeInstanceRateDivisor",
+  "vertexAttributeInstanceRateZeroDivisor",
+  "vulkanMemoryModel",
+  "vulkanMemoryModelDeviceScope",
+]
+vulkan_extensions = [
+  "VK_EXT_depth_clip_enable",
+  "VK_EXT_dynamic_rendering_unused_attachments",
+  "VK_EXT_robustness2",
+  "VK_EXT_transform_feedback",
+  "VK_EXT_vertex_attribute_divisor",
+  "VK_KHR_calibrated_timestamps",
+  "VK_KHR_push_descriptor",
+  "VK_KHR_swapchain",
+]
+vulkan_properties = [
+  "robustBufferAccessUpdateAfterBind",
+  "storageTexelBufferOffsetSingleTexelAlignment",
+  "transformFeedbackQueries",
+  "uniformTexelBufferOffsetSingleTexelAlignment",
+]
+
+[qualification_contracts."vkd3d-proton-3.0.1-3b10bd7a".minimum_vulkan_limits]
+maxPerStageDescriptorUpdateAfterBindSampledImages = 1000000
+maxPerStageDescriptorUpdateAfterBindStorageBuffers = 1000000
+maxPerStageDescriptorUpdateAfterBindStorageImages = 1000000
+maxPushDescriptors = 32
+
+[[stacks]]
+id = "dxvk-moltenvk"
+label = "DXVK / Venus / MoltenVK"
+description = "Proton ARM64 + ARM64EC DXVK -> Venus -> patched MoltenVK -> Metal"
+status = "experimental"
+backend = "venus-molten-vk"
+translator = "dxvk"
+translator_label = "Proton ARM64 / ARM64EC DXVK"
+transport = "venus"
+transport_label = "Venus"
+host_target = "moltenvk"
+host_driver = "patched MoltenVK"
+graphics_profile = "dxvk-moltenvk"
+api_blockers = { d3d8 = "Direct3D 8 drawing is unavailable with MoltenVK.", d3d9 = "Direct3D 9 drawing is unavailable with MoltenVK.", d3d10 = "Direct3D 10 drawing is unavailable with MoltenVK." }
+host_vulkan_lane = "moltenvk"
+launcher_contract = "proton-graphics-v1"
+options = ["drawable-count", "frame-rate-limit", "graphics-debug", "d3d12-feature-level-12", "reported-gpu", "d3d12-shader-model-66", "d3d12-claimed-feature-level"]
+
+[stacks.requirements]
+api_families = ["d3d8", "d3d9", "d3d10", "d3d11"]
+main_bitness = ["x86-64"]
+helper_bitness = ["x86", "x86-64"]
+installer_bitness = ["x86", "x86-64"]
+minimum_vulkan_api = "1.3"
+vulkan_features = [
+  "depthBiasClamp",
+  "depthClamp",
+  "dualSrcBlend",
+  "fillModeNonSolid",
+  "fullDrawIndexUint32",
+  "geometryShader",
+  "imageCubeArray",
+  "independentBlend",
+  "multiDrawIndirect",
+  "multiViewport",
+  "occlusionQueryPrecise",
+  "robustBufferAccess",
+  "sampleRateShading",
+  "shaderClipDistance",
+  "shaderCullDistance",
+  "shaderImageGatherExtended",
+  "shaderInt64",
+  "shaderSampledImageArrayDynamicIndexing",
+  "textureCompressionBC",
+  "shaderDrawParameters",
+  "bufferDeviceAddress",
+  "descriptorIndexing",
+  "descriptorBindingSampledImageUpdateAfterBind",
+  "descriptorBindingUpdateUnusedWhilePending",
+  "descriptorBindingPartiallyBound",
+  "hostQueryReset",
+  "runtimeDescriptorArray",
+  "samplerMirrorClampToEdge",
+  "scalarBlockLayout",
+  "timelineSemaphore",
+  "uniformBufferStandardLayout",
+  "vulkanMemoryModel",
+  "computeFullSubgroups",
+  "dynamicRendering",
+  "maintenance4",
+  "shaderDemoteToHelperInvocation",
+  "shaderZeroInitializeWorkgroupMemory",
+  "subgroupSizeControl",
+  "synchronization2",
+  "depthClipEnable",
+  "robustBufferAccess2",
+  "nullDescriptor",
+  "maintenance5",
+  "maintenance6",
+]
+vulkan_extensions = [
+  "VK_EXT_depth_clip_enable",
+  "VK_EXT_robustness2",
+  "VK_KHR_maintenance5",
+  "VK_KHR_maintenance6",
+  "VK_KHR_swapchain",
+]
+backend_features = ["vulkan", "virtio-gpu"]
+
+[stacks.requirements.minimum_vulkan_limits]
+maxPushConstantsSize = 256
+
+[[stacks]]
+id = "dxvk-kosmickrisp"
+label = "DXVK / Venus / KosmicKrisp"
+description = "Proton ARM64 + ARM64EC DXVK -> Venus -> KosmicKrisp -> Metal"
+status = "experimental"
+backend = "venus-kosmickrisp"
+translator = "dxvk"
+translator_label = "Proton ARM64 / ARM64EC DXVK"
+transport = "venus"
+transport_label = "Venus"
+host_target = "kosmickrisp"
+host_driver = "KosmicKrisp"
+graphics_profile = "dxvk-kosmickrisp"
+host_vulkan_lane = "kosmickrisp"
+launcher_contract = "proton-graphics-v1"
+options = ["drawable-count", "frame-rate-limit", "graphics-debug", "d3d12-feature-level-12", "reported-gpu", "d3d12-shader-model-66", "d3d12-claimed-feature-level"]
+
+[stacks.requirements]
+api_families = ["d3d8", "d3d9", "d3d10", "d3d11"]
+main_bitness = ["x86-64"]
+helper_bitness = ["x86", "x86-64"]
+installer_bitness = ["x86", "x86-64"]
+minimum_vulkan_api = "1.3"
+vulkan_features = [
+  "depthBiasClamp",
+  "depthClamp",
+  "dualSrcBlend",
+  "fillModeNonSolid",
+  "fullDrawIndexUint32",
+  "geometryShader",
+  "imageCubeArray",
+  "independentBlend",
+  "multiDrawIndirect",
+  "multiViewport",
+  "occlusionQueryPrecise",
+  "robustBufferAccess",
+  "sampleRateShading",
+  "shaderClipDistance",
+  "shaderCullDistance",
+  "shaderImageGatherExtended",
+  "shaderInt64",
+  "shaderSampledImageArrayDynamicIndexing",
+  "textureCompressionBC",
+  "shaderDrawParameters",
+  "bufferDeviceAddress",
+  "descriptorIndexing",
+  "descriptorBindingSampledImageUpdateAfterBind",
+  "descriptorBindingUpdateUnusedWhilePending",
+  "descriptorBindingPartiallyBound",
+  "hostQueryReset",
+  "runtimeDescriptorArray",
+  "samplerMirrorClampToEdge",
+  "scalarBlockLayout",
+  "timelineSemaphore",
+  "uniformBufferStandardLayout",
+  "vulkanMemoryModel",
+  "computeFullSubgroups",
+  "dynamicRendering",
+  "maintenance4",
+  "shaderDemoteToHelperInvocation",
+  "shaderZeroInitializeWorkgroupMemory",
+  "subgroupSizeControl",
+  "synchronization2",
+  "depthClipEnable",
+  "robustBufferAccess2",
+  "nullDescriptor",
+  "maintenance5",
+  "maintenance6",
+]
+vulkan_extensions = [
+  "VK_EXT_depth_clip_enable",
+  "VK_EXT_robustness2",
+  "VK_KHR_maintenance5",
+  "VK_KHR_maintenance6",
+  "VK_KHR_swapchain",
+]
+backend_features = ["vulkan", "virtio-gpu"]
+
+[stacks.requirements.minimum_vulkan_limits]
+maxPushConstantsSize = 256
+
+[[stacks]]
+id = "wine-vkd3d-moltenvk"
+label = "Wine vkd3d FL 11_x / Venus / MoltenVK"
+description = "Proton ARM64 + Wine built-in vkd3d experimental FL 11_x path -> Venus -> patched MoltenVK -> Metal"
+status = "experimental"
+backend = "venus-molten-vk"
+translator = "wine-vkd3d"
+translator_label = "Wine built-in vkd3d (experimental FL 11_x)"
+transport = "venus"
+transport_label = "Venus"
+host_target = "moltenvk"
+host_driver = "patched MoltenVK"
+graphics_profile = "wine-vkd3d-moltenvk"
+host_vulkan_lane = "moltenvk"
+launcher_contract = "proton-graphics-v1"
+options = ["drawable-count", "frame-rate-limit", "graphics-debug", "d3d12-feature-level-12", "reported-gpu", "d3d12-shader-model-66", "d3d12-claimed-feature-level"]
+
+[stacks.requirements]
+api_families = ["d3d12"]
+main_bitness = ["x86-64"]
+helper_bitness = ["x86", "x86-64"]
+installer_bitness = ["x86", "x86-64"]
+minimum_vulkan_api = "1.0"
+vulkan_extensions = [
+  "VK_KHR_maintenance1",
+  "VK_KHR_maintenance2",
+  "VK_KHR_shader_draw_parameters",
+]
+backend_features = ["vulkan", "virtio-gpu"]
+
+[[stacks]]
+id = "wine-vkd3d-kosmickrisp"
+label = "Wine vkd3d FL 11_x / Venus / KosmicKrisp"
+description = "Proton ARM64 + Wine built-in vkd3d experimental FL 11_x path -> Venus -> KosmicKrisp -> Metal"
+status = "experimental"
+backend = "venus-kosmickrisp"
+translator = "wine-vkd3d"
+translator_label = "Wine built-in vkd3d (experimental FL 11_x)"
+transport = "venus"
+transport_label = "Venus"
+host_target = "kosmickrisp"
+host_driver = "KosmicKrisp"
+graphics_profile = "wine-vkd3d-kosmickrisp"
+host_vulkan_lane = "kosmickrisp"
+launcher_contract = "proton-graphics-v1"
+options = ["drawable-count", "frame-rate-limit", "graphics-debug", "d3d12-feature-level-12", "reported-gpu", "d3d12-shader-model-66", "d3d12-claimed-feature-level"]
+
+[stacks.requirements]
+api_families = ["d3d12"]
+main_bitness = ["x86-64"]
+helper_bitness = ["x86", "x86-64"]
+installer_bitness = ["x86", "x86-64"]
+minimum_vulkan_api = "1.0"
+vulkan_extensions = [
+  "VK_KHR_maintenance1",
+  "VK_KHR_maintenance2",
+  "VK_KHR_shader_draw_parameters",
+]
+backend_features = ["vulkan", "virtio-gpu"]
+
+[[stacks]]
+id = "dxmt"
+label = "Neptune / DXMT"
+description = "Proton ARM64 + ARM64EC Neptune/DXMT -> Metal. Composed D3D11 launches keep DXMT; D3D10 child DLLs are disabled with a logged notice because Neptune has no D3D10 transport. D3D10 launcher titles need matching DXVK or WineD3D routes."
+status = "experimental"
+backend = "neptune-dxmt"
+translator = "dxmt"
+api_blockers = { d3d10 = "The pinned Neptune ARM64EC/PE32 bundle ships d3d11 and dxgi, but no d3d10core.dll" }
+translator_label = "ARM64EC Neptune D3D11"
+transport = "neptune"
+transport_label = "Neptune"
+host_target = "dxmt"
+host_driver = "native ARM64 DXMT"
+graphics_profile = "dxmt"
+# The host Vulkan bundle is still recorded as a runtime artifact for the
+# shared host process.  DXMT itself is not presented as a Vulkan host choice.
+host_vulkan_lane = "moltenvk"
+launcher_contract = "proton-graphics-v1"
+options = ["drawable-count", "frame-rate-limit", "graphics-debug", "d3d12-feature-level-12", "reported-gpu", "d3d12-shader-model-66", "d3d12-claimed-feature-level"]
+
+[stacks.requirements]
+api_families = ["d3d10", "d3d11"]
+main_bitness = ["x86-64"]
+helper_bitness = ["x86-64"]
+installer_bitness = ["x86-64"]
+backend_features = ["d3d11", "arm64ec"]
+
+[[stacks]]
+id = "wined3d-gl"
+label = "WineD3D / VirGL / ANGLE"
+api_blockers = { d3d10 = "Direct3D 10 is unavailable with this desktop. Choose another graphics option." }
+description = "Explicit legacy GL 2.1 fallback: Proton ARM64 + WineD3D or native Windows OpenGL -> VirGL -> ANGLE -> Metal"
+status = "diagnostic"
+backend = "virgl-angle"
+translator = "wined3d"
+translator_label = "WineD3D OpenGL"
+transport = "virgl"
+transport_label = "VirGL"
+host_target = "angle"
+host_driver = "ANGLE Metal"
+graphics_profile = "wined3d-gl"
+host_vulkan_lane = "moltenvk"
+launcher_contract = "proton-graphics-v1"
+options = ["drawable-count", "frame-rate-limit", "graphics-debug", "d3d12-feature-level-12", "reported-gpu", "d3d12-shader-model-66", "d3d12-claimed-feature-level"]
+
+[stacks.requirements]
+api_families = ["d3d8", "d3d9", "d3d10", "d3d11", "open-gl"]
+main_bitness = ["x86", "x86-64"]
+helper_bitness = ["x86", "x86-64"]
+installer_bitness = ["x86", "x86-64"]
+backend_features = ["opengl", "virgl"]
+
+[[stacks]]
+id = "wined3d-zink-kosmickrisp"
+label = "WineD3D / pinned Zink / KosmicKrisp"
+description = "OpenGL through source-pinned Zink -> Venus -> KosmicKrisp -> Metal; native Windows GL and WineD3D. The separately selected legacy X server still uses VirGL."
+status = "experimental"
+backend = "zink-venus-kosmickrisp"
+translator = "wined3d"
+translator_label = "WineD3D over source-pinned Zink"
+transport = "venus"
+transport_label = "Zink over Venus"
+host_target = "kosmickrisp"
+host_driver = "KosmicKrisp"
+graphics_profile = "wined3d-zink-kosmickrisp"
+host_vulkan_lane = "kosmickrisp"
+launcher_contract = "proton-graphics-v1"
+options = ["drawable-count", "frame-rate-limit", "graphics-debug", "d3d12-feature-level-12", "reported-gpu", "d3d12-shader-model-66", "d3d12-claimed-feature-level"]
+
+[stacks.requirements]
+api_families = ["d3d8", "d3d9", "d3d10", "d3d11", "open-gl"]
+main_bitness = ["x86", "x86-64"]
+helper_bitness = ["x86", "x86-64"]
+installer_bitness = ["x86", "x86-64"]
+minimum_vulkan_api = "1.0"
+backend_features = ["opengl", "vulkan", "virtio-gpu"]
+
+[[stacks]]
+id = "wined3d-llvmpipe"
+label = "WineD3D / LLVMpipe"
+description = "Proton ARM64 + WineD3D -> LLVMpipe CPU diagnostic renderer -> basic scanout"
+status = "diagnostic"
+backend = "llvmpipe"
+translator = "wined3d"
+translator_label = "WineD3D OpenGL"
+transport = "mesa-software"
+transport_label = "LLVMpipe CPU renderer"
+host_target = "cpu-diagnostic"
+host_driver = "2D presentation only"
+graphics_profile = "wined3d-llvmpipe"
+# The VMM still owns the normal macOS presentation process. This lane is not
+# used by guest LLVMpipe; it only prevents a second host process model.
+host_vulkan_lane = "moltenvk"
+launcher_contract = "proton-graphics-v1"
+options = ["graphics-debug", "d3d12-feature-level-12", "reported-gpu", "d3d12-shader-model-66", "d3d12-claimed-feature-level"]
+
+[stacks.requirements]
+api_families = ["d3d8", "d3d9", "d3d10", "d3d11"]
+main_bitness = ["x86-64"]
+helper_bitness = ["x86", "x86-64"]
+installer_bitness = ["x86", "x86-64"]
+backend_features = ["opengl", "software", "diagnostic"]
+
+[[stacks]]
+id = "dxvk-lavapipe"
+label = "DXVK / Lavapipe"
+description = "Proton ARM64 + ARM64EC DXVK -> Lavapipe CPU diagnostic Vulkan renderer"
+status = "diagnostic"
+backend = "lavapipe"
+translator = "dxvk"
+translator_label = "Proton ARM64 / ARM64EC DXVK"
+transport = "mesa-software"
+transport_label = "Lavapipe CPU Vulkan"
+host_target = "cpu-diagnostic"
+host_driver = "2D presentation only"
+graphics_profile = "vulkan-software"
+# See the corresponding note on WineD3D / LLVMpipe above.
+host_vulkan_lane = "moltenvk"
+launcher_contract = "proton-graphics-v1"
+options = ["graphics-debug", "d3d12-feature-level-12", "reported-gpu", "d3d12-shader-model-66", "d3d12-claimed-feature-level"]
+
+[stacks.requirements]
+api_families = ["d3d8", "d3d9", "d3d10", "d3d11"]
+main_bitness = ["x86-64"]
+helper_bitness = ["x86", "x86-64"]
+installer_bitness = ["x86", "x86-64"]
+minimum_vulkan_api = "1.3"
+vulkan_features = [
+  "depthBiasClamp",
+  "depthClamp",
+  "dualSrcBlend",
+  "fillModeNonSolid",
+  "fullDrawIndexUint32",
+  "geometryShader",
+  "imageCubeArray",
+  "independentBlend",
+  "multiDrawIndirect",
+  "multiViewport",
+  "occlusionQueryPrecise",
+  "robustBufferAccess",
+  "sampleRateShading",
+  "shaderClipDistance",
+  "shaderCullDistance",
+  "shaderImageGatherExtended",
+  "shaderInt64",
+  "shaderSampledImageArrayDynamicIndexing",
+  "textureCompressionBC",
+  "shaderDrawParameters",
+  "bufferDeviceAddress",
+  "descriptorIndexing",
+  "descriptorBindingSampledImageUpdateAfterBind",
+  "descriptorBindingUpdateUnusedWhilePending",
+  "descriptorBindingPartiallyBound",
+  "hostQueryReset",
+  "runtimeDescriptorArray",
+  "samplerMirrorClampToEdge",
+  "scalarBlockLayout",
+  "timelineSemaphore",
+  "uniformBufferStandardLayout",
+  "vulkanMemoryModel",
+  "computeFullSubgroups",
+  "dynamicRendering",
+  "maintenance4",
+  "shaderDemoteToHelperInvocation",
+  "shaderZeroInitializeWorkgroupMemory",
+  "subgroupSizeControl",
+  "synchronization2",
+  "depthClipEnable",
+  "robustBufferAccess2",
+  "nullDescriptor",
+  "maintenance5",
+  "maintenance6",
+]
+vulkan_extensions = [
+  "VK_EXT_depth_clip_enable",
+  "VK_EXT_robustness2",
+  "VK_KHR_maintenance5",
+  "VK_KHR_maintenance6",
+  "VK_KHR_swapchain",
+]
+backend_features = ["vulkan", "software", "diagnostic"]
+
+[stacks.requirements.minimum_vulkan_limits]
+maxPushConstantsSize = 256
+
+# CGL is an explicit alternate VirGL host target, never an API default.
+[[stacks]]
+id = "virgl-cgl"
+label = "WineD3D / VirGL / Apple OpenGL"
+description = "Experimental VirGL on Apple's CGL 4.1 core renderer with IOSurface scanout"
+status = "experimental"
+backend = "virgl-cgl"
+translator = "wined3d"
+translator_label = "WineD3D OpenGL"
+transport = "virgl"
+transport_label = "VirGL"
+host_target = "cgl"
+host_driver = "Apple OpenGL.framework"
+graphics_profile = "wined3d-gl"
+host_vulkan_lane = "moltenvk"
+launcher_contract = "proton-graphics-v1"
+options = ["drawable-count", "frame-rate-limit", "graphics-debug", "d3d12-feature-level-12", "reported-gpu", "d3d12-shader-model-66", "d3d12-claimed-feature-level"]
+
+[stacks.requirements]
+api_families = ["d3d8", "d3d9", "d3d10", "d3d11", "open-gl"]
+main_bitness = ["x86", "x86-64"]
+helper_bitness = ["x86", "x86-64"]
+installer_bitness = ["x86", "x86-64"]
+backend_features = ["opengl", "virgl"]
+
+# Stage F bring-up names are discoverable but fail before disk preparation.
+# Native gfxstream capability queries pass; color export and presentation do not.
+[[stacks]]
+id = "dxvk-gfxstream-moltenvk"
+label = "DXVK / gfxstream / MoltenVK"
+description = "Experimental gfxstream transport; native Metal image sharing is unfinished"
+status = "experimental"
+backend = "venus-molten-vk"
+translator = "dxvk"
+translator_label = "Proton ARM64 / ARM64EC DXVK"
+transport = "gfxstream"
+transport_label = "gfxstream"
+host_target = "moltenvk"
+host_driver = "patched MoltenVK"
+graphics_profile = "dxvk-gfxstream-moltenvk"
+host_vulkan_lane = "moltenvk"
+launcher_contract = "proton-graphics-v1"
+launchable = false
+unavailable_reason = "gfxstream color-buffer export and zero-copy Metal presentation gates have not passed; no Venus fallback"
+options = ["drawable-count", "frame-rate-limit", "graphics-debug", "d3d12-feature-level-12", "reported-gpu", "d3d12-shader-model-66", "d3d12-claimed-feature-level"]
+
+[stacks.requirements]
+api_families = ["d3d8", "d3d9", "d3d10", "d3d11"]
+main_bitness = ["x86", "x86-64"]
+helper_bitness = ["x86", "x86-64"]
+installer_bitness = ["x86", "x86-64"]
+minimum_vulkan_api = "1.3"
+backend_features = ["vulkan"]
+
+[[stacks]]
+id = "dxvk-gfxstream-kosmickrisp"
+label = "DXVK / gfxstream / KosmicKrisp"
+description = "Experimental gfxstream transport; native Metal image sharing is unfinished"
+status = "experimental"
+backend = "venus-kosmickrisp"
+translator = "dxvk"
+translator_label = "Proton ARM64 / ARM64EC DXVK"
+transport = "gfxstream"
+transport_label = "gfxstream"
+host_target = "kosmickrisp"
+host_driver = "KosmicKrisp"
+graphics_profile = "dxvk-gfxstream-kosmickrisp"
+host_vulkan_lane = "kosmickrisp"
+launcher_contract = "proton-graphics-v1"
+launchable = false
+unavailable_reason = "gfxstream color-buffer export and zero-copy Metal presentation gates have not passed; no Venus fallback"
+options = ["drawable-count", "frame-rate-limit", "graphics-debug", "d3d12-feature-level-12", "reported-gpu", "d3d12-shader-model-66", "d3d12-claimed-feature-level"]
+
+[stacks.requirements]
+api_families = ["d3d8", "d3d9", "d3d10", "d3d11"]
+main_bitness = ["x86", "x86-64"]
+helper_bitness = ["x86", "x86-64"]
+installer_bitness = ["x86", "x86-64"]
+minimum_vulkan_api = "1.3"
+backend_features = ["vulkan"]
+
+[[stacks]]
+id = "venus-kosmickrisp"
+label = "Venus / KosmicKrisp"
+description = "Native Vulkan program -> Venus -> KosmicKrisp -> Metal; only Vulkan programs use it"
+status = "experimental"
+backend = "venus-kosmickrisp"
+translator = "native-vulkan"
+translator_label = "None (native Vulkan)"
+transport = "venus"
+transport_label = "Venus"
+host_target = "kosmickrisp"
+host_driver = "KosmicKrisp"
+graphics_profile = "venus-kosmickrisp"
+host_vulkan_lane = "kosmickrisp"
+launcher_contract = "proton-graphics-v1"
+options = ["drawable-count", "frame-rate-limit", "graphics-debug", "d3d12-feature-level-12", "reported-gpu", "d3d12-shader-model-66", "d3d12-claimed-feature-level"]
+
+[stacks.requirements]
+api_families = ["vulkan"]
+main_bitness = ["x86", "x86-64"]
+helper_bitness = ["x86", "x86-64"]
+installer_bitness = ["x86", "x86-64"]
+minimum_vulkan_api = "1.0"
+backend_features = ["vulkan", "virtio-gpu"]
+
+[[stacks]]
+id = "vulkan-gfxstream-moltenvk"
+label = "Vulkan / gfxstream / MoltenVK"
+description = "Explicit Vulkan / gfxstream / MoltenVK route; no renderer fallback"
+status = "experimental"
+backend = "venus-molten-vk"
+translator = "native-vulkan"
+translator_label = "native-vulkan"
+transport = "gfxstream"
+transport_label = "gfxstream"
+host_target = "moltenvk"
+host_driver = "moltenvk"
+graphics_profile = "vulkan-gfxstream-moltenvk"
+host_vulkan_lane = "moltenvk"
+launcher_contract = "proton-graphics-v1"
+launchable = false
+unavailable_reason = "The production guest has no gfxstream ICD; gfxstream color-buffer export and Metal presentation are not qualified; no Venus fallback"
+options = ["graphics-debug", "d3d12-feature-level-12", "reported-gpu", "d3d12-shader-model-66", "d3d12-claimed-feature-level"]
+
+[stacks.requirements]
+api_families = ["vulkan"]
+main_bitness = ["x86", "x86-64"]
+helper_bitness = ["x86", "x86-64"]
+installer_bitness = ["x86", "x86-64"]
+
+[[stacks]]
+id = "wined3d-zink-gfxstream-moltenvk"
+label = "WineD3D / Zink / gfxstream / MoltenVK"
+description = "Explicit WineD3D / Zink / gfxstream / MoltenVK route; no renderer fallback"
+status = "experimental"
+backend = "venus-molten-vk"
+translator = "wined3d"
+translator_label = "wined3d"
+transport = "gfxstream"
+transport_label = "gfxstream"
+host_target = "moltenvk"
+host_driver = "moltenvk"
+graphics_profile = "wined3d-zink-gfxstream-moltenvk"
+host_vulkan_lane = "moltenvk"
+launcher_contract = "proton-graphics-v1"
+launchable = false
+unavailable_reason = "The production guest has no gfxstream ICD; gfxstream color-buffer export and Metal presentation are not qualified; no Venus fallback"
+options = ["graphics-debug", "d3d12-feature-level-12", "reported-gpu", "d3d12-shader-model-66", "d3d12-claimed-feature-level"]
+
+[stacks.requirements]
+api_families = ["d3d8", "d3d9", "d3d10", "d3d11", "open-gl"]
+main_bitness = ["x86", "x86-64"]
+helper_bitness = ["x86", "x86-64"]
+installer_bitness = ["x86", "x86-64"]
+
+[[stacks]]
+id = "vulkan-gfxstream-kosmickrisp"
+label = "Vulkan / gfxstream / KosmicKrisp"
+description = "Explicit Vulkan / gfxstream / KosmicKrisp route; no renderer fallback"
+status = "experimental"
+backend = "venus-kosmickrisp"
+translator = "native-vulkan"
+translator_label = "native-vulkan"
+transport = "gfxstream"
+transport_label = "gfxstream"
+host_target = "kosmickrisp"
+host_driver = "kosmickrisp"
+graphics_profile = "vulkan-gfxstream-kosmickrisp"
+host_vulkan_lane = "kosmickrisp"
+launcher_contract = "proton-graphics-v1"
+launchable = false
+unavailable_reason = "The production guest has no gfxstream ICD; gfxstream color-buffer export and Metal presentation are not qualified; no Venus fallback"
+options = ["graphics-debug", "d3d12-feature-level-12", "reported-gpu", "d3d12-shader-model-66", "d3d12-claimed-feature-level"]
+
+[stacks.requirements]
+api_families = ["vulkan"]
+main_bitness = ["x86", "x86-64"]
+helper_bitness = ["x86", "x86-64"]
+installer_bitness = ["x86", "x86-64"]
+
+[[stacks]]
+id = "wined3d-zink-gfxstream-kosmickrisp"
+label = "WineD3D / Zink / gfxstream / KosmicKrisp"
+description = "Explicit WineD3D / Zink / gfxstream / KosmicKrisp route; no renderer fallback"
+status = "experimental"
+backend = "venus-kosmickrisp"
+translator = "wined3d"
+translator_label = "wined3d"
+transport = "gfxstream"
+transport_label = "gfxstream"
+host_target = "kosmickrisp"
+host_driver = "kosmickrisp"
+graphics_profile = "wined3d-zink-gfxstream-kosmickrisp"
+host_vulkan_lane = "kosmickrisp"
+launcher_contract = "proton-graphics-v1"
+launchable = false
+unavailable_reason = "The production guest has no gfxstream ICD; gfxstream color-buffer export and Metal presentation are not qualified; no Venus fallback"
+options = ["graphics-debug", "d3d12-feature-level-12", "reported-gpu", "d3d12-shader-model-66", "d3d12-claimed-feature-level"]
+
+[stacks.requirements]
+api_families = ["d3d8", "d3d9", "d3d10", "d3d11", "open-gl"]
+main_bitness = ["x86", "x86-64"]
+helper_bitness = ["x86", "x86-64"]
+installer_bitness = ["x86", "x86-64"]
+
+[[stacks]]
+id = "wined3d-zink-moltenvk"
+label = "WineD3D / Zink / MoltenVK"
+description = "Explicit WineD3D / Zink / MoltenVK route; no renderer fallback"
+status = "experimental"
+backend = "zink-venus-molten-vk"
+translator = "wined3d"
+translator_label = "wined3d"
+transport = "venus"
+transport_label = "venus"
+host_target = "moltenvk"
+host_driver = "moltenvk"
+graphics_profile = "opengl-zink-moltenvk"
+host_vulkan_lane = "moltenvk"
+launcher_contract = "proton-graphics-v1"
+launchable = false
+unavailable_reason = "The production guest/host omit the opt-in Zink/MoltenVK GLX and format fixes; default GLX frames are not qualified"
+options = ["graphics-debug", "d3d12-feature-level-12", "reported-gpu", "d3d12-shader-model-66", "d3d12-claimed-feature-level"]
+
+[stacks.requirements]
+api_families = ["d3d8", "d3d9", "d3d10", "d3d11", "open-gl"]
+main_bitness = ["x86", "x86-64"]
+helper_bitness = ["x86", "x86-64"]
+installer_bitness = ["x86", "x86-64"]
+
+[[stacks]]
+id = "opengl-llvmpipe"
+label = "OpenGL / LLVMpipe"
+description = "Explicit OpenGL / LLVMpipe route; no renderer fallback"
+status = "diagnostic"
+backend = "llvmpipe"
+translator = "native-opengl"
+translator_label = "native-opengl"
+transport = "mesa-software"
+transport_label = "mesa-software"
+host_target = "cpu-diagnostic"
+host_driver = "cpu-diagnostic"
+graphics_profile = "opengl-software"
+host_vulkan_lane = "moltenvk"
+launcher_contract = "proton-graphics-v1"
+options = ["graphics-debug", "d3d12-feature-level-12", "reported-gpu", "d3d12-shader-model-66", "d3d12-claimed-feature-level"]
+
+[stacks.requirements]
+api_families = ["open-gl"]
+main_bitness = ["x86", "x86-64"]
+helper_bitness = ["x86", "x86-64"]
+installer_bitness = ["x86", "x86-64"]
+backend_features = ["opengl", "software", "diagnostic"]
+
+[[stacks]]
+id = "vulkan-lavapipe"
+label = "Vulkan / Lavapipe"
+description = "Explicit Vulkan / Lavapipe route; no renderer fallback"
+status = "diagnostic"
+backend = "lavapipe"
+translator = "native-vulkan"
+translator_label = "native-vulkan"
+transport = "mesa-software"
+transport_label = "mesa-software"
+host_target = "cpu-diagnostic"
+host_driver = "cpu-diagnostic"
+graphics_profile = "vulkan-software"
+host_vulkan_lane = "moltenvk"
+launcher_contract = "proton-graphics-v1"
+options = ["graphics-debug", "d3d12-feature-level-12", "reported-gpu", "d3d12-shader-model-66", "d3d12-claimed-feature-level"]
+
+[stacks.requirements]
+api_families = ["vulkan"]
+main_bitness = ["x86", "x86-64"]
+helper_bitness = ["x86", "x86-64"]
+installer_bitness = ["x86", "x86-64"]
+minimum_vulkan_api = "1.0"
+backend_features = ["vulkan", "software", "diagnostic"]
+
+[[stacks]]
+id = "vkd3d-proton-moltenvk"
+label = "VKD3D-Proton / Venus / MoltenVK"
+description = "Pinned Proton 11 ARM64EC VKD3D-Proton 212991fc -> Venus -> MoltenVK"
+status = "experimental"
+backend = "venus-molten-vk"
+translator = "vkd3d-proton"
+translator_label = "Proton ARM64 / ARM64EC VKD3D-Proton"
+transport = "venus"
+transport_label = "Venus"
+host_target = "moltenvk"
+host_driver = "MoltenVK"
+graphics_profile = "vkd3d-proton-moltenvk"
+host_vulkan_lane = "moltenvk"
+launcher_contract = "proton-graphics-v1"
+options = ["drawable-count", "frame-rate-limit", "graphics-debug", "d3d12-feature-level-12", "reported-gpu", "d3d12-shader-model-66", "d3d12-claimed-feature-level"]
+
+[stacks.requirements]
+api_families = ["d3d12"]
+main_bitness = ["x86-64"]
+helper_bitness = ["x86", "x86-64"]
+installer_bitness = ["x86", "x86-64"]
+minimum_vulkan_api = "1.3.204"
+vulkan_features = [
+  "bufferDeviceAddress",
+  "depthBiasClamp",
+  "depthClamp",
+  "depthClipEnable",
+  "descriptorBindingPartiallyBound",
+  "descriptorBindingSampledImageUpdateAfterBind",
+  "descriptorBindingStorageBufferUpdateAfterBind",
+  "descriptorBindingStorageImageUpdateAfterBind",
+  "descriptorBindingStorageTexelBufferUpdateAfterBind",
+  "descriptorBindingUniformTexelBufferUpdateAfterBind",
+  "descriptorBindingUpdateUnusedWhilePending",
+  "descriptorBindingVariableDescriptorCount",
+  "descriptorIndexing",
+  "drawIndirectCount",
+  "drawIndirectFirstInstance",
+  "dualSrcBlend",
+  "dynamicRendering",
+  "dynamicRenderingUnusedAttachments",
+  "fillModeNonSolid",
+  "fragmentStoresAndAtomics",
+  "fullDrawIndexUint32",
+  "geometryShader",
+  "geometryStreams",
+  "hostQueryReset",
+  "imageCubeArray",
+  "independentBlend",
+  "maintenance4",
+  "multiDrawIndirect",
+  "multiViewport",
+  "nullDescriptor",
+  "occlusionQueryPrecise",
+  "pipelineStatisticsQuery",
+  "robustBufferAccess",
+  "robustBufferAccess2",
+  "robustImageAccess2",
+  "runtimeDescriptorArray",
+  "sampleRateShading",
+  "samplerAnisotropy",
+  "samplerMirrorClampToEdge",
+  "separateDepthStencilLayouts",
+  "shaderClipDistance",
+  "shaderCullDistance",
+  "shaderDemoteToHelperInvocation",
+  "shaderDrawParameters",
+  "shaderImageGatherExtended",
+  "shaderInt16",
+  "shaderSampledImageArrayDynamicIndexing",
+  "shaderSampledImageArrayNonUniformIndexing",
+  "shaderStorageBufferArrayDynamicIndexing",
+  "shaderStorageBufferArrayNonUniformIndexing",
+  "shaderStorageImageArrayDynamicIndexing",
+  "shaderStorageImageArrayNonUniformIndexing",
+  "shaderStorageImageExtendedFormats",
+  "shaderStorageImageWriteWithoutFormat",
+  "shaderStorageTexelBufferArrayDynamicIndexing",
+  "shaderStorageTexelBufferArrayNonUniformIndexing",
+  "shaderUniformBufferArrayDynamicIndexing",
+  "shaderUniformTexelBufferArrayDynamicIndexing",
+  "shaderUniformTexelBufferArrayNonUniformIndexing",
+  "synchronization2",
+  "tessellationShader",
+  "textureCompressionBC",
+  "timelineSemaphore",
+  "transformFeedback",
+  "vertexAttributeInstanceRateDivisor",
+  "vertexAttributeInstanceRateZeroDivisor",
+  "vulkanMemoryModel",
+  "vulkanMemoryModelDeviceScope",
+]
+vulkan_extensions = [
+  "VK_EXT_depth_clip_enable",
+  "VK_EXT_dynamic_rendering_unused_attachments",
+  "VK_EXT_robustness2",
+  "VK_EXT_transform_feedback",
+  "VK_EXT_vertex_attribute_divisor",
+  "VK_KHR_calibrated_timestamps",
+  "VK_KHR_push_descriptor",
+  "VK_KHR_swapchain",
+]
+vulkan_properties = [
+  "robustBufferAccessUpdateAfterBind",
+  "storageTexelBufferOffsetSingleTexelAlignment",
+  "transformFeedbackQueries",
+  "uniformTexelBufferOffsetSingleTexelAlignment",
+]
+
+[stacks.requirements.minimum_vulkan_limits]
+maxPerStageDescriptorUpdateAfterBindSampledImages = 1000000
+maxPerStageDescriptorUpdateAfterBindStorageBuffers = 1000000
+maxPerStageDescriptorUpdateAfterBindStorageImages = 1000000
+maxPushDescriptors = 32
+
+[[stacks]]
+id = "vkd3d-proton-kosmickrisp"
+label = "VKD3D-Proton / Venus / KosmicKrisp"
+description = "Pinned Proton 11 ARM64EC VKD3D-Proton 212991fc -> Venus -> KosmicKrisp"
+status = "experimental"
+backend = "venus-kosmickrisp"
+translator = "vkd3d-proton"
+translator_label = "Proton ARM64 / ARM64EC VKD3D-Proton"
+transport = "venus"
+transport_label = "Venus"
+host_target = "kosmickrisp"
+host_driver = "KosmicKrisp"
+graphics_profile = "vkd3d-proton-kosmickrisp"
+host_vulkan_lane = "kosmickrisp"
+launcher_contract = "proton-graphics-v1"
+options = ["drawable-count", "frame-rate-limit", "graphics-debug", "d3d12-feature-level-12", "reported-gpu", "d3d12-shader-model-66", "d3d12-claimed-feature-level"]
+
+[stacks.requirements]
+api_families = ["d3d12"]
+main_bitness = ["x86-64"]
+helper_bitness = ["x86", "x86-64"]
+installer_bitness = ["x86", "x86-64"]
+minimum_vulkan_api = "1.3.204"
+vulkan_features = [
+  "bufferDeviceAddress",
+  "depthBiasClamp",
+  "depthClamp",
+  "depthClipEnable",
+  "descriptorBindingPartiallyBound",
+  "descriptorBindingSampledImageUpdateAfterBind",
+  "descriptorBindingStorageBufferUpdateAfterBind",
+  "descriptorBindingStorageImageUpdateAfterBind",
+  "descriptorBindingStorageTexelBufferUpdateAfterBind",
+  "descriptorBindingUniformTexelBufferUpdateAfterBind",
+  "descriptorBindingUpdateUnusedWhilePending",
+  "descriptorBindingVariableDescriptorCount",
+  "descriptorIndexing",
+  "drawIndirectCount",
+  "drawIndirectFirstInstance",
+  "dualSrcBlend",
+  "dynamicRendering",
+  "dynamicRenderingUnusedAttachments",
+  "fillModeNonSolid",
+  "fragmentStoresAndAtomics",
+  "fullDrawIndexUint32",
+  "geometryShader",
+  "geometryStreams",
+  "hostQueryReset",
+  "imageCubeArray",
+  "independentBlend",
+  "maintenance4",
+  "multiDrawIndirect",
+  "multiViewport",
+  "nullDescriptor",
+  "occlusionQueryPrecise",
+  "pipelineStatisticsQuery",
+  "robustBufferAccess",
+  "robustBufferAccess2",
+  "robustImageAccess2",
+  "runtimeDescriptorArray",
+  "sampleRateShading",
+  "samplerAnisotropy",
+  "samplerMirrorClampToEdge",
+  "separateDepthStencilLayouts",
+  "shaderClipDistance",
+  "shaderCullDistance",
+  "shaderDemoteToHelperInvocation",
+  "shaderDrawParameters",
+  "shaderImageGatherExtended",
+  "shaderInt16",
+  "shaderSampledImageArrayDynamicIndexing",
+  "shaderSampledImageArrayNonUniformIndexing",
+  "shaderStorageBufferArrayDynamicIndexing",
+  "shaderStorageBufferArrayNonUniformIndexing",
+  "shaderStorageImageArrayDynamicIndexing",
+  "shaderStorageImageArrayNonUniformIndexing",
+  "shaderStorageImageExtendedFormats",
+  "shaderStorageImageWriteWithoutFormat",
+  "shaderStorageTexelBufferArrayDynamicIndexing",
+  "shaderStorageTexelBufferArrayNonUniformIndexing",
+  "shaderUniformBufferArrayDynamicIndexing",
+  "shaderUniformTexelBufferArrayDynamicIndexing",
+  "shaderUniformTexelBufferArrayNonUniformIndexing",
+  "synchronization2",
+  "tessellationShader",
+  "textureCompressionBC",
+  "timelineSemaphore",
+  "transformFeedback",
+  "vertexAttributeInstanceRateDivisor",
+  "vertexAttributeInstanceRateZeroDivisor",
+  "vulkanMemoryModel",
+  "vulkanMemoryModelDeviceScope",
+]
+vulkan_extensions = [
+  "VK_EXT_depth_clip_enable",
+  "VK_EXT_dynamic_rendering_unused_attachments",
+  "VK_EXT_robustness2",
+  "VK_EXT_transform_feedback",
+  "VK_EXT_vertex_attribute_divisor",
+  "VK_KHR_calibrated_timestamps",
+  "VK_KHR_push_descriptor",
+  "VK_KHR_swapchain",
+]
+vulkan_properties = [
+  "robustBufferAccessUpdateAfterBind",
+  "storageTexelBufferOffsetSingleTexelAlignment",
+  "transformFeedbackQueries",
+  "uniformTexelBufferOffsetSingleTexelAlignment",
+]
+
+[stacks.requirements.minimum_vulkan_limits]
+maxPerStageDescriptorUpdateAfterBindSampledImages = 1000000
+maxPerStageDescriptorUpdateAfterBindStorageBuffers = 1000000
+maxPerStageDescriptorUpdateAfterBindStorageImages = 1000000
+maxPushDescriptors = 32
+
+[[stacks]]
+id = "venus-moltenvk"
+label = "Venus / MoltenVK (fallback)"
+description = "Native Vulkan program -> Venus -> MoltenVK -> Metal; only Vulkan programs use it"
+status = "experimental"
+backend = "venus-molten-vk"
+translator = "native-vulkan"
+translator_label = "None (native Vulkan)"
+transport = "venus"
+transport_label = "Venus"
+host_target = "moltenvk"
+host_driver = "MoltenVK"
+graphics_profile = "venus-moltenvk"
+host_vulkan_lane = "moltenvk"
+launcher_contract = "proton-graphics-v1"
+options = ["drawable-count", "frame-rate-limit", "graphics-debug", "d3d12-feature-level-12", "reported-gpu", "d3d12-shader-model-66", "d3d12-claimed-feature-level"]
+
+[stacks.requirements]
+api_families = ["vulkan"]
+main_bitness = ["x86", "x86-64"]
+helper_bitness = ["x86", "x86-64"]
+installer_bitness = ["x86", "x86-64"]
+minimum_vulkan_api = "1.0"
+backend_features = ["vulkan", "virtio-gpu"]
+
+[[stacks]]
+id = "wine-vkd3d-gfxstream-moltenvk"
+label = "Wine vkd3d / gfxstream / MoltenVK"
+description = "Experimental gfxstream transport; native Metal image sharing is unfinished"
+status = "experimental"
+backend = "venus-molten-vk"
+translator = "wine-vkd3d"
+translator_label = "Proton ARM64 / ARM64EC Wine vkd3d"
+transport = "gfxstream"
+transport_label = "gfxstream"
+host_target = "moltenvk"
+host_driver = "patched MoltenVK"
+graphics_profile = "wine-vkd3d-gfxstream-moltenvk"
+host_vulkan_lane = "moltenvk"
+launcher_contract = "proton-graphics-v1"
+launchable = false
+unavailable_reason = "Production guest has no gfxstream ICD; D3D12 feature/limit and compositor export/presentation gates are unqualified; no Venus fallback"
+options = ["drawable-count", "frame-rate-limit", "graphics-debug", "d3d12-feature-level-12", "reported-gpu", "d3d12-shader-model-66", "d3d12-claimed-feature-level"]
+
+[stacks.requirements]
+api_families = ["d3d12"]
+main_bitness = ["x86", "x86-64"]
+helper_bitness = ["x86", "x86-64"]
+installer_bitness = ["x86", "x86-64"]
+minimum_vulkan_api = "1.3"
+backend_features = ["vulkan"]
+
+[[stacks]]
+id = "wine-vkd3d-gfxstream-kosmickrisp"
+label = "Wine vkd3d / gfxstream / KosmicKrisp"
+description = "Experimental gfxstream transport; native Metal image sharing is unfinished"
+status = "experimental"
+backend = "venus-kosmickrisp"
+translator = "wine-vkd3d"
+translator_label = "Proton ARM64 / ARM64EC Wine vkd3d"
+transport = "gfxstream"
+transport_label = "gfxstream"
+host_target = "kosmickrisp"
+host_driver = "KosmicKrisp"
+graphics_profile = "wine-vkd3d-gfxstream-kosmickrisp"
+host_vulkan_lane = "kosmickrisp"
+launcher_contract = "proton-graphics-v1"
+launchable = false
+unavailable_reason = "Production guest has no gfxstream ICD; D3D12 feature/limit and compositor export/presentation gates are unqualified; no Venus fallback"
+options = ["drawable-count", "frame-rate-limit", "graphics-debug", "d3d12-feature-level-12", "reported-gpu", "d3d12-shader-model-66", "d3d12-claimed-feature-level"]
+
+[stacks.requirements]
+api_families = ["d3d12"]
+main_bitness = ["x86", "x86-64"]
+helper_bitness = ["x86", "x86-64"]
+installer_bitness = ["x86", "x86-64"]
+minimum_vulkan_api = "1.3"
+backend_features = ["vulkan"]
+
+[[stacks]]
+id = "wine-vkd3d-lavapipe"
+label = "Wine vkd3d / Lavapipe"
+description = "Explicit D3D12 CPU diagnostic with pinned Proton DLLs; never a hardware comparison"
+status = "diagnostic"
+backend = "lavapipe"
+translator = "wine-vkd3d"
+translator_label = "Wine built-in vkd3d (experimental FL 11_x)"
+transport = "mesa-software"
+transport_label = "Lavapipe CPU Vulkan"
+host_target = "cpu-diagnostic"
+host_driver = "2D presentation only"
+graphics_profile = "wine-vkd3d-lavapipe"
+host_vulkan_lane = "moltenvk"
+launcher_contract = "proton-graphics-v1"
+options = ["graphics-debug", "d3d12-feature-level-12", "reported-gpu", "d3d12-shader-model-66", "d3d12-claimed-feature-level"]
+
+[stacks.requirements]
+api_families = ["d3d12"]
+main_bitness = ["x86-64"]
+helper_bitness = ["x86", "x86-64"]
+installer_bitness = ["x86", "x86-64"]
+minimum_vulkan_api = "1.0"
+vulkan_extensions = [
+  "VK_KHR_maintenance1",
+  "VK_KHR_maintenance2",
+  "VK_KHR_shader_draw_parameters",
+]
+backend_features = ["vulkan", "software", "diagnostic"]
+
+[[stacks]]
+id = "vkd3d-proton-gfxstream-moltenvk"
+label = "VKD3D-Proton / gfxstream / MoltenVK"
+description = "Experimental gfxstream transport; native Metal image sharing is unfinished"
+status = "experimental"
+backend = "venus-molten-vk"
+translator = "vkd3d-proton"
+translator_label = "Proton ARM64 / ARM64EC VKD3D-Proton"
+transport = "gfxstream"
+transport_label = "gfxstream"
+host_target = "moltenvk"
+host_driver = "patched MoltenVK"
+graphics_profile = "vkd3d-proton-gfxstream-moltenvk"
+host_vulkan_lane = "moltenvk"
+launcher_contract = "proton-graphics-v1"
+launchable = false
+unavailable_reason = "Production guest has no gfxstream ICD; D3D12 feature/limit and compositor export/presentation gates are unqualified; no Venus fallback"
+options = ["drawable-count", "frame-rate-limit", "graphics-debug", "d3d12-feature-level-12", "reported-gpu", "d3d12-shader-model-66", "d3d12-claimed-feature-level"]
+
+[stacks.requirements]
+api_families = ["d3d12"]
+main_bitness = ["x86", "x86-64"]
+helper_bitness = ["x86", "x86-64"]
+installer_bitness = ["x86", "x86-64"]
+minimum_vulkan_api = "1.3"
+backend_features = ["vulkan"]
+
+[[stacks]]
+id = "vkd3d-proton-gfxstream-kosmickrisp"
+label = "VKD3D-Proton / gfxstream / KosmicKrisp"
+description = "Experimental gfxstream transport; native Metal image sharing is unfinished"
+status = "experimental"
+backend = "venus-kosmickrisp"
+translator = "vkd3d-proton"
+translator_label = "Proton ARM64 / ARM64EC VKD3D-Proton"
+transport = "gfxstream"
+transport_label = "gfxstream"
+host_target = "kosmickrisp"
+host_driver = "KosmicKrisp"
+graphics_profile = "vkd3d-proton-gfxstream-kosmickrisp"
+host_vulkan_lane = "kosmickrisp"
+launcher_contract = "proton-graphics-v1"
+launchable = false
+unavailable_reason = "Production guest has no gfxstream ICD; D3D12 feature/limit and compositor export/presentation gates are unqualified; no Venus fallback"
+options = ["drawable-count", "frame-rate-limit", "graphics-debug", "d3d12-feature-level-12", "reported-gpu", "d3d12-shader-model-66", "d3d12-claimed-feature-level"]
+
+[stacks.requirements]
+api_families = ["d3d12"]
+main_bitness = ["x86", "x86-64"]
+helper_bitness = ["x86", "x86-64"]
+installer_bitness = ["x86", "x86-64"]
+minimum_vulkan_api = "1.3"
+backend_features = ["vulkan"]
+
+[[stacks]]
+id = "vkd3d-proton-lavapipe"
+label = "VKD3D-Proton / Lavapipe"
+description = "Explicit D3D12 CPU diagnostic with pinned Proton DLLs; never a hardware comparison"
+status = "diagnostic"
+backend = "lavapipe"
+translator = "vkd3d-proton"
+translator_label = "Proton ARM64 / ARM64EC VKD3D-Proton"
+transport = "mesa-software"
+transport_label = "Lavapipe CPU Vulkan"
+host_target = "cpu-diagnostic"
+host_driver = "2D presentation only"
+graphics_profile = "vkd3d-proton-lavapipe"
+host_vulkan_lane = "moltenvk"
+launcher_contract = "proton-graphics-v1"
+options = ["graphics-debug", "d3d12-feature-level-12", "reported-gpu", "d3d12-shader-model-66", "d3d12-claimed-feature-level"]
+
+[stacks.requirements]
+api_families = ["d3d12"]
+main_bitness = ["x86-64"]
+helper_bitness = ["x86", "x86-64"]
+installer_bitness = ["x86", "x86-64"]
+minimum_vulkan_api = "1.3.204"
+vulkan_features = [
+  "bufferDeviceAddress",
+  "depthBiasClamp",
+  "depthClamp",
+  "depthClipEnable",
+  "descriptorBindingPartiallyBound",
+  "descriptorBindingSampledImageUpdateAfterBind",
+  "descriptorBindingStorageBufferUpdateAfterBind",
+  "descriptorBindingStorageImageUpdateAfterBind",
+  "descriptorBindingStorageTexelBufferUpdateAfterBind",
+  "descriptorBindingUniformTexelBufferUpdateAfterBind",
+  "descriptorBindingUpdateUnusedWhilePending",
+  "descriptorBindingVariableDescriptorCount",
+  "descriptorIndexing",
+  "drawIndirectCount",
+  "drawIndirectFirstInstance",
+  "dualSrcBlend",
+  "dynamicRendering",
+  "dynamicRenderingUnusedAttachments",
+  "fillModeNonSolid",
+  "fragmentStoresAndAtomics",
+  "fullDrawIndexUint32",
+  "geometryShader",
+  "geometryStreams",
+  "hostQueryReset",
+  "imageCubeArray",
+  "independentBlend",
+  "maintenance4",
+  "multiDrawIndirect",
+  "multiViewport",
+  "nullDescriptor",
+  "occlusionQueryPrecise",
+  "pipelineStatisticsQuery",
+  "robustBufferAccess",
+  "robustBufferAccess2",
+  "robustImageAccess2",
+  "runtimeDescriptorArray",
+  "sampleRateShading",
+  "samplerAnisotropy",
+  "samplerMirrorClampToEdge",
+  "separateDepthStencilLayouts",
+  "shaderClipDistance",
+  "shaderCullDistance",
+  "shaderDemoteToHelperInvocation",
+  "shaderDrawParameters",
+  "shaderImageGatherExtended",
+  "shaderInt16",
+  "shaderSampledImageArrayDynamicIndexing",
+  "shaderSampledImageArrayNonUniformIndexing",
+  "shaderStorageBufferArrayDynamicIndexing",
+  "shaderStorageBufferArrayNonUniformIndexing",
+  "shaderStorageImageArrayDynamicIndexing",
+  "shaderStorageImageArrayNonUniformIndexing",
+  "shaderStorageImageExtendedFormats",
+  "shaderStorageImageWriteWithoutFormat",
+  "shaderStorageTexelBufferArrayDynamicIndexing",
+  "shaderStorageTexelBufferArrayNonUniformIndexing",
+  "shaderUniformBufferArrayDynamicIndexing",
+  "shaderUniformTexelBufferArrayDynamicIndexing",
+  "shaderUniformTexelBufferArrayNonUniformIndexing",
+  "synchronization2",
+  "tessellationShader",
+  "textureCompressionBC",
+  "timelineSemaphore",
+  "transformFeedback",
+  "vertexAttributeInstanceRateDivisor",
+  "vertexAttributeInstanceRateZeroDivisor",
+  "vulkanMemoryModel",
+  "vulkanMemoryModelDeviceScope",
+]
+vulkan_extensions = [
+  "VK_EXT_depth_clip_enable",
+  "VK_EXT_dynamic_rendering_unused_attachments",
+  "VK_EXT_robustness2",
+  "VK_EXT_transform_feedback",
+  "VK_EXT_vertex_attribute_divisor",
+  "VK_KHR_calibrated_timestamps",
+  "VK_KHR_push_descriptor",
+  "VK_KHR_swapchain",
+]
+vulkan_properties = [
+  "robustBufferAccessUpdateAfterBind",
+  "storageTexelBufferOffsetSingleTexelAlignment",
+  "transformFeedbackQueries",
+  "uniformTexelBufferOffsetSingleTexelAlignment",
+]
+
+[stacks.requirements.minimum_vulkan_limits]
+maxPerStageDescriptorUpdateAfterBindSampledImages = 1000000
+maxPerStageDescriptorUpdateAfterBindStorageBuffers = 1000000
+maxPerStageDescriptorUpdateAfterBindStorageImages = 1000000
+maxPushDescriptors = 32

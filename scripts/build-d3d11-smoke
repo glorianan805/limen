@@ -1,0 +1,124 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+. "$project_dir/scripts/lib/ensure-pinned-container-image"
+output_dir="$project_dir/build/runtime/d3d11-smoke"
+# Keep the x86-64 workload for the ARM64EC route used by existing x64 games,
+# and build its i386 counterpart separately for the native AArch64
+# Wine/WoW64/FEX route. The compiler comes from the same pinned ARM64 Proton
+# SDK used for the ARM64EC Neptune DLLs, not the retired x86 Neptune builder
+# image.
+sdk_image=registry.gitlab.steamos.cloud/proton/steamrt4/sdk/arm64-llvm@sha256:99db33ac7a587feb12e91150787b5e7ca5380d5506ae019574b44d3c7b611f7a
+source_date_epoch=1788504814
+
+command -v docker >/dev/null 2>&1 || {
+    printf '%s\n' 'missing required command: docker' >&2
+    exit 1
+}
+mkdir -p "$output_dir"
+
+ensure_pinned_container_image "$sdk_image"
+
+docker run --rm --platform linux/arm64 \
+    --env SOURCE_DATE_EPOCH="$source_date_epoch" \
+    --volume "$project_dir/guest:/source:ro" \
+    --volume "$output_dir:/out" \
+    "$sdk_image" \
+    x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror \
+        -static -o /out/d3d11-smoke.exe /source/d3d11-smoke/d3d11-smoke.c \
+        -ld3d11 -ldxgi -lole32 -luuid
+
+# Keep the 32-bit workload distinct. Its result qualifies only the native
+# AArch64 Wine/WoW64/FEX + i386-DXVK route, never the existing x86-64 path.
+docker run --rm --platform linux/arm64 \
+    --env SOURCE_DATE_EPOCH="$source_date_epoch" \
+    --volume "$project_dir/guest:/source:ro" \
+    --volume "$output_dir:/out" \
+    "$sdk_image" \
+    i686-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror \
+        -static -o /out/d3d11-smoke-i386.exe /source/d3d11-smoke/d3d11-smoke.c \
+        -ld3d11 -ldxgi -lole32 -luuid
+
+# D3D9 has a separate translator DLL and API surface. Keep its i386 probe
+# distinct from the D3D11 workload so success cannot be attributed to the
+# wrong legacy route.
+docker run --rm --platform linux/arm64 \
+    --env SOURCE_DATE_EPOCH="$source_date_epoch" \
+    --volume "$project_dir/guest:/source:ro" \
+    --volume "$output_dir:/out" \
+    "$sdk_image" \
+    i686-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror \
+        -static -o /out/d3d9-smoke-i386.exe /source/d3d9-smoke/d3d9-smoke.c \
+        -ld3d9 -lgdi32 -lole32 -luuid
+
+docker run --rm --platform linux/arm64 \
+    --env SOURCE_DATE_EPOCH="$source_date_epoch" \
+    --volume "$project_dir/guest:/source:ro" \
+    --volume "$output_dir:/out" \
+    "$sdk_image" \
+    x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror \
+        -static -o /out/d3d11-loop.exe /source/d3d11-loop/d3d11-loop.c \
+        -ld3d11 -ldxgi -lole32 -luuid
+
+docker run --rm --platform linux/arm64 \
+    --env SOURCE_DATE_EPOCH="$source_date_epoch" \
+    --volume "$project_dir/guest:/source:ro" \
+    --volume "$output_dir:/out" \
+    "$sdk_image" \
+    x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror \
+        -static -o /out/ordering-smoke.exe /source/ordering-smoke/ordering-smoke.c
+
+docker run --rm --platform linux/arm64 \
+    --env SOURCE_DATE_EPOCH="$source_date_epoch" \
+    --volume "$project_dir/guest:/source:ro" \
+    --volume "$output_dir:/out" \
+    "$sdk_image" \
+    i686-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror \
+        -static -o /out/ordering-smoke-i386.exe /source/ordering-smoke/ordering-smoke.c
+
+file "$output_dir/d3d11-smoke.exe" "$output_dir/d3d11-smoke-i386.exe" \
+    "$output_dir/d3d9-smoke-i386.exe" "$output_dir/d3d11-loop.exe" \
+    "$output_dir/ordering-smoke.exe" "$output_dir/ordering-smoke-i386.exe"
+i386_description=$(file -b "$output_dir/d3d11-smoke-i386.exe")
+case "$i386_description" in
+    *PE32*Intel*80386*) ;;
+    *)
+        printf '%s\n' "unexpected i386 D3D11 smoke architecture: $i386_description" >&2
+        exit 1
+        ;;
+esac
+d3d9_i386_description=$(file -b "$output_dir/d3d9-smoke-i386.exe")
+case "$d3d9_i386_description" in
+    *PE32*Intel*80386*) ;;
+    *)
+        printf '%s\n' "unexpected i386 D3D9 smoke architecture: $d3d9_i386_description" >&2
+        exit 1
+        ;;
+esac
+shasum -a 256 "$output_dir/d3d11-smoke.exe" "$output_dir/d3d11-smoke-i386.exe" \
+    "$output_dir/d3d9-smoke-i386.exe" "$output_dir/d3d11-loop.exe" \
+    "$output_dir/ordering-smoke.exe" "$output_dir/ordering-smoke-i386.exe"
+
+docker run --rm --platform linux/arm64 --cpus 2 --memory 1g \
+    --env SOURCE_DATE_EPOCH="$source_date_epoch" \
+    --volume "$project_dir/guest:/source:ro" \
+    --volume "$output_dir:/out" \
+    "$sdk_image" \
+    x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror \
+        -static -o /out/d3d11-window.exe /source/d3d11-window/d3d11-window.c \
+        -ld3d11 -ldxgi -lole32 -luuid
+file "$output_dir/d3d11-window.exe"
+shasum -a 256 "$output_dir/d3d11-window.exe"
+
+# Nullable output regression for the ARM64EC Neptune real-game path.
+docker run --rm --platform linux/arm64 \
+    --env SOURCE_DATE_EPOCH="$source_date_epoch" \
+    --volume "$project_dir/guest:/source:ro" \
+    --volume "$output_dir:/out" \
+    "$sdk_image" \
+    x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror \
+        -static -o /out/nullable-rtv.exe /source/d3d11-window/nullable-rtv.c \
+        -ld3d11 -ldxgi -lole32 -luuid
+file "$output_dir/nullable-rtv.exe"
+shasum -a 256 "$output_dir/nullable-rtv.exe"

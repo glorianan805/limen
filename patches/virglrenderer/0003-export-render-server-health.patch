@@ -1,0 +1,78 @@
+Tracks-upstream: none (Limen local integration patch)
+
+diff --git a/src/proxy/proxy_renderer.c b/src/proxy/proxy_renderer.c
+--- a/src/proxy/proxy_renderer.c
++++ b/src/proxy/proxy_renderer.c
+@@ -61,6 +61,13 @@ proxy_renderer_reset(void)
+    proxy_client_reset(proxy_renderer.client);
+ }
+ 
++bool
++proxy_renderer_is_connected(void)
++{
++   return proxy_renderer.client &&
++          proxy_socket_is_connected(&proxy_renderer.client->socket);
++}
++
+ size_t
+ proxy_get_capset(uint32_t set, void *caps)
+ {
+diff --git a/src/proxy/proxy_renderer.h b/src/proxy/proxy_renderer.h
+--- a/src/proxy/proxy_renderer.h
++++ b/src/proxy/proxy_renderer.h
+@@ -29,6 +29,9 @@ proxy_renderer_fini(void);
+ void
+ proxy_renderer_reset(void);
+ 
++bool
++proxy_renderer_is_connected(void);
++
+ size_t
+ proxy_get_capset(uint32_t set, void *caps);
+ 
+@@ -57,6 +60,12 @@ proxy_renderer_reset(void)
+ {
+ }
+ 
++static inline bool
++proxy_renderer_is_connected(void)
++{
++   return false;
++}
++
+ static inline size_t
+ proxy_get_capset(UNUSED uint32_t set, UNUSED void *caps)
+ {
+diff --git a/src/virglrenderer.c b/src/virglrenderer.c
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -1051,6 +1051,14 @@ void virgl_renderer_reset(void)
+       drm_renderer_reset();
+ }
+ 
++bool virgl_renderer_is_render_server_alive(void)
++{
++   if (!state.proxy_initialized)
++      return true;
++
++   return proxy_renderer_is_connected();
++}
++
+ int virgl_renderer_get_poll_fd(void)
+ {
+    TRACE_FUNC();
+diff --git a/src/virglrenderer.h b/src/virglrenderer.h
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -413,6 +413,11 @@ VIRGL_EXPORT void virgl_renderer_reset(void);
+ 
+ VIRGL_EXPORT int virgl_renderer_get_poll_fd(void);
+ 
++/* Returns false only when the process render server itself disconnects.
++ * Individual process-worker failures are isolated to their guest context and
++ * must be reported through that context's normal command/socket path. */
++VIRGL_EXPORT bool virgl_renderer_is_render_server_alive(void);
++
+ VIRGL_EXPORT int virgl_renderer_execute(void *execute_args, uint32_t execute_size);
+ 
+ #define VIRGL_RENDERER_CONTEXT_FLAG_CAPSET_ID_MASK 0xff

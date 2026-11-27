@@ -1,0 +1,52 @@
+Generated-by: LLM
+
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -51,6 +51,4 @@ mtl_new_gpl_wrapper(mtl_compiler *compiler, const char *source,
+          if (!cache) {
+             cache = [[[NSCache alloc] init] autorelease];
+-            cache.totalCostLimit = 16 * 1024 * 1024;
+-            cache.countLimit = 256;
+             objc_setAssociatedObject(comp, &gpl_wrapper_cache_key, cache, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+          }
+@@ -60,8 +58,11 @@ mtl_new_gpl_wrapper(mtl_compiler *compiler, const char *source,
+       NSString *key = [NSString stringWithFormat:@"%u:%s", version, source];
+       id<MTLLibrary> library = [cache objectForKey:key];
++      LimenMetal4Cache *persistent = limen_metal4_cache(comp);
+       if (library) {
+-         fprintf(stderr, "LIMEN_GPL:wrapper-library-hit=1\n");
++         if (persistent && persistent->requestLogging)
++            fprintf(stderr, "LIMEN_GPL:wrapper-library-hit=1\n");
+          return [library retain];
+       }
+-      fprintf(stderr, "LIMEN_GPL:wrapper-source-request=1\n");
++      if (persistent && persistent->requestLogging)
++         fprintf(stderr, "LIMEN_GPL:wrapper-source-request=1\n");
+       library = (id<MTLLibrary>)mtl_new_library(compiler, source, version,
+@@ -93,6 +94,8 @@ mtl_new_gpl_binary(mtl_compiler *compiler, mtl_library *library)
+       NSError *error = nil;
+       id<MTL4BinaryFunction> binary = limen_metal4_binary((id<MTL4Compiler>)compiler, desc, &error);
+-      fprintf(stderr, "LIMEN_GPL:body-binary-request=1:success=%d:%s\n", binary != nil,
+-              error ? error.localizedDescription.UTF8String : "ok");
++      LimenMetal4Cache *cache = limen_metal4_cache((id<MTL4Compiler>)compiler);
++      if (!binary || (cache && cache->requestLogging))
++         fprintf(stderr, "LIMEN_GPL:body-binary-request=1:success=%d:%s\n", binary != nil,
++                 error ? error.localizedDescription.UTF8String : "ok");
+       return binary;
+    }
+@@ -192,9 +192,12 @@ mtl_new_library(mtl_compiler *compiler, const char *src,
+       NSError *error;
+-      [limen_metal4_cache(comp) begin];
++      LimenMetal4Cache *cache = limen_metal4_cache(comp);
++      struct limen_metal4_operation op = limen_metal4_begin(cache);
++      if (op.start) op.lookup = op.entered;
+       id<MTLLibrary> lib = [comp newLibraryWithDescriptor:desc error:&error];
+       limen_metal4_tag_library(lib, ns_src, opts);
+-      [limen_metal4_cache(comp) end:NO];
++      limen_metal4_end(cache, NO, "source", "request", op);
+-      fprintf(stderr, "LIMEN_METAL_CACHE:source-library-request=1:success=%d\n", lib != nil);
++      if (cache && cache->requestLogging)
++         fprintf(stderr, "LIMEN_METAL_CACHE:source-library-request=1:success=%d\n", lib != nil);
+ 
+       if (lib == nil) {
+          fprintf(stderr, "Failed to create MTLLibrary: %s\n", [error.localizedDescription UTF8String]);

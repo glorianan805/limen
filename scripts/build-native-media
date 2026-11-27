@@ -1,0 +1,53 @@
+#!/bin/sh
+# Qualification-only ABI reference builds. Never injected into Steam: Valve's
+# private allocation/broadcast ABI requires a separately qualified replacement.
+# Complete LGPL shared FFmpeg families for Steam's native ARM64 consumers.
+set -eu
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+sdk=registry.gitlab.steamos.cloud/proton/steamrt4/sdk/arm64-llvm@sha256:99db33ac7a587feb12e91150787b5e7ca5380d5506ae019574b44d3c7b611f7a
+recipe_hash=$(shasum -a 256 "$0" | awk '{print $1}')
+jobs=${LIMEN_BUILD_JOBS:-4}
+case "$jobs" in ''|*[!0-9]*|0) exit 2 ;; esac
+for pair in '7.1.3 f46e514491172d15bd74b4abb1814cd2f05a763e' '8.0.1 894da5ca7d742e4429ffb2af534fcda0103ef593'; do
+    set -- $pair
+    version=$1 revision=$2
+    source_dir="$project_dir/build/upstream/ffmpeg-$version"
+    output="$project_dir/build/runtime/native-media-$version"
+    build="$project_dir/build/build/native-media-$version"
+    if test ! -d "$source_dir/.git"; then
+        git init -q "$source_dir"
+        git -C "$source_dir" fetch --depth 1 https://github.com/FFmpeg/FFmpeg.git "$revision"
+        git -C "$source_dir" -c advice.detachedHead=false checkout --detach FETCH_HEAD
+    fi
+    test "$(git -C "$source_dir" rev-parse HEAD)" = "$revision"
+    test -z "$(git -C "$source_dir" status --porcelain --untracked-files=no)"
+    if test -f "$output/build.lock" && grep -Fqx "builder_sha256=$recipe_hash" "$output/build.lock"; then
+        (cd "$output" && shasum -a 256 -c artifacts.sha256 >/dev/null)
+        continue
+    fi
+    mkdir -p "$output" "$build"
+    docker run --rm --platform linux/arm64 --network none --memory 4g --cpus "$jobs" \
+        -e JOBS="$jobs" -e LC_ALL=C -e TZ=UTC \
+        -e SOURCE_DATE_EPOCH="$(git -C "$source_dir" show -s --format=%ct HEAD)" \
+        -v "$source_dir:/source:ro" -v "$build:/build" -v "$output:/out" "$sdk" sh -ec '
+        cd /build
+        /source/configure --prefix=/out --libdir=/out/lib --enable-shared --disable-static \
+            --disable-autodetect --disable-gpl --disable-nonfree --disable-version3 \
+            --disable-programs --disable-doc --disable-network --disable-avdevice \
+            --disable-encoders --disable-muxers --disable-debug --enable-libdav1d \
+            --extra-cflags="-O2 -ffile-prefix-map=/source=. -ffile-prefix-map=/build=."
+        make -j "$JOBS"
+        make install
+        ! grep -Eq "^#define CONFIG_(GPL|NONFREE|VERSION3) 1" config.h
+        readelf -h /out/lib/libavcodec.so | grep "Machine:.*AArch64"
+        dpkg-query -W -f="\${Package}=\${Version}\n" libdav1d7 libdav1d-dev > /out/dav1d.lock
+        ' > "$build/build.log" 2>&1 || { tail -60 "$build/build.log" >&2; exit 1; }
+    mkdir -p "$output/source"
+    git -C "$source_dir" archive --format=tar --prefix="ffmpeg-$version/" "$revision" | gzip -n > "$output/source/ffmpeg-$version.tar.gz"
+    cp "$0" "$output/source/"
+    cp "$build/config.h" "$build/ffbuild/config.mak" "$output/source/"
+    cp "$source_dir/COPYING.LGPLv2.1" "$source_dir/LICENSE.md" "$output/"
+    printf 'version=%s\nrevision=%s\nsdk=%s\nbuilder_sha256=%s\nlicense=LGPL-2.1-or-later\n' \
+        "$version" "$revision" "$sdk" "$recipe_hash" > "$output/build.lock"
+    (cd "$output" && find lib source -type f -exec shasum -a 256 {} \; > artifacts.sha256)
+done

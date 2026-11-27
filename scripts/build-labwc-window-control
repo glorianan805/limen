@@ -1,0 +1,21 @@
+#!/bin/sh
+# Export the metadata prototype separately; never install or package it here.
+set -eu
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd -P)
+output="$project_dir/build/runtime/labwc-window-control-unqualified"
+docker build --platform linux/arm64 --target labwc-build \
+    -t limen-labwc-build-base:0.9.8 -f "$project_dir/tools/runtime-arm64.Dockerfile" "$project_dir/tools"
+docker build --platform linux/arm64 -t limen-labwc-window-control:unqualified \
+    -f "$project_dir/tools/labwc-window-control.Dockerfile" "$project_dir/tools"
+container=$(docker create --platform linux/arm64 limen-labwc-window-control:unqualified)
+trap 'docker rm "$container" >/dev/null 2>&1 || true' EXIT HUP INT TERM
+mkdir -p "$output/root"
+docker cp "$container:/out/." "$output/root"
+{
+    printf 'qualification=unqualified\nlabwc_version=0.9.8\nwlroots_version=0.19.0\n'
+    docker inspect --format 'builder_image={{.Id}}' limen-labwc-window-control:unqualified
+    shasum -a 256 "$project_dir/tools/runtime-arm64.Dockerfile" "$project_dir/tools/labwc-window-control.Dockerfile"
+    cat "$output/root/usr/share/doc/labwc/limen-build/source.sha256"
+} > "$output/build.lock"
+(cd "$output/root" && find usr -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256) > "$output/artifacts.sha256"
+printf '%s\n' "$output"

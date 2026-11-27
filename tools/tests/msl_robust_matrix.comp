@@ -1,0 +1,16 @@
+#version 450
+layout(local_size_x = 1) in;
+#ifdef COLUMN_MAJOR
+layout(set=0, binding=0, std430) buffer Input { mat2 matrix; } input_data;
+#else
+layout(set=0, binding=0, std430, row_major) buffer Input { mat2 matrix; } input_data;
+#endif
+layout(set=0, binding=1, std430) buffer Output { uint values[16]; } output_data;
+void main() {
+    mat2 copy = input_data.matrix;
+    output_data.values[0] = floatBitsToUint(copy[0][0]);
+    output_data.values[1] = floatBitsToUint(copy[0][1]);
+    output_data.values[2] = floatBitsToUint(copy[1][0]);
+    output_data.values[3] = floatBitsToUint(copy[1][1]);
+    input_data.matrix = mat2(201.0, 202.0, 203.0, 204.0);
+}

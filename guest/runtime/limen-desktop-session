@@ -1,0 +1,236 @@
+#!/bin/sh
+# The interactive desktop has one owner: this script. Benchmark/game sessions
+# start only the window manager they need and never inherit this desktop shell.
+set -eu
+
+export HOME=${HOME:-/home/limen}
+export USER=${USER:-limen}
+export PATH=/usr/local/bin:/usr/bin:/bin
+export XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}
+export XDG_CACHE_HOME=${XDG_CACHE_HOME:-$HOME/.cache}
+export XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}
+export GTK_THEME=${GTK_THEME:-Adwaita:dark}
+export XDG_CURRENT_DESKTOP=Limen
+export XDG_SESSION_DESKTOP=limen
+export DESKTOP_SESSION=limen
+export XDG_SESSION_TYPE=x11
+export XDG_SESSION_CLASS=user
+export LANG=C.UTF-8
+
+# Give the whole interactive desktop one session bus. Re-exec once so Steam
+# and the rest of the desktop inherit one coherent D-Bus environment.
+if test -z "${DBUS_SESSION_BUS_ADDRESS:-}" && test "${LIMEN_DESKTOP_DBUS:-0}" != 1; then
+    export LIMEN_DESKTOP_DBUS=1
+    exec dbus-launch --exit-with-session "$0"
+fi
+
+# `su` deliberately sanitizes parts of its inherited environment. Re-resolve
+# the selected profile in the player-owned session so every desktop child gets
+# the same GL/Vulkan policy as the root-owned Xorg launch.
+. /usr/local/lib/limen/graphics-profile-env
+
+log_dir="$XDG_CACHE_HOME/limen/log"
+mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$HOME/Downloads" "$HOME/Shared" "$log_dir"
+/usr/local/bin/limen-shader-cache serve > "$log_dir/shader-capture-recovery.log" 2>&1 &
+/usr/local/bin/limen-prepared-shaders > "$log_dir/prepared-shaders.log" 2>&1 &
+. /usr/local/lib/limen/audio-session
+trap stop_audio_session EXIT
+panel_pidfile="$XDG_CACHE_HOME/limen/status-panel.pid"
+shutdown_request="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/limen-desktop.shutdown"
+rm -f "$panel_pidfile"
+rm -f "$shutdown_request"
+: > "$log_dir/desktop-session.log"
+: > "$log_dir/openbox.log"
+log_session_event() {
+    printf '%s\n' "$1" >> "$log_dir/desktop-session.log"
+    printf '%s\n' "$1" >&2
+}
+
+# The host/device is the sole display-mode authority. The event-driven helper
+# adopts Xorg's preferred mode after a coalesced notification, confirms the
+# actual connected geometry, and sizes the default dock and status bar. It
+# never moves the dock or other windows.
+# Keep one UI scale for GTK, Xft/Openbox, Qt and the status panel. The host
+# sends only the typed 1x/2x choice; no arbitrary command-line shell is parsed.
+LIMEN_DESKTOP_SCALE=1
+for argument in $(cat /proc/cmdline); do
+    case "$argument" in
+        limen.desktop_scale=2) LIMEN_DESKTOP_SCALE=2 ;;
+    esac
+done
+export LIMEN_DESKTOP_SCALE
+export GDK_SCALE=$LIMEN_DESKTOP_SCALE
+export GDK_DPI_SCALE=1
+export QT_SCALE_FACTOR=$LIMEN_DESKTOP_SCALE
+export QT_AUTO_SCREEN_SCALE_FACTOR=0
+# Qt 6 on X11 also scales fonts by Xft.dpi (192 at 2x) while
+# QT_SCALE_FACTOR already doubles everything, so Qt windows such as the file
+# manager came out 4x (wider than the screen). Pin Qt's font DPI to 96 so
+# QT_SCALE_FACTOR is the only scale. Limen.app also passes this on the kernel
+# command line for images whose session predates this line.
+export QT_FONT_DPI=96
+if test "$LIMEN_DESKTOP_SCALE" = 2; then export GDK_DPI_SCALE=0.5; fi
+printf 'Xft.dpi: %s\nXcursor.theme: Adwaita\nXcursor.size: %s\n' \
+    "$((96 * LIMEN_DESKTOP_SCALE))" "$((24 * LIMEN_DESKTOP_SCALE))" | xrdb -merge
+/usr/local/bin/limen-desktop-setup
+/usr/local/bin/limen-steam-icons --watch > "$log_dir/steam-icons.log" 2>&1 &
+cd "$HOME"
+/usr/local/bin/limen-display-follow > "$log_dir/display-follow.log" 2>&1 &
+display_follow_pid=$!
+openbox >> "$log_dir/openbox.log" 2>&1 &
+openbox_pid=$!
+# Panels must calculate their work-area reservation against the real window
+# manager, not race its creation and retain geometry from an unmanaged root.
+wm_ready=0
+for _attempt in $(seq 1 50); do
+    if xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id'; then
+        wm_ready=1
+        break
+    fi
+    kill -0 "$openbox_pid" 2>/dev/null || break
+    sleep 0.1
+done
+if test "$wm_ready" != 1; then
+    echo LIMEN_DESKTOP_FAILED:window-manager >&2
+    kill "$openbox_pid" 2>/dev/null || true
+    exit 1
+fi
+# PCManFM maps and lowers its desktop window when it is ready. Let that
+# happen before tint2 maps its bottom-layer status bar, or the desktop may
+# cover the bar on a compact first boot.
+pcmanfm --desktop --profile limen > "$log_dir/pcmanfm.log" 2>&1 &
+desktop_pid=$!
+desktop_window_mapped() {
+    xwininfo -root -tree 2>/dev/null |
+        awk '$1 ~ /^0x[0-9a-fA-F]+$/ { print $1 }' |
+        (while IFS= read -r window_id; do
+            if xprop -id "$window_id" _NET_WM_WINDOW_TYPE 2>/dev/null |
+                grep -q '_NET_WM_WINDOW_TYPE_DESKTOP'; then
+                exit 0
+            fi
+        done
+        exit 1)
+}
+desktop_mapped=0
+for _attempt in $(seq 1 50); do
+    if desktop_window_mapped; then
+        desktop_mapped=1
+        break
+    fi
+    kill -0 "$desktop_pid" 2>/dev/null || break
+    sleep 0.1
+done
+if test "$desktop_mapped" != 1; then
+    echo LIMEN_DESKTOP_FAILED:desktop-window >&2
+    kill "$desktop_pid" "$openbox_pid" 2>/dev/null || true
+    exit 1
+fi
+tint2 -c "$XDG_CACHE_HOME/limen/status-panel.tint2rc" > "$log_dir/tint2.log" 2>&1 &
+tint2_pid=$!
+picom_pid=
+dimmer_pid=
+# Software is a diagnostic control, not a less-pretty accelerated mode. Keep
+# Openbox, tint2, files and a terminal, but do not start desktop effects which
+# may create their own GL/Vulkan context and invalidate the comparison.
+if test "${LIMEN_GRAPHICS_PROFILE:-opengl-virgl}" != opengl-software &&
+   test "${LIMEN_GRAPHICS_PROFILE:-opengl-virgl}" != wined3d-llvmpipe; then
+    picom --config "$XDG_CONFIG_HOME/picom/picom.conf" > "$log_dir/picom.log" 2>&1 &
+    picom_pid=$!
+    /usr/local/bin/limen-display-dimmer --serve > "$log_dir/display-dimmer.log" 2>&1 &
+    dimmer_pid=$!
+fi
+plank > "$log_dir/plank.log" 2>&1 &
+plank_pid=$!
+/usr/local/bin/limen-memory-notices > "$log_dir/memory-notices.log" 2>&1 &
+memory_notices_pid=$!
+
+cleanup() {
+    trap - EXIT HUP INT TERM
+    stop_audio_session
+    # Terminate every owned component before waiting for any one of them.
+    # The WM must not outlive the session that owns its panels and D-Bus.
+    for process_id in "$desktop_pid" "$tint2_pid" "$dimmer_pid" "$picom_pid" "$plank_pid" "$display_follow_pid" "$openbox_pid" "$memory_notices_pid"; do
+        test -n "$process_id" || continue
+        kill "$process_id" 2>/dev/null || true
+    done
+    for process_id in "$desktop_pid" "$tint2_pid" "$dimmer_pid" "$picom_pid" "$plank_pid" "$display_follow_pid" "$openbox_pid" "$memory_notices_pid"; do
+        test -n "$process_id" || continue
+        wait "$process_id" 2>/dev/null || true
+    done
+    rm -f "$panel_pidfile"
+}
+trap cleanup EXIT
+trap 'exit 0' HUP INT TERM
+
+# A launched PID is not a ready desktop. Wait for the WM and verify that
+# its panel, dock, file-desktop owners and EWMH work area have all survived
+# startup. Avoid a fixed sleep: fast boots proceed immediately and slow panel
+# registration does not publish a false-ready marker.
+ready=0
+for _attempt in $(seq 1 50); do
+    if xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' &&
+       xprop -root _NET_WORKAREA 2>/dev/null | grep -q '= ' &&
+       wmctrl -lx 2>/dev/null | grep -qi 'tint2'; then
+        ready=1
+        break
+    fi
+    kill -0 "$openbox_pid" "$tint2_pid" "$desktop_pid" "$plank_pid" "$display_follow_pid" 2>/dev/null || break
+    sleep 0.1
+done
+if test "$ready" != 1 || ! kill -0 "$openbox_pid" "$tint2_pid" "$desktop_pid" "$plank_pid" "$display_follow_pid" 2>/dev/null; then
+    echo LIMEN_DESKTOP_FAILED:component-startup >&2
+    /usr/local/bin/limen-quick-settings --error 'Limen Couldn’t Start' \
+        'The desktop didn’t finish starting. Quit Limen and open it again.' || true
+    exit 1
+fi
+# The mode follower may have written compact settings while tint2 started.
+# A live PID alone can precede tint2's signal handlers. Its mapped window
+# confirms initialization before SIGUSR1; otherwise the default handler
+# terminates it and leaves a desktop with no status bar.
+# Reload once after the panel is ready, then expose this verified PID for
+# later mode changes.
+kill -USR1 "$tint2_pid"
+printf '%s\n' "$tint2_pid" > "$panel_pidfile"
+xdpyinfo | awk '/dimensions:|resolution:/' > "$log_dir/display.log"
+xprop -root _NET_DESKTOP_GEOMETRY _NET_WORKAREA >> "$log_dir/display.log" 2>&1
+if test -n "${XDG_RUNTIME_DIR:-}"; then
+    printf '%s\n' ready > "$XDG_RUNTIME_DIR/limen-desktop.ready"
+fi
+xrandr --listmonitors >> "$log_dir/display.log" 2>&1
+xrandr --current >> "$log_dir/display.log" 2>&1
+if test -z "$picom_pid"; then
+    echo LIMEN_DESKTOP_READY:openbox,tint2,plank,pcmanfm,software-no-compositor
+else
+    echo LIMEN_DESKTOP_READY:openbox,picom-xrender,tint2,plank,pcmanfm
+fi
+# A game is allowed to fail without ending the player's whole environment.
+# Restart an unexpectedly exited window manager, but stop after repeated
+# failures so a broken desktop does not loop forever. User shutdown sets a
+# separate marker before asking Openbox to exit.
+wm_restart_window=$(date +%s)
+wm_restart_count=0
+while :; do
+    if wait "$openbox_pid"; then
+        wm_status=0
+    else
+        wm_status=$?
+    fi
+    if test -e "$shutdown_request" || test -e /run/limen/control.shutdown; then
+        log_session_event LIMEN_DESKTOP_SHUTDOWN_REQUESTED
+        exit 0
+    fi
+    now=$(date +%s)
+    if test $((now - wm_restart_window)) -ge 60; then
+        wm_restart_window=$now
+        wm_restart_count=0
+    fi
+    wm_restart_count=$((wm_restart_count + 1))
+    if test "$wm_restart_count" -gt 3; then
+        log_session_event "LIMEN_DESKTOP_FAILED:window-manager-restart-limit:status=$wm_status"
+        exit 1
+    fi
+    log_session_event "LIMEN_DESKTOP_WM_RESTART:attempt=$wm_restart_count:status=$wm_status"
+    sleep 1
+    openbox >> "$log_dir/openbox.log" 2>&1 &
+    openbox_pid=$!
+done

@@ -1,0 +1,539 @@
+Subject: [PATCH 0207] kk: cache command-owned MSC draw binding state, opt in
+
+What: retain argument-table addresses, blend constants and repeated direct-draw
+argument records; skip unchanged MSC binds and handle push-only updates by
+uploading new push bytes and a fresh top table. Avoid repeated first-use clock
+reads after the first timestamp has been recorded. Previously recorded GPU
+records are never overwritten by the cache.
+
+Why: suite profiles attribute substantial repeated per-draw work to
+kk_msc_bind_draw and unchanged argument-table setters.
+
+Switches (all default OFF):
+  LIMEN_KK_ARG_SHADOW=1: address/blend/direct-argument reuse;
+    =verify replays address and blend setters and direct-argument uploads.
+  LIMEN_KK_MSC_BIND_SKIP=1: whole-bind and push-only reuse; requires argument
+    shadow enabled. =verify rebuilds the records and reports mismatches.
+  LIMEN_KK_MSC_FIRST_USE_CLOCK=1: first-use timestamp clock-read elision.
+
+Environment mode caches and verification log limits use relaxed atomics so
+concurrent recording threads do not race during initialization or reporting.
+
+Full invalidators include descriptor/push-descriptor binds and flushes, meta
+begin/end, render-encoder starts, dirty-all graphics state, and dirty shader,
+graphics or dynamic inputs. Push constants have a separate generation. The
+key includes shader identity, draw ID, index type/size, required argument-table
+slots and exact blend constants. Reset clears cached upload and draw validity.
+Verification replays Metal calls; Metal exposes no argument-table getter, so
+correct on/off frames are still required. No pipeline/Metal-state readback is
+claimed. Apply after the existing stack through 0206.
+
+Upstream check: 2026-11-24
+Mesa main: afcfe21a2b90a78192e944777e0c9d3797d0af31
+https://gitlab.freedesktop.org/mesa/mesa/-/commit/afcfe21a2b90a78192e944777e0c9d3797d0af31
+Open KK list and recent merged KK requests checked through the GitLab API.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests?scope=all&state=opened&search=kk%3A
+!46247 (open, rework barriers) reviewed, including public discussion; this
+patch does not change barriers or adopt the measurement-only endstages.diff.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46247
+!46361 (open, indirect-count ICBs) reviewed, including public discussion.
+Its compiler/pipeline ABI changes are not imported by this runtime-only work.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46361
+!46515 (open, load/store pass stitching) reviewed; not duplicated here.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46515
+
+The compiler, shader ABI and shader cache keys are unchanged. The final local
+build reports codegen identity
+955aed64428cc0b2ab7b2d2b273c74c52ce1e67028356c4bc0bf18323b2f9445,
+identical to the supplied suite driver. This is a local research candidate,
+not a qualified default. Full acceptance and game gates remain incomplete.
+No upstream submission or community comment was made. The human submitter
+must review the code and write any published prose personally.
+
+Generated-by: LLM
+Assisted-by: LLM
+---
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -172,7 +172,8 @@
+       if (dev->msc)
+          kk_msc_enable_attribute_strides(desc);
+       cmd->argument_table = mtl_new_argument_table(dev->mtl_handle, desc);
+-      mtl_set_address(cmd->argument_table, dev->samplers.table.bo->gpu, 1u);
++      cmd->arg_shadow_valid = 0;
++      kk_cmd_set_address(cmd, dev->samplers.table.bo->gpu, 1u);
+       mtl_release(desc);
+    }
+ 
+@@ -360,6 +361,7 @@
+    }
+    mtl_set_vertex_amplification_count(cmd->metal.render, layer_ids, count);
+ 
++   cmd->msc_blend_valid = false;
+    /* Argument table won't ever change */
+    mtl_render_set_argument_table(
+       cmd->metal.render, cmd->argument_table,
+@@ -483,12 +485,32 @@
+    }
+ }
+ 
++
++int
++kk_arg_shadow_mode(void)
++{
++   static int cached_mode = -1;
++   int mode = __atomic_load_n(&cached_mode, __ATOMIC_RELAXED);
++   if (mode < 0) {
++      const char *v = getenv("LIMEN_KK_ARG_SHADOW");
++      mode = !v || !strcmp(v, "0") ? 0 : !strcmp(v, "verify") ? 2 : 1;
++      __atomic_store_n(&cached_mode, mode, __ATOMIC_RELAXED);
++   }
++   return mode;
++}
++
++bool
++kk_arg_shadow_enabled(void)
++{
++   return kk_arg_shadow_mode() != 0;
++}
++
+ void
+ kk_cmd_bind_root_to_argument_table(struct kk_cmd_buffer *cmd, uint64_t addr)
+ {
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+-   mtl_set_address(cmd->argument_table, addr, 0u);
+-   mtl_set_address(cmd->argument_table, dev->samplers.table.bo->gpu, 1u);
++   kk_cmd_set_address(cmd, addr, 0u);
++   kk_cmd_set_address(cmd, dev->samplers.table.bo->gpu, 1u);
+    cmd->state.root_addr = addr;
+ }
+ 
+@@ -685,6 +707,7 @@
+ {
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+ 
++   kk_msc_bind_invalidate(cmd);
+    if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS) {
+       kk_bind_descriptor_sets(&cmd->state.gfx.descriptors,
+                               pBindDescriptorSetsInfo);
+@@ -702,6 +725,7 @@
+                         struct kk_descriptor_set_layout *set_layout,
+                         uint32_t set)
+ {
++   kk_msc_bind_invalidate(cmd);
+    assert(set < KK_MAX_SETS);
+    if (unlikely(desc->push[set] == NULL)) {
+       size_t size = sizeof(*desc->push[set]);
+@@ -778,6 +802,7 @@
+ {
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+ 
++   cmd->msc_push_gen++;
+    if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS)
+       kk_push_constants(cmd, &cmd->state.gfx.descriptors, pPushConstantsInfo);
+ 
+@@ -915,6 +940,7 @@
+ kk_cmd_buffer_flush_push_descriptors(struct kk_cmd_buffer *cmd,
+                                      struct kk_descriptor_state *desc)
+ {
++   kk_msc_bind_invalidate(cmd);
+    u_foreach_bit(set_idx, desc->push_dirty) {
+       struct kk_push_descriptor_set *push_set = desc->push[set_idx];
+       struct kk_ptr push_gpu = kk_pool_upload(
+@@ -946,7 +972,7 @@
+    if (unlikely(!data_gpu.gpu))
+       return;
+ 
+-   mtl_set_address(cmd->argument_table, data_gpu.gpu, 0u);
++   kk_cmd_set_address(cmd, data_gpu.gpu, 0u);
+    mtl_compute_set_pipeline_state(encoder, prog->pipeline);
+ 
+    struct mtl_size local_size = {
+@@ -964,7 +990,7 @@
+                                     MTL_STAGE_DISPATCH);
+ 
+    /* Rebind the existing root. */
+-   mtl_set_address(cmd->argument_table, cmd->state.root_addr, 0u);
++   kk_cmd_set_address(cmd, cmd->state.root_addr, 0u);
+ }
+ 
+ void
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -16,6 +16,7 @@
+ #include "kk_shader.h"
+ 
+ #include "kosmickrisp/bridge/mtl_types.h"
++#include "kosmickrisp/bridge/mtl_argument_table.h"
+ 
+ #include "kosmickrisp/libkk/kk_query.h"
+ #include "kk_encoder_stats.h"
+@@ -301,6 +302,28 @@
+ 
+    void *drawable;
+    mtl_argument_table *argument_table;
++   /* Last address set at each argument table buffer index (LIMEN_KK_ARG_SHADOW). */
++   uint64_t arg_shadow[32];
++   uint32_t arg_shadow_valid;
++   /* Render encoder that last received arg/blend state from kk_msc_bind_draw. */
++   bool msc_blend_valid;
++   /* Bumped whenever an input of kk_msc_bind_draw may have changed. */
++   uint32_t msc_bind_gen;
++   /* Bumped when only graphics push constants changed. */
++   uint32_t msc_push_gen;
++   uint32_t msc_bind_last_push_gen;
++   uint64_t msc_bind_last_addresses[32];
++   struct {
++      bool valid;
++      uint32_t gen, draw_id;
++      uint8_t indexed, index_size;
++      void *original, *shader;
++      uint64_t args, top, draw_info;
++   } msc_bind_last;
++   /* Last direct-draw argument record, reused while its values repeat. */
++   uint32_t msc_args_values[5];
++   uint64_t msc_args_gpu;
++   float msc_blend[4];
+    uint8_t es_restart;
+    bool es_render_from_begin;
+    uint32_t es_render_draws;
+@@ -412,6 +435,31 @@
+ #define KK_ES_STR(x) KK_ES_STR2(x)
+ #define cs_get_compute(cmd) cs_get_compute_at((cmd), __FILE__ ":" KK_ES_STR(__LINE__))
+ void cs_end(struct kk_cmd_buffer *cmd);
++int kk_arg_shadow_mode(void);
++bool kk_arg_shadow_enabled(void);
++
++static inline void
++kk_msc_bind_invalidate(struct kk_cmd_buffer *cmd)
++{
++   cmd->msc_bind_gen++;
++}
++
++/* Set an argument table address unless the table already holds it. The table
++ * keeps its contents across encoders, so the shadow lives as long as the table. */
++static inline void
++kk_cmd_set_address(struct kk_cmd_buffer *cmd, uint64_t address, uint32_t index)
++{
++   const int mode = kk_arg_shadow_mode();
++   if (index < 32 && mode) {
++      if (mode != 2 && (cmd->arg_shadow_valid & (1u << index)) &&
++          cmd->arg_shadow[index] == address)
++         return;
++      cmd->arg_shadow[index] = address;
++      cmd->arg_shadow_valid |= 1u << index;
++   }
++   mtl_set_address(cmd->argument_table, address, index);
++}
++
+ void kk_cmd_bind_root_to_argument_table(struct kk_cmd_buffer *cmd,
+                                         uint64_t addr);
+ 
+@@ -423,6 +471,7 @@
+    cmd->state.dirty_shaders = ~0u;
+    cmd->state.gfx.dirty = ~0u;
+    cmd->state.gfx.descriptors.root_dirty = true;
++   kk_msc_bind_invalidate(cmd);
+ 
+    /* We just flushed out the heap use. If we want to use it again, we'll need
+     * to queue a free for it again.
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1286,7 +1286,10 @@
+       if (vs->gpl)
+          for (unsigned i = 0; i < ARRAY_SIZE(vs->gpl->tables); i++)
+             if (vs->gpl->tables[i])
+-               mtl_set_gpl_table(cmd->argument_table, vs->gpl->tables[i], i + 3);
++{
++                  mtl_set_gpl_table(cmd->argument_table, vs->gpl->tables[i], i + 3);
++                  cmd->arg_shadow_valid &= ~(1u << (i + 3));
++               }
+       if (gfx->depth_stencil_state)
+          mtl_set_depth_stencil_state(enc, gfx->depth_stencil_state);
+    }
+@@ -2052,6 +2055,12 @@
+ 
+    if (desc->push_dirty)
+       kk_cmd_buffer_flush_push_descriptors(cmd, desc);
++
++   /* Shader, vertex buffer and dynamic state changes all pass through here
++    * before a draw; they are inputs of kk_msc_bind_draw. */
++   if (cmd->state.dirty_shaders || cmd->state.gfx.dirty ||
++       vk_dynamic_graphics_state_any_dirty(&cmd->vk.dynamic_graphics_state))
++      kk_msc_bind_invalidate(cmd);
+ 
+    kk_flush_dynamic_state(cmd);
+ 
+@@ -2198,13 +2207,13 @@
+    if (!patched.gpu || !params.gpu)
+       return false;
+    mtl_render_encoder *enc = cs_get_render(cmd);
+-   mtl_set_address(cmd->argument_table, params.gpu, 0);
++   kk_cmd_set_address(cmd, params.gpu, 0);
+    mtl_render_set_pipeline_state(enc, dev->count_vertex_pipeline);
+    mtl_barrier_after_encoder_stages(enc, MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT,
+                                     MTL_STAGE_VERTEX);
+    mtl_draw_primitives(enc, MTL_PRIMITIVE_TYPE_POINT, 0, data->draw_count, 1, 0);
+    mtl_barrier_after_encoder_stages(enc, MTL_STAGE_VERTEX, MTL_STAGE_VERTEX);
+-   mtl_set_address(cmd->argument_table, cmd->state.root_addr, 0);
++   kk_cmd_set_address(cmd, cmd->state.root_addr, 0);
+    kk_cmd_buffer_dirty_all_gfx(cmd);
+    kk_flush_gfx_state(cmd);
+    data->indirect_command.addr = patched.gpu;
+@@ -2876,7 +2885,7 @@
+    if (unlikely(!shader_data_gpu.gpu))
+       return false;
+ 
+-   mtl_set_address(cmd->argument_table, shader_data_gpu.gpu, 2u);
++   kk_cmd_set_address(cmd, shader_data_gpu.gpu, 2u);
+    cmd->es_per_draw_addr = shader_data_gpu.gpu;
+    return true;
+ }
+@@ -3633,7 +3642,7 @@
+          struct kk_ptr params = kk_pool_upload(cmd, &args, sizeof(args), 8);
+          if (!params.gpu)
+             return false;
+-         mtl_set_address(cmd->argument_table, params.gpu, 0);
++         kk_cmd_set_address(cmd, params.gpu, 0);
+          mtl_render_set_pipeline_state(enc, dev->unroll_restart_scan_pipeline);
+          mtl_draw_primitives(enc, MTL_PRIMITIVE_TYPE_POINT, 0, count, 1, 0);
+          mtl_barrier_after_encoder_stages(enc, MTL_STAGE_VERTEX,
+@@ -3642,7 +3651,7 @@
+          mtl_draw_primitives(enc, MTL_PRIMITIVE_TYPE_POINT, 0, prims, 1, 0);
+          mtl_barrier_after_encoder_stages(enc, MTL_STAGE_VERTEX,
+                                           MTL_STAGE_VERTEX);
+-         mtl_set_address(cmd->argument_table, cmd->state.root_addr, 0);
++         kk_cmd_set_address(cmd, cmd->state.root_addr, 0);
+          cmd->state.dirty_shaders |= BITFIELD_BIT(MESA_SHADER_VERTEX);
+          kk_flush_gfx_state(cmd);
+          out_addr = out.gpu;
+@@ -3725,11 +3734,11 @@
+       struct kk_ptr params = kk_pool_upload(cmd, &args, sizeof(args), 8);
+       if (!params.gpu)
+          return false;
+-      mtl_set_address(cmd->argument_table, params.gpu, 0);
++      kk_cmd_set_address(cmd, params.gpu, 0);
+       mtl_render_set_pipeline_state(enc, dev->unroll_vertex_pipeline);
+       mtl_draw_primitives(enc, MTL_PRIMITIVE_TYPE_POINT, 0, prims, 1, 0);
+       mtl_barrier_after_encoder_stages(enc, MTL_STAGE_VERTEX, MTL_STAGE_VERTEX);
+-      mtl_set_address(cmd->argument_table, cmd->state.root_addr, 0);
++      kk_cmd_set_address(cmd, cmd->state.root_addr, 0);
+       /* Only the render pipeline and argument slot 0 changed. Encoder state
+        * such as viewports, scissors and depth/stencil stays bound, so rebind
+        * the vertex pipeline instead of dirtying (and re-uploading) all
+@@ -3870,7 +3879,7 @@
+          if (cmd->state.gfx.need_to_start_render_pass)
+             kk_flush_gfx_state(cmd);
+          for (uint32_t j = 0; j < n; j++) {
+-            mtl_set_address(cmd->argument_table, batch_data[j], 2u);
++            kk_cmd_set_address(cmd, batch_data[j], 2u);
+             kk_dispatch_draw(cmd, batch_draws[j]);
+          }
+       }
+@@ -3908,7 +3917,14 @@
+                   draw_data.index.el_size_B ? 0 : draw_data.vertex_offset,
+                   draw_data.index.el_size_B ? draw_data.vertex_offset : draw_data.grid.size.z,
+                   draw_data.grid.size.z};
+-               args = kk_pool_upload(cmd, values, sizeof(values), 16).gpu;
++               if (kk_arg_shadow_mode() == 1 && cmd->msc_args_gpu &&
++                   !memcmp(cmd->msc_args_values, values, sizeof(values))) {
++                  args = cmd->msc_args_gpu;
++               } else {
++                  args = kk_pool_upload(cmd, values, sizeof(values), 16).gpu;
++                  memcpy(cmd->msc_args_values, values, sizeof(values));
++                  cmd->msc_args_gpu = args;
++               }
+             }
+             kk_msc_bind_draw(cmd, vs, args, draw_data.index.el_size_B != 0,
+                draw_data.index.el_size_B, i);
+--- a/src/kosmickrisp/vulkan/kk_cmd_meta.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_meta.c
+@@ -93,6 +93,7 @@
+ kk_meta_begin(struct kk_cmd_buffer *cmd, struct kk_meta_save *save,
+               VkPipelineBindPoint bind_point, const char *debug_label)
+ {
++   kk_msc_bind_invalidate(cmd);
+    ++cmd->msc_meta_depth;
+    struct kk_descriptor_state *desc = kk_get_descriptors_state(cmd, bind_point);
+ 
+@@ -145,6 +146,7 @@
+ kk_meta_end(struct kk_cmd_buffer *cmd, struct kk_meta_save *save,
+             VkPipelineBindPoint bind_point)
+ {
++   kk_msc_bind_invalidate(cmd);
+    assert(cmd->msc_meta_depth);
+    --cmd->msc_meta_depth;
+    struct kk_descriptor_state *desc = kk_get_descriptors_state(cmd, bind_point);
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -1243,6 +1243,8 @@
+ {
+    free(cmd->msc_draw_uploads);
+    cmd->msc_draw_uploads = NULL;
++   cmd->msc_args_gpu = 0;
++   cmd->msc_bind_last.valid = false;
+    free(cmd->msc_vertex_snapshot);
+    cmd->msc_vertex_snapshot = NULL;
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+@@ -3283,9 +3285,9 @@
+       } else { entry.address = dev->msc->null_table->gpu; entry.metadata = 8; }
+       memcpy((char *)top.cpu + r->offset, &entry, r->size);
+    }
+-   mtl_set_address(cmd->argument_table, dev->msc->heap->gpu, 0);
+-   mtl_set_address(cmd->argument_table, dev->msc->heap->gpu + MSC_SAMPLER_OFFSET, 1);
+-   mtl_set_address(cmd->argument_table, top.gpu, 2);
++   kk_cmd_set_address(cmd, dev->msc->heap->gpu, 0);
++   kk_cmd_set_address(cmd, dev->msc->heap->gpu + MSC_SAMPLER_OFFSET, 1);
++   kk_cmd_set_address(cmd, top.gpu, 2);
+ }
+ 
+ struct msc_draw_upload_slot {
+@@ -3366,11 +3368,63 @@
+    shader = kk_msc_shader_for_record(cmd, shader);
+    if (!shader)
+       return;
++   static int cached_skip_mode = -1;
++   int skip_mode = __atomic_load_n(&cached_skip_mode, __ATOMIC_RELAXED);
++   if (skip_mode < 0) {
++      const char *value = getenv("LIMEN_KK_MSC_BIND_SKIP");
++      skip_mode = !kk_arg_shadow_enabled() ? 0 : !value ? 0 :
++                  !strcmp(value, "verify") ? 2 : strcmp(value, "0") != 0;
++      __atomic_store_n(&cached_skip_mode, skip_mode, __ATOMIC_RELAXED);
++   }
++   const uint64_t heap_gpu = dev->msc->heap->gpu;
++   const bool unchanged = skip_mode && cmd->msc_bind_last.valid &&
++      cmd->msc_bind_last.gen == cmd->msc_bind_gen &&
++      cmd->msc_bind_last.original == original &&
++      cmd->msc_bind_last.shader == shader &&
++      cmd->msc_bind_last.draw_id == draw_id &&
++      cmd->msc_bind_last.indexed == indexed &&
++      cmd->msc_bind_last.index_size == index_size &&
++      (cmd->arg_shadow_valid & 0x37) == 0x37 &&
++      cmd->arg_shadow[0] == heap_gpu &&
++      cmd->arg_shadow[1] == heap_gpu + MSC_SAMPLER_OFFSET &&
++      cmd->arg_shadow[2] == cmd->msc_bind_last.top &&
++      cmd->arg_shadow[5] == cmd->msc_bind_last.draw_info &&
++      cmd->msc_blend_valid &&
++      !memcmp(cmd->msc_blend, cmd->vk.dynamic_graphics_state.cb.blend_constants,
++              sizeof(cmd->msc_blend));
++   /* The draw argument record is its own table entry and feeds nothing else
++    * built here, so a draw that differs only in it rebinds only that entry. */
++   const bool push_changed = cmd->msc_bind_last_push_gen != cmd->msc_push_gen;
++   if (unchanged && skip_mode == 1) {
++      if (push_changed) {
++         /* Push constants are one address in the top-level table: upload the
++          * new constants and a copy of the table that points at them. */
++         struct kk_descriptor_state *d = &cmd->state.gfx.descriptors;
++         struct kk_ptr p = msc_draw_upload(cmd, 0, d->root.push, sizeof(d->root.push), 16);
++         if (!p.gpu) return;
++         cmd->msc_bind_last_addresses[30] = p.gpu;
++         struct kk_ptr t = msc_draw_upload(cmd, 3, cmd->msc_bind_last_addresses,
++                                           sizeof(cmd->msc_bind_last_addresses), 8);
++         if (!t.gpu) { cmd->msc_bind_last.valid = false; return; }
++         kk_cmd_set_address(cmd, t.gpu, 2);
++         cmd->msc_bind_last.top = t.gpu;
++         cmd->msc_bind_last_push_gen = cmd->msc_push_gen;
++      }
++      kk_cmd_set_address(cmd, args, 4);
++      cmd->msc_bind_last.args = args;
++      return;
++   }
++   cmd->msc_bind_last.valid = false;
+    if (shader != original)
+       mtl_render_set_pipeline_state(cmd->metal.render, shader->pipeline.gfx.render);
+    const float *blend = cmd->vk.dynamic_graphics_state.cb.blend_constants;
+-   [(id<MTL4RenderCommandEncoder>)cmd->metal.render setBlendColorRed:blend[0]
+-      green:blend[1] blue:blend[2] alpha:blend[3]];
++   if (kk_arg_shadow_mode() != 1 || skip_mode == 2 || !cmd->msc_blend_valid ||
++       memcmp(cmd->msc_blend, blend, sizeof(cmd->msc_blend))) {
++      [(id<MTL4RenderCommandEncoder>)cmd->metal.render setBlendColorRed:blend[0]
++         green:blend[1] blue:blend[2] alpha:blend[3]];
++      memcpy(cmd->msc_blend, blend, sizeof(cmd->msc_blend));
++      cmd->msc_blend_valid = true;
++   }
+    struct kk_descriptor_state *desc = &cmd->state.gfx.descriptors;
+    if (!msc_push_tables(cmd, desc)) return;
+    uint64_t dynamic = msc_dynamic_table(cmd, shader, desc);
+@@ -3403,9 +3457,38 @@
+    addresses[31] = rt.gpu;
+    struct kk_ptr top = msc_draw_upload(cmd, 3, addresses, sizeof(addresses), 8);
+    if (!top.gpu || !push.gpu || !rt.gpu || !draw_info.gpu) return;
+-   mtl_set_address(cmd->argument_table, dev->msc->heap->gpu, 0);
+-   mtl_set_address(cmd->argument_table, dev->msc->heap->gpu + MSC_SAMPLER_OFFSET, 1);
+-   mtl_set_address(cmd->argument_table, top.gpu, 2);
+-   mtl_set_address(cmd->argument_table, args, 4);
+-   mtl_set_address(cmd->argument_table, draw_info.gpu, 5);
+-}
++   kk_cmd_set_address(cmd, dev->msc->heap->gpu, 0);
++   kk_cmd_set_address(cmd, dev->msc->heap->gpu + MSC_SAMPLER_OFFSET, 1);
++   kk_cmd_set_address(cmd, top.gpu, 2);
++   kk_cmd_set_address(cmd, args, 4);
++   kk_cmd_set_address(cmd, draw_info.gpu, 5);
++   if (unchanged && push_changed) {
++      /* Verify mode: only the push constant address may differ. */
++      uint64_t expect[32];
++      memcpy(expect, cmd->msc_bind_last_addresses, sizeof(expect));
++      expect[30] = addresses[30];
++      static int push_reported;
++      if ((memcmp(expect, addresses, sizeof(expect)) ||
++           draw_info.gpu != cmd->msc_bind_last.draw_info) && __atomic_fetch_add(&push_reported, 1, __ATOMIC_RELAXED) < 16)
++         fprintf(stderr, "LIMEN_KK_MSC_BIND_SKIP mismatch push-path\n");
++   } else if (unchanged && (top.gpu != cmd->msc_bind_last.top ||
++                     draw_info.gpu != cmd->msc_bind_last.draw_info)) {
++      static int reported;
++      if (__atomic_fetch_add(&reported, 1, __ATOMIC_RELAXED) < 16)
++         fprintf(stderr, "LIMEN_KK_MSC_BIND_SKIP mismatch top=%d draw_info=%d\n",
++                 top.gpu != cmd->msc_bind_last.top,
++                 draw_info.gpu != cmd->msc_bind_last.draw_info);
++   }
++   cmd->msc_bind_last.valid = true;
++   cmd->msc_bind_last.gen = cmd->msc_bind_gen;
++   cmd->msc_bind_last.original = original;
++   cmd->msc_bind_last.shader = shader;
++   cmd->msc_bind_last.args = args;
++   cmd->msc_bind_last.draw_id = draw_id;
++   cmd->msc_bind_last.indexed = indexed;
++   cmd->msc_bind_last.index_size = index_size;
++   cmd->msc_bind_last.top = top.gpu;
++   cmd->msc_bind_last.draw_info = draw_info.gpu;
++   cmd->msc_bind_last_push_gen = cmd->msc_push_gen;
++   memcpy(cmd->msc_bind_last_addresses, addresses, sizeof(addresses));
++}
+--- a/src/kosmickrisp/vulkan/kk_msc_futures.h
++++ b/src/kosmickrisp/vulkan/kk_msc_futures.h
+@@ -506,6 +506,19 @@
+    return kk_future_ready_result(job, &result) ? result : VK_NOT_READY;
+ }
+ 
++static bool
++msc_first_use_clock_enabled(void)
++{
++   static int cached_enabled = -1;
++   int enabled = __atomic_load_n(&cached_enabled, __ATOMIC_RELAXED);
++   if (enabled < 0) {
++      const char *v = getenv("LIMEN_KK_MSC_FIRST_USE_CLOCK");
++      enabled = v && strcmp(v, "0");
++      __atomic_store_n(&cached_enabled, enabled, __ATOMIC_RELAXED);
++   }
++   return enabled;
++}
++
+ struct kk_shader *
+ kk_msc_future_resolve(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+                       const char *reason)
+@@ -518,9 +531,12 @@
+    if (kk_future_ready_result(job, &ready) && ready == VK_SUCCESS) {
+       if (!__atomic_exchange_n(&data->first_use_recorded, 1, __ATOMIC_ACQ_REL))
+          msc_future_use_event(data, "ready", VK_SUCCESS, 0, "ready", cmd);
+-      uint64_t zero = 0, now = os_time_get_nano();
+-      __atomic_compare_exchange_n(&data->first_use_ns, &zero, now, false,
+-                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
++      if (!msc_first_use_clock_enabled() ||
++          !__atomic_load_n(&data->first_use_ns, __ATOMIC_ACQUIRE)) {
++         uint64_t zero = 0, now = os_time_get_nano();
++         __atomic_compare_exchange_n(&data->first_use_ns, &zero, now, false,
++                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
++      }
+       return container_of(data->out[shader->future_stage], struct kk_shader, vk);
+    }
+    __atomic_store_n(&data->first_use_recorded, 1, __ATOMIC_RELEASE);

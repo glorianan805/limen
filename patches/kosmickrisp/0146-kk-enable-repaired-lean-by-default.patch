@@ -1,0 +1,50 @@
+Limen local policy: enable the repaired MSC lean path by default.
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 plus local patches through 0145.
+Requires 0142's retained-input upgrades and complete update-after-bind handling,
+and 0145's vertex image-store admission boundary. Keep LIMEN_KK_MSC_LEAN=0 as
+the explicit complete-emulation override; this changes no route selection.
+
+Upstream checked 2026-10-23: current Mesa kk:, lean and customBorderColor MR
+searches contain no equivalent policy for Limen's local MSC path. Read changes
+and public reviews for !45110 (native M6 min-LOD) and !45410 (native M5+ LOD
+bias); neither replaces the local custom-border/minmax/min-LOD emulation
+contract. !45110 still awaits target-device testing, and !45410 has no public
+review notes. Re-read !21967's serialized-NIR lifetime/memory discussion.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45110
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45410
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/21967#note_1833535
+
+The repaired integrated stack passes the retained CTS samples, and targeted
+late-trigger, update-after-recording and graphics-lifetime output controls.
+This policy does not imply a game performance win: update-after-bind layouts
+use complete emulation even with lean enabled. Game image/banding comparison
+and retained-input memory measurements remain separate qualification work.
+Local review copy only; no upstream submission or comment was made.
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -221,10 +221,10 @@
+                               (KK_MSC_EMULATE_ALL << MSC_COMPILE_EMULATION_SHIFT),
+ };
+ 
+-/* LIMEN_KK_MSC_LEAN=1 compiles only the texture emulation whose trigger
+- * objects (custom-border samplers, custom-border min/max samplers, image views
+- * with minLod > 0) already exist. Until then the emulated branches are
+- * unreachable, and Metal's back end spends most of its pipeline time on them.
++/* Lean compilation is the default; LIMEN_KK_MSC_LEAN=0 forces complete
++ * emulation. A lean shader includes only the texture emulation required by
++ * samplers and image views which already exist. Until a triggering object is
++ * created, the omitted emulation is unreachable.
+  * A later trigger upgrades retained shaders before a new draw or dispatch.
+  * Update-after-bind layouts always compile complete emulation because their
+  * descriptor contents can change after command recording.
+@@ -235,7 +235,7 @@
+    static int lean = -1;
+    if (lean < 0) {
+       const char *value = getenv("LIMEN_KK_MSC_LEAN");
+-      lean = value && strcmp(value, "0");
++      lean = !value || strcmp(value, "0");
+    }
+    return lean;
+ }

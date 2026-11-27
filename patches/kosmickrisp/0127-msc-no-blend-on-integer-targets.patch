@@ -1,0 +1,56 @@
+Subject: [PATCH] kk: do not enable Metal blending on non-blendable MSC targets
+
+The MSC graphics path programs Metal fixed-function blending straight from
+the Vulkan colour blend state. Metal.framework rejects a render pipeline
+descriptor that enables blending on a pixel format without blend support
+(MTLPixelFormatR32Uint and the other integer formats) with an abort, also in
+release builds without the API validation layer.
+
+Vulkan does not define blending for integer attachments, and the MSL path
+already writes them unblended (nir_lower_blend). Disable Metal blending when
+the attachment format lacks Metal blend support or is pure integer.
+
+Reproducer: Detroit: Become Human demo Fossilize pipeline 0x0f5e046574f1cf2e
+(R32_UINT + R8_UNORM render pass, blendEnable=1 ONE/ZERO/ADD on RT0); 24
+Detroit pipelines share that render pass.
+
+
+
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -1978,6 +1978,21 @@ msc_blend_factor(VkBlendFactor factor)
+    return factors[factor];
+ }
+ 
++/* Metal rejects a render pipeline that enables blending on a pixel format
++ * without blend support (integer formats), and that check runs in
++ * Metal.framework even without the API validation layer. Vulkan does not define
++ * blending for integer attachments; the MSL path's nir_lower_blend already
++ * treats those as a plain write, so match that here.
++ */
++static bool
++msc_color_attachment_blendable(VkFormat vk_format)
++{
++   enum pipe_format format = vk_format_to_pipe_format(vk_format);
++   const struct kk_va_format *va_format = kk_get_va_format(format);
++   return va_format && va_format->blend &&
++          !util_format_is_pure_integer(format);
++}
++
+ bool
+ kk_msc_graphics_pipeline(struct kk_device *dev, struct kk_shader **shaders,
+                       uint32_t count, const struct vk_graphics_pipeline_state *state,
+@@ -2022,7 +2037,10 @@ kk_msc_graphics_pipeline(struct kk_device *dev, struct kk_shader **shaders,
+          rt.pixelFormat = (MTLPixelFormat)vs->info.vs.rt_formats[i];
+          if (!state->cb || i >= state->cb->attachment_count) continue;
+          const struct vk_color_blend_attachment_state *a = &state->cb->attachments[i];
+-         rt.blendingState = a->blend_enable ? MTL4BlendStateEnabled : MTL4BlendStateDisabled;
++         const bool blend = a->blend_enable && state->rp &&
++            i < state->rp->color_attachment_count &&
++            msc_color_attachment_blendable(state->rp->color_attachment_formats[i]);
++         rt.blendingState = blend ? MTL4BlendStateEnabled : MTL4BlendStateDisabled;
+          rt.sourceRGBBlendFactor = msc_blend_factor(a->src_color_blend_factor);
+          rt.destinationRGBBlendFactor = msc_blend_factor(a->dst_color_blend_factor);
+          rt.sourceAlphaBlendFactor = msc_blend_factor(a->src_alpha_blend_factor);

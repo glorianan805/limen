@@ -1,0 +1,39 @@
+
+
+This pinned-fork fix sends only non-builtin vertex outputs through the object
+payload. Position remains an output of the vertex shader for rasterization,
+but it is not payload data unless the geometry path grows explicit builtin
+payload support.
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -1948,1 +1948,15 @@ void CompilerMSL::emit_mesh_wrapper()
+-		statement(join(type_to_glsl(out_var_type), " vertices[", std::to_string(vertex_count_in_primitive(msl_options.input_primitive_type)), "];"));
++		statement("struct");
++		begin_scope();
++		statement("struct");
++		begin_scope();
++		uint32_t member_index = 0;
++		for (auto &member : out_var_type.member_types)
++		{
++			if (!has_member_decoration(out_var_type.self, member_index, DecorationBuiltIn))
++			{
++				emit_struct_member(out_var_type, member, member_index);
++			}
++			member_index++;
++		}
++		end_scope_decl("in");
++		end_scope_decl(join("vertices[", std::to_string(vertex_count_in_primitive(msl_options.input_primitive_type)), "]"));
+@@ -2118,1 +2132,1 @@ void CompilerMSL::emit_mesh_wrapper()
+-		statement("payload.vertices[i] = ", execution.name, "(");
++		statement(type_to_glsl(out_var_type), " out = ", execution.name, "(");
+@@ -2177,1 +2191,8 @@ void CompilerMSL::emit_mesh_wrapper()
+ 		statement(");");
++		member_index = 0;
++		for (auto &member : out_var_type.member_types)
++		{
++			if (!has_member_decoration(out_var_type.self, member_index, DecorationBuiltIn))
++				statement("payload.vertices[i].in.", to_member_name(out_var_type, member_index), " = out.", to_member_name(out_var_type, member_index), ";");
++			member_index++;
++		}

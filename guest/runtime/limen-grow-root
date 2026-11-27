@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Grow the mounted ext4 root to fill its disk after Limen enlarged it.
+
+Limen grows the disk file on the Mac only while the VM is off; the guest
+then grows the filesystem online, as `resize2fs` would, through the
+kernel's EXT4_IOC_RESIZE_FS. It never shrinks and prints one result line.
+
+usage: limen-grow-root [--dry-run] DEVICE SIZE_FILE MOUNTPOINT
+  SIZE_FILE holds the device size in 512-byte sectors (/sys/block/vda/size).
+"""
+import fcntl
+import os
+import struct
+import sys
+
+EXT4_SUPER_MAGIC = 0xEF53
+EXT4_FEATURE_INCOMPAT_64BIT = 0x80
+# _IOW('f', 16, __u64)
+EXT4_IOC_RESIZE_FS = 0x40086610
+
+
+def filesystem_blocks(device):
+    with open(device, "rb") as handle:
+        handle.seek(1024)
+        superblock = handle.read(1024)
+    if struct.unpack_from("<H", superblock, 0x38)[0] != EXT4_SUPER_MAGIC:
+        raise ValueError("not an ext4 superblock")
+    block_size = 1024 << struct.unpack_from("<I", superblock, 0x18)[0]
+    blocks = struct.unpack_from("<I", superblock, 0x04)[0]
+    if struct.unpack_from("<I", superblock, 0x60)[0] & EXT4_FEATURE_INCOMPAT_64BIT:
+        blocks |= struct.unpack_from("<I", superblock, 0x150)[0] << 32
+    return block_size, blocks
+
+
+def main(argv):
+    dry_run = argv[:1] == ["--dry-run"]
+    if dry_run:
+        argv = argv[1:]
+    if len(argv) != 3:
+        print(__doc__.strip().splitlines()[-2], file=sys.stderr)
+        return 2
+    device, size_file, mountpoint = argv
+    try:
+        block_size, current = filesystem_blocks(device)
+        with open(size_file) as handle:
+            device_bytes = int(handle.read().strip()) * 512
+        target = device_bytes // block_size
+        if target <= current:
+            print(f"LIMEN_ROOT_SIZE:unchanged:{current * block_size}")
+            return 0
+        if not dry_run:
+            descriptor = os.open(mountpoint, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.ioctl(descriptor, EXT4_IOC_RESIZE_FS, struct.pack("<Q", target))
+            finally:
+                os.close(descriptor)
+        print(f"LIMEN_ROOT_SIZE:grown:{current * block_size}->{target * block_size}")
+        return 0
+    except (OSError, ValueError, struct.error) as error:
+        # A failed grow leaves the old, consistent size; boot continues.
+        print(f"LIMEN_ROOT_SIZE:grow-failed:{error}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

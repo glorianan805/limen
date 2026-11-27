@@ -1,0 +1,27 @@
+#!/bin/sh
+# Prove that a built Limen.app can activate its app-private VMM XPC service.
+# This never starts a VM or accesses an Application Support guest disk.
+set -eu
+
+bundle=${1:?usage: run-bundled-xpc-service-smoke /path/to/Limen.app}
+bundle=$(CDPATH='' cd -- "$bundle" && pwd)
+app="$bundle/Contents/MacOS/Limen"
+service="$bundle/Contents/XPCServices/LimenVMMService.xpc/Contents/MacOS/limen-vmm-service"
+
+test -x "$app" || {
+    printf '%s\n' "missing Limen executable: $app" >&2
+    exit 1
+}
+test -x "$service" || {
+    printf '%s\n' "missing bundled VMM XPC service: $service" >&2
+    exit 1
+}
+
+lsregister=$(find /System/Library/Frameworks/CoreServices.framework -path '*/lsregister' -type f -print -quit)
+test -n "$lsregister" || {
+    printf '%s\n' 'could not find LaunchServices registration tool' >&2
+    exit 1
+}
+"$lsregister" -f "$bundle"
+"$app" --xpc-service-ping
+"$app" --xpc-surface-round-trip

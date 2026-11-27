@@ -1,0 +1,190 @@
+#!/usr/bin/python3
+"""Adjust the visible guest desktop without claiming to control Mac backlight."""
+
+from __future__ import annotations
+
+import fcntl
+import os
+from pathlib import Path
+import signal
+import socket
+import sys
+
+import cairo
+import gi
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+gi.require_foreign("cairo")
+from gi.repository import Gdk, GLib, Gtk, GtkLayerShell  # noqa: E402
+
+
+MIN_LEVEL = 20
+MAX_LEVEL = 100
+
+
+def paths() -> tuple[Path, Path]:
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/tmp/limen-{os.getuid()}"))
+    config = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+    return runtime / "limen-display-dimmer.sock", config / "limen" / "brightness"
+
+
+def request(message: str) -> int:
+    endpoint, _ = paths()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(1)
+        client.connect(str(endpoint))
+        client.sendall((message + "\n").encode("ascii"))
+        response = client.recv(32).decode("ascii").strip()
+    if not response.startswith("OK "):
+        raise OSError(response or "No response from display dimmer")
+    return int(response[3:])
+
+
+class Dimmer:
+    def __init__(self, state_path: Path) -> None:
+        self.state_path = state_path
+        self.screen = Gdk.Screen.get_default()
+        self.window = Gtk.Window(type=Gtk.WindowType.POPUP)
+        self.window.set_name("limen-display-dimmer")
+        self.window.set_decorated(False)
+        self.window.set_accept_focus(False)
+        self.window.set_focus_on_map(False)
+        self.window.set_skip_taskbar_hint(True)
+        self.window.set_keep_above(True)
+        self.wayland = os.environ.get("XDG_SESSION_TYPE") == "wayland"
+        if self.wayland:
+            GtkLayerShell.init_for_window(self.window)
+            GtkLayerShell.set_layer(self.window, GtkLayerShell.Layer.OVERLAY)
+            for edge in (GtkLayerShell.Edge.TOP, GtkLayerShell.Edge.RIGHT,
+                         GtkLayerShell.Edge.BOTTOM, GtkLayerShell.Edge.LEFT):
+                GtkLayerShell.set_anchor(self.window, edge, True)
+            GtkLayerShell.set_keyboard_mode(self.window, GtkLayerShell.KeyboardMode.NONE)
+            GtkLayerShell.set_exclusive_zone(self.window, 0)
+        visual = self.screen.get_rgba_visual()
+        if visual is None:
+            raise OSError("The guest display cannot blend a brightness overlay")
+        self.window.set_visual(visual)
+        self.window.set_app_paintable(True)
+        self.window.connect("realize", self.on_realize)
+        self.window.connect("map-event", self.on_map)
+        self.window.connect("draw", self.on_draw)
+        self.screen.connect("size-changed", self.on_screen_changed)
+        self.screen.connect("monitors-changed", self.on_screen_changed)
+        self.level = MAX_LEVEL
+        try:
+            self.level = max(MIN_LEVEL, min(MAX_LEVEL, int(state_path.read_text().strip())))
+        except (OSError, ValueError):
+            pass
+        self.on_screen_changed()
+        self.apply()
+
+    def on_realize(self, _window: Gtk.Window) -> None:
+        self.disable_input()
+
+    def on_map(self, _window: Gtk.Window, _event: Gdk.Event) -> bool:
+        self.disable_input()
+        return False
+
+    def disable_input(self) -> None:
+        gdk_window = self.window.get_window()
+        if gdk_window is not None:
+            gdk_window.set_pass_through(True)
+            gdk_window.input_shape_combine_region(cairo.Region(), 0, 0)
+
+    def on_draw(self, _window: Gtk.Window, context: cairo.Context) -> bool:
+        context.set_operator(cairo.OPERATOR_SOURCE)
+        context.set_source_rgba(0, 0, 0, 1.0 - self.level / 100.0)
+        context.paint()
+        return True
+
+    def on_screen_changed(self, *_args: object) -> None:
+        if self.wayland:
+            self.window.queue_draw()
+            return
+        width, height = self.screen.get_width(), self.screen.get_height()
+        self.window.move(0, 0)
+        self.window.resize(width, height)
+
+    def apply(self) -> None:
+        if self.level == MAX_LEVEL:
+            self.window.hide()
+            return
+        self.window.show_all()
+        self.disable_input()
+        self.window.queue_draw()
+        self.on_screen_changed()
+
+    def handle(self, server: socket.socket, _condition: GLib.IOCondition) -> bool:
+        try:
+            client, _ = server.accept()
+            with client:
+                client.settimeout(0.2)
+                message = client.recv(32).decode("ascii").strip()
+                if message == "GET":
+                    response = f"OK {self.level}\n"
+                elif message.startswith("SET "):
+                    level = int(message[4:])
+                    if not MIN_LEVEL <= level <= MAX_LEVEL or (
+                        not self.wayland and not self.screen.is_composited()
+                    ):
+                        response = "ERR unavailable\n"
+                    else:
+                        self.level = level
+                        self.apply()
+                        self.state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                        temporary = self.state_path.with_name("brightness.tmp")
+                        temporary.write_text(f"{level}\n", encoding="ascii")
+                        temporary.replace(self.state_path)
+                        response = f"OK {level}\n"
+                else:
+                    response = "ERR invalid request\n"
+                client.sendall(response.encode("ascii"))
+        except (OSError, UnicodeError, ValueError):
+            # A broken client must not take down the desktop control service.
+            pass
+        return True
+
+
+def serve() -> None:
+    endpoint, state_path = paths()
+    endpoint.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with endpoint.with_suffix(".lock").open("w", encoding="ascii") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        endpoint.unlink(missing_ok=True)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+            server.bind(str(endpoint))
+            server.listen(4)
+            server.setblocking(False)
+            dimmer = Dimmer(state_path)
+            GLib.io_add_watch(
+                server.fileno(), GLib.IO_IN,
+                lambda _fd, condition: dimmer.handle(server, condition),
+            )
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, Gtk.main_quit)
+            try:
+                Gtk.main()
+            finally:
+                endpoint.unlink(missing_ok=True)
+
+
+def main() -> None:
+    if sys.argv[1:] == ["--serve"]:
+        serve()
+    elif sys.argv[1:] == ["--get"]:
+        print(request("GET"))
+    elif len(sys.argv) == 3 and sys.argv[1] == "--set":
+        level = int(sys.argv[2])
+        if not MIN_LEVEL <= level <= MAX_LEVEL:
+            raise ValueError("Brightness must be between 20 and 100")
+        print(request(f"SET {level}"))
+    else:
+        raise SystemExit("usage: limen-display-dimmer --serve|--get|--set LEVEL")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"Display dimmer: {error}") from error

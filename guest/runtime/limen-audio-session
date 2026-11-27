@@ -1,0 +1,205 @@
+#!/usr/bin/python3
+"""Own the desktop's sound daemons without systemd user units.
+
+Failure never ends the desktop. With virtio-snd, readiness requires its real
+sink. Without it, an explicit silent sink keeps Pulse clients usable. Logs stay
+in the player's normal desktop log directory; lifecycle markers reach PID 1.
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+
+def check_runtime() -> Path:
+    runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+    runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = runtime.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise ValueError("runtime-directory-owner")
+    runtime.chmod(0o700)
+    return runtime
+
+
+def query(*args: str) -> str:
+    result = subprocess.run(args, capture_output=True, text=True, timeout=1, check=False)
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def pipewire_environment(
+    runtime: Path, *, device: Path = Path("/dev/snd/pcmC0D0p"),
+    base_config: Path = Path("/usr/share/pipewire/pipewire.conf"),
+    sink_config: Path = Path("/etc/pipewire/pipewire.conf.d/90-limen.conf"),
+) -> tuple[dict[str, str], str]:
+    env = dict(os.environ)
+    if device.exists():
+        return env, "limen-output"
+
+    # Audio-off omits virtio-snd. Don't instantiate the mandatory ALSA adapter:
+    # it makes PipeWire exit, and the pinned Steam client recursively reconnects
+    # to the absent Pulse server. This is an explicit silent mode, never a
+    # fallback after a real device/server failure.
+    config = runtime / "limen-pipewire-silent"
+    config.mkdir(mode=0o700, exist_ok=True)
+    base = base_config.read_text()
+    sink = sink_config.read_text()
+    sink = sink.replace("api.alsa.pcm.sink", "support.null-audio-sink")
+    sink = sink.replace("limen-output", "limen-silent").replace('"Limen Audio"', '"Limen Audio Disabled"')
+    (config / "pipewire.conf").write_text(base)
+    dropins = config / "pipewire.conf.d"
+    dropins.mkdir(mode=0o700, exist_ok=True)
+    (dropins / "90-limen.conf").write_text(sink)
+    # Restrict only the daemon's search; Pulse and WirePlumber retain their
+    # normal configurations. No user config or installed runtime is modified.
+    env["PIPEWIRE_CONFIG_DIR"] = str(config)
+    return env, "limen-silent"
+
+
+def wait_pipewire_core(child: subprocess.Popen, stopping) -> None:
+    deadline = time.monotonic() + 10
+    while not stopping():
+        if child.poll() is not None:
+            raise RuntimeError(f"pipewire:exit={child.returncode}")
+        try:
+            if query("/usr/bin/pw-cli", "info", "0"):
+                return
+        except subprocess.TimeoutExpired:
+            pass
+        if time.monotonic() >= deadline:
+            raise RuntimeError("pipewire-core-unavailable")
+        time.sleep(0.05)
+
+
+def run_audio_stack(runtime: Path, stopping=lambda: False) -> None:
+    logs = Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "limen/log"
+    logs.mkdir(parents=True, exist_ok=True)
+    children: list[subprocess.Popen | None] = []
+    handles = []
+    try:
+        pipewire_env, sink_name = pipewire_environment(runtime)
+        for name in ("pipewire", "wireplumber", "pipewire-pulse"):
+            handle = (logs / f"{name}.log").open("a")
+            handles.append(handle)
+            children.append(subprocess.Popen([f"/usr/bin/{name}"], stdout=handle, stderr=handle,
+                                             env=pipewire_env if name == "pipewire" else dict(os.environ)))
+            if name == "pipewire":
+                wait_pipewire_core(children[-1], stopping)
+            if stopping():
+                return
+        deadline = time.monotonic() + 10
+        ready = False
+        names = ("pipewire", "wireplumber", "pipewire-pulse")
+        retries = {name: 0.0 for name in names}
+        delays = {name: 1 for name in names}
+        started = {name: time.monotonic() for name in names}
+        while not stopping():
+            now = time.monotonic()
+            healthy = True
+            for index, name in enumerate(names):
+                child = children[index]
+                if child is None:
+                    if now >= retries[name]:
+                        try:
+                            children[index] = subprocess.Popen(
+                                [f"/usr/bin/{name}"], stdout=handles[index], stderr=handles[index],
+                                env=pipewire_env if name == "pipewire" else dict(os.environ))
+                            started[name] = now
+                        except OSError as error:
+                            print(f"LIMEN_AUDIO_SERVER_DEGRADED:{name}:{error}", flush=True)
+                            retries[name] = now + delays[name]
+                            delays[name] = min(delays[name] * 2, 30)
+                    healthy = False
+                elif child.poll() is not None:
+                    child.wait()
+                    if now - started[name] >= 60:
+                        delays[name] = 1
+                    print(f"LIMEN_AUDIO_SERVER_DEGRADED:{name}:exit={child.returncode}:retry={delays[name]}", flush=True)
+                    retries[name] = now + delays[name]
+                    delays[name] = min(delays[name] * 2, 30)
+                    children[index] = None
+                    healthy = False
+            if not healthy:
+                ready = False
+                (runtime / "limen-audio.ready").unlink(missing_ok=True)
+            if not ready:
+                try:
+                    ready = (healthy and query("/usr/bin/pactl", "get-default-sink") == sink_name
+                             and f'node.name = "{sink_name}"' in query(
+                                 "/usr/bin/wpctl", "inspect", "@DEFAULT_AUDIO_SINK@"))
+                except subprocess.TimeoutExpired:
+                    pass
+                if ready:
+                    (runtime / "limen-audio.ready").write_text(
+                        "silent\n" if sink_name == "limen-silent" else "ready\n")
+                    print(f"LIMEN_AUDIO_SERVER_READY:pipewire,pulse,wireplumber:{sink_name}", flush=True)
+                elif time.monotonic() >= deadline:
+                    print("LIMEN_AUDIO_SERVER_DEGRADED:sink-or-pulse-unavailable", flush=True)
+                    deadline = time.monotonic() + 10
+            time.sleep(0.2)
+    finally:
+        try:
+            (runtime / "limen-audio.ready").unlink(missing_ok=True)
+        except OSError:
+            pass
+        for child in reversed(children):
+            if child is not None and child.poll() is None:
+                child.terminate()
+        for child in reversed(children):
+            if child is None:
+                continue
+            try:
+                child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+        for handle in handles:
+            handle.close()
+
+
+def serve(runtime: Path) -> None:
+    stopping = False
+
+    def stop(_signum, _frame):
+        nonlocal stopping
+        stopping = True
+
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, stop)
+    delay = 1
+    while not stopping:
+        started = time.monotonic()
+        try:
+            run_audio_stack(runtime, lambda: stopping)
+        except (OSError, ValueError, RuntimeError) as error:
+            print(f"LIMEN_AUDIO_SERVER_DEGRADED:{error}:retry={delay}", file=sys.stderr, flush=True)
+        if stopping:
+            break
+        if time.monotonic() - started >= 60:
+            delay = 1
+        # Keep shutdown responsive even at the thirty-second retry cap.
+        deadline = time.monotonic() + delay
+        while not stopping and time.monotonic() < deadline:
+            time.sleep(0.2)
+        delay = min(delay * 2, 30)
+
+
+def main() -> None:
+    runtime = None
+    try:
+        runtime = check_runtime()
+        if "--check-runtime" not in sys.argv:
+            serve(runtime)
+    except (OSError, ValueError, KeyError, RuntimeError) as error:
+        if runtime is not None:
+            (runtime / "limen-audio.failed").touch()
+        print(f"LIMEN_AUDIO_SERVER_FAILED:{error}", file=sys.stderr, flush=True)
+        raise SystemExit(1) from error
+
+
+if __name__ == "__main__":
+    main()

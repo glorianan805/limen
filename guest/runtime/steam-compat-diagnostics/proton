@@ -1,0 +1,5 @@
+#!/bin/sh
+# The same Limen Proton with this one game's diagnostics on: verbose Wine,
+# DXVK and VKD3D logs written to the Mac, plus crash watching.
+# Players pick it per game in Steam's Compatibility properties.
+LIMEN_CRASH_DIAGNOSTICS=1 exec /opt/limen/steam-compat/proton "$@"

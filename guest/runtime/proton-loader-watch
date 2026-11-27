@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Stop a closed game's persistent loader-lock deadlock, reporting failure.
+
+Require a previously visible window belonging to this prefix, no remaining
+prefix windows for 120 seconds, and recurring Wine loader-lock timeouts for
+the same waiter/owner. Failed window queries fail closed. Headless programs
+and games with visible windows are never recovered by this supervisor.
+"""
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import time
+
+
+class LoaderLockWait:
+    def __init__(self):
+        self.waits = {}
+        self.lock = None
+        self.last_wait = None
+        self.interval = 60
+
+    def feed(self, line):
+        match = re.search(r'loader_section.*wait timed out in thread ([0-9a-fA-F]+), '
+                          r'blocked by ([0-9a-fA-F]+), retrying \((60|300) sec\)', line)
+        if not match:
+            return None
+        waiter, owner = (int(value, 16) for value in match.groups()[:2])
+        self.interval = int(match[3])
+        if waiter == owner:
+            return None
+        key = (waiter, owner)
+        if key != self.lock:
+            self.waits.clear()
+        self.lock = key
+        self.waits[key] = self.waits.get(key, 0) + 1
+        return key if self.waits[key] >= 2 else None
+
+
+def prefix_windows(prefix):
+    """Return owned Xwayland windows, or None when ownership is unknown."""
+    try:
+        result = subprocess.run(['wmctrl', '-lp'], capture_output=True, text=True,
+                                timeout=2, check=True)
+        owned = []
+        for line in result.stdout.splitlines():
+            fields = line.split(None, 4)
+            if len(fields) < 4 or not fields[2].isdigit() or fields[2] == '0':
+                return None
+            try:
+                env = Path('/proc', fields[2], 'environ').read_bytes().split(b'\0')
+            except FileNotFoundError:
+                continue  # Window/process disappeared during enumeration.
+            if (os.fsencode('WINEPREFIX=' + str(prefix / 'pfx')) in env or
+                    os.fsencode('STEAM_COMPAT_DATA_PATH=' + str(prefix)) in env):
+                owned.append(fields[0])
+        return owned
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+class ClosedGame:
+    def __init__(self, timeout=120):
+        self.seen = False
+        self.absent_since = None
+        self.timeout = timeout
+
+    def ready(self, windows, now):
+        if windows is None or windows:
+            self.absent_since = None
+            self.seen |= bool(windows)
+            return False
+        if not self.seen:
+            return False
+        if self.absent_since is None:
+            self.absent_since = now
+        return now - self.absent_since >= self.timeout
+
+
+def supervise(command, prefix, log, wineserver='/opt/limen/proton/files/bin-arm64/wineserver',
+              poll_interval=0.5, windows=None, closed_timeout=120):
+    detector = LoaderLockWait()
+    closed = ClosedGame(closed_timeout)
+    windows = windows or (lambda: prefix_windows(prefix))
+    # A previous prepareprefix/run log must never trigger a new game's recovery.
+    log.unlink(missing_ok=True)
+    child = subprocess.Popen(command, start_new_session=True)
+    position = 0
+    pending = b''
+    while child.poll() is None:
+        now = time.monotonic()
+        window_state = windows()
+        ready = closed.ready(window_state, now)
+        if window_state is None or window_state:
+            detector.waits.clear()
+            detector.last_wait = None
+        try:
+            with log.open('rb') as stream:
+                # Proton creates/truncates its log after startup.
+                if log.stat().st_size < position:
+                    position, pending = 0, b''
+                    detector = LoaderLockWait()
+                stream.seek(position)
+                data = stream.read(65536)
+                position = stream.tell()
+        except FileNotFoundError:
+            data = b''
+        lines = (pending + data).split(b'\n')
+        pending = lines.pop()[-65536:]
+        for line in lines:
+            lock = detector.feed(line.decode('utf-8', errors='replace'))
+            if lock is not None:
+                detector.last_wait = now
+        lock = detector.lock
+        if (ready and lock is not None and detector.waits.get(lock, 0) >= 2
+                and detector.last_wait is not None and now - detector.last_wait <= detector.interval + 5):
+            print('LIMEN_GAME_RECOVERY:closed game loader-lock owner '
+                  f'{lock[1]:04x}; waiter {lock[0]:04x}; two Wine timeouts; '
+                  'no prefix windows for 120 seconds; '
+                  'terminating this game prefix; normal_exit=false', file=sys.stderr, flush=True)
+            env = dict(os.environ, WINEPREFIX=str(prefix / 'pfx'), WINEARCH='win64')
+            try:
+                stopped = subprocess.run([wineserver, '-k'],
+                                         env=env, timeout=20, check=False)
+                print(f'LIMEN_GAME_RECOVERY:wineserver_exit={stopped.returncode}',
+                      file=sys.stderr, flush=True)
+                child.wait(timeout=20)
+            except (subprocess.TimeoutExpired, OSError) as error:
+                print(f'LIMEN_GAME_RECOVERY:prefix cleanup failed ({error}); stopping launch group',
+                      file=sys.stderr, flush=True)
+                for sig in (signal.SIGTERM, signal.SIGKILL):
+                    try:
+                        os.killpg(child.pid, sig)
+                    except ProcessLookupError:
+                        break
+                    try:
+                        child.wait(timeout=5)
+                        break
+                    except subprocess.TimeoutExpired:
+                        pass
+            return 124
+        time.sleep(poll_interval)
+    return child.returncode
+
+
+def main():
+    prefix = Path(os.environ['STEAM_COMPAT_DATA_PATH']).resolve()
+    log = Path(os.environ['PROTON_LOG_DIR']) / ('steam-' + os.environ.get('SteamAppId', '480') + '.log')
+    return supervise(sys.argv[1:], prefix, log)
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

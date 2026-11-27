@@ -1,0 +1,13 @@
+--- a/proton
++++ b/proton
+@@ -2127,6 +2127,9 @@ if __name__ == "__main__":
+         #then run
+         rc = g_session.run()
+     elif sys.argv[1] == "runinprefix":
+         rc = g_session.run_proc([g_proton.wine_bin] + sys.argv[2:])
++    elif sys.argv[1] == "prepareprefix":
++        # init_session() already created and configured the prefix.
++        pass
+     elif sys.argv[1] == "destroyprefix":
+         g_compatdata.remove_tracked_files()
+     elif sys.argv[1] == "getcompatpath":

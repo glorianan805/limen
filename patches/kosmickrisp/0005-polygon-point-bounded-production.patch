@@ -1,0 +1,1821 @@
+Subject: polygon point bounded production
+
+
+
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index f0f6a612..81fcd0e1 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -175,7 +175,7 @@ mtl_render_pipeline_descriptor_set_rasterization_enabled(mtl_render_pipeline_des
+ 
+ void
+ mtl_render_pipeline_descriptor_set_max_vertex_amplification_count(mtl_render_pipeline_descriptor *descriptor,
+-                                                                  uint32_t count)
++                                                                   uint32_t count)
+ {
+    @autoreleasepool {
+       MTL4RenderPipelineDescriptor *desc = (MTL4RenderPipelineDescriptor *)descriptor;
+diff --git a/src/kosmickrisp/bridge/mtl_encoder.h b/src/kosmickrisp/bridge/mtl_encoder.h
+index f82a4d75..ce80c949 100644
+--- a/src/kosmickrisp/bridge/mtl_encoder.h
++++ b/src/kosmickrisp/bridge/mtl_encoder.h
+@@ -139,8 +139,7 @@ void mtl_draw_indexed_primitives_indirect(mtl_render_encoder *encoder,
+                                           enum mtl_index_type index_type,
+                                           uint64_t index_addr,
+                                           uint64_t index_buffer_length,
+-                                          uint64_t addr);
+-
++                                           uint64_t addr);
+ void mtl_compute_write_timestamp(mtl_compute_encoder *encoder,
+                                  mtl_counter_heap *heap, uint32_t index);
+ 
+diff --git a/src/kosmickrisp/compiler/msl_iomap.c b/src/kosmickrisp/compiler/msl_iomap.c
+index 669e655f..f0134a41 100644
+--- a/src/kosmickrisp/compiler/msl_iomap.c
++++ b/src/kosmickrisp/compiler/msl_iomap.c
+@@ -62,7 +62,14 @@ static const struct {
+ } VARYING_SLOT_INFO[NUM_TOTAL_VARYING_SLOTS] = {
+    [VARYING_SLOT_POS] = {"position"},
+    [VARYING_SLOT_PSIZ] = {"point_size"},
+-   [VARYING_SLOT_PRIMITIVE_ID] = {"primitive_id"},
++   /*
++    * Internal software primitive stages may materialize the source primitive
++    * ID through the raster-copy vertex shader.  Treat that path as a private
++    * user varying; ordinary fragment load_primitive_id still uses Metal's
++    * system semantic and never consults this table entry.
++    */
++   [VARYING_SLOT_PRIMITIVE_ID] = {"kk_primitive_id", .user = true},
++   [VARYING_SLOT_FACE] = {"kk_polygon_face", .user = true},
+    [VARYING_SLOT_LAYER] = {"render_target_array_index"},
+    [VARYING_SLOT_VIEWPORT] = {"viewport_array_index"},
+    [VARYING_SLOT_CLIP_DIST0] = {"clip_0", .user = true, .scalarized = true},
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 22f4bf7f..808cc515 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -53,6 +53,13 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
+       kk_destroy_bo(dev, *bo);
+    }
+    util_dynarray_clear(&cmd->large_bos);
++
++   util_dynarray_foreach(&cmd->transient_allocations, mtl_allocation *,
++                         allocation) {
++      kk_device_remove_buffer_from_residency_set(dev, (mtl_buffer *)*allocation);
++      mtl_release(*allocation);
++   }
++   util_dynarray_clear(&cmd->transient_allocations);
+    util_dynarray_clear(&cmd->post_render_writes);
+    util_dynarray_clear(&cmd->ts_resolves);
+    util_dynarray_clear(&cmd->ts_stage_map);
+@@ -94,6 +101,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+ 
+    kk_cmd_release_resources(dev, cmd);
+    util_dynarray_fini(&cmd->large_bos);
++   util_dynarray_fini(&cmd->transient_allocations);
+    util_dynarray_fini(&cmd->post_render_writes);
+    util_dynarray_fini(&cmd->ts_resolves);
+    util_dynarray_fini(&cmd->ts_stage_map);
+@@ -140,6 +148,7 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
+    }
+ 
+    cmd->large_bos = UTIL_DYNARRAY_INIT;
++   cmd->transient_allocations = UTIL_DYNARRAY_INIT;
+ 
+    cmd->vk.dynamic_graphics_state.vi = &cmd->state.gfx._dynamic_vi;
+    cmd->vk.dynamic_graphics_state.ms.sample_locations =
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index 46dfa33f..f995d5c7 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -85,6 +85,9 @@ struct kk_per_draw_data {
+    /* Address of tessellation param buffer if tessellation used, else 0 */
+    uint64_t tess_params;
+ 
++   /* Address of poly geometry params for software GS/POINT emulation. */
++   uint64_t geometry_params;
++
+    uint64_t base_vertex_addr;
+    uint64_t base_instance_addr;
+ };
+@@ -181,6 +184,10 @@ struct kk_graphics_state {
+       enum mesa_prim prim;
+    } tess;
+ 
++   struct {
++      uint32_t source_slots;
++   } polygon_point;
++
+    /* Needed by vk_command_buffer::dynamic_graphics_state */
+    struct vk_vertex_input_state _dynamic_vi;
+    struct vk_sample_locations_state _dynamic_sl;
+@@ -258,6 +265,13 @@ struct kk_cmd_buffer {
+    /* Owned large BOs */
+    struct util_dynarray large_bos;
+ 
++   /*
++    * MTL4 resources created while recording and referenced by encoded commands
++    * must stay resident/alive until the Vulkan command buffer can be reset.
++    * Entries are mtl_allocation * and are unique to this command buffer.
++    */
++   struct util_dynarray transient_allocations;
++
+    /* Does the command buffer use the geometry heap? */
+    bool uses_heap;
+    /* Set at vkBeginCommandBuffer. One-time-submit buffers skip command
+@@ -328,6 +342,11 @@ kk_compile_depth_stencil_state(struct kk_device *device,
+                                const struct vk_depth_stencil_state *ds,
+                                bool has_depth, bool has_stencil);
+ 
++mtl_depth_stencil_state *
++kk_compile_folded_point_depth_stencil_state(
++   struct kk_device *device, const struct vk_depth_stencil_state *ds,
++   bool has_depth, bool has_stencil, bool source_front);
++
+ void kk_meta_resolve_rendering(struct kk_cmd_buffer *cmd,
+                                const VkRenderingInfo *pRenderingInfo);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 18deb8f3..76c41f15 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -17,6 +17,7 @@
+ #include "kk_query_pool.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
++#include "kosmickrisp/bridge/mtl_device.h"
+ #include "kosmickrisp/bridge/vk_to_mtl_map.h"
+ 
+ #include "kosmickrisp/libkk/kk_tessellator.h"
+@@ -746,6 +747,8 @@ kk_flush_vp_state(struct kk_cmd_buffer *cmd)
+ {
+    const struct vk_dynamic_graphics_state *dyn =
+       &cmd->vk.dynamic_graphics_state;
++   const struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
++   const bool polygon_point = vs && vs->info.vs.polygon_point;
+ 
+    /* We always need at least 1 viewport for the hardware. With rasterizer
+     * discard the app may not supply any, but we can just program garbage.
+@@ -792,8 +795,11 @@ kk_flush_vp_state(struct kk_cmd_buffer *cmd)
+       viewports[i].width = vp->width;
+       viewports[i].height = -vp->height;
+ 
+-      if (dyn->rs.depth_clamp_enable ||
+-          vk_rasterization_state_depth_clip_enable(&dyn->rs)) {
++      if (polygon_point) {
++         viewports[i].znear = 0.0f;
++         viewports[i].zfar = 1.0f;
++      } else if (dyn->rs.depth_clamp_enable ||
++                 vk_rasterization_state_depth_clip_enable(&dyn->rs)) {
+          viewports[i].znear = vp->minDepth;
+          viewports[i].zfar = vp->maxDepth;
+       } else {
+@@ -1124,6 +1130,7 @@ struct kk_draw_data {
+    } index;
+    uint32_t vertex_offset;
+    enum mtl_primitive_type primitive_type;
++   enum mesa_prim prim;
+ };
+ 
+ static uint64_t
+@@ -1173,6 +1180,118 @@ kk_upload_vertex_params(struct kk_cmd_buffer *cmd,
+    return kk_pool_upload(cmd, &params, sizeof(params), 8).gpu;
+ }
+ 
++static bool
++kk_point_depth_bias_format_supported(VkFormat format)
++{
++   return format == VK_FORMAT_D16_UNORM || format == VK_FORMAT_D32_SFLOAT ||
++          format == VK_FORMAT_D32_SFLOAT_S8_UINT;
++}
++
++static bool
++kk_upload_polygon_point_params(struct kk_cmd_buffer *cmd,
++                               const struct kk_draw_data *draw)
++{
++   struct kk_graphics_state *gfx = &cmd->state.gfx;
++   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
++   struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
++   const struct poly_gs_info *gsi = &vs->info.vs.polygon_point_gs;
++
++   assert(vs->info.vs.polygon_point);
++   assert(draw->grid.mode == KK_GRID_DIRECT);
++
++   struct kk_polygon_point_params params = {};
++   const uint32_t wg[3] = {64, 1, 1};
++   poly_geometry_params_init(&params.poly, draw->prim, wg);
++   poly_geometry_params_set_draw(&params.poly, draw->prim, gsi->shape,
++                                 gsi->max_indices, draw->grid.size.x,
++                                 draw->grid.size.y);
++   params.poly.count_buffer_stride = gsi->count_words * sizeof(uint32_t);
++
++   if (!gsi->prefix_sum && params.poly.count_buffer_stride) {
++      struct kk_ptr counts = kk_pool_alloc(cmd, 16, 4);
++      if (unlikely(!counts.gpu))
++         return false;
++      memset(counts.cpu, 0, 16);
++      params.poly.count_buffer = counts.gpu;
++   } else if (gsi->prefix_sum && params.poly.count_buffer_stride) {
++      size_t size =
++         params.poly.input_primitives * params.poly.count_buffer_stride;
++      struct kk_ptr counts = kk_pool_alloc(cmd, size, 4);
++      if (unlikely(!counts.gpu))
++         return false;
++      memset(counts.cpu, 0, size);
++      params.poly.count_buffer = counts.gpu;
++   }
++
++   if (gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED &&
++       params.poly.draw.index_count) {
++      struct kk_ptr indices =
++         kk_pool_alloc(cmd, params.poly.draw.index_count * sizeof(uint32_t), 4);
++      if (unlikely(!indices.gpu))
++         return false;
++      params.poly.output_index_buffer = indices.gpu;
++   }
++
++   /*
++    * Dynamic-indexed IDs reserve a power-of-two primitive span per instance.
++    * Include the padding slots in private metadata so the raster-copy VS uses
++    * the same source-slot address space as calc_unrolled_index_id().
++    */
++   uint32_t prim_slots =
++      params.poly.grid[0] ? (1u << params.poly.primitives_log2) : 0;
++   uint32_t source_slots = prim_slots * params.poly.grid[1];
++   gfx->polygon_point.source_slots = source_slots;
++
++   if (source_slots) {
++      struct kk_ptr meta = kk_pool_alloc(
++         cmd, source_slots * sizeof(struct kk_point_polygon_backend_meta), 8);
++      if (unlikely(!meta.gpu))
++         return false;
++      memset(meta.cpu, 0,
++             source_slots * sizeof(struct kk_point_polygon_backend_meta));
++      params.backend_meta = meta.gpu;
++   }
++
++   for (uint32_t i = 0; i < dyn->vp.viewport_count; ++i) {
++      const VkViewport *vp = &dyn->vp.viewports[i];
++      params.viewports[i] = (struct kk_polygon_point_viewport){
++         .x = vp->x,
++         .y = vp->y,
++         .width = vp->width,
++         .height = vp->height,
++         .min_depth = vp->minDepth,
++         .max_depth = vp->maxDepth,
++      };
++   }
++
++   params.cull_mode = dyn->rs.cull_mode;
++   params.front_face = dyn->rs.front_face;
++   params.depth_clip_enable =
++      vk_rasterization_state_depth_clip_enable(&dyn->rs);
++   params.depth_clip_negative_one_to_one =
++      dyn->vp.depth_clip_negative_one_to_one;
++   params.provoking_vertex = dyn->rs.provoking_vertex;
++   params.depth_clamp_enable = dyn->rs.depth_clamp_enable;
++   params.depth_bias_enable = dyn->rs.depth_bias.enable;
++   params.depth_format = gfx->render.depth_att.vk_format;
++   params.depth_bias_constant_factor = dyn->rs.depth_bias.constant_factor;
++   params.depth_bias_slope_factor = dyn->rs.depth_bias.slope_factor;
++   params.depth_bias_clamp = dyn->rs.depth_bias.clamp;
++
++   if (params.depth_bias_enable &&
++       !kk_point_depth_bias_format_supported(params.depth_format)) {
++      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FORMAT_NOT_SUPPORTED);
++      return false;
++   }
++
++   struct kk_ptr gpu = kk_pool_upload(cmd, &params, sizeof(params), 8);
++   if (unlikely(!gpu.gpu))
++      return false;
++
++   gfx->per_draw_data.geometry_params = gpu.gpu;
++   return true;
++}
++
+ static void
+ kk_upload_tess_params(struct kk_cmd_buffer *cmd, struct poly_tess_params *out,
+                       const struct kk_draw_data *draw)
+@@ -1265,6 +1384,8 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+    struct kk_descriptor_state *desc = &gfx->descriptors;
+    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+    mtl_render_encoder *enc = cs_get_render(cmd);
++   struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
++   const bool polygon_point = vs && vs->info.vs.polygon_point;
+ 
+    if (IS_DIRTY(VI_BINDING_STRIDES)) {
+       u_foreach_bit(ndx, dyn->vi->bindings_valid) {
+@@ -1282,16 +1403,20 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+       }
+    }
+ 
+-   if (IS_DIRTY(RS_CULL_MODE) || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY)) {
++   if (IS_DIRTY(RS_CULL_MODE) || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) ||
++       IS_SHADER_DIRTY(VERTEX)) {
+       /* Only disable rendering if primitive type is culled. */
+       gfx->is_cull_front_and_back =
++         !polygon_point &&
+          dyn->rs.cull_mode == VK_CULL_MODE_FRONT_AND_BACK &&
+          is_primitive_culled(dyn->ia.primitive_topology);
+       if (gfx->is_cull_front_and_back) {
+          set_empty_scissor(enc);
+       } else {
+-         mtl_set_cull_mode(enc,
+-                           vk_front_face_to_mtl_cull_mode(dyn->rs.cull_mode));
++         mtl_set_cull_mode(
++            enc, polygon_point
++                    ? MTL_CULL_MODE_NONE
++                    : vk_front_face_to_mtl_cull_mode(dyn->rs.cull_mode));
+          /* Enforce setting the correct scissors */
+          BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT);
+       }
+@@ -1306,7 +1431,10 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+          mtl_set_triangle_fill_mode(enc, MTL_TRIANGLE_FILL_MODE_LINES);
+          break;
+       case VK_POLYGON_MODE_POINT:
+-         UNREACHABLE("VK_POLYGON_MODE_POINT is not supported");
++         assert(polygon_point &&
++                "POINT is only reachable through internal software lowering");
++         /* Final primitives are native Metal points; triangle fill is moot. */
++         break;
+       default:
+          UNREACHABLE("Unsupported polygon mode");
+       }
+@@ -1318,6 +1446,8 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+         IS_DIRTY(VP_SCISSOR_COUNT) || IS_DIRTY(VP_SCISSORS) ||
+         IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) || IS_DIRTY(RS_DEPTH_CLIP_ENABLE)))
+       kk_flush_vp_state(cmd);
++   else if (polygon_point && IS_SHADER_DIRTY(VERTEX))
++      kk_flush_vp_state(cmd);
+ 
+    if (IS_DIRTY(VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE)) {
+       desc->root.draw.clip_z_coeff =
+@@ -1338,8 +1468,9 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+                                          : MTL_WINDING_CLOCKWISE);
+    }
+ 
+-   if (IS_DIRTY(RS_DEPTH_BIAS_FACTORS) || IS_DIRTY(RS_DEPTH_BIAS_ENABLE)) {
+-      if (dyn->rs.depth_bias.enable)
++   if (IS_DIRTY(RS_DEPTH_BIAS_FACTORS) || IS_DIRTY(RS_DEPTH_BIAS_ENABLE) ||
++       IS_SHADER_DIRTY(VERTEX)) {
++      if (dyn->rs.depth_bias.enable && !polygon_point)
+          mtl_set_depth_bias(enc, dyn->rs.depth_bias.constant_factor,
+                             dyn->rs.depth_bias.slope_factor,
+                             dyn->rs.depth_bias.clamp);
+@@ -1348,7 +1479,8 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+    }
+ 
+    if (IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) || IS_DIRTY(RS_DEPTH_CLIP_ENABLE) ||
+-       IS_DIRTY(VP_VIEWPORT_COUNT) || IS_DIRTY(VP_VIEWPORTS)) {
++       IS_DIRTY(VP_VIEWPORT_COUNT) || IS_DIRTY(VP_VIEWPORTS) ||
++       IS_SHADER_DIRTY(VERTEX)) {
+       /* Mapping of Vulkan clamp/clip combinations to Metal:
+        * - Clamp Off, Clip Off:
+        *     Use Metal's clamp mode with the viewport depth range set to [0, 1],
+@@ -1361,8 +1493,8 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+        * - Clamp On, Clip On:
+        *     Use Metal's clip mode, and emulate clamp in the fragment shader.
+        */
+-      bool clamp = dyn->rs.depth_clamp_enable;
+-      bool clip = vk_rasterization_state_depth_clip_enable(&dyn->rs);
++      bool clamp = !polygon_point && dyn->rs.depth_clamp_enable;
++      bool clip = polygon_point || vk_rasterization_state_depth_clip_enable(&dyn->rs);
+ 
+       enum mtl_depth_clip_mode mode =
+          clip ? MTL_DEPTH_CLIP_MODE_CLIP : MTL_DEPTH_CLIP_MODE_CLAMP;
+@@ -1639,7 +1771,8 @@ build_per_draw_upload_mask(struct kk_cmd_buffer *cmd)
+    uint32_t mask = 0;
+ 
+    struct kk_shader *vertex = cmd->state.shaders[MESA_SHADER_VERTEX];
+-   if (vertex && vertex->info.uses_per_draw_data) {
++   if (vertex &&
++       (vertex->info.uses_per_draw_data || vertex->info.vs.polygon_point)) {
+       mask |= BITFIELD_BIT(MESA_SHADER_VERTEX);
+    }
+ 
+@@ -1899,20 +2032,29 @@ upload_base_instance(struct kk_cmd_buffer *cmd, const struct kk_draw_data *data)
+ 
+ /* Prepares emulation data for stages like tessellation. It also upload system
+  * values not present in Metal such as drawID. */
+-static void
++static bool
+ kk_upload_per_draw_data(struct kk_cmd_buffer *cmd, uint32_t upload_mask,
+                         uint32_t draw_id, const struct kk_draw_data *draw)
+ {
+    struct kk_graphics_state *gfx = &cmd->state.gfx;
++   struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
++   const bool polygon_point = vs && vs->info.vs.polygon_point;
+    gfx->per_draw_data.draw_id = draw_id;
+ 
+-   /* Prepare emulation data for tessellation. */
++   /* Prepare the shared software pre-raster vertex stage. */
+    bool tess = upload_mask & BITFIELD_BIT(MESA_SHADER_TESS_EVAL);
+-   if (tess) {
++   if (tess || polygon_point) {
+       gfx->per_draw_data.index_size = draw->index.el_size_B;
+       gfx->per_draw_data.base_vertex_addr = upload_base_vertex(cmd, draw);
+       gfx->per_draw_data.base_instance_addr = upload_base_instance(cmd, draw);
+       gfx->per_draw_data.vertex_params = kk_upload_vertex_params(cmd, draw);
++   }
++
++   if (polygon_point && !kk_upload_polygon_point_params(cmd, draw))
++      return false;
++
++   /* Prepare tessellation-specific emulation data. */
++   if (tess) {
+       struct kk_ptr tess_args =
+          kk_pool_alloc(cmd, sizeof(struct poly_tess_params), 4);
+       gfx->per_draw_data.tess_params = tess_args.gpu;
+@@ -1924,9 +2066,10 @@ kk_upload_per_draw_data(struct kk_cmd_buffer *cmd, uint32_t upload_mask,
+    struct kk_ptr shader_data_gpu =
+       kk_pool_upload(cmd, &gfx->per_draw_data, sizeof(gfx->per_draw_data), 8u);
+    if (unlikely(!shader_data_gpu.gpu))
+-      return;
++      return false;
+ 
+    mtl_set_address(cmd->argument_table, shader_data_gpu.gpu, 2u);
++   return true;
+ }
+ 
+ static void
+@@ -1940,6 +2083,138 @@ kk_dispatch_compute(mtl_compute_encoder *enc, struct kk_grid grid,
+                                                      local_size);
+ }
+ 
++static void
++kk_point_compute_barrier(mtl_compute_encoder *enc)
++{
++   mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
++                                    MTL_STAGE_DISPATCH);
++}
++
++static bool
++kk_launch_polygon_point(struct kk_cmd_buffer *cmd,
++                        const struct kk_draw_data *draw)
++{
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   struct kk_graphics_state *gfx = &cmd->state.gfx;
++   struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
++   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
++
++   assert(vs && vs->info.vs.polygon_point);
++   assert(draw->grid.mode == KK_GRID_DIRECT);
++
++   const uint32_t primitive_count =
++      u_decomposed_prims_for_vertices(draw->prim, draw->grid.size.x);
++   const struct kk_grid grid_vs =
++      kk_grid_2d(draw->grid.size.x, draw->grid.size.y);
++   const struct kk_grid grid_gs =
++      kk_grid_2d(primitive_count, draw->grid.size.y);
++
++   if (!primitive_count || !draw->grid.size.y)
++      return true;
++
++   /*
++    * Reuse Mesa's normal software-GS execution order.  POINT always has a
++    * dynamic output count, so gs_count is mandatory: besides libpoly counts it
++    * writes the private per-source metadata and FRONT/BACK execution ranges.
++   */
++   mtl_compute_encoder *compute = cs_get_compute(cmd);
++   struct mtl_size wg64 = {64, 1, 1};
++
++   mtl_compute_set_pipeline_state(compute, vs->pipeline.gfx.pre_render[0]);
++   kk_dispatch_compute(compute, grid_vs, wg64);
++   kk_point_compute_barrier(compute);
++
++   /*
++    * The synthetic POINT GS has a dynamic output count.  Run the libpoly count
++    * variant first; besides the generic count buffer it is the single owner of
++    * our per-source polygon metadata and FRONT/BACK execution ranges.
++    */
++   mtl_compute_set_pipeline_state(compute, vs->pipeline.gfx.point_count);
++   kk_dispatch_compute(compute, grid_gs, wg64);
++   kk_point_compute_barrier(compute);
++
++   /*
++    * pre_gs is compiled and kept as part of the normal libpoly GS contract, but
++    * this internal POINT stage has neither transform feedback nor API geometry
++    * statistics.  Mesa's normal GS machinery skips pre_gs in exactly that
++    * case.  Dispatching it here would only touch disabled query/XFB counters.
++    */
++   assert(vs->pipeline.gfx.point_pre);
++
++   /*
++    * Run the ordinary main software GS as well.  For the dynamic-indexed POINT
++    * shape this materializes libpoly's index topology; the final bounded Metal
++    * point pass uses the matching source/output ID mapping in gs_copy.
++    */
++   mtl_compute_set_pipeline_state(compute, vs->pipeline.gfx.point_main);
++   kk_dispatch_compute(compute, grid_gs, wg64);
++   kk_point_compute_barrier(compute);
++
++   const uint32_t slots = gfx->polygon_point.source_slots;
++   mtl_render_encoder *render = cs_get_render(cmd);
++   bool has_depth = dyn->rp.attachments & MESA_VK_RP_ATTACHMENT_DEPTH_BIT;
++   bool has_stencil =
++      dyn->rp.attachments & MESA_VK_RP_ATTACHMENT_STENCIL_BIT;
++
++   mtl_depth_stencil_state *front_ds = vs->pipeline.gfx.point_front_ds;
++   mtl_depth_stencil_state *back_ds = vs->pipeline.gfx.point_back_ds;
++   bool temporary_ds = false;
++
++   if (has_stencil && dyn->ds.stencil.test_enable &&
++       (!front_ds || !back_ds)) {
++      front_ds = kk_compile_folded_point_depth_stencil_state(
++         dev, &dyn->ds, has_depth, has_stencil, true);
++      back_ds = kk_compile_folded_point_depth_stencil_state(
++         dev, &dyn->ds, has_depth, has_stencil, false);
++      temporary_ds = true;
++      if (unlikely(!front_ds || !back_ds)) {
++         if (front_ds)
++            mtl_release(front_ds);
++         if (back_ds)
++            mtl_release(back_ds);
++         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++         return false;
++      }
++   }
++
++   const uint32_t front_ref = dyn->ds.stencil.front.reference;
++   const uint32_t back_ref = dyn->ds.stencil.back.reference;
++   /*
++    * Bounded/direct draws have a CPU-known source-slot bound, so materialize
++    * them directly on the parent encoder in source order.  baseInstance is a
++    * private FRONT/BACK selector consumed only by the raster-copy VS; exactly
++    * one pass survives for an uncullled polygon.  This keeps the matching
++    * folded depth/stencil state and dynamic reference on the parent encoder
++    * without CPU readback or cross-polygon face grouping.
++    */
++   for (uint32_t slot = 0; slot < slots; ++slot) {
++      const uint32_t vertex_start = slot * KK_POLYGON_POINT_SLOT_STRIDE;
++
++      if (front_ds)
++         mtl_set_depth_stencil_state(render, front_ds);
++      mtl_set_stencil_references(render, front_ref, front_ref);
++      mtl_draw_primitives(render, MTL_PRIMITIVE_TYPE_POINT, vertex_start,
++                          KK_POLYGON_POINT_SLOT_STRIDE, 1u, 0u);
++
++      if (back_ds)
++         mtl_set_depth_stencil_state(render, back_ds);
++      mtl_set_stencil_references(render, back_ref, back_ref);
++      mtl_draw_primitives(render, MTL_PRIMITIVE_TYPE_POINT, vertex_start,
++                          KK_POLYGON_POINT_SLOT_STRIDE, 1u, 1u);
++   }
++
++   /* Restore ordinary state for subsequent non-POINT work in the encoder. */
++   if (gfx->depth_stencil_state)
++      mtl_set_depth_stencil_state(render, gfx->depth_stencil_state);
++   mtl_set_stencil_references(render, front_ref, back_ref);
++
++   if (temporary_ds) {
++      mtl_release(front_ds);
++      mtl_release(back_ds);
++   }
++   return true;
++}
++
+ static struct kk_draw_data
+ kk_launch_tess(struct kk_cmd_buffer *cmd, struct kk_draw_data draw)
+ {
+@@ -2041,6 +2316,7 @@ build_draw_data(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
+       .index.gpu = data->index_buffer,
+       .index.el_size_B = data->index_buffer_el_size_B,
+       .primitive_type = tess ? 0u : mesa_prim_to_mtl_primitive_type(data->prim),
++      .prim = data->prim,
+    };
+ 
+    if (data->indirect) {
+@@ -2093,9 +2369,17 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+ 
+    for (uint32_t i = 0; i < data->draw_count; i++) {
+       struct kk_draw_data draw_data = build_draw_data(cmd, data, i);
++      struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
++      const bool polygon_point = vs && vs->info.vs.polygon_point;
+ 
+-      if (data->upload_mask)
+-         kk_upload_per_draw_data(cmd, data->upload_mask, i, &draw_data);
++      if (polygon_point && draw_data.grid.mode != KK_GRID_DIRECT) {
++         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
++         return;
++      }
++
++      if (data->upload_mask &&
++          !kk_upload_per_draw_data(cmd, data->upload_mask, i, &draw_data))
++         return;
+ 
+       if (tess)
+          draw_data = kk_launch_tess(cmd, draw_data);
+@@ -2105,7 +2389,12 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+       if (cmd->state.gfx.need_to_start_render_pass)
+          kk_flush_gfx_state(cmd);
+ 
+-      kk_dispatch_draw(cmd, draw_data);
++      if (polygon_point) {
++         if (!kk_launch_polygon_point(cmd, &draw_data))
++            return;
++      } else {
++         kk_dispatch_draw(cmd, draw_data);
++      }
+    }
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+index 050206a2..56db268c 100644
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+@@ -821,6 +821,18 @@ lower_poly(struct nir_builder *b, nir_intrinsic_instr *intrin, void *data)
+       return lower_sysval_to_per_draw(b, intrin, vertex_params);
+    case nir_intrinsic_load_tess_param_buffer_poly:
+       return lower_sysval_to_per_draw(b, intrin, tess_params);
++   case nir_intrinsic_load_geometry_param_buffer_poly:
++      return lower_sysval_to_per_draw(b, intrin, geometry_params);
++   case nir_intrinsic_load_stat_query_address_poly:
++      /*
++       * Internal polygon POINT emulation is not an API geometry shader and
++       * must not contribute to GS statistics. Kosmic has no pipeline-stat
++       * query backing for this software stage yet, so a null address is the
++       * correct disabled-query value consumed by libpoly.
++       */
++      b->cursor = nir_instr_remove(&intrin->instr);
++      nir_def_rewrite_uses(&intrin->def, nir_imm_int64(b, 0));
++      return true;
+    case nir_intrinsic_load_index_size_poly:
+       return lower_sysval_to_per_draw(b, intrin, index_size);
+    case nir_intrinsic_load_first_vertex:
+diff --git a/src/kosmickrisp/vulkan/kk_nir_polygon_point.c b/src/kosmickrisp/vulkan/kk_nir_polygon_point.c
+index 9ba2f261..adf40666 100644
+--- a/src/kosmickrisp/vulkan/kk_nir_polygon_point.c
++++ b/src/kosmickrisp/vulkan/kk_nir_polygon_point.c
+@@ -135,6 +135,71 @@ kk_pp_load_viewport_field(struct kk_pp_builder *ctx, nir_def *viewport_index,
+    return nir_load_global_constant(b, 1, 32, addr);
+ }
+ 
++static nir_def *
++kk_pp_source_slot(struct kk_pp_builder *ctx)
++{
++   nir_builder *b = ctx->b;
++   nir_def *base = nir_load_geometry_param_buffer_poly(b);
++   nir_def *addr = nir_iadd_imm(
++      b, base,
++      offsetof(struct kk_polygon_point_params, poly) +
++         offsetof(struct poly_geometry_params, primitives_log2));
++   nir_def *log2 = nir_load_global_constant(b, 1, 32, addr);
++   return nir_iadd(b, nir_ishl(b, nir_load_instance_id(b), log2),
++                   nir_load_primitive_id(b));
++}
++
++static nir_def *
++kk_pp_backend_addr(struct kk_pp_builder *ctx, nir_def *slot, uint32_t offset)
++{
++   nir_builder *b = ctx->b;
++   nir_def *base = KK_PP_LOAD_PARAM(ctx, backend_meta);
++   nir_def *stride =
++      nir_imul_imm(b, nir_u2u64(b, slot),
++                   sizeof(struct kk_point_polygon_backend_meta));
++   return nir_iadd_imm(b, nir_iadd(b, base, stride), offset);
++}
++
++static void
++kk_pp_store_backend_u32(struct kk_pp_builder *ctx, nir_def *slot,
++                        uint32_t offset, nir_def *value)
++{
++   nir_store_global(ctx->b, value, kk_pp_backend_addr(ctx, slot, offset),
++                    .align_mul = 4);
++}
++
++static void
++kk_pp_store_backend_f32(struct kk_pp_builder *ctx, nir_def *slot,
++                        uint32_t offset, nir_def *value)
++{
++   nir_store_global(ctx->b, value, kk_pp_backend_addr(ctx, slot, offset),
++                    .align_mul = 4);
++}
++
++static void
++kk_pp_init_backend_meta(struct kk_pp_builder *ctx)
++{
++   nir_builder *b = ctx->b;
++   nir_def *slot = kk_pp_source_slot(ctx);
++
++   kk_pp_store_backend_u32(
++      ctx, slot, offsetof(struct kk_point_polygon_backend_meta, first_point),
++      nir_imul_imm(b, slot, KK_POLYGON_POINT_SLOT_STRIDE));
++   kk_pp_store_backend_u32(
++      ctx, slot, offsetof(struct kk_point_polygon_backend_meta, point_count),
++      nir_imm_int(b, 0));
++   kk_pp_store_backend_u32(
++      ctx, slot, offsetof(struct kk_point_polygon_backend_meta, viewport_index),
++      nir_imm_int(b, 0));
++   kk_pp_store_backend_u32(
++      ctx, slot,
++      offsetof(struct kk_point_polygon_backend_meta, source_front_facing),
++      nir_imm_int(b, 0));
++   kk_pp_store_backend_f32(
++      ctx, slot, offsetof(struct kk_point_polygon_backend_meta, depth_bias_zf),
++      nir_imm_float(b, 0.0));
++}
++
+ static nir_def *
+ kk_pp_load_input(struct kk_pp_builder *ctx, unsigned loc, nir_def *vertex)
+ {
+@@ -558,6 +623,140 @@ kk_pp_window_xy(struct kk_pp_builder *ctx, nir_def *pos,
+       nir_fmul(b, nir_fadd_imm(b, ndc_y, 1.0), nir_fmul_imm(b, vp_h, 0.5)));
+ }
+ 
++static void
++kk_pp_window_xyz(struct kk_pp_builder *ctx, nir_def *pos,
++                 nir_def *viewport_index, nir_def **x, nir_def **y, nir_def **z)
++{
++   nir_builder *b = ctx->b;
++   kk_pp_window_xy(ctx, pos, viewport_index, x, y);
++
++   nir_def *vp_min = kk_pp_load_viewport_field(
++      ctx, viewport_index,
++      offsetof(struct kk_polygon_point_viewport, min_depth));
++   nir_def *vp_max = kk_pp_load_viewport_field(
++      ctx, viewport_index,
++      offsetof(struct kk_polygon_point_viewport, max_depth));
++   nir_def *ndc_z =
++      nir_fdiv(b, nir_channel(b, pos, 2), nir_channel(b, pos, 3));
++   nir_def *negative_one_to_one =
++      nir_i2b(b, KK_PP_LOAD_PARAM(ctx, depth_clip_negative_one_to_one));
++   nir_def *unit_z =
++      nir_bcsel(b, negative_one_to_one,
++                nir_fmul_imm(b, nir_fadd_imm(b, ndc_z, 1.0), 0.5), ndc_z);
++   *z = nir_fadd(b, vp_min, nir_fmul(b, unit_z, nir_fsub(b, vp_max, vp_min)));
++}
++
++static nir_def *
++kk_pp_depth_bias(struct kk_pp_builder *ctx, const struct kk_pp_arrays *arrays,
++                 nir_variable *count, nir_def *viewport_index)
++{
++   nir_builder *b = ctx->b;
++   nir_def *enabled = nir_i2b(b, KK_PP_LOAD_PARAM(ctx, depth_bias_enable));
++
++   nir_def *p0 =
++      kk_pp_load_slot(ctx, arrays, VARYING_SLOT_POS, nir_imm_int(b, 0));
++   nir_def *p1 =
++      kk_pp_load_slot(ctx, arrays, VARYING_SLOT_POS, nir_imm_int(b, 1));
++   nir_def *p2 =
++      kk_pp_load_slot(ctx, arrays, VARYING_SLOT_POS, nir_imm_int(b, 2));
++   nir_def *x0, *y0, *z0, *x1, *y1, *z1, *x2, *y2, *z2;
++   kk_pp_window_xyz(ctx, p0, viewport_index, &x0, &y0, &z0);
++   kk_pp_window_xyz(ctx, p1, viewport_index, &x1, &y1, &z1);
++   kk_pp_window_xyz(ctx, p2, viewport_index, &x2, &y2, &z2);
++
++   nir_def *dx1 = nir_fsub(b, x1, x0);
++   nir_def *dy1 = nir_fsub(b, y1, y0);
++   nir_def *dx2 = nir_fsub(b, x2, x0);
++   nir_def *dy2 = nir_fsub(b, y2, y0);
++   nir_def *dz1 = nir_fsub(b, z1, z0);
++   nir_def *dz2 = nir_fsub(b, z2, z0);
++   nir_def *det =
++      nir_fsub(b, nir_fmul(b, dx1, dy2), nir_fmul(b, dx2, dy1));
++   nir_def *dzdx =
++      nir_fdiv(b,
++               nir_fsub(b, nir_fmul(b, dz1, dy2), nir_fmul(b, dz2, dy1)),
++               det);
++   nir_def *dzdy =
++      nir_fdiv(b,
++               nir_fsub(b, nir_fmul(b, dx1, dz2), nir_fmul(b, dx2, dz1)),
++               det);
++   nir_def *m = nir_bcsel(
++      b, nir_feq_imm(b, det, 0.0), nir_imm_float(b, 0.0),
++      nir_fmax(b, nir_fabs(b, dzdx), nir_fabs(b, dzdy)));
++
++   nir_variable *max_abs =
++      nir_local_variable_create(b->impl, glsl_float_type(), "depth_max_abs");
++   nir_store_var(b, max_abs, nir_imm_float(b, 0.0), 1);
++   nir_variable *i =
++      nir_local_variable_create(b->impl, glsl_uint_type(), "depth_r_i");
++   nir_store_var(b, i, nir_imm_int(b, 0), 1);
++   nir_loop *loop = nir_push_loop(b);
++   {
++      nir_def *cur = nir_load_var(b, i);
++      nir_break_if(b, nir_uge(b, cur, nir_load_var(b, count)));
++      nir_def *pos = kk_pp_load_slot(ctx, arrays, VARYING_SLOT_POS, cur);
++      nir_def *x, *y, *zf;
++      kk_pp_window_xyz(ctx, pos, viewport_index, &x, &y, &zf);
++      nir_store_var(
++         b, max_abs,
++         nir_fmax(b, nir_load_var(b, max_abs), nir_fabs(b, zf)), 1);
++      nir_store_var(b, i, nir_iadd_imm(b, cur, 1), 1);
++   }
++   nir_pop_loop(b, loop);
++
++   nir_def *depth_format = KK_PP_LOAD_PARAM(ctx, depth_format);
++   nir_def *r_d16 = nir_imm_float(b, 1.0f / 65536.0f);
++   nir_def *exponent =
++      nir_fmax(b, nir_ffloor(b, nir_flog2(b, nir_load_var(b, max_abs))),
++               nir_imm_float(b, -126.0f));
++   nir_def *r_float =
++      nir_fexp2(b, nir_fadd_imm(b, exponent, -23.0f));
++   nir_def *is_d16 = nir_ieq_imm(b, depth_format, VK_FORMAT_D16_UNORM);
++   nir_def *is_float =
++      nir_ior(b, nir_ieq_imm(b, depth_format, VK_FORMAT_D32_SFLOAT),
++              nir_ieq_imm(b, depth_format, VK_FORMAT_D32_SFLOAT_S8_UINT));
++   nir_def *r =
++      nir_bcsel(b, is_d16, r_d16,
++                nir_bcsel(b, is_float, r_float, nir_imm_float(b, 0.0)));
++
++   nir_def *raw = nir_fadd(
++      b, nir_fmul(b, m, KK_PP_LOAD_PARAM(ctx, depth_bias_slope_factor)),
++      nir_fmul(b, r, KK_PP_LOAD_PARAM(ctx, depth_bias_constant_factor)));
++   nir_def *clamp = KK_PP_LOAD_PARAM(ctx, depth_bias_clamp);
++   nir_def *clamped =
++      nir_bcsel(b, nir_fgt_imm(b, clamp, 0.0), nir_fmin(b, raw, clamp),
++                nir_bcsel(b, nir_flt_imm(b, clamp, 0.0),
++                          nir_fmax(b, raw, clamp), raw));
++   return nir_bcsel(b, enabled, clamped, nir_imm_float(b, 0.0));
++}
++
++static nir_def *
++kk_pp_materialize_position(struct kk_pp_builder *ctx, nir_def *pos,
++                           nir_def *viewport_index, nir_def *bias)
++{
++   nir_builder *b = ctx->b;
++   nir_def *x, *y, *zf;
++   kk_pp_window_xyz(ctx, pos, viewport_index, &x, &y, &zf);
++   zf = nir_fadd(b, zf, bias);
++
++   nir_def *clamp_enabled =
++      nir_i2b(b, KK_PP_LOAD_PARAM(ctx, depth_clamp_enable));
++   nir_def *vp_min = kk_pp_load_viewport_field(
++      ctx, viewport_index,
++      offsetof(struct kk_polygon_point_viewport, min_depth));
++   nir_def *vp_max = kk_pp_load_viewport_field(
++      ctx, viewport_index,
++      offsetof(struct kk_polygon_point_viewport, max_depth));
++   nir_def *lo = nir_fmin(b, vp_min, vp_max);
++   nir_def *hi = nir_fmax(b, vp_min, vp_max);
++   nir_def *clamped = nir_fmin(b, nir_fmax(b, zf, lo), hi);
++   zf = nir_bcsel(b, clamp_enabled, clamped, zf);
++
++   nir_def *w = nir_channel(b, pos, 3);
++   return nir_vec4(b, nir_channel(b, pos, 0), nir_channel(b, pos, 1),
++                   nir_fmul(b, zf, w), w);
++}
++
+ static nir_def *
+ kk_pp_front_facing(struct kk_pp_builder *ctx,
+                    const struct kk_pp_arrays *arrays, nir_variable *count)
+@@ -632,15 +831,32 @@ kk_pp_cull_pass(struct kk_pp_builder *ctx, nir_def *front)
+ 
+ static void
+ kk_pp_emit_points(struct kk_pp_builder *ctx,
+-                  const struct kk_pp_arrays *arrays, nir_variable *count)
++                   const struct kk_pp_arrays *arrays, nir_variable *count)
+ {
+    nir_builder *b = ctx->b;
+    nir_def *front = kk_pp_front_facing(ctx, arrays, count);
+    nir_def *pass = kk_pp_cull_pass(ctx, front);
+    nir_def *primitive_id = nir_load_primitive_id(b);
++   nir_def *slot = kk_pp_source_slot(ctx);
++   nir_def *viewport_index = kk_pp_viewport_index(ctx, arrays);
++   nir_def *bias = kk_pp_depth_bias(ctx, arrays, count, viewport_index);
+ 
+    nir_if *pass_if = nir_push_if(b, pass);
+    {
++      kk_pp_store_backend_u32(
++         ctx, slot, offsetof(struct kk_point_polygon_backend_meta, point_count),
++         nir_load_var(b, count));
++      kk_pp_store_backend_u32(
++         ctx, slot,
++         offsetof(struct kk_point_polygon_backend_meta, viewport_index),
++         viewport_index);
++      kk_pp_store_backend_u32(
++         ctx, slot,
++         offsetof(struct kk_point_polygon_backend_meta, source_front_facing),
++         nir_b2i32(b, front));
++      kk_pp_store_backend_f32(
++         ctx, slot,
++         offsetof(struct kk_point_polygon_backend_meta, depth_bias_zf), bias);
+       nir_variable *i =
+          nir_local_variable_create(b->impl, glsl_uint_type(), "emit_i");
+       nir_store_var(b, i, nir_imm_int(b, 0), 1);
+@@ -651,11 +867,14 @@ kk_pp_emit_points(struct kk_pp_builder *ctx,
+          nir_def *num = nir_load_var(b, count);
+          nir_break_if(b, nir_uge(b, cur, num));
+ 
+-         u_foreach_bit64 (loc, ctx->key->outputs) {
+-            if (loc == VARYING_SLOT_PSIZ)
+-               continue;
+-            kk_pp_store_output(ctx, loc,
+-                               kk_pp_load_slot(ctx, arrays, loc, cur));
++          u_foreach_bit64 (loc, ctx->key->outputs) {
++             if (loc == VARYING_SLOT_PSIZ)
++                continue;
++             nir_def *value = kk_pp_load_slot(ctx, arrays, loc, cur);
++             if (loc == VARYING_SLOT_POS)
++                value =
++                   kk_pp_materialize_position(ctx, value, viewport_index, bias);
++             kk_pp_store_output(ctx, loc, value);
+          }
+ 
+          /* polygonModePointSize is false: polygon POINTs are always 1.0. */
+@@ -692,7 +911,7 @@ kk_pp_emit_points(struct kk_pp_builder *ctx,
+ 
+ nir_shader *
+ kk_nir_polygon_point(const nir_shader_compiler_options *options,
+-                     const struct kk_polygon_point_key *key)
++                      const struct kk_polygon_point_key *key)
+ {
+    assert(key->outputs & VARYING_BIT_POS);
+    assert(key->clip_distance_array_size <=
+@@ -797,6 +1016,7 @@ kk_nir_polygon_point(const nir_shader_compiler_options *options,
+       }
+    }
+    nir_store_var(&b, ping_count, nir_imm_int(&b, 3), 1);
++   kk_pp_init_backend_meta(&ctx);
+ 
+    nir_def *cull_reject = kk_pp_cull_distance_reject(&ctx, &ping);
+    nir_if *survives_cull_distance = nir_push_if(&b, nir_inot(&b, cull_reject));
+@@ -848,13 +1068,94 @@ kk_nir_polygon_point(const nir_shader_compiler_options *options,
+    return nir;
+ }
+ 
++static bool
++kk_pp_strip_raster_side_effects(nir_builder *b, nir_intrinsic_instr *intr,
++                                void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_store_global)
++      return false;
++
++   /*
++    * poly_nir_lower_gs deliberately preserves the original shader side
++    * effects in gs_count while removing them from the main GS.  The raster
++    * copy shader is cloned before that stripping pass, so remove the POINT
++    * stage's private metadata stores here.  They must execute once per source
++    * polygon in gs_count, never once per rasterized candidate vertex.
++    */
++   nir_instr_remove(&intr->instr);
++   return true;
++}
++
++static bool
++kk_pp_bound_raster_candidates(nir_builder *b, nir_intrinsic_instr *intr,
++                              void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_store_output ||
++       nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_POS)
++      return false;
++
++   b->cursor = nir_before_instr(&intr->instr);
++
++   nir_def *raw = nir_load_vertex_id(b);
++   nir_def *slot = nir_udiv_imm(b, raw, KK_POLYGON_POINT_SLOT_STRIDE);
++   nir_def *output_id = nir_umod_imm(b, raw, KK_POLYGON_POINT_SLOT_STRIDE);
++
++   nir_def *params = nir_load_geometry_param_buffer_poly(b);
++   nir_def *meta_base_addr =
++      nir_iadd_imm(b, params,
++                   offsetof(struct kk_polygon_point_params, backend_meta));
++   nir_def *meta_base =
++      nir_load_global_constant(b, 1, 64, meta_base_addr, .align_mul = 8);
++   nir_def *meta_stride =
++      nir_imul_imm(b, nir_u2u64(b, slot),
++                   sizeof(struct kk_point_polygon_backend_meta));
++   nir_def *count_addr =
++      nir_iadd_imm(b, nir_iadd(b, meta_base, meta_stride),
++                   offsetof(struct kk_point_polygon_backend_meta, point_count));
++   nir_def *point_count =
++      nir_load_global_constant(b, 1, 32, count_addr, .align_mul = 4);
++   nir_def *face_addr =
++      nir_iadd_imm(
++         b, nir_iadd(b, meta_base, meta_stride),
++         offsetof(struct kk_point_polygon_backend_meta, source_front_facing));
++   nir_def *source_front_facing =
++      nir_load_global_constant(b, 1, 32, face_addr, .align_mul = 4);
++   nir_def *materialization_face = nir_load_base_instance(b);
++   nir_def *face_matches =
++      nir_ieq(b, source_front_facing,
++              nir_ixor(b, materialization_face, nir_imm_int(b, 1)));
++   nir_def *live =
++      nir_iand(b, nir_ult(b, output_id, point_count), face_matches);
++
++   nir_def *value = intr->src[0].ssa;
++   nir_def *nan = nir_imm_float(b, NAN);
++   nir_def *killed = nir_vector_insert_imm(b, value, nan, 3);
++   nir_src_rewrite(&intr->src[0], nir_bcsel(b, live, value, killed));
++   return true;
++}
++
+ bool
+ kk_nir_polygon_point_lower(nir_shader *gs,
+-                           struct kk_polygon_point_lowered *lowered)
++                            struct kk_polygon_point_lowered *lowered)
+ {
+    memset(lowered, 0, sizeof(*lowered));
+    lowered->gs = gs;
+ 
+-   return poly_nir_lower_gs(gs, &lowered->gs_count, &lowered->gs_copy,
+-                            &lowered->pre_gs, &lowered->info);
++   bool ok = poly_nir_lower_gs(gs, &lowered->gs_count, &lowered->gs_copy,
++                              &lowered->pre_gs, &lowered->info);
++   if (!ok)
++      return false;
++
++   assert(lowered->info.shape == POLY_GS_SHAPE_DYNAMIC_INDEXED);
++   assert(lowered->info.max_indices <= KK_POLYGON_POINT_MAX_VERTICES);
++   assert(util_next_power_of_two(lowered->info.max_indices) ==
++          KK_POLYGON_POINT_SLOT_STRIDE);
++
++   NIR_PASS(_, lowered->gs_copy, nir_shader_intrinsics_pass,
++            kk_pp_strip_raster_side_effects, nir_metadata_control_flow, NULL);
++   NIR_PASS(_, lowered->gs_copy, nir_shader_intrinsics_pass,
++            kk_pp_bound_raster_candidates, nir_metadata_control_flow, NULL);
++   nir_validate_shader(lowered->gs_copy, "bounded POINT raster copy");
++
++   return true;
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_nir_polygon_point.h b/src/kosmickrisp/vulkan/kk_nir_polygon_point.h
+index 8e6711ed..279df37b 100644
+--- a/src/kosmickrisp/vulkan/kk_nir_polygon_point.h
++++ b/src/kosmickrisp/vulkan/kk_nir_polygon_point.h
+@@ -12,6 +12,16 @@
+ #define KK_POLYGON_POINT_MAX_USER_CLIP_PLANES 8
+ #define KK_POLYGON_POINT_MAX_VERTICES 17
+ #define KK_POLYGON_POINT_MAX_VIEWPORTS 16
++#define KK_POLYGON_POINT_SLOT_STRIDE 32
++
++struct kk_point_polygon_backend_meta {
++   uint32_t first_point;
++   uint32_t point_count;
++   uint32_t viewport_index;
++   uint32_t source_front_facing;
++   float depth_bias_zf;
++   uint32_t _pad[3];
++};
+ 
+ struct kk_polygon_point_viewport {
+    float x;
+@@ -38,6 +48,16 @@ struct kk_polygon_point_params {
+    uint32_t depth_clip_enable;
+    uint32_t depth_clip_negative_one_to_one;
+    uint32_t provoking_vertex;
++
++   uint32_t depth_clamp_enable;
++   uint32_t depth_bias_enable;
++   uint32_t depth_format;
++   float depth_bias_constant_factor;
++   float depth_bias_slope_factor;
++   float depth_bias_clamp;
++
++   /* One private backend record per software source slot. */
++   uint64_t backend_meta;
+ };
+ 
+ struct kk_polygon_point_key {
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index cab33598..6fcf9cb5 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -12,6 +12,7 @@
+ #include "kk_descriptor_set_layout.h"
+ #include "kk_device.h"
+ #include "kk_format.h"
++#include "kk_nir_polygon_point.h"
+ #include "kk_nir_lower_vbo.h"
+ #include "kk_physical_device.h"
+ #include "kk_sampler.h"
+@@ -47,6 +48,93 @@ static const struct vk_pipeline_robustness_state rs_all_supported = {
+    .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_2,
+ };
+ 
++static bool
++kk_pipeline_uses_internal_polygon_point(
++   const struct vk_graphics_pipeline_state *state)
++{
++   return state && state->rs &&
++          state->rs->polygon_mode == VK_POLYGON_MODE_POINT;
++}
++
++static bool
++kk_lower_point_fragment_sysvals(nir_builder *b, nir_intrinsic_instr *intr,
++                                void *data)
++{
++   gl_varying_slot slot;
++   bool boolean = false;
++
++   switch (intr->intrinsic) {
++   case nir_intrinsic_load_front_face:
++      slot = VARYING_SLOT_FACE;
++      boolean = true;
++      break;
++   case nir_intrinsic_load_primitive_id:
++      slot = VARYING_SLOT_PRIMITIVE_ID;
++      break;
++   default:
++      return false;
++   }
++
++   b->cursor = nir_instr_remove(&intr->instr);
++   nir_def *value =
++      nir_load_input(b, 1, 32, nir_imm_int(b, 0),
++                     .base = 0, .component = 0,
++                     .dest_type = nir_type_uint32,
++                     .io_semantics = (nir_io_semantics){
++                        .location = slot,
++                        .num_slots = 1,
++                     });
++   if (boolean)
++      value = nir_ine_imm(b, value, 0);
++   nir_def_rewrite_uses(&intr->def, value);
++   return true;
++}
++
++static void
++kk_point_rewrite_fragment_inputs(nir_shader *nir)
++{
++   if (nir->info.stage != MESA_SHADER_FRAGMENT)
++      return;
++
++   NIR_PASS(_, nir, nir_shader_intrinsics_pass,
++            kk_lower_point_fragment_sysvals, nir_metadata_control_flow, NULL);
++   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
++}
++
++static bool
++kk_point_strip_final_clip_cull_outputs(nir_builder *b,
++                                       nir_intrinsic_instr *intr, void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_store_output)
++      return false;
++
++   const unsigned loc = nir_intrinsic_io_semantics(intr).location;
++   if (loc != VARYING_SLOT_CLIP_DIST0 && loc != VARYING_SLOT_CLIP_DIST1 &&
++       loc != VARYING_SLOT_CULL_DIST0 && loc != VARYING_SLOT_CULL_DIST1)
++      return false;
++
++   nir_instr_remove(&intr->instr);
++   return true;
++}
++
++static bool
++kk_point_lower_provoking_last(nir_builder *b, nir_intrinsic_instr *intr,
++                              void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_load_provoking_last)
++      return false;
++
++   b->cursor = nir_instr_remove(&intr->instr);
++   nir_def *base = nir_load_geometry_param_buffer_poly(b);
++   nir_def *addr = nir_iadd_imm(
++      b, base, offsetof(struct kk_polygon_point_params, provoking_vertex));
++   nir_def *mode = nir_load_global_constant(b, 1, 32, addr);
++   nir_def *last =
++      nir_ieq_imm(b, mode, VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
++   nir_def_rewrite_uses(&intr->def, nir_b2b32(b, last));
++   return true;
++}
++
+ static struct spirv_to_nir_options
+ kk_get_spirv_options(struct vk_physical_device *vk_pdev,
+                      UNUSED mesa_shader_stage stage,
+@@ -103,6 +191,7 @@ has_static_depth_stencil_state(const struct vk_graphics_pipeline_state *state)
+ 
+ struct kk_vs_key {
+    bool is_points;
++   bool polygon_point;
+    struct vk_vertex_input_state vi;
+ };
+ 
+@@ -113,6 +202,7 @@ kk_populate_vs_key(struct kk_vs_key *key,
+    memset(key, 0, sizeof(*key));
+    key->is_points =
+       (state->ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST);
++   key->polygon_point = kk_pipeline_uses_internal_polygon_point(state);
+    key->vi = *state->vi;
+ }
+ 
+@@ -124,6 +214,7 @@ struct kk_fs_key {
+    uint16_t static_sample_mask;
+    bool sample_shading_enable;
+    bool has_depth;
++   bool polygon_point;
+    bool has_stencil;
+    bool dynamic_input_attachment_map;
+    uint8_t depth_input_att;
+@@ -156,6 +247,7 @@ kk_populate_fs_key(struct kk_fs_key *key,
+ 
+    /* Depth writes are removed unless there's an actual attachment */
+    key->has_depth = state->rp->depth_attachment_format != VK_FORMAT_UNDEFINED;
++   key->polygon_point = kk_pipeline_uses_internal_polygon_point(state);
+    key->has_stencil =
+       state->rp->stencil_attachment_format != VK_FORMAT_UNDEFINED;
+ 
+@@ -845,6 +937,16 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
+       mtl_release(pipe->gfx.render);
+       if (pipe->gfx.ds_handle)
+          mtl_release(pipe->gfx.ds_handle);
++      if (pipe->gfx.point_count)
++         mtl_release(pipe->gfx.point_count);
++      if (pipe->gfx.point_pre)
++         mtl_release(pipe->gfx.point_pre);
++      if (pipe->gfx.point_main)
++         mtl_release(pipe->gfx.point_main);
++      if (pipe->gfx.point_front_ds)
++         mtl_release(pipe->gfx.point_front_ds);
++      if (pipe->gfx.point_back_ds)
++         mtl_release(pipe->gfx.point_back_ds);
+       pipe->gfx.render = NULL;
+       pipe->gfx.ds_handle = NULL;
+ 
+@@ -857,6 +959,14 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
+          ralloc_free((void *)data->entrypoint_name);
+          ralloc_free((void *)data->code);
+       }
++
++      if (shader->info.vs.polygon_point) {
++         for (unsigned i = 0; i < KK_POLYGON_POINT_VARIANT_COUNT_TOTAL; ++i) {
++            struct msl_compile_data *data = &shader->polygon_point_msl[i];
++            ralloc_free((void *)data->entrypoint_name);
++            ralloc_free((void *)data->code);
++         }
++      }
+    }
+ 
+    struct msl_compile_data *data = &shader->msl_data[shader->info.stage];
+@@ -1005,7 +1115,12 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+ 
+    unsigned num_cull_distances =
+       prev_stage ? prev_stage->info.num_cull_distances : 0;
+-   msl_nir_lower_clip_cull_distance(nir, num_cull_distances);
++   const bool software_pre_vertex =
++      stage == MESA_SHADER_VERTEX &&
++      (nir->info.next_stage == MESA_SHADER_TESS_CTRL ||
++       nir->info.next_stage == MESA_SHADER_GEOMETRY);
++   if (!software_pre_vertex)
++      msl_nir_lower_clip_cull_distance(nir, num_cull_distances);
+ 
+    /* When using poly to emulate tessellation, vertex and tess control shaders
+     * are turned to compute shaders that will be dispatched before the draw
+@@ -1014,7 +1129,8 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+       /* VBO lowering needs to go here otherwise, the linking step removes all
+        * inputs since we read vertex attributes from UBOs. */
+       kk_lower_vs_vbo(nir, state, robustness);
+-      if (nir->info.next_stage == MESA_SHADER_TESS_CTRL) {
++       if (nir->info.next_stage == MESA_SHADER_TESS_CTRL ||
++           nir->info.next_stage == MESA_SHADER_GEOMETRY) {
+          NIR_PASS(_, nir, poly_nir_lower_vs_before_gs);
+          NIR_PASS(_, nir, kk_nir_lower_vertex_id_zero_base);
+          nir->info.stage = MESA_SHADER_COMPUTE;
+@@ -1163,6 +1279,229 @@ nir_opts(nir_shader *nir, void *data)
+    } while (progress);
+ }
+ 
++static bool
++kk_point_gather_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_store_output)
++      return false;
++
++   struct kk_polygon_point_key *key = data;
++   nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
++   assert(nir_src_is_const(intr->src[1]));
++   unsigned slot = sem.location + nir_src_as_uint(intr->src[1]);
++   unsigned first = nir_intrinsic_component(intr);
++   unsigned count = intr->src[0].ssa->num_components;
++   assert(slot < NUM_TOTAL_VARYING_SLOTS && first + count <= 4);
++
++   nir_alu_type type = nir_intrinsic_src_type(intr);
++   if (key->output_types[slot] == nir_type_invalid)
++      key->output_types[slot] = type;
++   else
++      assert(key->output_types[slot] == type);
++
++   key->output_components[slot] =
++      MAX2(key->output_components[slot], first + count);
++   return false;
++}
++
++static bool
++kk_point_gather_fragment_input(nir_builder *b, nir_intrinsic_instr *intr,
++                               void *data)
++{
++   struct kk_polygon_point_key *key = data;
++   nir_io_semantics sem;
++   unsigned slot, first, count;
++   enum glsl_interp_mode mode;
++
++   switch (intr->intrinsic) {
++   case nir_intrinsic_load_input:
++      sem = nir_intrinsic_io_semantics(intr);
++      if (!nir_src_is_const(intr->src[0]))
++         return false;
++      slot = sem.location + nir_src_as_uint(intr->src[0]);
++      mode = INTERP_MODE_FLAT;
++      break;
++   case nir_intrinsic_load_interpolated_input: {
++      sem = nir_intrinsic_io_semantics(intr);
++      if (!nir_src_is_const(intr->src[1]))
++         return false;
++      slot = sem.location + nir_src_as_uint(intr->src[1]);
++      nir_intrinsic_instr *bary = nir_src_as_intrinsic(intr->src[0]);
++      mode = nir_intrinsic_interp_mode(bary);
++      break;
++   }
++   default:
++      return false;
++   }
++
++   if (slot >= NUM_TOTAL_VARYING_SLOTS)
++      return false;
++
++   first = nir_intrinsic_component(intr);
++   count = intr->def.num_components;
++   uint8_t mask = BITFIELD_RANGE(first, count);
++   if (mode == INTERP_MODE_FLAT)
++      key->flat_components[slot] |= mask;
++   else if (mode == INTERP_MODE_NOPERSPECTIVE)
++      key->noperspective_components[slot] |= mask;
++
++   return false;
++}
++
++static void
++kk_build_polygon_point_key(nir_shader *producer, nir_shader *fragment,
++                           struct kk_polygon_point_key *key)
++{
++   *key = (struct kk_polygon_point_key){
++      .outputs = producer->info.outputs_written & ~VARYING_BIT_PSIZ,
++      .clip_distance_array_size = producer->info.clip_distance_array_size,
++      .cull_distance_array_size = producer->info.cull_distance_array_size,
++      .primitive_id = true,
++   };
++
++   NIR_PASS(_, producer, nir_shader_intrinsics_pass, kk_point_gather_output,
++            nir_metadata_all, key);
++   if (fragment)
++      NIR_PASS(_, fragment, nir_shader_intrinsics_pass,
++               kk_point_gather_fragment_input, nir_metadata_all, key);
++
++   assert(key->outputs & VARYING_BIT_POS);
++   assert(key->output_components[VARYING_SLOT_POS] == 4);
++}
++
++static VkResult
++kk_point_nir_to_msl(struct kk_device *dev, nir_shader *nir, bool raster,
++                    struct msl_compile_data *data)
++{
++   /*
++    * The poly helpers intentionally build function temporaries while selecting
++    * raster outputs.  Normal application shaders pass through kk_lower_nir(),
++    * but these driver-generated variants enter after that point, so eliminate
++    * derefs here before nir_to_msl().
++    */
++   nir_lower_global_vars_to_local(nir);
++
++   bool progress;
++   do {
++      progress = false;
++      NIR_PASS(progress, nir, nir_lower_var_copies);
++      NIR_PASS(progress, nir, nir_lower_variable_initializers,
++               nir_var_function_temp);
++      NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
++      NIR_PASS(progress, nir, nir_opt_copy_prop);
++      NIR_PASS(progress, nir, nir_opt_constant_folding);
++      NIR_PASS(progress, nir, nir_opt_dce);
++   } while (progress);
++
++   /*
++    * Clipping needs dynamically indexed temporary arrays, which cannot be
++    * promoted to SSA.  Kosmic's MSL backend does not accept deref instructions,
++    * so lower any surviving function temporaries to scratch just like the
++    * normal Vulkan lowering path does for dynamically indexed temporaries.
++    */
++   NIR_PASS(_, nir, nir_lower_vars_to_scratch, 0,
++            glsl_get_natural_size_align_bytes,
++            glsl_get_natural_size_align_bytes);
++
++   if (raster) {
++      assert(nir->info.stage == MESA_SHADER_VERTEX);
++
++      /*
++       * Vulkan clip/cull distances were already consumed by the logical
++       * polygon stage before POINT fanout.  The final Metal points must not be
++       * clipped a second time, so do not export those built-ins to hardware.
++       */
++      NIR_PASS(_, nir, nir_shader_intrinsics_pass,
++               kk_point_strip_final_clip_cull_outputs,
++               nir_metadata_control_flow, NULL);
++      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
++      nir->info.clip_distance_array_size = 0;
++      nir->info.cull_distance_array_size = 0;
++
++      NIR_PASS(_, nir, msl_ensure_vertex_point_size_output);
++      NIR_PASS(_, nir, msl_ensure_vertex_position_output);
++      /*
++       * POINT logical lowering already materializes z to Metal's [0, 1]
++       * viewport convention after Vulkan clipping/bias/clamp.  Do not run the
++       * normal Vulkan half-Z transform a second time.
++       */
++      NIR_PASS(_, nir, msl_nir_vs_io_types);
++   } else if (nir->info.stage == MESA_SHADER_GEOMETRY) {
++      nir->info.stage = MESA_SHADER_COMPUTE;
++      memset(&nir->info.cs, 0, sizeof(nir->info.cs));
++      nir->info.workgroup_size[0] = 64;
++      nir->info.workgroup_size[1] = 1;
++      nir->info.workgroup_size[2] = 1;
++   }
++
++   NIR_PASS(_, nir, nir_shader_intrinsics_pass,
++            kk_point_lower_provoking_last, nir_metadata_control_flow, NULL);
++   NIR_PASS(_, nir, kk_nir_lower_poly);
++   msl_optimize_nir(nir);
++   modify_nir_info(nir);
++
++   struct nir_to_msl_options translate_options = {
++      .mem_ctx = NULL,
++      .disabled_workarounds = kk_device_physical(dev)->settings.disabled_workarounds,
++   };
++   data->code = nir_to_msl(nir, &translate_options);
++   if (!data->code)
++      return VK_ERROR_INVALID_SHADER_NV;
++
++   const char *entrypoint = nir_shader_get_entrypoint(nir)->function->name;
++   data->entrypoint_name = ralloc_strdup(NULL, entrypoint);
++   if (!data->entrypoint_name) {
++      ralloc_free(data->code);
++      data->code = NULL;
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++
++   return VK_SUCCESS;
++}
++
++static VkResult
++kk_compile_polygon_point_sources(struct kk_device *dev,
++                                 const struct kk_polygon_point_key *key,
++                                 struct kk_shader *vs)
++{
++   nir_shader *gs = kk_nir_polygon_point(&kk_nir_options, key);
++   if (!gs)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   struct kk_polygon_point_lowered lowered = {};
++   if (!kk_nir_polygon_point_lower(gs, &lowered)) {
++      ralloc_free(gs);
++      return VK_ERROR_INVALID_SHADER_NV;
++   }
++
++   vs->info.vs.polygon_point = true;
++   vs->info.vs.polygon_point_gs = lowered.info;
++
++   struct {
++      nir_shader *nir;
++      bool raster;
++   } variants[KK_POLYGON_POINT_VARIANT_COUNT_TOTAL] = {
++      [KK_POLYGON_POINT_VARIANT_MAIN] = {lowered.gs, false},
++      [KK_POLYGON_POINT_VARIANT_COUNT] = {lowered.gs_count, false},
++      [KK_POLYGON_POINT_VARIANT_PRE] = {lowered.pre_gs, false},
++      [KK_POLYGON_POINT_VARIANT_RAST] = {lowered.gs_copy, true},
++   };
++
++   VkResult result = VK_SUCCESS;
++   for (unsigned i = 0; i < ARRAY_SIZE(variants); ++i) {
++      assert(variants[i].nir);
++      result = kk_point_nir_to_msl(dev, variants[i].nir, variants[i].raster,
++                                   &vs->polygon_point_msl[i]);
++      if (result != VK_SUCCESS)
++         break;
++   }
++
++   for (unsigned i = 0; i < ARRAY_SIZE(variants); ++i)
++      ralloc_free(variants[i].nir);
++
++   return result;
++}
++
+ static nir_shader *
+ get_empty_nir(struct kk_device *dev, mesa_shader_stage stage,
+               const struct vk_graphics_pipeline_state *state,
+@@ -1275,6 +1614,20 @@ kk_compile_ds_state(struct kk_device *device, struct kk_shader_info *info)
+    return state;
+ }
+ 
++static mtl_depth_stencil_state *
++kk_compile_folded_point_ds_state(struct kk_device *device,
++                                 const struct kk_shader_info *info,
++                                 bool source_front)
++{
++   struct kk_shader_info folded = *info;
++   const void *selected =
++      source_front ? (const void *)&info->vs.stencil_front
++                   : (const void *)&info->vs.stencil_back;
++   memcpy(&folded.vs.stencil_front, selected, sizeof(folded.vs.stencil_front));
++   memcpy(&folded.vs.stencil_back, selected, sizeof(folded.vs.stencil_back));
++   return kk_compile_ds_state(device, &folded);
++}
++
+ static void
+ kk_gather_ds_info(const struct vk_depth_stencil_state *ds, bool has_depth,
+                   bool has_stencil, struct kk_shader_info *info)
+@@ -1317,6 +1670,16 @@ kk_compile_depth_stencil_state(struct kk_device *device,
+    return kk_compile_ds_state(device, &info);
+ }
+ 
++mtl_depth_stencil_state *
++kk_compile_folded_point_depth_stencil_state(
++   struct kk_device *device, const struct vk_depth_stencil_state *ds,
++   bool has_depth, bool has_stencil, bool source_front)
++{
++   struct kk_shader_info info = {};
++   kk_gather_ds_info(ds, has_depth, has_stencil, &info);
++   return kk_compile_folded_point_ds_state(device, &info, source_front);
++}
++
+ /* Copies all msl shader data to the vertex and gathers information for pipeline
+  * compilation. */
+ static void
+@@ -1413,6 +1776,8 @@ gather_graphics_pipeline_create_info(
+ 
+    info->vs.topology =
+       vk_primitive_topology_to_mtl_primitive_topology_class(topology);
++   if (info->vs.polygon_point)
++      info->vs.topology = MTL_PRIMITIVE_TOPOLOGY_CLASS_POINT;
+ }
+ 
+ static VkResult
+@@ -1424,25 +1789,52 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+    struct kk_pipeline_handles *pipe = &vs->pipeline;
+    mesa_shader_stage vs_stage = MESA_SHADER_VERTEX;
+ 
+-   /* When tessellation or geometry shaders are present, the pair that will be
+-    * used for the Metal render pipeline will be the fragment shader and the
+-    * previous stage. This means that any shader before that needs to be a
+-    * compute pipeline to be launched before the render pipeline. */
+-   uint32_t stages_bits = vs->info.vs.additional_stages_bits;
+-   pipe->gfx.pre_render_count = util_bitcount(stages_bits) - 1u;
+-   for (uint32_t i = 0u; i < pipe->gfx.pre_render_count; ++i) {
+-      uint32_t local_thread_size =
+-         (i == 0u) ? 64u : vs->info.vs.tess_local_thread_size;
+-      result = kk_compile_compute_pipeline(device, &vs->msl_data[vs_stage],
+-                                           local_thread_size,
+-                                           &pipe->gfx.pre_render[i]);
++   if (vs->info.vs.polygon_point) {
++      pipe->gfx.pre_render_count = 1;
++      result = kk_compile_compute_pipeline(
++         device, &vs->msl_data[MESA_SHADER_VERTEX], 64,
++         &pipe->gfx.pre_render[0]);
++      if (result != VK_SUCCESS)
++         return result;
++
++      result = kk_compile_compute_pipeline(
++         device,
++         &vs->polygon_point_msl[KK_POLYGON_POINT_VARIANT_COUNT], 64,
++         &pipe->gfx.point_count);
++      if (result != VK_SUCCESS)
++         return result;
++
++      result = kk_compile_compute_pipeline(
++         device, &vs->polygon_point_msl[KK_POLYGON_POINT_VARIANT_PRE], 1,
++         &pipe->gfx.point_pre);
++      if (result != VK_SUCCESS)
++         return result;
+ 
++      result = kk_compile_compute_pipeline(
++         device, &vs->polygon_point_msl[KK_POLYGON_POINT_VARIANT_MAIN], 64,
++         &pipe->gfx.point_main);
+       if (result != VK_SUCCESS)
+-         return VK_ERROR_INVALID_SHADER_NV;
+-      vs_stage = u_bit_scan(&stages_bits);
++         return result;
++   } else {
++      uint32_t stages_bits = vs->info.vs.additional_stages_bits;
++      pipe->gfx.pre_render_count = util_bitcount(stages_bits) - 1u;
++      for (uint32_t i = 0u; i < pipe->gfx.pre_render_count; ++i) {
++         uint32_t local_thread_size =
++            (i == 0u) ? 64u : vs->info.vs.tess_local_thread_size;
++         result = kk_compile_compute_pipeline(device, &vs->msl_data[vs_stage],
++                                              local_thread_size,
++                                              &pipe->gfx.pre_render[i]);
++
++         if (result != VK_SUCCESS)
++            return VK_ERROR_INVALID_SHADER_NV;
++         vs_stage = u_bit_scan(&stages_bits);
++      }
+    }
+ 
+-   const struct msl_compile_data *vs_data = &vs->msl_data[vs_stage];
++   const struct msl_compile_data *vs_data =
++      vs->info.vs.polygon_point
++         ? &vs->polygon_point_msl[KK_POLYGON_POINT_VARIANT_RAST]
++         : &vs->msl_data[vs_stage];
+    mtl_library *vertex_library = mtl_new_library(
+       device->mtl_compiler_handle, vs_data->code, pdev->info.msl_version,
+       MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
+@@ -1470,7 +1862,7 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+    mtl_render_pipeline_descriptor_set_vertex_shader(pipeline_descriptor,
+                                                     vertex_function);
+    mtl_render_pipeline_descriptor_set_fragment_shader(pipeline_descriptor,
+-                                                      fragment_function);
++                                                       fragment_function);
+ 
+    /* Layered rendering in Metal requires setting primitive topology class */
+    mtl_render_pipeline_descriptor_set_input_primitive_topology(
+@@ -1488,6 +1880,12 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+ 
+    if (vs->info.vs.has_ds) {
+       pipe->gfx.ds_handle = kk_compile_ds_state(device, &vs->info);
++      if (vs->info.vs.polygon_point && vs->info.vs.has_stencil_test) {
++         pipe->gfx.point_front_ds =
++            kk_compile_folded_point_ds_state(device, &vs->info, true);
++         pipe->gfx.point_back_ds =
++            kk_compile_folded_point_ds_state(device, &vs->info, false);
++      }
+    }
+ 
+    if (vs->info.vs.view_mask) {
+@@ -1546,6 +1944,15 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+       }
+    }
+ 
++   /*
++    * Production POINT integration is intentionally bounded to the direct
++    * non-tessellated contract proved by the internal driver tests.  The
++    * general tess/indirect geometry case remains outside this path.
++    */
++   bool polygon_point =
++      kk_pipeline_uses_internal_polygon_point(state) && !tess &&
++      infos[0].nir->info.stage == MESA_SHADER_VERTEX;
++
+    /* Lower shaders, notably lowering IO. This is a prerequisite for intershader
+     * optimization. */
+    const struct vk_pipeline_robustness_state *vertex_robustness = &rs_none;
+@@ -1553,9 +1960,13 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+       const struct vk_shader_compile_info *info = &infos[i];
+       nir_shader *nir = info->nir;
+ 
++      if (polygon_point && nir->info.stage == MESA_SHADER_FRAGMENT)
++         kk_point_rewrite_fragment_inputs(nir);
++
+       /* For tessellation pipelines, some stages may be emulated in compute */
+       bool emulated_stage = tess && (nir->info.stage == MESA_SHADER_VERTEX ||
+                                      nir->info.stage == MESA_SHADER_TESS_CTRL);
++      emulated_stage |= polygon_point && nir->info.stage == MESA_SHADER_VERTEX;
+ 
+       msl_preprocess_nir_workarounds(nir, pdev->settings.disabled_workarounds);
+       kk_lower_nir(dev, nir, emulated_stage, info->robustness,
+@@ -1585,6 +1996,15 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+    nir_opt_varyings_bulk(nir_shaders, total_shaders, true, UINT32_MAX,
+                          UINT32_MAX, nir_opts, NULL);
+ 
++   struct kk_polygon_point_key polygon_point_key = {};
++   if (polygon_point) {
++      nir_shader *producer = nir_shaders[0];
++      nir_shader *fragment = nir_shaders[total_shaders - 1];
++      assert(fragment->info.stage == MESA_SHADER_FRAGMENT);
++      kk_build_polygon_point_key(producer, fragment, &polygon_point_key);
++      producer->info.next_stage = MESA_SHADER_GEOMETRY;
++   }
++
+    for (uint32_t i = 0; i < total_shaders; i++) {
+       struct kk_shader *prev_stage = i > 0 ? shaders[i - 1] : NULL;
+       result =
+@@ -1621,6 +2041,13 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+          kk_compile_compute_pipeline(dev, &s->msl_data[MESA_SHADER_COMPUTE],
+                                      local_size_threads, &s->pipeline.cs);
+    } else {
++      if (polygon_point) {
++         result =
++            kk_compile_polygon_point_sources(dev, &polygon_point_key, shaders[0]);
++         if (result != VK_SUCCESS)
++            goto pipeline_compile_failed;
++      }
++
+       gather_graphics_pipeline_create_info(state, shaders, total_shaders);
+       result = kk_compile_graphics_pipeline(dev, shaders[0]);
+ 
+@@ -1629,6 +2056,7 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+          kk_shader_destroy(&dev->vk, shaders[shader_count], pAllocator);
+    }
+ 
++pipeline_compile_failed:
+    if (result != VK_SUCCESS) {
+       for (uint32_t i = 0; i < shader_count; i++) {
+          kk_shader_destroy(&dev->vk, shaders[i], pAllocator);
+@@ -1656,6 +2084,17 @@ kk_msl_serialize(struct kk_shader *shader, mesa_shader_stage stage,
+    blob_write_bytes(blob, data->code, code_length);
+ }
+ 
++static void
++kk_msl_data_serialize(const struct msl_compile_data *data, struct blob *blob)
++{
++   uint32_t entrypoint_length = strlen(data->entrypoint_name) + 1;
++   uint32_t code_length = strlen(data->code) + 1;
++   blob_write_uint32(blob, entrypoint_length);
++   blob_write_uint32(blob, code_length);
++   blob_write_bytes(blob, data->entrypoint_name, entrypoint_length);
++   blob_write_bytes(blob, data->code, code_length);
++}
++
+ static bool
+ kk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
+                     struct blob *blob)
+@@ -1668,6 +2107,10 @@ kk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
+       u_foreach_bit(stage, shader->info.vs.additional_stages_bits) {
+          kk_msl_serialize(shader, stage, blob);
+       }
++      if (shader->info.vs.polygon_point) {
++         for (unsigned i = 0; i < KK_POLYGON_POINT_VARIANT_COUNT_TOTAL; ++i)
++            kk_msl_data_serialize(&shader->polygon_point_msl[i], blob);
++      }
+    }
+ 
+    return !blob->out_of_memory;
+@@ -1697,6 +2140,21 @@ kk_msl_deserialize(struct blob_reader *blob, mesa_shader_stage stage,
+    return VK_SUCCESS;
+ }
+ 
++static VkResult
++kk_msl_data_deserialize(struct blob_reader *blob, struct msl_compile_data *data)
++{
++   const uint32_t entrypoint_length = blob_read_uint32(blob);
++   const uint32_t code_length = blob_read_uint32(blob);
++   data->entrypoint_name = ralloc_array(NULL, char, entrypoint_length);
++   data->code = ralloc_array(NULL, char, code_length);
++   if (!data->entrypoint_name || !data->code)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   blob_copy_bytes(blob, data->entrypoint_name, entrypoint_length);
++   blob_copy_bytes(blob, data->code, code_length);
++   return blob->overrun ? VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT : VK_SUCCESS;
++}
++
+ static VkResult
+ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
+                       uint32_t binary_version,
+@@ -1727,6 +2185,13 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
+          if (result != VK_SUCCESS)
+             goto fail;
+       }
++      if (shader->info.vs.polygon_point) {
++         for (unsigned i = 0; i < KK_POLYGON_POINT_VARIANT_COUNT_TOTAL; ++i) {
++            result = kk_msl_data_deserialize(blob, &shader->polygon_point_msl[i]);
++            if (result != VK_SUCCESS)
++               goto fail;
++         }
++      }
+    }
+ 
+    if (info.stage == MESA_SHADER_COMPUTE) {
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+index dc5e0601..490e80bc 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -9,6 +9,7 @@
+ #define KK_SHADER_H 1
+ 
+ #include "kk_device_memory.h"
++#include "kk_nir_polygon_point.h"
+ #include "kk_private.h"
+ 
+ #include "kosmickrisp/bridge/mtl_format.h"
+@@ -86,6 +87,9 @@ struct kk_shader_info {
+          bool has_ds;
+          bool has_depth_write;
+          bool has_stencil_test;
++
++         bool polygon_point;
++         struct poly_gs_info polygon_point_gs;
+       } vs;
+ 
+       struct {
+@@ -115,6 +119,11 @@ struct kk_pipeline_handles {
+          /* Vertex, tess ctrl and tess eval at most needed before pre-render. */
+          mtl_compute_pipeline_state *pre_render[3];
+          mtl_depth_stencil_state *ds_handle;
++         mtl_compute_pipeline_state *point_count;
++         mtl_compute_pipeline_state *point_pre;
++         mtl_compute_pipeline_state *point_main;
++         mtl_depth_stencil_state *point_front_ds;
++         mtl_depth_stencil_state *point_back_ds;
+          uint32_t pre_render_count;
+       } gfx;
+       mtl_compute_pipeline_state *cs;
+@@ -126,12 +135,22 @@ struct msl_compile_data {
+    char *entrypoint_name;
+ };
+ 
++enum kk_polygon_point_variant {
++   KK_POLYGON_POINT_VARIANT_MAIN,
++   KK_POLYGON_POINT_VARIANT_COUNT,
++   KK_POLYGON_POINT_VARIANT_PRE,
++   KK_POLYGON_POINT_VARIANT_RAST,
++   KK_POLYGON_POINT_VARIANT_COUNT_TOTAL,
++};
++
+ struct kk_shader {
+    struct vk_shader vk;
+ 
+    struct kk_pipeline_handles pipeline;
+    struct kk_shader_info info;
+    struct msl_compile_data msl_data[MESA_SHADER_STAGES];
++   struct msl_compile_data
++      polygon_point_msl[KK_POLYGON_POINT_VARIANT_COUNT_TOTAL];
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(kk_shader, vk.base, VkShaderEXT,

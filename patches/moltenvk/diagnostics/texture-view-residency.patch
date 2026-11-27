@@ -1,0 +1,44 @@
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm b/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm
+index 3063472..38697ff 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm
+@@ -113,6 +113,9 @@ id<MTLTexture> MVKImagePlane::getMTLTexture(MTLPixelFormat mtlPixFmt) {
+         mtlTex = _mtlTextureViews[mtlPixFmt];
+         if ( !mtlTex ) {
+             mtlTex = [baseTexture newTextureViewWithPixelFormat: mtlPixFmt];    // retained
++            if (mtlTex && mtlTex.storageMode != MTLStorageModeMemoryless) {
++                _image->_device->makeResident(mtlTex);
++            }
+             _image->_device->getLiveResources().add(mtlTex);
+             _mtlTextureViews[mtlPixFmt] = mtlTex;
+         }
+@@ -131,6 +134,9 @@ void MVKImagePlane::releaseMTLTexture() {
+     }
+ 
+     for (auto& elem : _mtlTextureViews) {
++        if (elem.second.storageMode != MTLStorageModeMemoryless) {
++            dev->removeResidency(elem.second);
++        }
+         live.remove(elem.second);
+         [elem.second release];
+     }
+@@ -1850,6 +1856,9 @@ id<MTLTexture> MVKImageViewPlane::getMTLTexture() {
+             if (_mtlTexture) { return _mtlTexture; }
+ 
+             id<MTLTexture> tex = newMTLTexture(); // retained
++            if (tex && tex.storageMode != MTLStorageModeMemoryless) {
++                getDevice()->makeResident(tex);
++            }
+             getDevice()->getLiveResources().add(tex);
+             _mtlTexture = tex;
+ 
+@@ -2109,6 +2118,9 @@ VkResult MVKImageViewPlane::initSwizzledMTLPixelFormat(const VkImageViewCreateIn
+ 
+ MVKImageViewPlane::~MVKImageViewPlane() {
+ 	if (id<MTLTexture> tex = _mtlTexture) {
++		if (tex.storageMode != MTLStorageModeMemoryless) {
++			getDevice()->removeResidency(tex);
++		}
+ 		getDevice()->getLiveResources().remove(tex);
+ 		[tex release];
+ 	}

@@ -1,0 +1,37 @@
+#!/bin/sh
+# GPU texel-buffer layout correctness, no host windows or measurements.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$root"
+out=${1:?supply a fresh result directory}
+runtime=${LIMEN_MOLTENVK_RUNTIME_DIR:?supply the candidate runtime directory}
+mkdir -p "$out"
+test ! -e "$out/probe"
+xcrun clang -std=c11 -Wall -Wextra -Werror \
+  -Ibuild/upstream/moltenvk-utm/External/Vulkan-Headers/include \
+  tools/tests/moltenvk_rgb32.c -L"$runtime" -lMoltenVK \
+  -Wl,-rpath,"$runtime" -o "$out/probe"
+python3 - "$out" "$runtime" <<'PY'
+import json,os,pathlib,subprocess,sys
+out,runtime=(pathlib.Path(s).resolve() for s in sys.argv[1:])
+(out/'icd.json').write_text(json.dumps({'file_format_version':'1.0.0',
+ 'ICD':{'library_path':str(runtime/'libMoltenVK.dylib'),'api_version':'1.4.0'}}))
+results=[]
+for kind in range(3):
+ for control,ab,split in [(c,a,s) for c in (0,1) for a in (0,1) for s in (0,1)]:
+  name=f'{kind}-r32{control}-ab{ab}-split{split}'
+  subprocess.run(['glslangValidator','-V',f'-DTEST_TYPE={kind}',f'-DTEST_SPLIT_SET={split}',
+   'tools/tests/moltenvk_rgb32.comp','-o',str(out/f'{name}.spv')],check=True)
+  env=dict(os.environ,MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=str(ab),TEST_R32_CONTROL=str(control),TEST_SPLIT_SET=str(split),
+   VK_DRIVER_FILES=str(out/'icd.json'),DYLD_LIBRARY_PATH=str(runtime),DYLD_PRINT_LIBRARIES='1')
+  with (out/(name+'.stdout')).open('w') as log,(out/(name+'.dyld')).open('w') as trace:
+   v=subprocess.run([str(out/'probe'),str(out/f'{name}.spv'),str(kind)],env=env,
+    stdout=log,stderr=trace,timeout=120)
+  loaded=[s for s in (out/(name+'.dyld')).read_text().splitlines()
+   if s.startswith('dyld[') and 'libMoltenVK.dylib' in s]
+  assert loaded and all(str(runtime/'libMoltenVK.dylib') in s for s in loaded),loaded
+  results.append({'kind':kind,'r32_control':bool(control),'argument_buffers':bool(ab),'split_set':bool(split),'exit':v.returncode})
+  print(name,'PASS' if v.returncode==0 else 'FAIL',flush=True)
+(out/'results.json').write_text(json.dumps(results,indent=2)+'\n')
+raise SystemExit(int(any(v['exit'] for v in results)))
+PY

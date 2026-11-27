@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<labwc_config>
+  <core>
+    <decoration>server</decoration>
+    <autoEnableOutputs>yes</autoEnableOutputs>
+    <reuseOutputMode>yes</reuseOutputMode>
+    <xwaylandPersistence>yes</xwaylandPersistence>
+  </core>
+  <theme>
+    <name>Limen</name>
+    <icon>Papirus</icon>
+    <titlebar>
+      <layout>icon:iconify,max,close</layout>
+      <showTitle>no</showTitle>
+    </titlebar>
+  </theme>
+  <placement><policy>automatic</policy></placement>
+  <resize><drawContents>yes</drawContents></resize>
+  <keyboard>
+    <keybind key="A-Tab"><action name="NextWindow" /></keybind>
+    <keybind key="A-S-Tab"><action name="PreviousWindow" /></keybind>
+    <keybind key="W-a"><action name="Execute" command="/usr/local/bin/limen-apps" /></keybind>
+    <!-- Limen's window-bar Home, Windows and Close buttons send these. -->
+    <keybind key="W-d"><action name="ToggleShowDesktop" /></keybind>
+    <keybind key="W-w"><action name="ShowMenu" menu="client-list-combined-menu" atCursor="no" /></keybind>
+    <keybind key="A-F4"><action name="Close" /></keybind>
+    <!-- Minimise from the keyboard. Alt-Tab restores: labwc unminimises a
+         view when it is focused, so the switcher is the restore path. -->
+    <keybind key="W-h"><action name="Iconify" /></keybind>
+  </keyboard>
+  <!-- Rechecked 2026-10-30 (n20): the ARM64 Steam client's main window and
+       Settings header send no _NET_WM_MOVERESIZE request when dragged
+       (confirmed again live 2026-11-01), so labwc/wlroots support for that
+       protocol alone does not make Steam movable. See the guest-chrome report.
+       Steam asks for no decorations, so without a rule its only move handle is
+       the A-Left drag below, which the player has to discover. A server
+       titlebar works but stacks a second minimise/maximise/close row above
+       Steam's own (reported 2026-11-01). Instead the client windows get a
+       border for resizing, and Limen's clientHeaderDrag rule
+       (tools/labwc-client-header-drag.patch) turns a drag on the top strip
+       of Steam's own header into a move. Matching is on WM_CLASS for XWayland and is
+       deliberately exact: "steam_app_*" windows are games, which must stay
+       undecorated.
+
+       Audited on 2026-10-19 against every X11 client Limen ships, and these
+       two remain the only rules. <core><decoration>server</decoration> above
+       already decorates any X11 window that does not opt out, and the audit
+       found that none of the others does: xterm (Limen Terminal) sets no
+       _MOTIF_WM_HINTS, declares the ICCCM passive input model
+       (WM_HINTS input=True) and lists WM_DELETE_WINDOW, so it is movable and
+       closable with no rule at all. Wine and Proton windows clear their
+       decorations on purpose and must keep the undecorated A-Left drag;
+       forcing a titlebar onto a game or a popup would be worse than no rule.
+       The browser and the file manager are Wayland clients and never reach
+       these rules. One hazard to keep in mind: labwc changed app_id from the
+       WM_CLASS instance to the class in commit d564394 (2026-06-10), after
+       0.9.8, so an identifier only keeps matching when both WM_CLASS strings
+       agree. Steam's do ("steam"/"steam_app_*" are reported identically by
+       0.9.8 and by the opt-in 0.20.x capture compositor). -->
+  <windowRules>
+    <windowRule identifier="steam" clientHeaderDrag="yes">
+      <action name="SetDecorations" decorations="border" forceSSD="yes" />
+    </windowRule>
+    <windowRule identifier="steamwebhelper" clientHeaderDrag="yes">
+      <action name="SetDecorations" decorations="border" forceSSD="yes" />
+    </windowRule>
+  </windowRules>
+  <mouse>
+    <default />
+    <context name="Frame">
+      <mousebind button="A-Left" action="Drag"><action name="Move" /></mousebind>
+      <mousebind button="A-Right" action="Drag"><action name="Resize" /></mousebind>
+    </context>
+  </mouse>
+</labwc_config>

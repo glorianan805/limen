@@ -1,0 +1,19 @@
+Local backport of upstream Mesa !44856: gfxstream: expose VK_EXT_robustness2 on Linux guests
+Author: Jeongik Cha
+Upstream: https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/44856
+Upstream-commit: 45ebf7fce76031fc89d5887cf32e501640ae3f0c
+Base: Mesa 26.2.3 31e9a6b2e95e30d84bf3177d1f497d063e59b6b2
+Reviewed: 2026-10-02 (merged; final upstream diff matches this backport)
+Assisted-by: LLM
+
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -1782,6 +1782,7 @@ VkResult ResourceTracker::on_vkEnumerateDeviceExtensionProperties(
+         // Passthrough if available on host. Will otherwise be emulated by guest
+         "VK_EXT_image_drm_format_modifier",
+         "VK_KHR_external_memory_fd",
++        "VK_EXT_robustness2",
+ #endif
+         // Vulkan 1.1
+         "VK_KHR_16bit_storage",

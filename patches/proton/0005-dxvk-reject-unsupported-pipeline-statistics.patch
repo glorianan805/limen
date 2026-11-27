@@ -1,0 +1,18 @@
+Tracks-upstream: https://github.com/KhronosGroup/MoltenVK/issues/1907
+Upstream-status: no matching DXVK fix in master or open PR search (checked 2026-10-02)
+Generated-by: LLM
+
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -1225,6 +1225,10 @@ namespace dxvk {
+ 
+     if (FAILED(hr))
+       return hr;
++
++    if (pQueryDesc->Query == D3D11_QUERY_PIPELINE_STATISTICS
++     && !m_dxvkDevice->features().core.features.pipelineStatisticsQuery)
++      return E_INVALIDARG;
+     
+     if (!ppQuery)
+       return S_FALSE;

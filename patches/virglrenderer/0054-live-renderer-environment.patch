@@ -1,0 +1,81 @@
+From: Limen contributors
+Subject: [PATCH] server: apply live renderer settings in new workers
+
+Local patch. Applies after 0053.
+
+Limen's Mac-side graphics options (strict sparse residency for D3D12 feature
+level 12_0, Vulkan loader and renderer debug logging) were read only from
+the render server's environment, fixed when the VM started, so changing them
+needed a restart. When LIMEN_RENDERER_LIVE_ENV names a file, each new render
+context reads up to 32 KEY=VALUE lines from it before creating its renderer
+and applies the allow-listed keys (an empty value unsets the key). Running
+contexts keep their settings; apps started afterwards use the new ones.
+
+---
+diff --git a/server/render_context.c b/server/render_context.c
+index 91f187c2..16fe8930 100644
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -6,6 +6,9 @@
+ #include "render_context.h"
+ 
+ #include <errno.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
+ #include <sys/mman.h>
+ #include <sys/socket.h>
+ #include <unistd.h>
+@@ -396,6 +399,44 @@ static const char *ctx_name_expansions[] = {
+    "DOOMEternalx64vk.exe",
+ };
+ 
++/* Limen: apply allow-listed renderer settings saved after the VM started, so
++ * a newly started app's worker uses them without restarting the VM.
++ */
++static void
++render_context_apply_live_env(void)
++{
++   static const char *const allowed[] = {
++      "MESA_KK_EXPERIMENTAL",
++      "VK_LOADER_DEBUG",
++      "LIMEN_VIRGL_TRACE",
++   };
++   const char *path = getenv("LIMEN_RENDERER_LIVE_ENV");
++   if (!path || !*path)
++      return;
++   FILE *file = fopen(path, "r");
++   if (!file)
++      return;
++   char line[512];
++   for (int count = 0; count < 32 && fgets(line, sizeof(line), file); count++) {
++      line[strcspn(line, "\r\n")] = '\0';
++      char *equals = strchr(line, '=');
++      if (!equals)
++         continue;
++      *equals = '\0';
++      const char *value = equals + 1;
++      for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
++         if (strcmp(line, allowed[i]))
++            continue;
++         if (*value)
++            setenv(line, value, 1);
++         else
++            unsetenv(line);
++         fprintf(stderr, "LIMEN_RENDERER_LIVE_ENV:%s=%s\n", line, value);
++      }
++   }
++   fclose(file);
++}
++
+ static bool
+ render_context_init_name(struct render_context *ctx,
+                          uint32_t ctx_id,
+@@ -429,6 +470,7 @@ render_context_init_name(struct render_context *ctx,
+     * driver configuration.
+     */
+    setenv("MESA_DRICONF_EXECUTABLE_OVERRIDE", ctx->name, 0);
++   render_context_apply_live_env();
+ 
+    /* Host Mesa still sees the process name as "virgl_render_server" unless
+     * additionally overridden by setenv("MESA_PROCESS_NAME", ...).

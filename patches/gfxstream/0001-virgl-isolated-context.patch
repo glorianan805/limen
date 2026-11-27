@@ -1,0 +1,454 @@
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e
+Reference-commit: 5c7c013f7d7beae997b6bb7ce9ec2fec0045ff33
+
+Limen experimental gfxstream process-worker adapter
+
+Assisted-by: LLM
+
+diff --git a/config.h.meson b/config.h.meson
+index 99ead1ab..aaf92042 100644
+--- a/config.h.meson
++++ b/config.h.meson
+@@ -36,6 +36,7 @@
+ #mesondefine CHECK_GL_ERRORS
+ #mesondefine ENABLE_GBM_ALLOCATION
+ #mesondefine ENABLE_VENUS
++#mesondefine ENABLE_GFXSTREAM
+ #mesondefine ENABLE_NEPTUNE
+ #mesondefine ENABLE_VULKAN_DLOAD
+ #mesondefine ENABLE_VULKAN_PRELOAD
+diff --git a/meson.build b/meson.build
+index b863eccb..f80d6964 100644
+--- a/meson.build
++++ b/meson.build
+@@ -352,6 +352,14 @@ endif
+ 
+ with_venus = get_option('venus')
+ with_neptune = get_option('neptune')
++gfxstream_dep = dependency('gfxstream_backend', required: get_option('gfxstream'))
++if gfxstream_dep.found()
++   conf_data.set('ENABLE_GFXSTREAM', 1)
++   gfxstream_dep = declare_dependency(
++      dependencies: gfxstream_dep,
++      include_directories: include_directories(gfxstream_dep.get_variable(pkgconfig: 'includedir')),
++   )
++endif
+ with_render_server = ''
+ if with_venus or with_neptune
+    with_render_server = get_option('render-server-mode')
+diff --git a/meson_options.txt b/meson_options.txt
+index 1862ee50..7ef9843f 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -157,3 +157,4 @@ option(
+   value : false,
+   description : 'enable unstable apis'
+ )
++option('gfxstream', type: 'feature', value: 'disabled', description: 'Experimental isolated gfxstream Vulkan contexts')
+diff --git a/server/render_client.c b/server/render_client.c
+index 65aafd1c..c5a46655 100644
+--- a/server/render_client.c
++++ b/server/render_client.c
+@@ -87,9 +87,14 @@ init_context_args(struct render_context_args *ctx_args,
+     * backend.  Scoping the flags keeps a worker from bringing up a backend it
+     * will never use -- e.g. an x86_64 neptune worker must not also initialize
+     * venus, which render_state_init treats as fatal if it fails. */
+-   const uint32_t backends = VIRGL_RENDERER_VENUS | VIRGL_RENDERER_NEPTUNE;
++   const uint32_t backends = VIRGL_RENDERER_VENUS | VIRGL_RENDERER_NEPTUNE | (1u << 16);
+    uint32_t worker_flags = init_flags;
+    switch (req->capset_id) {
++#ifdef ENABLE_GFXSTREAM
++   case 3:
++      worker_flags = (init_flags & ~backends) | (1u << 16);
++      break;
++#endif
+    case VIRTGPU_DRM_CAPSET_VENUS:
+       worker_flags = (init_flags & ~backends) | VIRGL_RENDERER_VENUS;
+       break;
+diff --git a/server/render_context.h b/server/render_context.h
+index c6c563f4..c6ffa1fe 100644
+--- a/server/render_context.h
++++ b/server/render_context.h
+@@ -16,6 +16,7 @@ enum render_backend_type {
+    RENDER_BACKEND_NONE = 0,
+    RENDER_BACKEND_VENUS,
+    RENDER_BACKEND_NEPTUNE,
++   RENDER_BACKEND_GFXSTREAM,
+ };
+ 
+ struct render_context {
+diff --git a/server/render_state.c b/server/render_state.c
+index f0f54873..b74bdcf1 100644
+--- a/server/render_state.c
++++ b/server/render_state.c
+@@ -14,6 +14,9 @@
+ #include "render_context.h"
+ #include "virgl_fence.h"
+ #include "virtgpu_drm.h"
++#ifdef ENABLE_GFXSTREAM
++#include "gfxstream_bridge.h"
++#endif
+ 
+ #ifdef ENABLE_VENUS
+ #include "vkr_renderer.h"
+@@ -44,6 +47,7 @@ struct render_state {
+     * uninitialised (NULL) vkr_state.contexts list head and segfaults. */
+    bool venus_inited;
+    bool neptune_inited;
++   bool gfxstream_inited;
+ 
+    /* track the render_context */
+    struct list_head contexts;
+@@ -178,6 +182,11 @@ render_state_fini(void)
+ #endif
+          state.venus_inited = false;
+          state.neptune_inited = false;
++#ifdef ENABLE_GFXSTREAM
++         if (state.gfxstream_inited)
++            gfxstream_bridge_fini();
++#endif
++         state.gfxstream_inited = false;
+          virgl_fence_table_cleanup();
+       }
+    }
+@@ -200,13 +209,23 @@ render_state_init(uint32_t init_flags)
+    bool want_neptune = false;
+ #endif
+ 
+-   if (!want_venus && !want_neptune)
++   bool want_gfxstream = false;
++#ifdef ENABLE_GFXSTREAM
++   want_gfxstream = !!(init_flags & VIRGL_RENDERER_GFXSTREAM);
++#endif
++   if (!want_venus && !want_neptune && !want_gfxstream)
+       return false;
+ 
+    SCOPE_LOCK_STATE();
+    if (!state.init_count) {
+       if (virgl_fence_table_init())
+          return false;
++#ifdef ENABLE_GFXSTREAM
++      if (want_gfxstream && !gfxstream_bridge_init(render_state_cb_retire_fence)) {
++         virgl_fence_table_cleanup();
++         return false;
++      }
++#endif
+ #ifdef ENABLE_VENUS
+       if (want_venus) {
+          /* always use sync thread and async fence cb for low latency */
+@@ -233,6 +252,7 @@ render_state_init(uint32_t init_flags)
+       list_inithead(&state.contexts);
+       state.venus_inited = want_venus;
+       state.neptune_inited = want_neptune;
++      state.gfxstream_inited = want_gfxstream;
+    }
+ 
+    state.init_count++;
+@@ -252,6 +272,12 @@ render_state_create_context(struct render_context *ctx,
+    {
+       SCOPE_LOCK_RENDERER();
+       switch (capset_id) {
++#ifdef ENABLE_GFXSTREAM
++      case LIMEN_CAPSET_GFXSTREAM:
++         ok = gfxstream_bridge_create_context(ctx->ctx_id, name_len, name);
++         if (ok) ctx->backend = RENDER_BACKEND_GFXSTREAM;
++         break;
++#endif
+ #ifdef ENABLE_VENUS
+       case VIRTGPU_DRM_CAPSET_VENUS:
+          ok = vkr_renderer_create_context(ctx->ctx_id, flags, name_len, name);
+@@ -289,6 +315,11 @@ render_state_destroy_context(uint32_t ctx_id)
+    {
+       SCOPE_LOCK_RENDERER();
+       switch (ctx->backend) {
++#ifdef ENABLE_GFXSTREAM
++      case RENDER_BACKEND_GFXSTREAM:
++         gfxstream_bridge_destroy_context(ctx_id);
++         break;
++#endif
+ #ifdef ENABLE_VENUS
+       case RENDER_BACKEND_VENUS:
+          vkr_renderer_destroy_context(ctx_id);
+@@ -316,6 +347,10 @@ render_state_submit_cmd(uint32_t ctx_id, void *cmd, uint32_t size)
+ 
+    SCOPE_LOCK_RENDERER();
+    switch (ctx->backend) {
++#ifdef ENABLE_GFXSTREAM
++   case RENDER_BACKEND_GFXSTREAM:
++      return gfxstream_bridge_submit(ctx_id, cmd, size);
++#endif
+ #ifdef ENABLE_VENUS
+    case RENDER_BACKEND_VENUS:
+       return vkr_renderer_submit_cmd(ctx_id, cmd, size);
+@@ -341,6 +376,10 @@ render_state_submit_fence(uint32_t ctx_id,
+ 
+    SCOPE_LOCK_RENDERER();
+    switch (ctx->backend) {
++#ifdef ENABLE_GFXSTREAM
++   case RENDER_BACKEND_GFXSTREAM:
++      return gfxstream_bridge_fence(ctx_id, ring_idx, fence_id);
++#endif
+ #ifdef ENABLE_VENUS
+    case RENDER_BACKEND_VENUS:
+       return vkr_renderer_submit_fence(ctx_id, flags, ring_idx, fence_id);
+@@ -372,6 +411,11 @@ render_state_create_resource(uint32_t ctx_id,
+ 
+    SCOPE_LOCK_RENDERER();
+    switch (ctx->backend) {
++#ifdef ENABLE_GFXSTREAM
++   case RENDER_BACKEND_GFXSTREAM:
++      return gfxstream_bridge_blob(ctx_id, res_id, blob_id, blob_size, blob_flags,
++                                  out_fd_type, out_res_fd, out_map_info);
++#endif
+ #ifdef ENABLE_VENUS
+    case RENDER_BACKEND_VENUS:
+       return vkr_renderer_create_resource(ctx_id, res_id, blob_id, blob_size, blob_flags,
+@@ -402,6 +446,10 @@ render_state_import_resource(uint32_t ctx_id,
+ 
+    SCOPE_LOCK_RENDERER();
+    switch (ctx->backend) {
++#ifdef ENABLE_GFXSTREAM
++   case RENDER_BACKEND_GFXSTREAM:
++      return gfxstream_bridge_import(ctx_id, res_id, fd_type, fd, size);
++#endif
+ #ifdef ENABLE_VENUS
+    case RENDER_BACKEND_VENUS:
+       return vkr_renderer_import_resource(ctx_id, res_id, fd_type, fd, size);
+@@ -424,6 +472,11 @@ render_state_destroy_resource(uint32_t ctx_id, uint32_t res_id)
+ 
+    SCOPE_LOCK_RENDERER();
+    switch (ctx->backend) {
++#ifdef ENABLE_GFXSTREAM
++   case RENDER_BACKEND_GFXSTREAM:
++      gfxstream_bridge_unref(ctx_id, res_id);
++      break;
++#endif
+ #ifdef ENABLE_VENUS
+    case RENDER_BACKEND_VENUS:
+       vkr_renderer_destroy_resource(ctx_id, res_id);
+diff --git a/src/gfxstream_bridge.c b/src/gfxstream_bridge.c
+new file mode 100644
+index 00000000..15d28dca
+--- /dev/null
++++ b/src/gfxstream_bridge.c
+@@ -0,0 +1,119 @@
++/* SPDX-License-Identifier: MIT
++ * Experimental gfxstream adapter. All rendering runs in the existing process
++ * worker; unsupported external resource types fail rather than copy or fallback.
++ */
++#include "virgl_util.h"
++#include "gfxstream_bridge.h"
++#include <virtio-gpu-gfxstream-renderer.h>
++#include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++static void (*retire_fence)(uint32_t, uint32_t, uint64_t);
++static void fence_cb(void *cookie, struct stream_renderer_fence *fence)
++{
++   (void)cookie;
++   retire_fence(fence->ctx_id, fence->ring_idx, fence->fence_id);
++}
++
++size_t gfxstream_bridge_capset(void *caps)
++{
++   /* Produced by a separate host probe using this exact ICD and gfxstream pin.
++    * Do not initialize a Vulkan driver in the VMM to query its capset.
++    */
++   const char *path = getenv("LIMEN_GFXSTREAM_CAPSET_FILE");
++   if (!path) return 0;
++   FILE *file = fopen(path, "rb");
++   if (!file) return 0;
++   unsigned char bytes[112];
++   size_t size = fread(bytes, 1, sizeof(bytes), file);
++   bool valid = size == sizeof(bytes) && fgetc(file) == EOF;
++   fclose(file);
++   if (!valid) return 0;
++   if (caps) memcpy(caps, bytes, size);
++   return size;
++}
++
++bool gfxstream_bridge_init(void (*retire)(uint32_t, uint32_t, uint64_t))
++{
++   retire_fence = retire;
++   struct stream_renderer_param params[] = {
++      {STREAM_RENDERER_PARAM_USER_DATA, 0},
++      {STREAM_RENDERER_PARAM_RENDERER_FLAGS,
++       STREAM_RENDERER_FLAGS_USE_VK_BIT | STREAM_RENDERER_FLAGS_USE_SURFACELESS_BIT |
++       STREAM_RENDERER_FLAGS_USE_EXTERNAL_BLOB | STREAM_RENDERER_FLAGS_USE_SYSTEM_BLOB},
++      {STREAM_RENDERER_PARAM_FENCE_CALLBACK, (uintptr_t)fence_cb},
++   };
++   return stream_renderer_init(params, ARRAY_SIZE(params)) == 0;
++}
++void gfxstream_bridge_fini(void) { stream_renderer_teardown(); }
++bool gfxstream_bridge_create_context(uint32_t id, uint32_t len, const char *name)
++{ return stream_renderer_context_create(id, len, name, LIMEN_CAPSET_GFXSTREAM) == 0; }
++void gfxstream_bridge_destroy_context(uint32_t id) { stream_renderer_context_destroy(id); }
++bool gfxstream_bridge_submit(uint32_t id, void *cmd, uint32_t size)
++{
++   if (getenv("LIMEN_GFXSTREAM_TRACE")) {
++      uint32_t *words = cmd;
++      fprintf(stderr, "gfxstream submit ctx=%u bytes=%u words=%08x,%08x\n",
++              id, size, size >= 4 ? words[0] : 0, size >= 8 ? words[1] : 0);
++      fflush(stderr);
++   }
++   struct stream_renderer_command args = {.ctx_id = id, .cmd = cmd, .cmd_size = size};
++   return stream_renderer_submit_cmd(&args) == 0;
++}
++bool gfxstream_bridge_fence(uint32_t id, uint32_t ring, uint64_t fence)
++{
++   if (ring > 255) return false;
++   struct stream_renderer_fence args = {
++      .flags = STREAM_RENDERER_FLAG_FENCE | STREAM_RENDERER_FLAG_FENCE_RING_IDX,
++      .ctx_id = id, .ring_idx = ring, .fence_id = fence,
++   };
++   return stream_renderer_create_fence(&args) == 0;
++}
++bool gfxstream_bridge_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size,
++                          uint32_t flags, enum virgl_resource_fd_type *type,
++                          int *fd, uint32_t *map_info)
++{
++   struct stream_renderer_create_blob args = {
++      .blob_mem = STREAM_BLOB_MEM_HOST3D, .blob_flags = flags,
++      .blob_id = blob, .size = size,
++   };
++   if (stream_renderer_create_blob(ctx, res, &args, NULL, 0, NULL)) return false;
++   struct stream_renderer_handle handle = {.os_handle = -1};
++   if (stream_renderer_export_blob(res, &handle)) {
++      stream_renderer_resource_unref(res);
++      return false;
++   }
++   if (handle.handle_type != STREAM_HANDLE_TYPE_MEM_SHM || handle.os_handle < 0) {
++      /* The process proxy transfers file descriptors, not process-local
++       * MTLHeap pointers. Do not treat such pointers as file descriptors.
++       */
++      fprintf(stderr, "gfxstream: resource %u cannot cross worker boundary (type %u)\n",
++                res, handle.handle_type);
++      stream_renderer_resource_unref(res);
++      return false;
++   }
++   *type = VIRGL_RESOURCE_FD_SHM;
++   *fd = handle.os_handle;
++   if (stream_renderer_resource_map_info(res, map_info)) {
++      close(*fd);
++      stream_renderer_resource_unref(res);
++      return false;
++   }
++   stream_renderer_ctx_attach_resource(ctx, res);
++   return true;
++}
++bool gfxstream_bridge_import(uint32_t ctx, uint32_t res, enum virgl_resource_fd_type type,
++                            int fd, uint64_t size)
++{
++   (void)ctx; (void)res; (void)type; (void)fd; (void)size;
++   /* External images need an explicit Metal sharing contract first. */
++   return false;
++}
++void gfxstream_bridge_unref(uint32_t ctx, uint32_t res)
++{
++   stream_renderer_ctx_detach_resource(ctx, res);
++   stream_renderer_resource_unref(res);
++}
+diff --git a/src/gfxstream_bridge.h b/src/gfxstream_bridge.h
+new file mode 100644
+index 00000000..784215e7
+--- /dev/null
++++ b/src/gfxstream_bridge.h
+@@ -0,0 +1,21 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef LIMEN_GFXSTREAM_BRIDGE_H
++#define LIMEN_GFXSTREAM_BRIDGE_H
++#include <stddef.h>
++#include "virgl_resource.h"
++#define VIRGL_RENDERER_GFXSTREAM (1u << 16)
++#define LIMEN_CAPSET_GFXSTREAM 3
++size_t gfxstream_bridge_capset(void *caps);
++bool gfxstream_bridge_init(void (*retire)(uint32_t, uint32_t, uint64_t));
++void gfxstream_bridge_fini(void);
++bool gfxstream_bridge_create_context(uint32_t id, uint32_t len, const char *name);
++void gfxstream_bridge_destroy_context(uint32_t id);
++bool gfxstream_bridge_submit(uint32_t id, void *cmd, uint32_t size);
++bool gfxstream_bridge_fence(uint32_t id, uint32_t ring, uint64_t fence);
++bool gfxstream_bridge_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size,
++                          uint32_t flags, enum virgl_resource_fd_type *type,
++                          int *fd, uint32_t *map_info);
++bool gfxstream_bridge_import(uint32_t ctx, uint32_t res, enum virgl_resource_fd_type type,
++                            int fd, uint64_t size);
++void gfxstream_bridge_unref(uint32_t ctx, uint32_t res);
++#endif
+diff --git a/src/meson.build b/src/meson.build
+index 8b448a6b..e2f61b0b 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -295,6 +295,10 @@ endif
+ if with_render_server != ''
+    virgl_sources += proxy_sources
+ endif
++if gfxstream_dep.found()
++   virgl_sources += ['gfxstream_bridge.c']
++   virgl_depends += gfxstream_dep
++endif
+ 
+ if with_video
+   virgl_sources += video_sources
+diff --git a/src/proxy/proxy_renderer.c b/src/proxy/proxy_renderer.c
+index e3b7cd5d..71942dcf 100644
+--- a/src/proxy/proxy_renderer.c
++++ b/src/proxy/proxy_renderer.c
+@@ -6,6 +6,9 @@
+ #include "proxy_common.h"
+ 
+ #include "virtgpu_drm.h"
++#ifdef ENABLE_GFXSTREAM
++#include "gfxstream_bridge.h"
++#endif
+ 
+ #include "proxy_client.h"
+ #include "proxy_renderer.h"
+@@ -72,6 +75,10 @@ size_t
+ proxy_get_capset(uint32_t set, void *caps)
+ {
+    switch (set) {
++#ifdef ENABLE_GFXSTREAM
++   case 3:
++      return gfxstream_bridge_capset(caps);
++#endif
+ #ifdef ENABLE_VENUS
+    case VIRTGPU_DRM_CAPSET_VENUS:
+       return vkr_get_capset(caps, proxy_renderer.flags);
+diff --git a/src/virglrenderer.c b/src/virglrenderer.c
+index cdee9260..d8574ef4 100644
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -189,6 +189,9 @@ void virgl_renderer_fill_caps(uint32_t set, uint32_t version,
+          vrend_renderer_fill_caps(set, version, (union virgl_caps *)caps);
+       break;
+    case VIRTGPU_DRM_CAPSET_VENUS:
++#ifdef ENABLE_GFXSTREAM
++   case 3:
++#endif
+       if (state.proxy_initialized)
+          proxy_get_capset(set, caps);
+       break;
+@@ -249,6 +252,9 @@ int virgl_renderer_context_create_with_flags(uint32_t ctx_id,
+       ctx = vrend_renderer_context_create(ctx_id, nlen, name);
+       break;
+    case VIRTGPU_DRM_CAPSET_VENUS:
++#ifdef ENABLE_GFXSTREAM
++   case 3:
++#endif
+       if (!state.proxy_initialized)
+          return EINVAL;
+       ctx = proxy_context_create(ctx_id, ctx_flags, nlen, name);
+@@ -599,6 +605,9 @@ void virgl_renderer_get_cap_set(uint32_t cap_set, uint32_t *max_ver,
+       vrend_renderer_get_cap_set(cap_set, max_ver, max_size);
+       break;
+    case VIRTGPU_DRM_CAPSET_VENUS:
++#ifdef ENABLE_GFXSTREAM
++   case 3:
++#endif
+       *max_ver = 0;
+       *max_size = proxy_get_capset(cap_set, NULL);
+       break;

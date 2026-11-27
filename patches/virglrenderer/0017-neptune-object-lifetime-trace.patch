@@ -1,0 +1,59 @@
+Subject: [PATCH] neptune: opt-in method-labelled object output tracing
+
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e after 0016.
+Checked 2026-10-05: neptune head 111a6d89a466f35dad9ed5fd05623aa9edc1db6d
+contains no nullable array-output fix. Diagnostic only; NPT_OBJECT_TRACE=1
+records all generated output registration attempts, including rejected NULLs,
+and releases. No object semantics or lookup timeout change.
+https://github.com/utmapp/virglrenderer/tree/111a6d89a466f35dad9ed5fd05623aa9edc1db6d/src/neptune
+
+Assisted-by: LLM
+---
+--- a/src/neptune/npt_context.c
++++ b/src/neptune/npt_context.c
+@@ -269,6 +269,8 @@
+ void
+ npt_context_unregister_object(struct npt_context *ctx, uint64_t id)
+ {
++   if (getenv("NPT_OBJECT_TRACE"))
++      npt_log("object trace release ctx=%p id=0x%016" PRIx64, (void *)ctx, id);
+    if (!id || !ctx || !ctx->object_table)
+       return;
+ 
+@@ -513,11 +515,15 @@
+ }
+ 
+ void
+-npt_cs_handle_register_guest_id(struct npt_dispatch_context *dispatch,
++npt_cs_handle_register_guest_id_traced(struct npt_dispatch_context *dispatch,
+                                 uint64_t guest_id,
+                                 void *obj,
+-                                npt_object_type type)
+-{
++                                npt_object_type type,
++                                const char *method)
++{
++   if (getenv("NPT_OBJECT_TRACE"))
++      npt_log("object trace output method=%s id=0x%016" PRIx64
++              " type=%u obj=%p", method, guest_id, (unsigned)type, obj);
+    if (!guest_id || !obj)
+       return;
+    struct npt_context *ctx = npt_context_from_dispatch(dispatch);
+--- a/src/neptune/npt_cs.h
++++ b/src/neptune/npt_cs.h
+@@ -425,10 +425,13 @@
+ 
+ /* Safe with id == 0 or obj == NULL. */
+ void
+-npt_cs_handle_register_guest_id(struct npt_dispatch_context *ctx,
++npt_cs_handle_register_guest_id_traced(struct npt_dispatch_context *ctx,
+                                 uint64_t guest_id,
+                                 void *obj,
+-                                npt_object_type type);
++                                npt_object_type type,
++                                const char *method);
++#define npt_cs_handle_register_guest_id(ctx, id, obj, type) \
++   npt_cs_handle_register_guest_id_traced(ctx, id, obj, type, __func__)
+ 
+ /* The Create for guest_id failed on the host: see
+  * npt_context_register_failed_object. */

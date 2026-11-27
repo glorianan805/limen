@@ -1,0 +1,69 @@
+From: Limen local review <local@limen>
+Subject: kk: use exact thread grids for indirect tessellation
+
+Local only; human review/submission required.
+The VS/TCS grids are thread counts, not threadgroup counts. Use the
+existing Metal 4 indirect-local dispatch path, preserving exact partial
+VS groups and one TCS group per patch. No game-shader lowering changes.
+Upstream reviewed 2026-11-09: !42024, !42375, !41480, !43697; no repair.
+Generated-by: LLM
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/libkk/kk_tessellation.cl b/src/kosmickrisp/libkk/kk_tessellation.cl
+index bb2d06e..52d4c0d 100644
+--- a/src/kosmickrisp/libkk/kk_tessellation.cl
++++ b/src/kosmickrisp/libkk/kk_tessellation.cl
+@@ -80,14 +80,20 @@ libkk_tess_setup_indirect(
+    grids[0] = count;
+    grids[1] = instance_count;
+    grids[2] = 1;
++   grids[3] = 64;
++   grids[4] = 1;
++   grids[5] = 1;
+ 
+    /* TCS grid size */
+-   grids[3] = in_patches * p->output_patch_size;
+-   grids[4] = instance_count;
+-   grids[5] = 1;
++   grids[6] = in_patches * p->output_patch_size;
++   grids[7] = instance_count;
++   grids[8] = 1;
++   grids[9] = p->output_patch_size;
++   grids[10] = 1;
++   grids[11] = 1;
+ 
+    /* Tess grid size */
+-   grids[6] = unrolled_patches;
+-   grids[7] = 1;
+-   grids[8] = 1;
++   grids[12] = unrolled_patches;
++   grids[13] = 1;
++   grids[14] = 1;
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 3f85334..ae6b7ca 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1699,7 +1699,7 @@ kk_upload_tess_params(struct kk_cmd_buffer *cmd, struct poly_tess_params *out,
+       args.counts = addr + count_offs;
+    } else {
+       /* Allocate 3x indirect global+local grids for VS/TCS/tess */
+-      uint32_t grid_stride = sizeof(uint32_t) * 3;
++      uint32_t grid_stride = sizeof(uint32_t) * 6;
+       gfx->tess.indirect_ptr = kk_pool_alloc(cmd, grid_stride * 3, 4);
+ 
+       struct kk_ptr ptr = kk_pool_alloc(cmd, draw_stride_B, 4);
+@@ -2906,10 +2906,10 @@ kk_launch_tess(struct kk_cmd_buffer *cmd, struct kk_draw_data draw)
+ 
+       libkk_tess_setup_indirect_struct(cmd, kk_grid_1d(1), true, args);
+ 
+-      uint32_t grid_stride = sizeof(uint32_t) * 3;
+-      grid_vs = kk_grid_indirect(gfx->tess.indirect_ptr.gpu + 0u * grid_stride);
++      uint32_t grid_stride = sizeof(uint32_t) * 6;
++      grid_vs = kk_grid_indirect_local(gfx->tess.indirect_ptr.gpu + 0u * grid_stride);
+       grid_tcs =
+-         kk_grid_indirect(gfx->tess.indirect_ptr.gpu + 1u * grid_stride);
++         kk_grid_indirect_local(gfx->tess.indirect_ptr.gpu + 1u * grid_stride);
+       grid_tess =
+          kk_grid_indirect(gfx->tess.indirect_ptr.gpu + 2u * grid_stride);
+    } else {

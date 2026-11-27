@@ -1,0 +1,121 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+source_dir="$project_dir/build/upstream/fex"
+build_dir="$project_dir/build/build/fex"
+output_dir="$project_dir/build/runtime/fex"
+image=limen-fex-builder:debian-trixie-arm64
+revision=395b132f346b1a45def246d10c52245edba1ef02
+profile=${LIMEN_FEX_PROFILE:-stable}
+case "$profile" in
+    stable) ;;
+    fex-2610-candidate)
+        # The Linux interpreter must use the same recorded FEX gitlink as
+        # the candidate Proton bridges (needed for ELF/cache qualification).
+        proton_source="$project_dir/build/upstream/proton-fex-2610-candidate"
+        proton_revision=8a94cf75a8b8f7131882711f89caf62bcd4b44e7
+        revision=14c92681f4d62cf84d901460e0358de09c8847a7
+        test "$(git -C "$proton_source" rev-parse HEAD)" = "$proton_revision"
+        test "$(git -C "$proton_source" rev-parse HEAD:FEX)" = "$revision"
+        source_dir="$project_dir/build/upstream/fex-2610-proton"
+        if test ! -d "$source_dir/.git"; then
+            git clone --shared --no-checkout "$proton_source/FEX" "$source_dir"
+        fi
+        build_dir="$project_dir/build/build/fex-2610-candidate"
+        output_dir="$project_dir/build/runtime/fex-2610-candidate"
+        ;;
+    *) printf '%s\n' "unknown FEX profile: $profile" >&2; exit 1 ;;
+esac
+tso_patch="$project_dir/patches/fex/0001-recognize-already-enabled-hardware-tso.patch"
+cache_patch="$project_dir/patches/fex/0002-2610-drain-cache-and-account-records.patch"
+recovery_patch="$project_dir/patches/fex/0003-2610-damaged-cache-recovery.patch"
+if test "$profile" = fex-2610-candidate && git -C "$source_dir" apply --reverse --check "$recovery_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --reverse "$recovery_patch"
+fi
+if test "$profile" = fex-2610-candidate && git -C "$source_dir" apply --reverse --check "$cache_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --reverse "$cache_patch"
+fi
+
+for command in docker git file shasum; do
+    command -v "$command" >/dev/null 2>&1 || {
+        printf '%s\n' "missing required command: $command" >&2
+        exit 1
+    }
+done
+
+if test ! -d "$source_dir/.git"; then
+    mkdir -p "$project_dir/build/upstream"
+    git clone --filter=blob:none https://github.com/FEX-Emu/FEX.git "$source_dir"
+fi
+if git -C "$source_dir" apply --reverse --check "$tso_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --reverse "$tso_patch"
+fi
+git -C "$source_dir" checkout --detach "$revision"
+git -C "$source_dir" submodule update --init --recursive --depth 1
+test "$(git -C "$source_dir" rev-parse HEAD)" = "$revision"
+test -z "$(git -C "$source_dir" status --short)" || {
+    printf '%s\n' 'FEX source tree has uncommitted changes' >&2
+    exit 1
+}
+git -C "$source_dir" apply --check "$tso_patch"
+git -C "$source_dir" apply "$tso_patch"
+trap 'git -C "$source_dir" apply --reverse "$tso_patch"' EXIT
+if test "$profile" = fex-2610-candidate; then
+    git -C "$source_dir" apply --check "$cache_patch"
+    git -C "$source_dir" apply "$cache_patch"
+    trap 'git -C "$source_dir" apply --reverse "$cache_patch"; git -C "$source_dir" apply --reverse "$tso_patch"' EXIT
+    git -C "$source_dir" apply --check "$recovery_patch"
+    git -C "$source_dir" apply "$recovery_patch"
+    trap 'git -C "$source_dir" apply --reverse "$recovery_patch"; git -C "$source_dir" apply --reverse "$cache_patch"; git -C "$source_dir" apply --reverse "$tso_patch"' EXIT
+fi
+
+docker build --platform linux/arm64 \
+    --tag "$image" \
+    --file "$project_dir/tools/fex-builder.Dockerfile" \
+    "$project_dir/tools"
+mkdir -p "$build_dir" "$output_dir"
+docker run --rm --platform linux/arm64 --cpus 2 --memory 3g \
+    --volume "$source_dir:/source:ro" \
+    --volume "$build_dir:/build" \
+    --volume "$output_dir:/output" \
+    "$image" sh -ec '
+        cmake -S /source -B /build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            "-DCMAKE_C_FLAGS=$CFLAGS" "-DCMAKE_CXX_FLAGS=$CXXFLAGS" \
+            -DCMAKE_C_COMPILER=/usr/bin/clang-19 \
+            -DCMAKE_CXX_COMPILER=/usr/bin/clang++-19 \
+            -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
+            -DCMAKE_INSTALL_PREFIX=/usr \
+            -DCMAKE_INSTALL_LIBDIR=lib/aarch64-linux-gnu \
+            -DBUILD_FEXCONFIG=OFF \
+            -DBUILD_STEAM_SUPPORT=ON \
+            -DBUILD_FEX_LINUX_TESTS=OFF \
+            -DBUILD_TESTING=OFF \
+            -DBUILD_THUNKS=ON \
+            -DENABLE_ASSERTIONS=OFF \
+            -DENABLE_CLANG_THUNKS=ON \
+            -DTUNE_ARCH=generic \
+            -DTUNE_CPU=generic \
+            -DUSE_LINKER=lld \
+            -DX86_DEV_ROOTFS=/
+        cmake --build /build --parallel 2
+        rm -rf /output/root
+        DESTDIR=/output/root cmake --install /build
+        dpkg-query -W -f="${Package}\t${Version}\n" | sort > /output/builder-packages.lock
+    '
+
+test -x "$output_dir/root/usr/bin/FEXBash"
+test -x "$output_dir/root/usr/bin/FEX"
+test -x "$output_dir/root/FEXCompatTool"
+test -x "$output_dir/root/usr/bin/FEXServerManager"
+file "$output_dir/root/usr/bin/FEXBash" "$output_dir/root/usr/bin/FEX"
+shasum -a 256 "$output_dir/root/usr/bin/FEXBash" "$output_dir/root/usr/bin/FEX"
+printf '%s\n' "FEX revision: $revision"
+printf 'revision=%s\n' "$revision" > "$output_dir/build.lock"
+if test "$profile" = fex-2610-candidate; then
+    printf 'proton_revision=%s\n' "$proton_revision" >> "$output_dir/build.lock"
+    printf 'cache_fix_patch_sha256=%s\n' "$(shasum -a 256 "$cache_patch" | awk '{print $1}')" >> "$output_dir/build.lock"
+    printf 'cache_recovery_patch_sha256=%s\n' "$(shasum -a 256 "$recovery_patch" | awk '{print $1}')" >> "$output_dir/build.lock"
+fi
+printf 'already_tso_patch_sha256=%s\n' "$(shasum -a 256 "$tso_patch" | awk '{print $1}')" >> "$output_dir/build.lock"

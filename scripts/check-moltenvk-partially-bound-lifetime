@@ -1,0 +1,25 @@
+#!/bin/sh
+# Native partially-bound descriptor/Metal resource lifetime regression; no VM/game state.
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+source_dir=${LIMEN_MOLTENVK_SOURCE_DIR:-"$project_dir/build/upstream/moltenvk-utm"}
+runtime_dir=${LIMEN_MOLTENVK_RUNTIME_DIR:-"$project_dir/build/runtime/moltenvk"}
+output_dir=${LIMEN_MOLTENVK_PARTIAL_BOUND_OUTPUT:-"$project_dir/build/results/moltenvk-partially-bound-lifetime"}
+iterations=${LIMEN_MOLTENVK_PARTIAL_BOUND_ITERATIONS:-256}
+
+mkdir -p "$output_dir"
+glslangValidator -V --target-env vulkan1.3 \
+    "$project_dir/tools/tests/moltenvk_partially_bound_lifetime.comp" \
+    -o "$output_dir/partially-bound.spv"
+xcrun clang -std=c11 -Wall -Wextra -Werror \
+    -I"$source_dir/External/Vulkan-Headers/include" \
+    "$project_dir/tools/tests/moltenvk_partially_bound_lifetime.c" \
+    -L"$runtime_dir" -lMoltenVK -Wl,-rpath,"$runtime_dir" \
+    -o "$output_dir/moltenvk-partially-bound-lifetime"
+
+MTL_DEBUG_LAYER=${MTL_DEBUG_LAYER:-1} \
+MTL_SHADER_VALIDATION=${MTL_SHADER_VALIDATION:-1} \
+MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=${MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS:-1} \
+    exec "$output_dir/moltenvk-partially-bound-lifetime" \
+    "$output_dir/partially-bound.spv" "$iterations"

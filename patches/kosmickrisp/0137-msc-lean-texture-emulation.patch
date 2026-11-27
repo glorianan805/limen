@@ -1,0 +1,271 @@
+Limen local fix: compile only the texture emulation whose triggers exist (opt-in).
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 plus builder patches through 0136.
+Upstream checked 2026-10-23: MSC lowering is Limen-only; no matching upstream work.
+
+
+
+LIMEN_KK_MSC_LEAN=1 compiles only the lowerings whose trigger objects were
+already created. The device records triggers at sampler and image-view creation;
+the effective set goes into the cache key and the worker request. Shaders keep
+the set they were built with; binding one after a later trigger is logged as
+lean-stale-shader. Without the variable nothing changes. A recompile path for
+stale shaders is still required before this can become the default.
+The 360-case custom-border/min-max/minLod GPU matrix passes in lean mode.
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_msc.h
++++ b/src/kosmickrisp/vulkan/kk_msc.h
+@@ -29,6 +29,8 @@
+    struct list_head address_buffers;
+    uint64_t address_generation;
+    struct msc_address_snapshot *address_snapshot;
++   /* KK_MSC_EMULATE_* bits whose trigger objects this device has created. */
++   uint32_t emulation;
+ };
+ struct kk_msc_entry { uint64_t address, texture, metadata; };
+ struct kk_msc_binding { uint32_t base; };
+@@ -41,7 +43,16 @@
+    char entry[128];
+    uint8_t attributes[32];
+    bool explicit_root;
++   uint32_t emulation;
++   bool stale_logged;
+ };
++enum kk_msc_emulation {
++   KK_MSC_EMULATE_CUSTOM_BORDER = 1u << 0,
++   KK_MSC_EMULATE_CUSTOM_MINMAX = 1u << 1,
++   KK_MSC_EMULATE_VIEW_MIN_LOD = 1u << 2,
++   KK_MSC_EMULATE_ALL = 0x7,
++};
++void kk_msc_note_emulation(struct kk_device *dev, uint32_t bits);
+ bool kk_msc_requested(void);
+ bool kk_msc_strict(void);
+ const unsigned char *kk_msc_identity(void);
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -173,15 +173,61 @@
+ enum msc_compile_feature {
+    MSC_COMPILE_CUSTOM_BORDER = 1u << 0,
+    MSC_COMPILE_SAMPLER_MINMAX = 1u << 1,
++   MSC_COMPILE_EMULATION_SHIFT = 2,
+    MSC_COMPILE_FEATURE_MASK = MSC_COMPILE_CUSTOM_BORDER |
+-                              MSC_COMPILE_SAMPLER_MINMAX,
++                              MSC_COMPILE_SAMPLER_MINMAX |
++                              (KK_MSC_EMULATE_ALL << MSC_COMPILE_EMULATION_SHIFT),
+ };
+ 
++/* LIMEN_KK_MSC_LEAN=1 compiles only the texture emulation whose trigger
++ * objects (custom-border samplers, custom-border min/max samplers, image views
++ * with minLod > 0) already exist. Until then the emulated branches are
++ * unreachable, and Metal's back end spends most of its pipeline time on them.
++ * A shader compiled before a later trigger is stale; binding one is counted.
++ */
++static bool
++msc_lean(void)
++{
++   static int lean = -1;
++   if (lean < 0) {
++      const char *value = getenv("LIMEN_KK_MSC_LEAN");
++      lean = value && strcmp(value, "0");
++   }
++   return lean;
++}
++
+ static uint32_t
++msc_effective_emulation(struct kk_device *dev)
++{
++   return msc_lean() ? p_atomic_read(&dev->msc->emulation) : KK_MSC_EMULATE_ALL;
++}
++
++static uint32_t
+ msc_compile_features(const struct vk_features *features)
+ {
+    return (features->customBorderColors ? MSC_COMPILE_CUSTOM_BORDER : 0) |
+           (features->samplerFilterMinmax ? MSC_COMPILE_SAMPLER_MINMAX : 0);
++}
++
++/* The cache identity uses msc_compile_features(); each key and worker request
++ * adds the emulation set chosen for that compile.
++ */
++static uint32_t
++msc_compile_request_features(struct kk_device *dev)
++{
++   return msc_compile_features(&dev->vk.enabled_features) |
++          (msc_effective_emulation(dev) << MSC_COMPILE_EMULATION_SHIFT);
++}
++
++void
++kk_msc_note_emulation(struct kk_device *dev, uint32_t bits)
++{
++   if (!dev->msc || (p_atomic_read(&dev->msc->emulation) & bits) == bits)
++      return;
++   uint32_t old = __atomic_fetch_or(&dev->msc->emulation, bits, __ATOMIC_SEQ_CST);
++   if ((old & bits) != bits)
++      fprintf(stderr, "LIMEN_KK_MSC emulation-triggered bits=0x%x total=0x%x lean=%d\n",
++              bits & ~old, old | bits, msc_lean());
+ }
+ 
+ @interface KKMSCCache : NSObject {
+@@ -317,12 +363,14 @@
+ 
+ static bool
+ msc_cache_key(KKMSCCache *cache, const struct vk_shader_compile_info *info,
+-              const struct vk_graphics_pipeline_state *state, uint8_t key[32])
++              const struct vk_graphics_pipeline_state *state, uint32_t emulation,
++              uint8_t key[32])
+ {
+    if (!cache) return false;
+    struct blob b;
+    blob_init(&b);
+    blob_write_bytes(&b, cache->identity, 32);
++   blob_write_uint32(&b, emulation);
+    blob_write_uint32(&b, info->stage);
+    blob_write_uint32(&b, info->flags);
+    blob_write_uint64(&b, info->rt_flags);
+@@ -679,6 +727,8 @@
+ {
+    if (!dev->msc || !sampler->has_border)
+       return VK_SUCCESS;
++   kk_msc_note_emulation(dev, KK_MSC_EMULATE_CUSTOM_BORDER |
++      (sampler->filter_flags ? KK_MSC_EMULATE_CUSTOM_MINMAX : 0));
+    simple_mtx_lock(&dev->msc->lock);
+    uint32_t count = sampler->filter_flags ? 3 : 1;
+    uint32_t slot = util_vma_heap_alloc(&dev->msc->slots, count, 1);
+@@ -1746,18 +1796,24 @@
+       .remap_binding = msc_remap, .callback_context = &layout,
+    };
+    dxil_spirv_nir_lower_bindless(nir, &bindless);
++   const uint32_t emulation = msc_effective_emulation(dev);
+    if (dev->vk.enabled_features.customBorderColors) {
+-      if (dev->vk.enabled_features.samplerFilterMinmax)
++      if (dev->vk.enabled_features.samplerFilterMinmax &&
++          (emulation & KK_MSC_EMULATE_CUSTOM_MINMAX))
+          NIR_PASS(_, nir, nir_shader_tex_pass, msc_lower_custom_minmax,
+                   nir_metadata_none, NULL);
+-      NIR_PASS(_, nir, kk_nir_lower_custom_border);
+-      NIR_PASS(_, nir, nir_shader_tex_pass, msc_lower_custom_border_metadata,
+-               nir_metadata_none, NULL);
++      if (emulation & KK_MSC_EMULATE_CUSTOM_BORDER) {
++         NIR_PASS(_, nir, kk_nir_lower_custom_border);
++         NIR_PASS(_, nir, nir_shader_tex_pass, msc_lower_custom_border_metadata,
++                  nir_metadata_none, NULL);
++      }
+    }
+    NIR_PASS(_, nir, nir_shader_instructions_pass, msc_lower_sparse_texel,
+             nir_metadata_none, NULL);
+-   NIR_PASS(_, nir, nir_shader_tex_pass, msc_lower_image_view_min_lod,
+-            nir_metadata_none, NULL);
++   /* The min/max footprint leaves point samples for this pass to finish. */
++   if (emulation & (KK_MSC_EMULATE_VIEW_MIN_LOD | KK_MSC_EMULATE_CUSTOM_MINMAX))
++      NIR_PASS(_, nir, nir_shader_tex_pass, msc_lower_image_view_min_lod,
++               nir_metadata_none, NULL);
+    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+    *reason = "descriptor not in pipeline layout";
+    if (layout.missing) goto done;
+@@ -1994,7 +2050,11 @@
+       if (!kk_msc_preflight_sample_shading(dev, info, state, reason)) return false;
+       KKMSCCache *cache = dev->msc->cache;
+       uint8_t key[32];
+-      bool keyed = msc_cache_key(cache, info, state, key);
++      /* A trigger during the compile only adds emulation, so recording the
++       * set read here can report a fresh shader as stale, never the reverse.
++       */
++      const uint32_t emulation = msc_effective_emulation(dev);
++      bool keyed = msc_cache_key(cache, info, state, emulation, key);
+       if (keyed) [cache begin:key];
+       bool ok = false;
+       uint32_t rejection = 0;
+@@ -2027,6 +2087,8 @@
+       }
+ finished:
+       if (keyed) [cache end:key];
++      if (ok)
++         container_of(*out, struct kk_shader, vk)->msc.emulation = emulation;
+       return ok;
+    }
+ }
+@@ -2201,12 +2263,25 @@
+       }
+       return ok;
+    }
++}
++
++static void
++msc_check_stale(struct kk_device *dev, struct kk_shader *shader)
++{
++   uint32_t missing = p_atomic_read(&dev->msc->emulation) & ~shader->msc.emulation;
++   if (likely(!missing) || shader->msc.stale_logged)
++      return;
++   shader->msc.stale_logged = true;
++   static uint32_t stale_count;
++   fprintf(stderr, "LIMEN_KK_MSC lean-stale-shader stage=%u missing=0x%x count=%u entry=%s\n",
++           shader->info.stage, missing, p_atomic_inc_return(&stale_count), shader->msc.entry);
+ }
+ 
+ void
+ kk_msc_bind_dispatch(struct kk_cmd_buffer *cmd, struct kk_shader *shader, uint64_t groups)
+ {
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   msc_check_stale(dev, shader);
+    struct kk_descriptor_state *desc = &cmd->state.cs.descriptors;
+    if (!msc_push_tables(cmd, desc)) return;
+    uint64_t dynamic = msc_dynamic_table(cmd, shader, desc);
+@@ -2251,6 +2326,7 @@
+                   uint32_t draw_id, int32_t first_vertex, uint32_t first_instance)
+ {
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   msc_check_stale(dev, shader);
+    const float *blend = cmd->vk.dynamic_graphics_state.cb.blend_constants;
+    [(id<MTL4RenderCommandEncoder>)cmd->metal.render setBlendColorRed:blend[0]
+       green:blend[1] blue:blend[2] alpha:blend[3]];
+--- a/src/kosmickrisp/vulkan/kk_msc_worker.h
++++ b/src/kosmickrisp/vulkan/kk_msc_worker.h
+@@ -234,7 +234,7 @@
+    blob_init(&request);
+    blob_write_uint32(&request, 3);
+    blob_write_uint32(&request, msc_worker_fault_requested());
+-   blob_write_uint32(&request, msc_compile_features(&dev->vk.enabled_features));
++   blob_write_uint32(&request, msc_compile_request_features(dev));
+    blob_write_uint32(&request, info->stage);
+    blob_write_uint32(&request, state != NULL);
+    blob_write_uint32(&request, state && state->ms ? state->ms->rasterization_samples : 1);
+@@ -419,6 +419,8 @@
+             (features & MSC_COMPILE_CUSTOM_BORDER) != 0;
+          dev.vk.enabled_features.samplerFilterMinmax =
+             (features & MSC_COMPILE_SAMPLER_MINMAX) != 0;
++         /* The parent chose the emulation set; lean mode is implied by it. */
++         msc.emulation = features >> MSC_COMPILE_EMULATION_SHIFT;
+          struct blob compiled, response;
+          blob_init(&compiled); blob_init(&response);
+          msc_worker_result = &compiled;
+--- a/src/kosmickrisp/vulkan/kk_msc_dump.h
++++ b/src/kosmickrisp/vulkan/kk_msc_dump.h
+@@ -15,7 +15,8 @@
+       return nil;
+    }
+    uint8_t key[32];
+-   if (!dev->msc || !msc_cache_key(dev->msc->cache, info, state, key)) {
++   if (!dev->msc || !msc_cache_key(dev->msc->cache, info, state,
++                                   msc_effective_emulation(dev), key)) {
+       struct blob blob;
+       blob_init(&blob);
+       nir_serialize(&blob, info->nir, true);
+--- a/src/kosmickrisp/vulkan/kk_image_view.c
++++ b/src/kosmickrisp/vulkan/kk_image_view.c
+@@ -11,6 +11,7 @@
+ #include "kk_entrypoints.h"
+ #include "kk_format.h"
+ #include "kk_image.h"
++#include "kk_msc.h"
+ #include "kk_physical_device.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+@@ -58,6 +59,8 @@
+    memset(view, 0, sizeof(*view));
+ 
+    vk_image_view_init(&dev->vk, &view->vk, pCreateInfo);
++   if (view->vk.min_lod > 0.0f)
++      kk_msc_note_emulation(dev, KK_MSC_EMULATE_VIEW_MIN_LOD);
+ 
+    if (image->wsi_opaque_alpha &&
+        (pCreateInfo->flags & VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA))

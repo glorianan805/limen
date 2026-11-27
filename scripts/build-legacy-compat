@@ -1,0 +1,85 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+. "$project_dir/scripts/lib/ensure-pinned-container-image"
+
+output_dir="$project_dir/build/runtime/legacy-compat"
+sdk_image=registry.gitlab.steamos.cloud/proton/steamrt4/sdk/arm64-llvm@sha256:99db33ac7a587feb12e91150787b5e7ca5380d5506ae019574b44d3c7b611f7a
+source_date_epoch=1788504814
+
+command -v docker >/dev/null 2>&1 || {
+    printf '%s\n' 'missing required command: docker' >&2
+    exit 1
+}
+mkdir -p "$output_dir"
+ensure_pinned_container_image "$sdk_image"
+
+build() {
+    compiler=$1
+    source=$2
+    output=$3
+    shift 3
+    docker run --rm --platform linux/arm64 \
+        --env SOURCE_DATE_EPOCH="$source_date_epoch" \
+        --volume "$project_dir/guest:/source:ro" \
+        --volume "$output_dir:/out" \
+        "$sdk_image" \
+        "$compiler" -std=c11 -O2 -Wall -Wextra -Werror -static \
+        -I/source/legacy-compat -o "/out/$output" "/source/$source" "$@"
+}
+
+build i686-w64-mingw32-gcc legacy-compat/legacy-helper.c legacy-helper-i386.exe \
+    -luser32 -lgdi32
+build i686-w64-mingw32-gcc legacy-compat/wine-loader-deadlock.c wine-loader-deadlock-i386.exe
+
+for abi in i386 x86_64; do
+    case "$abi" in
+        i386) compiler=i686-w64-mingw32-gcc ;;
+        x86_64) compiler=x86_64-w64-mingw32-gcc ;;
+    esac
+    build "$compiler" legacy-compat/d3d8-window.c "d3d8-window-$abi.exe" \
+        -luser32 -lgdi32 -lole32 -luuid
+    build "$compiler" legacy-compat/d3d9-window.c "d3d9-window-$abi.exe" \
+        -ld3d9 -luser32 -lgdi32 -lole32 -luuid
+    build "$compiler" legacy-compat/d3d10-window.c "d3d10-window-$abi.exe" \
+        -ld3d10 -ldxgi -ldxguid -luser32 -lgdi32 -lole32 -luuid
+    build "$compiler" legacy-compat/opengl-window.c "opengl-window-$abi.exe" \
+        -lopengl32 -luser32 -lgdi32
+done
+
+# D3D11 is already a first-class fixture, but this i386 build closes the
+# Cartesian eligibility gap before any x86 main-process support is advertised
+# for the WineD3D stack.
+build i686-w64-mingw32-gcc d3d11-window/d3d11-window.c d3d11-window-i386.exe \
+    -ld3d11 -ldxgi -luser32 -lgdi32 -lole32 -luuid
+
+cat >"$output_dir/build.lock" <<EOF
+schema=1
+sdk_image=$sdk_image
+source_date_epoch=$source_date_epoch
+fixtures=d3d8-window,d3d9-window,d3d10-window,d3d11-window-i386,opengl-window,legacy-helper-i386,wine-loader-deadlock-i386
+EOF
+printf 'opengl_source_sha256=%s\n' "$(shasum -a 256 "$project_dir/guest/legacy-compat/opengl-window.c" | awk '{print $1}')" >> "$output_dir/build.lock"
+
+for file in \
+    legacy-helper-i386.exe \
+    wine-loader-deadlock-i386.exe \
+    d3d8-window-i386.exe d3d8-window-x86_64.exe \
+    d3d9-window-i386.exe d3d9-window-x86_64.exe \
+    d3d10-window-i386.exe d3d10-window-x86_64.exe \
+    d3d11-window-i386.exe opengl-window-i386.exe opengl-window-x86_64.exe; do
+    test -s "$output_dir/$file"
+    file "$output_dir/$file"
+done
+
+shasum -a 256 \
+    "$output_dir"/legacy-helper-i386.exe \
+    "$output_dir"/wine-loader-deadlock-i386.exe \
+    "$output_dir"/d3d8-window-*.exe \
+    "$output_dir"/d3d9-window-*.exe \
+    "$output_dir"/d3d10-window-*.exe \
+    "$output_dir"/d3d11-window-i386.exe \
+    "$output_dir"/opengl-window-*.exe >"$output_dir/artifacts.sha256"
+
+printf '%s\n' "built deterministic legacy fixtures in $output_dir"

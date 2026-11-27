@@ -1,0 +1,296 @@
+Subject: [Limen] Connect existing software decoders to MF format negotiation
+
+The pinned runtime already ships these LGPL decoders. MF source readers
+could not select them because their subtypes were absent from Wine's MFT
+registration, accepted input types, and Unix caps conversion. Extend the
+same generic audio and video transforms already used for Vorbis/Opus and
+Theora/AV1/VP9. Normalize MPEG-2/MPEG-4 tags at the demuxer boundary.
+Source: Wine dc26e61847081a1b5cb0733dc30feba6ee575482.
+Upstream checked 2026-11-04; WMA current-type fixes are separate verbatim
+upstream backports 0015 and 0016. No upstream contribution was submitted.
+
+Assisted-by: LLM
+
+diff --git a/dlls/msauddecmft/msauddecmft.c b/dlls/msauddecmft/msauddecmft.c
+index 6723895..63b9021 100644
+--- a/dlls/msauddecmft/msauddecmft.c
++++ b/dlls/msauddecmft/msauddecmft.c
+@@ -34,6 +34,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(dmo);
+ #include "initguid.h"
+ 
+ DEFINE_MEDIATYPE_GUID(MFAudioFormat_RAW_AAC,WAVE_FORMAT_RAW_AAC1);
++DEFINE_MEDIATYPE_GUID(MFAudioFormat_ADPCM,WAVE_FORMAT_ADPCM);
++DEFINE_MEDIATYPE_GUID(MFAudioFormat_DVI_ADPCM,WAVE_FORMAT_DVI_ADPCM);
+ static const GUID CLSID_WineAudioDecoder = {0x480b1517,0xc8e9,0x4eaf,{0xb0,0x06,0xe6,0x30,0x07,0x18,0xd8,0x5d}};
+ 
+ static HRESULT WINAPI audio_decoder_factory_CreateInstance(IClassFactory *iface, IUnknown *outer,
+@@ -125,6 +127,10 @@ HRESULT WINAPI DllRegisterServer(void)
+     {
+         {MFMediaType_Audio, MFAudioFormat_Vorbis},
+         {MFMediaType_Audio, MFAudioFormat_Opus},
++        {MFMediaType_Audio, MFAudioFormat_ADPCM},
++        {MFMediaType_Audio, MFAudioFormat_DVI_ADPCM},
++        {MFMediaType_Audio, MFAudioFormat_FLAC},
++        {MFMediaType_Audio, MFAudioFormat_MPEG},
+     };
+     MFT_REGISTER_TYPE_INFO audio_decoder_mft_outputs[] =
+     {
+diff --git a/dlls/winedmo/unix_demuxer.c b/dlls/winedmo/unix_demuxer.c
+index 24681e2..734137f 100644
+--- a/dlls/winedmo/unix_demuxer.c
++++ b/dlls/winedmo/unix_demuxer.c
+@@ -236,6 +236,7 @@ NTSTATUS demuxer_create( void *arg )
+     const AVInputFormat *format;
+     struct demuxer *demuxer;
+     int i, ret;
++    BOOL missing_stream_info = FALSE;
+ 
+     TRACE( "context %p, url %s, mime %s\n", params->context, debugstr_a(params->url), debugstr_a(params->mime_type) );
+ 
+@@ -256,8 +257,16 @@ NTSTATUS demuxer_create( void *arg )
+     }
+     format = demuxer->ctx->iformat;
+ 
++    for (i = 0; i < demuxer->ctx->nb_streams; ++i)
++    {
++        const AVCodecParameters *par = demuxer->ctx->streams[i]->codecpar;
++        if ((par->codec_type == AVMEDIA_TYPE_AUDIO && (!par->channels || !par->sample_rate))
++                || (par->codec_type == AVMEDIA_TYPE_VIDEO && (!par->width || !par->height)))
++            missing_stream_info = TRUE;
++    }
++
+     if ((params->duration = get_context_duration( demuxer->ctx )) == AV_NOPTS_VALUE ||
+-        strstr( format->name, "mp3" ))
++        strstr( format->name, "mp3" ) || missing_stream_info)
+     {
+         if ((ret = avformat_find_stream_info( demuxer->ctx, NULL )) < 0)
+         {
+@@ -422,7 +431,10 @@ NTSTATUS demuxer_seek( void *arg )
+ 
+     TRACE( "demuxer %p, timestamp 0x%s\n", demuxer, wine_dbgstr_longlong( params->timestamp ) );
+ 
+-    if ((ret = avformat_seek_file( demuxer->ctx, -1, 0, timestamp, timestamp, 0 )) < 0)
++    /* A zero lower bound chooses a forward seek at timestamp zero. Opus has
++     * negative pre-skip timestamps, so that skips its entire first Ogg page.
++     * Permit decoder pre-roll before the requested presentation timestamp. */
++    if ((ret = avformat_seek_file( demuxer->ctx, -1, INT64_MIN, timestamp, timestamp, 0 )) < 0)
+     {
+         ERR( "Failed to seek demuxer %p, error %s.\n", demuxer, debugstr_averr(ret) );
+         return STATUS_UNSUCCESSFUL;
+diff --git a/dlls/winedmo/unix_media_type.c b/dlls/winedmo/unix_media_type.c
+index df8d5a2..db4a486 100644
+--- a/dlls/winedmo/unix_media_type.c
++++ b/dlls/winedmo/unix_media_type.c
+@@ -155,7 +155,9 @@ static NTSTATUS heaac_wave_format_from_codec_params( const AVCodecParameters *pa
+ 
+     wave_format_ex_init( params, &format->wfx, *format_size, WAVE_FORMAT_MPEG_HEAAC );
+     if (params->extradata_size && params->extradata) memcpy( format + 1, params->extradata, params->extradata_size );
+-    format->wPayloadType = 0;
++    /* Container AAC has AudioSpecificConfig; raw/transport-stream AAC keeps
++     * ADTS packet headers. Do not label those packets as raw AAC. */
++    format->wPayloadType = params->extradata_size ? 0 : 1;
+     format->wAudioProfileLevelIndication = 0;
+     format->wStructType = 0;
+ 
+@@ -256,6 +258,8 @@ static void mf_video_format_init( const AVCodecParameters *params, MFVIDEOFORMAT
+     {
+         format->guidFormat = MFVideoFormat_Base;
+         if (params->codec_id == AV_CODEC_ID_MPEG1VIDEO) format->guidFormat = MEDIASUBTYPE_MPEG1Payload;
++        else if (params->codec_id == AV_CODEC_ID_MPEG2VIDEO) format->guidFormat = MFVideoFormat_MPEG2;
++        else if (params->codec_id == AV_CODEC_ID_MPEG4) format->guidFormat = MFVideoFormat_MP4V;
+         else if (params->codec_id == AV_CODEC_ID_H264) format->guidFormat.Data1 = MFVideoFormat_H264.Data1;
+         else if (params->codec_id == AV_CODEC_ID_VP9) format->guidFormat.Data1 = MFVideoFormat_VP90.Data1;
+         else if (params->codec_id == AV_CODEC_ID_AV1) format->guidFormat.Data1 = MFVideoFormat_AV1.Data1;
+diff --git a/dlls/winegstreamer/audio_decoder.c b/dlls/winegstreamer/audio_decoder.c
+index 270e675..91e8449 100644
+--- a/dlls/winegstreamer/audio_decoder.c
++++ b/dlls/winegstreamer/audio_decoder.c
+@@ -360,7 +360,8 @@ static HRESULT WINAPI transform_SetInputType(IMFTransform *iface, DWORD id, IMFM
+ 
+     if (wfx.Format.nChannels >= ARRAY_SIZE(default_channel_mask) || !wfx.Format.nSamplesPerSec
+             /* 2 is the minimum size of AudioSpecificConfig() */
+-            || wfx.Format.cbSize < 2 + CBSIZE(WAVEFORMATEXTENSIBLE))
++            || (IsEqualGUID(&wfx.SubFormat, &MFAudioFormat_AAC)
++                && wfx.Format.cbSize < 2 + CBSIZE(WAVEFORMATEXTENSIBLE)))
+         return MF_E_INVALIDMEDIATYPE;
+     if (flags & MFT_SET_TYPE_TEST_ONLY)
+         return S_OK;
+@@ -665,6 +666,14 @@ HRESULT aac_decoder_create(REFIID riid, void **ret)
+ 
+ static WAVEFORMATEXTENSIBLE audio_decoder_input_types[] =
+ {
++    {.Format = {.wFormatTag = WAVE_FORMAT_ADPCM, .nChannels = 2, .nSamplesPerSec = 44100,
++                .cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX)}},
++    {.Format = {.wFormatTag = WAVE_FORMAT_DVI_ADPCM, .nChannels = 2, .nSamplesPerSec = 44100,
++                .cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX)}},
++    {.Format = {.wFormatTag = WAVE_FORMAT_FLAC, .nChannels = 2, .nSamplesPerSec = 44100,
++                .cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX)}},
++    {.Format = {.wFormatTag = WAVE_FORMAT_MPEG, .nChannels = 2, .nSamplesPerSec = 44100,
++                .cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX)}},
+     {.Format = {.wFormatTag = WAVE_FORMAT_EXTENSIBLE, .nChannels = 6, .nSamplesPerSec = 48000, .nAvgBytesPerSec = 1152000, \
+                 .nBlockAlign = 24, .wBitsPerSample = 32, .cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX)}, \
+      .SubFormat = {0x8d2fd10b,0x5841,0x4a6b,{0x89,0x05,0x58,0x8f,0xec,0x1a,0xde,0xd9}}},
+diff --git a/dlls/winegstreamer/unixlib.c b/dlls/winegstreamer/unixlib.c
+index b259388..999bee3 100644
+--- a/dlls/winegstreamer/unixlib.c
++++ b/dlls/winegstreamer/unixlib.c
+@@ -93,6 +93,17 @@ GstElement *factory_create_element(GstElementFactory *factory)
+     return element;
+ }
+ 
++static gint media_factory_compare(gconstpointer a, gconstpointer b)
++{
++    /* A real decoder must win over Steam's replacement-audio lookup. Keep
++     * the latter as a fallback when no matching decoder is available. */
++    gboolean replacement_a = !strcmp(gst_plugin_feature_get_name(a), "protonaudioconverterbin");
++    gboolean replacement_b = !strcmp(gst_plugin_feature_get_name(b), "protonaudioconverterbin");
++
++    if (replacement_a != replacement_b) return replacement_a ? 1 : -1;
++    return gst_plugin_feature_rank_compare_func(a, b);
++}
++
+ GList *find_element_factories(GstElementFactoryListType type, GstRank min_rank,
+         GstCaps *element_sink_caps, GstCaps *element_src_caps)
+ {
+@@ -117,7 +128,7 @@ GList *find_element_factories(GstElementFactoryListType type, GstRank min_rank,
+             goto done;
+     }
+ 
+-    factories = g_list_sort(factories, gst_plugin_feature_rank_compare_func);
++    factories = g_list_sort(factories, media_factory_compare);
+ 
+ done:
+     if (!factories)
+diff --git a/dlls/winegstreamer/video_decoder.c b/dlls/winegstreamer/video_decoder.c
+index df84fba..8e3874d 100644
+--- a/dlls/winegstreamer/video_decoder.c
++++ b/dlls/winegstreamer/video_decoder.c
+@@ -1829,6 +1829,11 @@ static const GUID *const wmv_decoder_input_types[] =
+     &MFVideoFormat_theora,
+     &MFVideoFormat_AV1,
+     &MFVideoFormat_VP90,
++    &MFVideoFormat_VP80,
++    &MFVideoFormat_HEVC,
++    &MFVideoFormat_MP4V,
++    &MFVideoFormat_MPEG2,
++    &MEDIASUBTYPE_MPEG1Payload,
+ };
+ static const GUID *const wmv_decoder_output_types[] =
+ {
+diff --git a/dlls/winegstreamer/wg_media_type.c b/dlls/winegstreamer/wg_media_type.c
+index 1b29474..0283644 100644
+--- a/dlls/winegstreamer/wg_media_type.c
++++ b/dlls/winegstreamer/wg_media_type.c
+@@ -58,6 +58,8 @@ static const GUID GUID_NULL;
+ 
+ DEFINE_MEDIATYPE_GUID(MFAudioFormat_RAW_AAC,WAVE_FORMAT_RAW_AAC1);
+ DEFINE_MEDIATYPE_GUID(MFAudioFormat_MSAudio1,WAVE_FORMAT_MSAUDIO1);
++DEFINE_MEDIATYPE_GUID(MFAudioFormat_ADPCM,WAVE_FORMAT_ADPCM);
++DEFINE_MEDIATYPE_GUID(MFAudioFormat_DVI_ADPCM,WAVE_FORMAT_DVI_ADPCM);
+ 
+ DEFINE_MEDIATYPE_GUID(MFVideoFormat_CVID,MAKEFOURCC('c','v','i','d'));
+ DEFINE_MEDIATYPE_GUID(MFVideoFormat_IV50,MAKEFOURCC('I','V','5','0'));
+@@ -89,7 +91,8 @@ static void init_caps_from_wave_format_mpeg1(GstCaps *caps, const MPEG1WAVEFORMA
+     gst_structure_remove_field(gst_caps_get_structure(caps, 0), "format");
+     gst_structure_set_name(gst_caps_get_structure(caps, 0), "audio/mpeg");
+     gst_caps_set_simple(caps, "mpegversion", G_TYPE_INT, 1, NULL);
+-    gst_caps_set_simple(caps, "layer", G_TYPE_INT, format->fwHeadLayer, NULL);
++    gst_caps_set_simple(caps, "layer", G_TYPE_INT,
++            format_size >= sizeof(*format) && format->fwHeadLayer ? format->fwHeadLayer : 2, NULL);
+     gst_caps_set_simple(caps, "parsed", G_TYPE_BOOLEAN, TRUE, NULL);
+ }
+ 
+@@ -248,6 +251,25 @@ static void init_caps_from_wave_format(GstCaps *caps, const GUID *subtype,
+         return init_caps_from_wave_format_vorbis(caps, format, format_size);
+     if (IsEqualGUID(subtype, &MFAudioFormat_Opus))
+         return init_caps_from_wave_format_opus(caps, format, format_size);
++    if (IsEqualGUID(subtype, &MFAudioFormat_FLAC))
++    {
++        const WAVEFORMATEX *wave = format;
++        init_caps_codec_data(caps, wave + 1, wave->cbSize);
++        gst_structure_remove_field(gst_caps_get_structure(caps, 0), "format");
++        gst_structure_set_name(gst_caps_get_structure(caps, 0), "audio/x-flac");
++        gst_caps_set_simple(caps, "framed", G_TYPE_BOOLEAN, TRUE, NULL);
++        return;
++    }
++    if (IsEqualGUID(subtype, &MFAudioFormat_ADPCM) || IsEqualGUID(subtype, &MFAudioFormat_DVI_ADPCM))
++    {
++        const WAVEFORMATEX *wave = format;
++        gst_structure_remove_field(gst_caps_get_structure(caps, 0), "format");
++        gst_structure_set_name(gst_caps_get_structure(caps, 0), "audio/x-adpcm");
++        gst_caps_set_simple(caps, "layout", G_TYPE_STRING,
++                IsEqualGUID(subtype, &MFAudioFormat_ADPCM) ? "microsoft" : "dvi",
++                "block_align", G_TYPE_INT, wave->nBlockAlign, NULL);
++        return;
++    }
+ 
+     GST_FIXME("Unsupported subtype " WG_GUID_FORMAT, WG_GUID_ARGS(*subtype));
+ }
+@@ -366,7 +388,11 @@ static void init_caps_from_video_h264(GstCaps *caps, const MFVIDEOFORMAT *format
+     if (format_size > sizeof(*format) && (buffer = gst_buffer_new_and_alloc(format_size - sizeof(*format))))
+     {
+         gst_buffer_fill(buffer, 0, format + 1, format_size - sizeof(*format));
+-        if (format_size - sizeof(*format) >= sizeof(UINT32) && *(UINT32 *)(format + 1) == 0x01000000)
++        const BYTE *extra = (const BYTE *)(format + 1);
++        UINT extra_size = format_size - sizeof(*format);
++
++        if ((extra_size >= 3 && !memcmp(extra, "\0\0\1", 3))
++                || (extra_size >= 4 && !memcmp(extra, "\0\0\0\1", 4)))
+             gst_caps_set_simple(caps, "streamheader", GST_TYPE_BUFFER, buffer, NULL);
+         else
+         {
+@@ -434,6 +460,26 @@ static void init_caps_from_video_vp9(GstCaps *caps, const MFVIDEOFORMAT *format,
+ 
+ static void init_caps_from_video_subtype(GstCaps *caps, const GUID *subtype, const void *format, UINT format_size)
+ {
++    const MFVIDEOFORMAT *video = format;
++    const char *name = NULL;
++
++    if (IsEqualGUID(subtype, &MFVideoFormat_HEVC)) name = "video/x-h265";
++    else if (IsEqualGUID(subtype, &MFVideoFormat_VP80)) name = "video/x-vp8";
++    else if (IsEqualGUID(subtype, &MFVideoFormat_MP4V) || IsEqualGUID(subtype, &MFVideoFormat_MPEG2)) name = "video/mpeg";
++    if (name)
++    {
++        init_caps_codec_data(caps, video + 1, format_size - sizeof(*video));
++        gst_structure_remove_field(gst_caps_get_structure(caps, 0), "format");
++        gst_structure_set_name(gst_caps_get_structure(caps, 0), name);
++        if (IsEqualGUID(subtype, &MFVideoFormat_MP4V) || IsEqualGUID(subtype, &MFVideoFormat_MPEG2))
++            gst_caps_set_simple(caps, "mpegversion", G_TYPE_INT, IsEqualGUID(subtype, &MFVideoFormat_MP4V) ? 4 : 2,
++                    "systemstream", G_TYPE_BOOLEAN, FALSE, "parsed", G_TYPE_BOOLEAN, TRUE, NULL);
++        if (IsEqualGUID(subtype, &MFVideoFormat_HEVC))
++            gst_caps_set_simple(caps, "stream-format", G_TYPE_STRING,
++                    format_size > sizeof(*video) && *(const BYTE *)(video + 1) == 1 ? "hvc1" : "byte-stream",
++                    "alignment", G_TYPE_STRING, "au", NULL);
++        return;
++    }
+     if (IsEqualGUID(subtype, &MFVideoFormat_CVID))
+         return init_caps_from_video_cinepak(caps, format, format_size);
+     if (IsEqualGUID(subtype, &MFVideoFormat_H264))
+diff --git a/dlls/wmvdecod/wmvdecod.c b/dlls/wmvdecod/wmvdecod.c
+index 6932c89..c39a35a 100644
+--- a/dlls/wmvdecod/wmvdecod.c
++++ b/dlls/wmvdecod/wmvdecod.c
+@@ -69,6 +69,11 @@ HRESULT WINAPI DllRegisterServer(void)
+         {MFMediaType_Video, MFVideoFormat_theora},
+         {MFMediaType_Video, MFVideoFormat_AV1},
+         {MFMediaType_Video, MFVideoFormat_VP90},
++        {MFMediaType_Video, MFVideoFormat_VP80},
++        {MFMediaType_Video, MFVideoFormat_HEVC},
++        {MFMediaType_Video, MFVideoFormat_MP4V},
++        {MFMediaType_Video, MFVideoFormat_MPEG2},
++        {MFMediaType_Video, MEDIASUBTYPE_MPEG1Payload},
+     };
+     MFT_REGISTER_TYPE_INFO wmv_decoder_mft_outputs[] =
+     {
+@@ -111,6 +116,11 @@ HRESULT WINAPI DllRegisterServer(void)
+         {.type = MEDIATYPE_Video, .subtype = MFVideoFormat_theora},
+         {.type = MEDIATYPE_Video, .subtype = MFVideoFormat_AV1},
+         {.type = MEDIATYPE_Video, .subtype = MFVideoFormat_VP90},
++        {.type = MEDIATYPE_Video, .subtype = MFVideoFormat_VP80},
++        {.type = MEDIATYPE_Video, .subtype = MFVideoFormat_HEVC},
++        {.type = MEDIATYPE_Video, .subtype = MFVideoFormat_MP4V},
++        {.type = MEDIATYPE_Video, .subtype = MFVideoFormat_MPEG2},
++        {.type = MEDIATYPE_Video, .subtype = MEDIASUBTYPE_MPEG1Payload},
+     };
+     HRESULT hr;
+ 

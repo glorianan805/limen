@@ -1,0 +1,45 @@
+Subject: msaa sampled view residency
+
+
+
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_image_view.c b/src/kosmickrisp/vulkan/kk_image_view.c
+index 90eb6f63..1a935579 100644
+--- a/src/kosmickrisp/vulkan/kk_image_view.c
++++ b/src/kosmickrisp/vulkan/kk_image_view.c
+@@ -185,6 +185,16 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
+          view->planes[view_plane].sampled_gpu_resource_id =
+             mtl_texture_get_gpu_resource_id(
+                view->planes[view_plane].mtl_handle_sampled);
++         /* Multisample views have their own bindless resource IDs.  Making
++          * only the backing heap resident is not sufficient for those views.
++          */
++         if (view_layout.sample_count_sa > 1u) {
++            simple_mtx_lock(&dev->residency_set.mutex);
++            mtl_residency_set_add_allocation(
++               dev->residency_set.handle,
++               view->planes[view_plane].mtl_handle_sampled);
++            simple_mtx_unlock(&dev->residency_set.mutex);
++         }
+       }
+ 
+       if (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) {
+@@ -242,8 +252,16 @@ void
+ kk_image_view_finish(struct kk_device *dev, struct kk_image_view *view)
+ {
+    for (uint8_t plane = 0; plane < view->plane_count; plane++) {
+-      if (view->planes[plane].mtl_handle_sampled)
++      if (view->planes[plane].mtl_handle_sampled) {
++         if (view->vk.image->samples > VK_SAMPLE_COUNT_1_BIT) {
++            simple_mtx_lock(&dev->residency_set.mutex);
++            mtl_residency_set_remove_allocation(
++               dev->residency_set.handle,
++               view->planes[plane].mtl_handle_sampled);
++            simple_mtx_unlock(&dev->residency_set.mutex);
++         }
+          mtl_release(view->planes[plane].mtl_handle_sampled);
++      }
+ 
+       if (view->planes[plane].mtl_handle_storage)
+          mtl_release(view->planes[plane].mtl_handle_storage);

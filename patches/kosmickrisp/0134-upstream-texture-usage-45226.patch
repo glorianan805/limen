@@ -1,0 +1,96 @@
+From 3c96cae281a2b499e666f38916036f75e30161b5 Mon Sep 17 00:00:00 2001
+From: Robin Kertels <robin.kertels@gmail.com>
+Date: Wed, 14 Oct 2026 18:46:24 +0200
+Subject: [PATCH 1/2] kk: Extend E5B9G9R9 compression workaround to other GPUs
+
+The reason this wasn't needed so far is that adding
+TextureUsageShaderWrite disables compression anyway.
+
+Signed-off-by: Robin Kertels <robin.kertels@gmail.com>
+Reviewed-by: Aitor Camacho <aitor@lunarg.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45226>
+Assisted-by: LLM
+---
+diff --git a/docs/drivers/kosmickrisp.rst b/docs/drivers/kosmickrisp.rst
+--- a/docs/drivers/kosmickrisp.rst
++++ b/docs/drivers/kosmickrisp.rst
+@@ -81,7 +81,7 @@
+ - ``MESA_KK_DISABLE_WORKAROUNDS``: Provide ``all`` to disable all workarounds. Otherwise, provide a comma separated list to disable wanted workarounds e.g. ``1,3,4`` to disable workaround 1, 3 and 4.
+ - ``MESA_KK_EXPERIMENTAL``: Enables advertising experimental features which may not provide full correctness or may negatively impact performance when enabled. Provide ``all`` to advertise all listed features.
+   - ``custom_border`` to advertise ``VK_EXT_custom_border_color`` and ``VK_EXT_border_color_swizzle``.
+-  - ``m5_optimize_e5r9g9b9`` to use allowGPUOptimizedContents on M5 with this format, which causes some CTS tests for vkCmdCopyImage() to fail
++  - ``optimize_e5r9g9b9`` to use allowGPUOptimizedContents with this format, which causes some CTS tests for vkCmdCopyImage() to fail
+ 
+ Metal workarounds
+ *****************
+diff --git a/src/kosmickrisp/vulkan/kk_debug.c b/src/kosmickrisp/vulkan/kk_debug.c
+--- a/src/kosmickrisp/vulkan/kk_debug.c
++++ b/src/kosmickrisp/vulkan/kk_debug.c
+@@ -22,7 +22,7 @@
+    {"all", UINT64_MAX},
+    {"sparse_non_resident_strict", KK_EXPERIMENTAL_SPARSE_NON_RESIDENT_STRICT},
+    {"custom_border", KK_EXPERIMENTAL_CUSTOM_BORDER},
+-   {"m5_optimize_e5b9g9r9", KK_EXPERIMENTAL_M5_OPTIMIZE_E5B9G9R9},
++   {"optimize_e5b9g9r9", KK_EXPERIMENTAL_OPTIMIZE_E5B9G9R9},
+    {NULL, 0},
+ };
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_debug.h b/src/kosmickrisp/vulkan/kk_debug.h
+--- a/src/kosmickrisp/vulkan/kk_debug.h
++++ b/src/kosmickrisp/vulkan/kk_debug.h
+@@ -22,9 +22,9 @@
+    KK_EXPERIMENTAL_SPARSE_NON_RESIDENT_STRICT = 1ull << 3,
+    /* Advertise custom border features */
+    KK_EXPERIMENTAL_CUSTOM_BORDER = 1ull << 0,
+-   /* Using allowGPUOptimizedContents on M5 for this format causes
++   /* Using allowGPUOptimizedContents for this format causes
+     * vkCmdCopyImage() tests in CTS to fail, but it is otherwise usable */
+-   KK_EXPERIMENTAL_M5_OPTIMIZE_E5B9G9R9 = 1ull << 2,
++   KK_EXPERIMENTAL_OPTIMIZE_E5B9G9R9 = 1ull << 2,
+ };
+ 
+ extern enum kk_experimental kk_mesa_experimental_flags;
+diff --git a/src/kosmickrisp/vulkan/kk_image_layout.c b/src/kosmickrisp/vulkan/kk_image_layout.c
+--- a/src/kosmickrisp/vulkan/kk_image_layout.c
++++ b/src/kosmickrisp/vulkan/kk_image_layout.c
+@@ -94,8 +94,7 @@
+        !util_format_is_compressed(format))
+       return false;
+ 
+-   if (!KK_EXPERIMENTAL(M5_OPTIMIZE_E5B9G9R9) &&
+-       pdev->info.gpu_apple_family >= 10 &&
++   if (!KK_EXPERIMENTAL(OPTIMIZE_E5B9G9R9) &&
+        format == PIPE_FORMAT_R9G9B9E5_FLOAT &&
+        (usage &
+         (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)))
+-- 
+GitLab; local context rebase
+
+From 8372b9c3101717be1d88d60a734919f2d27f4412 Mon Sep 17 00:00:00 2001
+From: Robin Kertels <robin.kertels@gmail.com>
+Date: Wed, 14 Oct 2026 17:48:59 +0200
+Subject: [PATCH 2/2] kk: Don't add MTLTextureUsageShaderWrite for Vulkan
+ TRANSFER_DST
+
+Signed-off-by: Robin Kertels <robin.kertels@gmail.com>
+Reviewed-by: Aitor Camacho <aitor@lunarg.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45226>
+Assisted-by: LLM
+---
+diff --git a/src/kosmickrisp/vulkan/kk_image_layout.c b/src/kosmickrisp/vulkan/kk_image_layout.c
+--- a/src/kosmickrisp/vulkan/kk_image_layout.c
++++ b/src/kosmickrisp/vulkan/kk_image_layout.c
+@@ -46,9 +46,7 @@
+ {
+    enum mtl_texture_usage usage = 0u;
+ 
+-   const VkImageUsageFlags shader_write =
+-      VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+-   if (usage_flags & shader_write)
++   if (usage_flags & VK_IMAGE_USAGE_STORAGE_BIT)
+       usage |= MTL_TEXTURE_USAGE_SHADER_WRITE;
+ 
+    const VkImageUsageFlags shader_read =
+-- 
+GitLab; local context rebase
+

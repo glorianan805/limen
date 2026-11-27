@@ -1,0 +1,133 @@
+From: Limen local development
+Subject: [PATCH] kk: defer the unused generic root on ordinary MSC draws
+
+Keep the generic root dirty until a consumer needs it. Prepasses and
+non-converter draws keep the normal flush. The converter gets draw bases
+from native system values, so their reserved runtime words stay zero.
+This preserves the compiled graphics ABI.
+
+Upstream checked 2026-11-23 at c80590e91774. The converter root and draw
+binding path are Limen changes. Local patch after 0204.
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 386bf7e..b72568e 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -2033,13 +2033,6 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+       desc->root_dirty = true;
+    }
+ 
+-   if (desc->root_dirty)
+-      kk_upload_descriptor_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+-
+-   if (desc->root.addr) {
+-      kk_cmd_bind_root_to_argument_table(cmd, desc->root.addr);
+-   }
+-
+    if (gfx->dirty & KK_DIRTY_OCCLUSION) {
+       mtl_set_visibility_result_mode(enc, gfx->occlusion.mode,
+                                      gfx->occlusion.index * sizeof(uint64_t));
+@@ -2047,7 +2040,7 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+ }
+ 
+ static void
+-kk_flush_gfx_state(struct kk_cmd_buffer *cmd)
++kk_flush_gfx_state_without_root(struct kk_cmd_buffer *cmd)
+ {
+    struct kk_graphics_state *gfx = &cmd->state.gfx;
+    struct kk_descriptor_state *desc = &gfx->descriptors;
+@@ -2069,6 +2062,23 @@ kk_flush_gfx_state(struct kk_cmd_buffer *cmd)
+ #undef IS_SHADER_DIRTY
+ #undef IS_DIRTY
+ 
++static void
++kk_bind_gfx_root(struct kk_cmd_buffer *cmd)
++{
++   struct kk_descriptor_state *desc = &cmd->state.gfx.descriptors;
++   if (desc->root_dirty)
++      kk_upload_descriptor_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
++   if (desc->root.addr)
++      kk_cmd_bind_root_to_argument_table(cmd, desc->root.addr);
++}
++
++static void
++kk_flush_gfx_state(struct kk_cmd_buffer *cmd)
++{
++   kk_flush_gfx_state_without_root(cmd);
++   kk_bind_gfx_root(cmd);
++}
++
+ /* Returns true if the draw was successfully converted. */
+ static bool
+ kk_convert_to_indirect_draw(struct kk_cmd_buffer *cmd,
+@@ -3791,13 +3801,22 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+       data->upload_mask = build_per_draw_upload_mask(cmd);
+    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+ 
+-   kk_flush_gfx_state(cmd);
++   kk_flush_gfx_state_without_root(cmd);
+ 
+    data->restart = dyn->ia.primitive_restart_enable;
+    data->restart_index = dyn->ia.primitive_restart_index;
+    data->flatshade_first =
+       dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT;
+ 
++   /* Ordinary MSC draws install their own bindings in kk_msc_bind_draw.
++    * Leave the generic root dirty until an encoder that uses it needs it. */
++   struct kk_shader *bound_vs = cmd->state.shaders[MESA_SHADER_VERTEX];
++   if (!bound_vs || !bound_vs->uses_msc || bound_vs->info.vs.polygon_point ||
++       cmd->state.shaders[MESA_SHADER_TESS_EVAL] || kk_effective_gs_info(cmd) ||
++       data->predicate_count || cmd->state.gfx.pipeline_statistics ||
++       mesa_prim_has_adjacency(data->prim) || requires_unroll(cmd, data, false))
++      kk_bind_gfx_root(cmd);
++
+    /* Convert to indirect and process predicates. Skip draw if we fail. */
+    if (data->predicate_count > 0 && !kk_predicate_count_vertex(cmd, data) &&
+        !kk_predicate_draws(cmd, data))
+@@ -3892,8 +3911,7 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+                args = kk_pool_upload(cmd, values, sizeof(values), 16).gpu;
+             }
+             kk_msc_bind_draw(cmd, vs, args, draw_data.index.el_size_B != 0,
+-               draw_data.index.el_size_B, i, draw_data.vertex_offset,
+-               kk_grid_is_indirect(draw_data.grid) ? 0 : draw_data.grid.size.z);
++               draw_data.index.el_size_B, i);
+          }
+          kk_dispatch_draw(cmd, draw_data);
+       }
+diff --git a/src/kosmickrisp/vulkan/kk_msc.h b/src/kosmickrisp/vulkan/kk_msc.h
+index d38993e..9ce5f1c 100644
+--- a/src/kosmickrisp/vulkan/kk_msc.h
++++ b/src/kosmickrisp/vulkan/kk_msc.h
+@@ -145,6 +145,5 @@ void kk_msc_bind_dispatch(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+                          uint64_t groups);
+ void kk_msc_bind_draw(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+                      uint64_t args, bool indexed, uint32_t index_size,
+-                     uint32_t draw_id, int32_t first_vertex,
+-                     uint32_t first_instance);
++                     uint32_t draw_id);
+ #endif
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+index f0cb436..a6c4c1f 100644
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -3359,7 +3359,7 @@ msc_draw_upload(struct kk_cmd_buffer *cmd, unsigned index,
+ void
+ kk_msc_bind_draw(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+                   uint64_t args, bool indexed, uint32_t index_size,
+-                  uint32_t draw_id, int32_t first_vertex, uint32_t first_instance)
++                  uint32_t draw_id)
+ {
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+    struct kk_shader *original = shader;
+@@ -3377,7 +3377,8 @@ kk_msc_bind_draw(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+    if (!dynamic) return;
+    struct kk_ptr push = msc_draw_upload(cmd, 0, desc->root.push, sizeof(desc->root.push), 16);
+    struct dxil_spirv_vertex_runtime_data vertex_runtime = {
+-      .first_vertex = first_vertex, .base_instance = first_instance,
++      /* Graphics uses native first-vertex and base-instance system values.
++       * Keep their reserved ABI words zero when comparing runtime records. */
+       .is_indexed_draw = indexed, .draw_id = draw_id,
+       .viewport_width = cmd->vk.dynamic_graphics_state.vp.viewports[0].width,
+       .viewport_height = cmd->vk.dynamic_graphics_state.vp.viewports[0].height,

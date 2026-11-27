@@ -1,0 +1,41 @@
+Upstream-backport: SPIRV-Cross cd3fcb2603ede297edb90ab5a679e4ac814055e2 (PR 2664).
+Upstream: https://github.com/KhronosGroup/SPIRV-Cross/pull/2664
+Checked: 2026-10-06. Exact implementation hunk, paths rebased to UTM's
+SPIRV-Cross submodule. Upstream fixture is exercised by our native regression.
+Drop when the fork pin contains this commit. No new feature advertisement.
+Assisted-by: LLM
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -16619,6 +16619,30 @@ const std::unordered_set<std::string> &CompilerMSL::get_reserved_keyword_set()
+ 		"gradientcube",
+ 		"gradient3d",
+ 		"min_lod_clamp",
++
++		// MSL type names emitted by sampler_type() and image_type_glsl(). A variable or struct
++		// member carrying one of these shadows the type itself, and the next declaration that
++		// uses the type fails to compile:
++		//   texture2d<float> sampler [[id(0)]];
++		//   sampler samplerSmplr [[id(1)]];   // error: must use 'struct' tag to refer to type
++		// GLSL permits a uniform named "sampler", so this is reachable from ordinary shaders.
++		"sampler",
++		"texture1d",
++		"texture1d_array",
++		"texture2d",
++		"texture2d_array",
++		"texture2d_ms",
++		"texture2d_ms_array",
++		"texture3d",
++		"texture_buffer",
++		"texturecube",
++		"texturecube_array",
++		"depth2d",
++		"depth2d_array",
++		"depth2d_ms",
++		"depth2d_ms_array",
++		"depthcube",
++		"depthcube_array",
+ 		"assert",
+ 		"VARIABLE_TRACEPOINT",
+ 		"STATIC_DATA_TRACEPOINT",

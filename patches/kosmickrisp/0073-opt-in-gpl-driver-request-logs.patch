@@ -1,0 +1,51 @@
+Generated-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_shader_gpl.h
++++ b/src/kosmickrisp/vulkan/kk_shader_gpl.h
+@@ -1,6 +1,16 @@
+ /* SPDX-License-Identifier: MIT */
+ 
+ #include "util/u_atomic.h"
++#include "util/u_debug.h"
++
++DEBUG_GET_ONCE_OPTION(limen_kk_cache_log, "LIMEN_KK_CACHE_LOG", NULL)
++
++static bool
++kk_gpl_request_logging(void)
++{
++   const char *value = debug_get_option_limen_kk_cache_log();
++   return value && strcmp(value, "0");
++}
+ 
+ struct kk_gpl_body {
+    int refs;
+@@ -161,7 +171,8 @@
+    }
+    if (strstr(source, "GPLSamplePos gpl_sample_pos"))
+       body->callbacks |= BITFIELD_BIT(8);
+-   fprintf(stderr, "LIMEN_GPL:body-source-request=1:stage=%u\n", info->stage);
++   if (kk_gpl_request_logging())
++      fprintf(stderr, "LIMEN_GPL:body-source-request=1:stage=%u\n", info->stage);
+    body->library = mtl_new_library(dev->mtl_compiler_handle, source,
+       pdev->info.msl_version, MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
+    ralloc_free(source);
+@@ -443,7 +454,8 @@
+    if (!vs->pipeline.gfx.render)
+       return false;
+    kk_gpl_key(dev, state, lib->key);
+-   fprintf(stderr, "LIMEN_GPL:linked-bodies=2:body-source-requests=0\n");
++   if (kk_gpl_request_logging())
++      fprintf(stderr, "LIMEN_GPL:linked-bodies=2:body-source-requests=0\n");
+    return true;
+ }
+ 
+@@ -536,7 +548,8 @@
+          }
+          shaders[i] = &shader->vk;
+       }
+-      fprintf(stderr, "LIMEN_GPL:executable=1:prepared-reuse=%u:body-source-requests=0\n", reuse != NULL);
++      if (kk_gpl_request_logging())
++         fprintf(stderr, "LIMEN_GPL:executable=1:prepared-reuse=%u:body-source-requests=0\n", reuse != NULL);
+    } else {
+       fprintf(stderr, "LIMEN_GPL:fallback=1:reason=unsupported-link:stages=%u\n", count);
+    }

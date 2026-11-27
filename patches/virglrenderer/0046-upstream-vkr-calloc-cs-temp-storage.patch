@@ -1,0 +1,34 @@
+From: Yiwei Zhang <zzyiwei@chromium.org>
+Date: Sat, 3 Oct 2026 15:58:51 -0700
+Subject: [PATCH] vkr: use calloc for cs temp storage alloc
+
+This avoids leaking stale host heap data to the guest.
+
+Part-of: <https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1690>
+
+Limen backport of an upstream virglrenderer hardening commit.
+Upstream MR: https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1690 (merged 2026-10-05)
+Upstream commit: https://gitlab.freedesktop.org/virgl/virglrenderer/-/commit/36cee06c36fb3d0785b2a47e693431e0c05cf262
+Checked 2026-11-02: merged on main (head e0a1caf3b147); no revert, follow-up or
+objection in the MR discussion.
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e plus
+patches 0001-0045.
+Adaptation: none; the upstream diff applies unchanged.
+Assisted-by: LLM (backport integration)
+---
+ src/venus/vkr_cs.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/venus/vkr_cs.c b/src/venus/vkr_cs.c
+index a9e3f098..4e4f9b08 100644
+--- a/src/venus/vkr_cs.c
++++ b/src/venus/vkr_cs.c
+@@ -245,7 +245,7 @@ vkr_cs_decoder_alloc_temp_internal(struct vkr_cs_decoder *dec, size_t size)
+    if (buf_size > VKR_CS_DECODER_TEMP_POOL_MAX_SIZE - pool->total_size)
+       return false;
+ 
+-   uint8_t *buf = malloc(buf_size);
++   uint8_t *buf = calloc(1, buf_size);
+    if (!buf)
+       return false;
+ 

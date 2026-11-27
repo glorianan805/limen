@@ -1,0 +1,175 @@
+Subject: [PATCH] kk: prune texture emulation disabled in the logical device
+
+Opt-in LIMEN_KK_MSC_PRUNE=1 intersects lean/UAB and late-upgrade masks
+with the logical device feature contract. In particular, min/max emulation
+does not imply the independent image-view min-LOD extension is enabled.
+Do not generate that path or load its metadata when it cannot be used.
+Keep custom border and min/max support on mutable descriptors when enabled.
+Carry min-LOD into the isolated compiler request (wire version 4), keep the
+emulation field masked, and include the policy in every stage cache key.
+
+Upstream checked 2026-10-26: Mesa !45110 (M6 native view min-LOD) and !45410
+(M5 native sampler bias), including public review discussions; neither fixes
+this MSC feature-mask decision. Source pin f5cb8ee032ad.
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -216,9 +216,11 @@
+ enum msc_compile_feature {
+    MSC_COMPILE_CUSTOM_BORDER = 1u << 0,
+    MSC_COMPILE_SAMPLER_MINMAX = 1u << 1,
++   MSC_COMPILE_VIEW_MIN_LOD = 1u << 5,
+    MSC_COMPILE_EMULATION_SHIFT = 2,
+    MSC_COMPILE_FEATURE_MASK = MSC_COMPILE_CUSTOM_BORDER |
+                               MSC_COMPILE_SAMPLER_MINMAX |
++                              MSC_COMPILE_VIEW_MIN_LOD |
+                               (KK_MSC_EMULATE_ALL << MSC_COMPILE_EMULATION_SHIFT),
+ };
+ 
+@@ -242,16 +244,32 @@
+ }
+ 
+ static uint32_t
++msc_supported_emulation(struct kk_device *dev)
++{
++   return (dev->vk.enabled_features.customBorderColors ? KK_MSC_EMULATE_CUSTOM_BORDER : 0) |
++          (dev->vk.enabled_features.customBorderColors && dev->vk.enabled_features.samplerFilterMinmax ? KK_MSC_EMULATE_CUSTOM_MINMAX : 0) |
++          (dev->vk.enabled_features.minLod ? KK_MSC_EMULATE_VIEW_MIN_LOD : 0);
++}
++
++static bool
++msc_prune(void)
++{
++   return debug_get_bool_option("LIMEN_KK_MSC_PRUNE", false);
++}
++
++static uint32_t
+ msc_effective_emulation(struct kk_device *dev)
+ {
+-   return msc_lean() ? p_atomic_read(&dev->msc->emulation) : KK_MSC_EMULATE_ALL;
++   uint32_t bits = msc_lean() ? p_atomic_read(&dev->msc->emulation) : KK_MSC_EMULATE_ALL;
++   return msc_prune() ? bits & msc_supported_emulation(dev) : bits;
+ }
+ 
+ static uint32_t
+ msc_compile_features(const struct vk_features *features)
+ {
+    return (features->customBorderColors ? MSC_COMPILE_CUSTOM_BORDER : 0) |
+-          (features->samplerFilterMinmax ? MSC_COMPILE_SAMPLER_MINMAX : 0);
++          (features->samplerFilterMinmax ? MSC_COMPILE_SAMPLER_MINMAX : 0) |
++          (features->minLod ? MSC_COMPILE_VIEW_MIN_LOD : 0);
+ }
+ 
+ /* The cache identity uses msc_compile_features(); each key and worker request
+@@ -271,7 +289,7 @@
+       if (info->set_layouts[s] &&
+           (vk_to_kk_descriptor_set_layout(info->set_layouts[s])->flags &
+            VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT))
+-         return KK_MSC_EMULATE_ALL;
++         return msc_prune() ? msc_supported_emulation(dev) : KK_MSC_EMULATE_ALL;
+    }
+    return msc_effective_emulation(dev);
+ }
+@@ -428,6 +446,7 @@
+    blob_init(&b);
+    blob_write_bytes(&b, cache->identity, 32);
+    blob_write_uint32(&b, emulation);
++   blob_write_uint32(&b, msc_prune());
+    blob_write_uint32(&b, info->stage);
+    blob_write_uint32(&b, info->flags);
+    blob_write_uint64(&b, info->rt_flags);
+@@ -1617,13 +1636,17 @@
+       nir_iadd_imm(b, nir_imul_imm(b, sampler, sizeof(struct kk_msc_entry)),
+                    offsetof(struct kk_msc_entry, metadata)),
+       .align_mul = 8, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+-   nir_def *view_state = nir_load_ssbo(b, 2, 32,
+-      msc_lod_table(b, MSC_MIN_LOD_SLOT),
+-      nir_imul_imm(b, texture, sizeof(uint64_t)),
+-      .align_mul = 8, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
++   nir_def *view_min = nir_imm_float(b, 0.0f);
++   if (!msc_prune() || ((uintptr_t)data & KK_MSC_EMULATE_VIEW_MIN_LOD)) {
++      nir_def *view_state = nir_load_ssbo(b, 2, 32,
++         msc_lod_table(b, MSC_MIN_LOD_SLOT),
++         nir_imul_imm(b, texture, sizeof(uint64_t)),
++         .align_mul = 8, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
++      view_min = nir_channel(b, view_state, 1);
++   }
+    struct msc_custom_minmax_lod lod = msc_custom_minmax_prepare_lod(
+       b, tex, flags, nir_channel(b, clamps, 0), nir_channel(b, clamps, 1),
+-      bias, nir_channel(b, view_state, 1));
++      bias, view_min);
+    nir_def *custom_minmax = nir_iand(b, nir_ine_imm(b, slot, 0),
+       nir_test_mask(b, flags, KK_SAMPLER_REDUCTION_MIN | KK_SAMPLER_REDUCTION_MAX));
+    nir_push_if(b, custom_minmax);
+@@ -1946,7 +1969,7 @@
+       if (dev->vk.enabled_features.samplerFilterMinmax &&
+           (emulation & KK_MSC_EMULATE_CUSTOM_MINMAX))
+          NIR_PASS(_, nir, nir_shader_tex_pass, msc_lower_custom_minmax,
+-                  nir_metadata_none, NULL);
++                  nir_metadata_none, (void *)(uintptr_t)emulation);
+       msc_audit_lowering(nir, "after-custom-minmax");
+       if (emulation & KK_MSC_EMULATE_CUSTOM_BORDER) {
+          NIR_PASS(_, nir, kk_nir_lower_custom_border);
+@@ -1959,7 +1982,8 @@
+             nir_metadata_none, NULL);
+    msc_audit_lowering(nir, "after-sparse-texel");
+    /* The min/max footprint leaves point samples for this pass to finish. */
+-   if (emulation & (KK_MSC_EMULATE_VIEW_MIN_LOD | KK_MSC_EMULATE_CUSTOM_MINMAX))
++   if ((emulation & KK_MSC_EMULATE_VIEW_MIN_LOD) ||
++       (!msc_prune() && (emulation & KK_MSC_EMULATE_CUSTOM_MINMAX)))
+       NIR_PASS(_, nir, nir_shader_tex_pass, msc_lower_image_view_min_lod,
+                nir_metadata_none, NULL);
+    msc_audit_lowering(nir, "after-view-min-lod");
+@@ -2384,7 +2408,8 @@
+       uint32_t emulation = KK_MSC_EMULATE_ALL;
+       for (unsigned i = 0; i < count; i++)
+          emulation &= shaders[i]->msc.emulation;
+-      if (emulation != KK_MSC_EMULATE_ALL) {
++      uint32_t complete = msc_prune() ? msc_supported_emulation(dev) : KK_MSC_EMULATE_ALL;
++      if (emulation != complete) {
+          struct vk_shader_compile_info infos[2];
+          struct kk_msc_recipe *sources[2];
+          for (unsigned i = 0; i < count; i++) {
+@@ -2474,7 +2499,7 @@
+          return false;
+       }
+       bool ok = msc_compile_stage(dev, &info, state, &dev->vk.alloc,
+-                                 &out[i], reason, KK_MSC_EMULATE_ALL);
++                                 &out[i], reason, msc_prune() ? msc_supported_emulation(dev) : KK_MSC_EMULATE_ALL);
+       ralloc_free(info.nir);
+       if (!ok)
+          return false;
+diff --git a/src/kosmickrisp/vulkan/kk_msc_worker.h b/src/kosmickrisp/vulkan/kk_msc_worker.h
+--- a/src/kosmickrisp/vulkan/kk_msc_worker.h
++++ b/src/kosmickrisp/vulkan/kk_msc_worker.h
+@@ -288,7 +288,7 @@
+    uint32_t response_size = 0;
+    struct blob request;
+    blob_init(&request);
+-   blob_write_uint32(&request, 3);
++   blob_write_uint32(&request, 4);
+    blob_write_uint32(&request, msc_worker_fault_requested());
+    blob_write_uint32(&request, msc_compile_request_features(dev, emulation));
+    blob_write_uint32(&request, info->stage);
+@@ -418,7 +418,7 @@
+       @autoreleasepool {
+          struct blob_reader r;
+          blob_reader_init(&r, request, size);
+-         if (blob_read_uint32(&r) != 3) { free(request); return 2; }
++         if (blob_read_uint32(&r) != 4) { free(request); return 2; }
+          msc_worker_test_fault = blob_read_uint32(&r);
+          if (msc_worker_test_fault > MSC_WORKER_FAULT_BAD_REJECTION) {
+             free(request); return 2;
+@@ -481,8 +481,9 @@
+             (features & MSC_COMPILE_CUSTOM_BORDER) != 0;
+          dev.vk.enabled_features.samplerFilterMinmax =
+             (features & MSC_COMPILE_SAMPLER_MINMAX) != 0;
++         dev.vk.enabled_features.minLod = (features & MSC_COMPILE_VIEW_MIN_LOD) != 0;
+          /* The parent chose the emulation set; lean mode is implied by it. */
+-         msc.emulation = features >> MSC_COMPILE_EMULATION_SHIFT;
++         msc.emulation = (features >> MSC_COMPILE_EMULATION_SHIFT) & KK_MSC_EMULATE_ALL;
+          struct blob compiled, response;
+          blob_init(&compiled); blob_init(&response);
+          msc_worker_result = &compiled;

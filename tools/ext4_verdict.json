@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "superblock_offset": 1024,
+  "superblock_size": 1024,
+  "fields": [
+    {"name": "magic", "offset": 56, "width": 2, "required": 61267, "forbidden": 0, "allowed": 65535},
+    {"name": "state", "offset": 58, "width": 2, "required": 1, "forbidden": 38, "allowed": 1},
+    {"name": "feature_incompat", "offset": 96, "width": 4, "required": 0, "forbidden": 4, "allowed": 4294967295},
+    {"name": "feature_ro_compat", "offset": 100, "width": 4, "required": 0, "forbidden": 65536, "allowed": 4294967295},
+    {"name": "last_orphan", "offset": 232, "width": 4, "required": 0, "forbidden": 4294967295, "allowed": 4294967295}
+  ],
+  "passes": [
+    "Pass 1: Checking inodes, blocks, and sizes",
+    "Pass 2: Checking directory structure",
+    "Pass 3: Checking directory connectivity",
+    "Pass 4: Checking reference counts",
+    "Pass 5: Checking group summary information"
+  ],
+  "reject": [
+    "skipping journal recovery", "won't do journal recovery", "? no",
+    "still has errors", "unexpected inconsistency", "file system was modified",
+    "wrong", "bitmap differences", "checksum", "corrupt", "aborted",
+    "short read", "i/o error", "error reading", "error writing", "needs_recovery",
+    "orphan_present", "warning:"
+  ]
+}

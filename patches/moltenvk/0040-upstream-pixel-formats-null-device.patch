@@ -1,0 +1,81 @@
+Prevent a null physical-device dereference in MVKPixelFormats (upstream MoltenVK #2734).
+
+From: squidbus <175574877+squidbus@users.noreply.github.com> (2026-05-09)
+Upstream: https://github.com/KhronosGroup/MoltenVK/pull/2734, merged as
+2da7c3cb62b30794d279a5c895bee17de0d98aab. The upstream commit does not apply to our UTM pin;
+this is the cherry-pick from fxgl/steamac 6ef3992 https://github.com/fxgl/steamac/blob/6ef3992d869e41291bb2841bef2e71ae318d2a02/host/moltenvk/patches/moltenvk/0009-Prevent-null-dereference-in-MVKPixelFormats.patch
+Apache-2.0. Assisted-by: LLM (rebase/provenance only).
+
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
+index 3032cdf..49717e1 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
+@@ -123,6 +123,7 @@ typedef struct MVKMTLDeviceCapabilities {
+ 	bool supportsDepth24Stencil8;
+ 	bool supports32BitFloatFiltering;
+ 	bool supports32BitMSAA;
++	bool supportsRenderLinearTextures;
+ 
+ 	uint8_t getHighestAppleGPU() const;
+ 	uint8_t getHighestMacGPU() const;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+index 8e77e39..22db881 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -127,6 +127,9 @@ MVKMTLDeviceCapabilities::MVKMTLDeviceCapabilities(id<MTLDevice> mtlDev) {
+ #if MVK_MACOS
+ 	supportsDepth24Stencil8 = mtlDev.isDepth24Stencil8PixelFormatSupported;
+ #endif
++#if !MVK_OS_SIMULATOR
++	supportsRenderLinearTextures = supportsApple1;
++#endif
+ }
+ 
+ 
+@@ -2493,6 +2496,8 @@ void MVKPhysicalDevice::initMetalFeatures() {
+ 	_metalFeatures.dynamicVertexStride = mvkOSVersionIsAtLeast(14.0, 17.0, 1.0) && (supportsMTLGPUFamily(Apple4) || supportsMTLGPUFamily(Mac2));
+ 	_metalFeatures.nativeTextureAtomics = mvkOSVersionIsAtLeast(14.0, 17.0, 1.0) && (supportsMTLGPUFamily(Metal3) || supportsMTLGPUFamily(Apple6) || supportsMTLGPUFamily(Mac2));
+ 
++	_metalFeatures.renderLinearTextures = _gpuCapabilities.supportsRenderLinearTextures;
++
+ 	if (supportsMTLGPUFamily(Mac2)) {
+ 		_metalFeatures.mtlBufferAlignment = 256;
+ 		_metalFeatures.mtlCopyBufferAlignment = 4;
+@@ -2532,7 +2537,6 @@ void MVKPhysicalDevice::initMetalFeatures() {
+ 		_metalFeatures.maxQueryBufferSize = (64 * KIBI);
+ 
+ 		_metalFeatures.maxPerStageDynamicMTLBufferCount = _metalFeatures.maxPerStageBufferCount;
+-		_metalFeatures.renderLinearTextures = true;
+ 		_metalFeatures.tileBasedDeferredRendering = true;
+ 
+ 		// From testing, these guarantees are only true on Apple GPUs.
+@@ -2604,7 +2608,6 @@ void MVKPhysicalDevice::initMetalFeatures() {
+ // iOS, tvOS and visionOS adjustments necessary when running on the simulator.
+ #if MVK_OS_SIMULATOR
+ 	_metalFeatures.mtlBufferAlignment = 256;	// Even on Apple Silicon
+-	_metalFeatures.renderLinearTextures = false;
+ #endif
+ 
+ #define setMSLVersion(maj, min)	\
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPixelFormats.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPixelFormats.mm
+index cdc72f3..b6d05e3 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPixelFormats.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPixelFormats.mm
+@@ -602,7 +602,7 @@ MTLTextureUsage MVKPixelFormats::getMTLTextureUsage(VkImageUsageFlags vkImageUsa
+ 	bool isStencilFmt = isStencilFormat(mtlFormat);
+ 	bool isCombinedDepthStencilFmt = isDepthFmt && isStencilFmt;
+ 	bool isColorFormat = !(isDepthFmt || isStencilFmt);
+-	bool linearRenderSupported = _physicalDevice->getMetalFeatures()->renderLinearTextures;
++	bool linearRenderSupported = _physicalDevice && _physicalDevice->getMetalFeatures()->renderLinearTextures;
+ 	MVKMTLFmtCaps mtlFmtCaps = getCapabilities(mtlFormat, isExtended);
+ 
+ 	MTLTextureUsage mtlUsage = MTLTextureUsageUnknown;
+@@ -1600,7 +1600,7 @@ void MVKPixelFormats::setFormatProperties(MVKVkFormatDesc& vkDesc, const MVKMTLD
+ 		// Start with optimal tiling features, and modify.
+ 		vkProps.linearTilingFeatures = vkProps.optimalTilingFeatures;
+ 
+-        if (!_physicalDevice->getMetalFeatures()->renderLinearTextures) {
++        if (!gpuCaps.supportsRenderLinearTextures) {
+             // On macOS IMR GPUs, linear textures cannot be used as attachments, so disable those features.
+             mvkDisableFlags(vkProps.linearTilingFeatures, (kMVKVkFormatFeatureFlagsTexColorAtt |
+                                                            kMVKVkFormatFeatureFlagsTexDSAtt |

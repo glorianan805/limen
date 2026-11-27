@@ -1,0 +1,31 @@
+From: Courtney Andrew Richardson
+Subject: Backport symmetric dynamic-buffer and discrete-set cache matching
+Upstream-commit: cbe497918d1d24772de4753eaa199be74fa62d07
+Upstream-PR: https://github.com/KhronosGroup/MoltenVK/pull/2861
+The code diff is unchanged; the release-note hunk is omitted on the fork pin.
+Assisted-by: LLM
+
+diff --git a/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVToMSLConverter.cpp b/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVToMSLConverter.cpp
+index 18347df34..7a6272ca2 100644
+--- a/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVToMSLConverter.cpp
++++ b/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVToMSLConverter.cpp
+@@ -211,10 +211,19 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConversionConfiguration::matches(const SPIRVToM
+ 			!containsMatching(other.dynamicBufferDescriptors, db)) { return false; }
+ 	}
+ 
++	for (const auto& db : other.dynamicBufferDescriptors) {
++		if (db.stage == options.entryPointStage &&
++			!containsMatching(dynamicBufferDescriptors, db)) { return false; }
++	}
++
+ 	for (uint32_t dsIdx : discreteDescriptorSets) {
+ 		if ( !contains(other.discreteDescriptorSets, dsIdx)) { return false; }
+ 	}
+ 
++	for (uint32_t dsIdx : other.discreteDescriptorSets) {
++		if ( !contains(discreteDescriptorSets, dsIdx)) { return false; }
++	}
++
+     return true;
+ }
+ 

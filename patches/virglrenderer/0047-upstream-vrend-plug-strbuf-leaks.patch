@@ -1,0 +1,48 @@
+From: Yiwei Zhang <zzyiwei@chromium.org>
+Date: Sat, 26 Sep 2026 19:39:06 -0700
+Subject: [PATCH] vrend/shader: plug strbuf leaks
+
+Fixes: 6a9374c4 ("shader: Silence warnings about string truncat")
+Part-of: <https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1686>
+
+Limen backport of an upstream virglrenderer hardening commit.
+Upstream MR: https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1686 (merged 2026-10-05)
+Upstream commit: https://gitlab.freedesktop.org/virgl/virglrenderer/-/commit/a9b8ddcb689c8da952e07a0b194859acd875d6da
+Checked 2026-11-02: merged on main (head e0a1caf3b147); no revert, follow-up or
+objection in the MR discussion.
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e plus
+patches 0001-0046.
+Adaptation: none; the upstream diff applies unchanged.
+Assisted-by: LLM (backport integration)
+---
+ src/vrend/vrend_shader.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/src/vrend/vrend_shader.c b/src/vrend/vrend_shader.c
+index 01de33ad..35b0a885 100644
+--- a/src/vrend/vrend_shader.c
++++ b/src/vrend/vrend_shader.c
+@@ -2572,7 +2572,12 @@ static void emit_fragment_logicop(const struct dump_ctx *ctx,
+ 
+    struct vrend_strbuf full_op_buf[PIPE_MAX_COLOR_BUFS];
+    for (int i = 0; i < PIPE_MAX_COLOR_BUFS; ++i) {
+-      strbuf_alloc(&full_op_buf[i], 134);
++      if (!strbuf_alloc(&full_op_buf[i], 134)) {
++         while (i--)
++            strbuf_free(&full_op_buf[i]);
++         set_buf_error(glsl_strbufs);
++         return;
++      }
+    }
+ 
+ 
+@@ -2675,6 +2680,9 @@ static void emit_fragment_logicop(const struct dump_ctx *ctx,
+          emit_buff(glsl_strbufs, "fsout_c%d = vec4((%s) & %d) / %f;\n", i, full_op_buf[i].buf, mask[i], scale[i]);
+       }
+    }
++
++   for (uint32_t i = 0; i < PIPE_MAX_COLOR_BUFS; i++)
++      strbuf_free(&full_op_buf[i]);
+ }
+ 
+ static void emit_cbuf_swizzle(const struct dump_ctx *ctx,

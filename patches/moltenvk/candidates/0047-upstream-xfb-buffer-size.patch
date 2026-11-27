@@ -1,0 +1,23 @@
+From: Limen local backport
+Subject: [PATCH] Report the Metal-backed transform feedback buffer-size limit
+
+Backport the maxTransformFeedbackBufferSize assignment from MoltenVK PR 1943
+head be3a4b3700d2f7aad49716775d3c35d9f72e04b8 (open, checked 2026-10-11).
+Only this assignment is adopted; the upstream property block also changes
+other limits which this backport does not claim to qualify.
+The native failing-first property fixture requires the Vulkan minimum 2^27.
+Opt-in XFB4 candidate only. No generated MSL or archive layout change.
+
+Assisted-by: LLM
+---
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -1317,6 +1317,7 @@
+ 				xfbProps->maxTransformFeedbackBuffers = 4;
+ 				xfbProps->maxTransformFeedbackStreams = 1;
++				xfbProps->maxTransformFeedbackBufferSize = _metalFeatures.maxMTLBufferSize;
+ 				xfbProps->transformFeedbackDraw = true;
+ 				break;
+ 			}
+ 			default:

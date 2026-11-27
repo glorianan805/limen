@@ -1,0 +1,43 @@
+;; Static rules of Limen's renderer sandbox (ISO-01 step 1).
+;;
+;; crates/limen-render-sandbox prepends `(version 1)` and the default rule
+;; (`(deny default)` for enforce, `(allow default (with report))` for report)
+;; and appends generated path rules: read-only roots, writable roots, exact
+;; exec targets and the ancestor metadata dyld needs. Nothing here grants
+;; network access, user files, disks or shares.
+;;
+;; Every rule is a candidate until report mode on the Mac confirms it.
+
+;; Apple's base profile: dyld shared cache, system libraries and frameworks,
+;; /dev/null and similar, and libSystem's own services.
+(import "system.sb")
+
+;; The render server starts its worker image, and KosmicKrisp starts its MSC
+;; compile worker. Only the generated exec literals may run.
+(allow process-fork)
+(allow signal (target same-sandbox))
+(allow sysctl-read)
+
+;; Metal device, command queues and IOSurface.
+(allow iokit-open
+    (iokit-user-client-class "AGXDeviceUserClient")
+    (iokit-user-client-class "AGXSharedUserClient")
+    (iokit-user-client-class "AGXCommandQueue")
+    (iokit-user-client-class "IOSurfaceRootUserClient")
+    (iokit-user-client-class "IOAccelerationUserClient"))
+(allow iokit-get-properties)
+
+;; Metal shader compilation, the GPU memory service and libSystem lookups.
+(allow mach-lookup
+    (global-name "com.apple.MTLCompilerService")
+    (global-name "com.apple.cvmsServ")
+    (global-name "com.apple.gpumemd.source")
+    (global-name "com.apple.system.opendirectoryd.libinfo")
+    (global-name "com.apple.system.notification_center")
+    (global-name "com.apple.logd")
+    (global-name "com.apple.diagnosticd"))
+
+;; Metal reads its own defaults.
+(allow user-preference-read
+    (preference-domain "com.apple.Metal")
+    (preference-domain "kCFPreferencesAnyApplication"))

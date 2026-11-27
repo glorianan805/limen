@@ -1,0 +1,143 @@
+Subject: [PATCH] kk: gate experimental Warframe draw omission on pending futures
+
+Warframe opt-in only; preserve compute, queries, XFB, clears and synchronization.
+A private Venus timeline semaphore supplies real present epochs for the optional
+two-frame attachment safeguard. It is not part of any GPU dependency.
+Retained command queues already re-encode repeated submissions, so a skipped
+draw is checked again when that command buffer is submitted again.
+
+Upstream checked 2026-10-26: Mesa 2a1bd57e0817, no kk async MR;
+DXVK issue 3370 maintainer discussion rejects shipping async patches upstream.
+This is a local experimental driver policy, not a DXVK fork.
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.h b/src/kosmickrisp/vulkan/kk_msc.h
+--- a/src/kosmickrisp/vulkan/kk_msc.h
++++ b/src/kosmickrisp/vulkan/kk_msc.h
+@@ -20,6 +20,9 @@
+ struct msc_address_snapshot;
+ struct kk_msc_device {
+    void *future_pool;
++   unsigned draw_skip_mode, draw_skip_wait_ms, draw_skip_min_frames;
++   uint32_t draw_frame_epoch;
++   VkSemaphore draw_frame_semaphore;
+    void *cache;
+    struct kk_bo *heap;
+    struct kk_bo *null_table;
+@@ -72,6 +75,8 @@
+                                        struct kk_shader *shader);
+ VkResult kk_msc_future_status(struct kk_shader *shader, bool wait);
+ VkResult kk_msc_future_drain(struct kk_device *dev);
++bool kk_msc_draw_can_skip(struct kk_cmd_buffer *cmd);
++bool kk_msc_draw_ready(struct kk_cmd_buffer *cmd, bool may_skip);
+ bool kk_msc_strict(void);
+ const unsigned char *kk_msc_identity(void);
+ VkResult kk_msc_device_init(struct kk_device *dev);
+diff --git a/src/kosmickrisp/vulkan/kk_image_view.h b/src/kosmickrisp/vulkan/kk_image_view.h
+--- a/src/kosmickrisp/vulkan/kk_image_view.h
++++ b/src/kosmickrisp/vulkan/kk_image_view.h
+@@ -21,6 +21,7 @@
+ struct kk_image_view {
+    struct vk_image_view vk;
+ 
++   uint32_t draw_skip_epoch, draw_skip_frames;
+    uint8_t plane_count;
+    struct {
+       uint8_t image_plane;
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -633,3 +633,43 @@
+ 
+    return VK_SUCCESS;
+ }
++
++/* Private Venus present marker. A real timeline semaphore, never used for GPU
++ * dependencies, carries frame epochs without a protocol/ABI change. Keep all
++ * normal semaphore operations exact and ignore it unless Warframe opted in. */
++#define KK_DRAW_FRAME_MAGIC UINT64_C(0x4c494d4500000000)
++VKAPI_ATTR VkResult VKAPI_CALL
++kk_CreateSemaphore(VkDevice device, const VkSemaphoreCreateInfo *info,
++                    const VkAllocationCallbacks *alloc, VkSemaphore *out)
++{
++   VkResult result = vk_common_CreateSemaphore(device, info, alloc, out);
++   VK_FROM_HANDLE(kk_device, dev, device);
++   const VkSemaphoreTypeCreateInfo *type = vk_find_struct_const(info->pNext, SEMAPHORE_TYPE_CREATE_INFO);
++   if (result == VK_SUCCESS && dev->msc && dev->msc->draw_skip_mode && type &&
++       type->semaphoreType == VK_SEMAPHORE_TYPE_TIMELINE &&
++       type->initialValue == KK_DRAW_FRAME_MAGIC)
++      dev->msc->draw_frame_semaphore = *out;
++   return result;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++kk_SignalSemaphore(VkDevice device, const VkSemaphoreSignalInfo *info)
++{
++   VkResult result = vk_common_SignalSemaphore(device, info);
++   VK_FROM_HANDLE(kk_device, dev, device);
++   if (result == VK_SUCCESS && dev->msc &&
++       info->semaphore == dev->msc->draw_frame_semaphore &&
++       (info->value & UINT64_C(0xffffffff00000000)) == KK_DRAW_FRAME_MAGIC)
++      p_atomic_set(&dev->msc->draw_frame_epoch, (uint32_t)info->value + 1);
++   return result;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++kk_DestroySemaphore(VkDevice device, VkSemaphore semaphore,
++                     const VkAllocationCallbacks *alloc)
++{
++   VK_FROM_HANDLE(kk_device, dev, device);
++   if (dev->msc && dev->msc->draw_frame_semaphore == semaphore)
++      dev->msc->draw_frame_semaphore = VK_NULL_HANDLE;
++   vk_common_DestroySemaphore(device, semaphore, alloc);
++}
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -3067,10 +3067,13 @@
+       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_DEVICE_LOST);
+       return;
+    }
++   /* Begin/EndRendering keep their attachment load/store and clear work. */
++   if (!kk_msc_draw_ready(cmd, kk_msc_draw_can_skip(cmd)))
++      return;
+    bool resolved_future = false;
+    for (unsigned i = 0; i < MESA_SHADER_STAGES; ++i) {
+       struct kk_shader *shader = cmd->state.shaders[i];
+-      if (!shader || !shader->future)
++      if (i == MESA_SHADER_COMPUTE || !shader || !shader->future)
+          continue;
+       shader = kk_msc_future_resolve(cmd, shader);
+       if (!shader)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -333,6 +333,7 @@
+ 
+    /* Does the command buffer use the geometry heap? */
+    bool uses_heap;
++   unsigned msc_meta_depth;
+    /* Set at vkBeginCommandBuffer. One-time-submit buffers skip command
+     * enqueueing in the trampolines since they can never be replayed. */
+    bool one_time_submit;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_meta.c b/src/kosmickrisp/vulkan/kk_cmd_meta.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_meta.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_meta.c
+@@ -93,6 +93,7 @@
+ kk_meta_begin(struct kk_cmd_buffer *cmd, struct kk_meta_save *save,
+               VkPipelineBindPoint bind_point, const char *debug_label)
+ {
++   ++cmd->msc_meta_depth;
+    struct kk_descriptor_state *desc = kk_get_descriptors_state(cmd, bind_point);
+ 
+    if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+@@ -144,6 +145,8 @@
+ kk_meta_end(struct kk_cmd_buffer *cmd, struct kk_meta_save *save,
+             VkPipelineBindPoint bind_point)
+ {
++   assert(cmd->msc_meta_depth);
++   --cmd->msc_meta_depth;
+    struct kk_descriptor_state *desc = kk_get_descriptors_state(cmd, bind_point);
+    desc->root_dirty = true;
+

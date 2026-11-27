@@ -1,0 +1,34 @@
+From: Limen contributors
+Subject: [PATCH] win32u: Keep the swapchain extension chain when adding scaling
+
+During GTA IV menu modesets, SocialClubHelper's CrGpuMain faults in Mesa
+X11 WSI after Wine inserts present scaling. Replacing pNext discards the
+caller's VkImageFormatListCreateInfo while the mutable-format flag remains
+set. Link scaling to the existing chain before replacing its head, keeping
+all caller extensions and leaving the caller's structures unchanged.
+
+Upstream checked 2026-10-28: Wine master 0738d528db52 and Valve Wine
+e60892cc2398 (also Proton bc896217ffcd's Wine gitlink) still drop the chain.
+Wine !8718 introduced this insertion; !9772 changes rectangle selection.
+Open !12462 and Valve Wine PR 374 do not fix it; PR 86 is an older,
+unrelated winevulkan chain-filtering proposal. No matching upstream fix found.
+https://gitlab.winehq.org/wine/wine/-/merge_requests/8718
+https://gitlab.winehq.org/wine/wine/-/merge_requests/9772
+https://github.com/ValveSoftware/wine/commit/e60892cc2398b0a83c332a2078c7b85e47bdb42b
+
+Local patch only. Wine forbids AI-written submissions; human contributors independently
+rewrite any upstream version and its submission text. Do not submit this patch.
+
+Assisted-by: LLM
+---
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -2568,6 +2568,7 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwapchain
+         physical_device->extensions.has_VK_KHR_swapchain_maintenance1)
+     {
+         scaling.scalingBehavior = VK_PRESENT_SCALING_STRETCH_BIT_EXT;
++        scaling.pNext = create_info_host.pNext;
+         create_info_host.pNext = &scaling;
+     }
+ 

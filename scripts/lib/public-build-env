@@ -1,0 +1,18 @@
+# Remove machine-specific prefixes from C, C++, Objective-C and Rust output.
+# Call after defining project_dir; pass specific source/build roots when known.
+: "${project_dir:?define project_dir before public-build-env}"
+
+limen_native_flags() {
+    limen_maps="-ffile-prefix-map=${HOME:?}=/build/home -fdebug-prefix-map=$HOME=/build/home -ffile-prefix-map=$project_dir=/build/limen -ffile-prefix-map=$project_dir/.cache=/build/work"
+    for limen_source_root in "$@"; do
+        test -n "$limen_source_root" || continue
+        limen_maps="$limen_maps -ffile-prefix-map=$limen_source_root=/build/source -fdebug-prefix-map=$limen_source_root=/build/source"
+    done
+    CFLAGS="${CFLAGS:-} $limen_maps"
+    CXXFLAGS="${CXXFLAGS:-} $limen_maps"
+    OBJCFLAGS="${OBJCFLAGS:-} $limen_maps"
+    OBJCXXFLAGS="${OBJCXXFLAGS:-} $limen_maps"
+    export CFLAGS CXXFLAGS OBJCFLAGS OBJCXXFLAGS
+}
+
+limen_native_flags

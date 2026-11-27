@@ -1,0 +1,26 @@
+From: Limen local changes <noreply@openai.com>
+Subject: [PATCH] venus: opt-in compute handle to protocol ID trace
+
+Join DXVK's guest handles with vkr operations without guessing from timing.
+Diagnostic only, off by default. No creation or dependency semantics change.
+Assisted-by: LLM
+
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -1965,6 +1965,16 @@
+    }
+ 
++   if (debug_get_bool_option("VN_LIMEN_COMPUTE_TRACE", false)) {
++      for (uint32_t i = 0; i < createInfoCount; i++) {
++         struct vn_pipeline *pipeline = vn_pipeline_from_handle(pPipelines[i]);
++         if (pipeline)
++            fprintf(stderr, "LIMEN_VN_COMPUTE pipeline=%llu object=%llu result=%d\n",
++                    (unsigned long long)(uintptr_t)pPipelines[i],
++                    (unsigned long long)pipeline->base.id, result);
++      }
++   }
++
+    return vn_result(dev->instance, result);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL

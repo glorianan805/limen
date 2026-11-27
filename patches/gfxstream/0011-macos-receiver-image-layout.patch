@@ -1,0 +1,350 @@
+From: Limen local patch
+Subject: [PATCH] Validate dedicated receiver images and retain shared mappings
+
+Upstream checked 2026-10-06: google/gfxstream main 07ee40efb0e7037a9a9b7fe59071e7c4997e7cbe.
+PR https://github.com/google/gfxstream/pull/168 remains open and leaves
+cross-process image sharing as follow-up. Local only; no upstream submission.
+Apply after 0006 and 0009. Version 1 supports queried linear, single-plane RGBA/BGRA
+images; it does not invent layout metadata for optimal-tiled images.
+Native diagnostic readback is a test only, absent from the production build.
+Cross-worker asynchronous GPU synchronization remains unqualified.
+
+--- a/host/virtio_gpu_resource.h
++++ b/host/virtio_gpu_resource.h
+@@ -82,6 +82,8 @@
+     int GetInfo(struct stream_renderer_resource_info* outInfo) const;
+ 
+     int GetVulkanInfo(struct stream_renderer_vulkan_info* outInfo) const;
++    int GetImageLayout(struct stream_renderer_image_layout* out) const;
++    int SetImageLayout(const struct stream_renderer_image_layout* layout);
+ 
+     int GetCaching(uint32_t* outHvaCaching) const;
+ 
+--- a/host/virtio_gpu_frontend.cpp
++++ b/host/virtio_gpu_frontend.cpp
+@@ -831,6 +831,20 @@
+     return resource.GetInfo(info);
+ }
+ 
++int VirtioGpuFrontend::setImageLayout(uint32_t resourceId,
++                                      const struct stream_renderer_image_layout* layout) {
++    auto resourceIt = mResources.find(resourceId);
++    if (resourceIt == mResources.end()) return -EINVAL;
++    return resourceIt->second.SetImageLayout(layout);
++}
++
++int VirtioGpuFrontend::getImageLayout(uint32_t resourceId,
++                                      struct stream_renderer_image_layout* layout) {
++    auto resourceIt = mResources.find(resourceId);
++    if (!layout || resourceIt == mResources.end()) return -EINVAL;
++    return resourceIt->second.GetImageLayout(layout);
++}
++
+ void VirtioGpuFrontend::flushResource(uint32_t res_handle) {
+     auto taskId = mVirtioGpuTimelines->enqueueTask(VirtioGpuRingGlobal{});
+     FrameBuffer::getFB()->postWithCallback(res_handle,
+--- a/host/virtio_gpu_resource.cpp
++++ b/host/virtio_gpu_resource.cpp
+@@ -462,6 +462,26 @@
+     outInfo->depth = mCreateArgs->depth;
+     outInfo->flags = mCreateArgs->flags;
+     outInfo->tex_id = 0;
++    return 0;
++}
++
++int VirtioGpuResource::SetImageLayout(const struct stream_renderer_image_layout* layout) {
++    if (!layout || layout->version != 1 || layout->struct_size != sizeof(*layout) ||
++        !mImportedContextId || !mBlobMemory ||
++        !std::holds_alternative<ExternalMemoryInfo>(*mBlobMemory)) return -EINVAL;
++    auto& memory = std::get<ExternalMemoryInfo>(*mBlobMemory);
++    if (memory->imageLayout || layout->allocation_size != memory->importedSize) return -EINVAL;
++    memory->imageLayout = *layout;
++    return 0;
++}
++
++int VirtioGpuResource::GetImageLayout(struct stream_renderer_image_layout* out) const {
++    if (!out || !mBlobMemory || !std::holds_alternative<ExternalMemoryInfo>(*mBlobMemory)) {
++        return -EINVAL;
++    }
++    const auto& memory = std::get<ExternalMemoryInfo>(*mBlobMemory);
++    if (!memory->imageLayout) return -EINVAL;
++    *out = *memory->imageLayout;
+     return 0;
+ }
+ 
+--- a/host/virtio_gpu_frontend.h
++++ b/host/virtio_gpu_frontend.h
+@@ -85,6 +85,8 @@
+     void detachResource(uint32_t ctxId, uint32_t toUnrefId);
+ 
+     int getResourceInfo(uint32_t resId, struct stream_renderer_resource_info* info);
++    int getImageLayout(uint32_t resId, struct stream_renderer_image_layout* layout);
++    int setImageLayout(uint32_t resId, const struct stream_renderer_image_layout* layout);
+ 
+     void flushResource(uint32_t res_handle);
+ 
+--- a/host/virtio_gpu_gfxstream_renderer.cpp
++++ b/host/virtio_gpu_gfxstream_renderer.cpp
+@@ -443,6 +443,16 @@
+     return sFrontend()->getResourceInfo(res_handle, info);
+ }
+ 
++VG_EXPORT int stream_renderer_resource_get_image_layout(
++    uint32_t resource, struct stream_renderer_image_layout* layout) {
++    return sFrontend()->getImageLayout(resource, layout);
++}
++
++VG_EXPORT int stream_renderer_resource_set_image_layout(
++    uint32_t resource, const struct stream_renderer_image_layout* layout) {
++    return sFrontend()->setImageLayout(resource, layout);
++}
++
+ VG_EXPORT void stream_renderer_flush(uint32_t res_handle) {
+     GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_STREAM_RENDERER_CATEGORY, "stream_renderer_flush()");
+ 
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -6685,7 +6685,18 @@
+         // a ColorBuffer or Buffer import as a ManagedDescriptor, so it will be closed
+         // appropriately when it goes out of scope.
+         ManagedDescriptor managedHandle;
++        std::shared_ptr<BlobDescriptorInfo> receiverBlob;
++        std::optional<SharedMemory> sharedMemory;
++#ifdef __APPLE__
+         if (importCbInfoPtr) {
++            std::lock_guard<std::mutex> lock(mMutex);
++            auto ctx = getContextIdForDeviceLocked(device);
++            if (!ctx) return VK_ERROR_DEVICE_LOST;
++            receiverBlob = ExternalObjectManager::get()->getImportedBlob(
++                *ctx, importCbInfoPtr->colorBuffer);
++        }
++#endif
++        if (importCbInfoPtr && !receiverBlob) {
+             bool colorBufferMemoryUsesDedicatedAlloc = false;
+             if (!m_vkEmulation->getColorBufferAllocationInfo(
+                     importCbInfoPtr->colorBuffer, &localAllocInfo.allocationSize,
+@@ -6924,6 +6935,82 @@
+             virtioGpuContextId = *virtioGpuContextIdOpt;
+         }
+ 
++#ifdef __APPLE__
++        if (receiverBlob) {
++            if (!receiverBlob->imageLayout || !dedicatedAllocInfoPtr ||
++                !dedicatedAllocInfoPtr->image || !vk->vkGetMemoryHostPointerPropertiesEXT) {
++                return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            }
++            const auto& contract = *receiverBlob->imageLayout;
++            VkImageCreateInfo ci{};
++            VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
++            {
++                std::lock_guard<std::mutex> lock(mMutex);
++                auto* image = gfxstream::base::find(mImageInfo, dedicatedAllocInfoPtr->image);
++                auto* dev = gfxstream::base::find(mDeviceInfo, device);
++                if (!image || !dev) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++                ci = image->imageCreateInfoShallow;
++                physicalDevice = dev->physicalDevice;
++            }
++            auto deviceUuid = m_vkEmulation->getDeviceUuid();
++            auto driverUuid = m_vkEmulation->getDriverUuid();
++            if (contract.version != 1 || contract.struct_size != sizeof(contract) ||
++                contract.allocation_size != receiverBlob->importedSize ||
++                contract.bind_offset || contract.tiling != VK_IMAGE_TILING_LINEAR ||
++                ci.imageType != VK_IMAGE_TYPE_2D || ci.tiling != VK_IMAGE_TILING_LINEAR ||
++                ci.format != contract.format || ci.flags != contract.flags ||
++                ci.usage != contract.usage || ci.extent.width != contract.width ||
++                ci.extent.height != contract.height || ci.extent.depth != 1 ||
++                contract.depth != 1 || ci.mipLevels != 1 || contract.mip_levels != 1 ||
++                ci.arrayLayers != 1 || contract.array_layers != 1 ||
++                ci.samples != VK_SAMPLE_COUNT_1_BIT || contract.samples != VK_SAMPLE_COUNT_1_BIT ||
++                !deviceUuid || !driverUuid ||
++                memcmp(deviceUuid->data(), contract.device_uuid, 16) ||
++                memcmp(driverUuid->data(), contract.driver_uuid, 16)) {
++                return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            }
++            VkImageSubresource subresource{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
++            VkSubresourceLayout queried{};
++            vk->vkGetImageSubresourceLayout(device, dedicatedAllocInfoPtr->image, &subresource, &queried);
++            VkMemoryRequirements requirements{};
++            vk->vkGetImageMemoryRequirements(device, dedicatedAllocInfoPtr->image, &requirements);
++            if (queried.rowPitch != contract.row_pitch || queried.offset != contract.offset ||
++                queried.size != contract.subresource_size ||
++                requirements.alignment != contract.alignment ||
++                requirements.size > contract.allocation_size ||
++                contract.offset > contract.allocation_size ||
++                contract.subresource_size > contract.allocation_size - contract.offset) {
++                return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            }
++            uint64_t alignment = std::max<uint64_t>(requirements.alignment,
++                m_vkEmulation->externalMemoryHostProperties().minImportedHostPointerAlignment);
++            auto fd = receiverBlob->descriptorInfo.descriptor.get();
++            if (!fd || !alignment) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            SharedMemory mapping("", contract.allocation_size);
++            if (mapping.importFd(*fd, alignment)) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            VkMemoryHostPointerPropertiesEXT host{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
++            if (vk->vkGetMemoryHostPointerPropertiesEXT(device,
++                VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, mapping.get(), &host) != VK_SUCCESS) {
++                return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            }
++            VkPhysicalDeviceMemoryProperties properties{};
++            m_vk->vkGetPhysicalDeviceMemoryProperties(physicalDevice, &properties);
++            uint32_t compatible = requirements.memoryTypeBits & host.memoryTypeBits;
++            for (uint32_t i = 0; i < properties.memoryTypeCount; ++i) {
++                const auto required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++                if ((properties.memoryTypes[i].propertyFlags & required) != required) compatible &= ~(1u << i);
++            }
++            if (!compatible) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            localAllocInfo.memoryTypeIndex = __builtin_ctz(compatible);
++            localAllocInfo.allocationSize = contract.allocation_size;
++            memoryPropertyFlags = properties.memoryTypes[localAllocInfo.memoryTypeIndex].propertyFlags;
++            mappedPtr = mapping.get();
++            importHostInfo.pHostPointer = mappedPtr;
++            vk_append_struct(&structChainIter, &importHostInfo);
++            sharedMemory.emplace(std::move(mapping));
++        }
++#endif
++
+         if (shouldUseDedicatedAllocInfo) {
+             vk_append_struct(&structChainIter, &localDedicatedAllocInfo);
+         }
+@@ -6951,7 +7038,6 @@
+         bool importEmulatedExternalMemory = importCbInfoPtr || importBufferInfoPtr;
+         const bool emulateHostVisible = hostVisible && !importEmulatedExternalMemory;
+ 
+-        std::optional<SharedMemory> sharedMemory = std::nullopt;
+         std::optional<VkExportMemoryAllocateInfo> exportAllocateInfo;
+         std::shared_ptr<PrivateMemory> privateMemory = {};
+ 
+@@ -7176,9 +7262,13 @@
+         memoryInfo.device = device;
+         memoryInfo.memoryIndex = localAllocInfo.memoryTypeIndex;
+ 
+-        if (importCbInfoPtr) {
++        if (importCbInfoPtr && !receiverBlob) {
+             memoryInfo.boundColorBuffer = importCbInfoPtr->colorBuffer;
+         }
++
++        // Host allocations must outlive VkDeviceMemory even for device-local
++        // memory, which skips the host mapping bookkeeping below.
++        memoryInfo.sharedMemory = std::exchange(sharedMemory, std::nullopt);
+ 
+         if (!hostVisible) {
+             *pMemory = new_boxed_non_dispatchable_VkDeviceMemory(*pMemory);
+@@ -7227,7 +7317,6 @@
+ 
+             // Always assign the shared memory into memoryInfo. If it was used, then it will have
+             // ownership transferred.
+-            memoryInfo.sharedMemory = std::exchange(sharedMemory, std::nullopt);
+             memoryInfo.privateMemory = privateMemory;
+         }
+ 
+--- a/host/vulkan/color_buffer_vk.cpp
++++ b/host/vulkan/color_buffer_vk.cpp
+@@ -131,6 +131,7 @@
+                 },
+             .caching = 0,
+             .vulkanInfoOpt = std::nullopt,
++            .imageLayout = info->imageLayout,
+         };
+     } else {
+         return std::nullopt;
+--- a/host/vulkan/vk_common_operations.h
++++ b/host/vulkan/vk_common_operations.h
+@@ -427,6 +427,7 @@
+         uint64_t size = 0;
+         bool linearTiling = false;
+         bool dedicatedAllocation = false;
++        std::optional<stream_renderer_image_layout> imageLayout;
+     };
+     std::optional<VkColorBufferMemoryExport> exportColorBufferMemory(uint32_t colorBufferHandle);
+ 
+--- a/host/vulkan/vk_common_operations.cpp
++++ b/host/vulkan/vk_common_operations.cpp
+@@ -3406,11 +3406,46 @@
+ 
+     info->glExported = true;
+ 
++    std::optional<stream_renderer_image_layout> imageLayout;
++#ifdef __APPLE__
++    const auto& ci = info->imageCreateInfoShallow;
++    if (info->memory.sharedAllocation && ci.tiling == VK_IMAGE_TILING_LINEAR &&
++        ci.imageType == VK_IMAGE_TYPE_2D && ci.mipLevels == 1 && ci.arrayLayers == 1 &&
++        ci.samples == VK_SAMPLE_COUNT_1_BIT &&
++        (ci.format == VK_FORMAT_R8G8B8A8_UNORM || ci.format == VK_FORMAT_B8G8R8A8_UNORM)) {
++        VkImageSubresource subresource{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
++        VkSubresourceLayout queried{};
++        mDvk->vkGetImageSubresourceLayout(mDevice, info->image, &subresource, &queried);
++        stream_renderer_image_layout layout{};
++        layout.version = 1;
++        layout.struct_size = sizeof(layout);
++        layout.format = ci.format;
++        layout.tiling = ci.tiling;
++        layout.width = ci.extent.width;
++        layout.height = ci.extent.height;
++        layout.depth = ci.extent.depth;
++        layout.mip_levels = ci.mipLevels;
++        layout.array_layers = ci.arrayLayers;
++        layout.samples = ci.samples;
++        layout.usage = ci.usage;
++        layout.flags = ci.flags;
++        layout.row_pitch = queried.rowPitch;
++        layout.offset = queried.offset;
++        layout.subresource_size = queried.size;
++        layout.bind_offset = info->memory.bindOffset;
++        layout.allocation_size = info->memory.sharedAllocation->size();
++        layout.alignment = info->imageMemReqs.alignment;
++        memcpy(layout.device_uuid, mDeviceInfo.idProps.deviceUUID, 16);
++        memcpy(layout.driver_uuid, mDeviceInfo.idProps.driverUUID, 16);
++        imageLayout = layout;
++    }
++#endif
+     return VkColorBufferMemoryExport{
+         .handleInfo = *dupHandle,
+         .size = info->memory.size,
+         .linearTiling = info->imageCreateInfoShallow.tiling == VK_IMAGE_TILING_LINEAR,
+         .dedicatedAllocation = info->memory.dedicatedAllocation,
++        .imageLayout = imageLayout,
+     };
+ }
+ 
+--- a/host/common/include/gfxstream/host/external_object_manager.h
++++ b/host/common/include/gfxstream/host/external_object_manager.h
+@@ -25,6 +25,7 @@
+ #include "gfxstream/Compiler.h"
+ #include "gfxstream/ManagedDescriptor.h"
+ #include "gfxstream/ThreadAnnotations.h"
++#include "gfxstream/virtio-gpu-gfxstream-renderer-unstable.h"
+ 
+ // A global mapping from opaque host memory IDs to host virtual
+ // addresses/sizes.  This is so that the guest doesn't have to know the host
+@@ -121,6 +122,7 @@
+     uint32_t caching;
+     std::optional<VulkanInfo> vulkanInfoOpt;
+     uint64_t importedSize = 0;
++    std::optional<stream_renderer_image_layout> imageLayout;
+ };
+ 
+ using SyncDescriptorInfo = GenericDescriptorInfo;
+--- a/host/include/gfxstream/virtio-gpu-gfxstream-renderer-unstable.h
++++ b/host/include/gfxstream/virtio-gpu-gfxstream-renderer-unstable.h
+@@ -20,6 +20,21 @@
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
++
++// Limen local ABI v1. Single-plane linear images only; this is not a guessed
++// guest stride. Every offset refers to the exported allocation's first byte.
++struct stream_renderer_image_layout {
++    uint32_t version, struct_size;
++    uint32_t format, tiling, width, height, depth, mip_levels, array_layers;
++    uint32_t samples, usage, flags;
++    uint64_t row_pitch, offset, subresource_size, bind_offset;
++    uint64_t allocation_size, alignment;
++    uint8_t device_uuid[16], driver_uuid[16];
++};
++VG_EXPORT int stream_renderer_resource_get_image_layout(
++    uint32_t resource, struct stream_renderer_image_layout* layout);
++VG_EXPORT int stream_renderer_resource_set_image_layout(
++    uint32_t resource, const struct stream_renderer_image_layout* layout);
+ 
+ // Enables the host to control which memory types the guest will be allowed to map. For types not
+ // in the mask, the bits HOST_VISIBLE and HOST_COHERENT will be removed.

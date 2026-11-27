@@ -1,0 +1,97 @@
+#!/bin/sh
+# Native MoltenVK regressions from fxgl/steamac's host repros (Apache-2.0), pinned.
+# No VM, window, input or performance test. Links the given driver directly,
+# with Metal API validation in assert mode, and checks dyld loaded that driver.
+#   check-moltenvk-steamac-repros DRIVER_DIR NEW_RESULT_DIR
+# Expected on the patched driver (0039-0048): every listed case passes, except
+# known pre-existing gaps the script accepts by name (see report
+
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+driver=$(CDPATH='' cd -- "${1:?usage: check-moltenvk-steamac-repros DRIVER_DIR NEW_RESULT_DIR}" && pwd)
+out=${2:?choose a new result directory}
+steamac_commit=6ef3992d869e41291bb2841bef2e71ae318d2a02
+test ! -e "$out"
+mkdir -p "$out/bin" "$out/spv" "$out/logs"
+src=${LIMEN_STEAMAC_SOURCE_DIR:-"$root/build/upstream/steamac"}
+if test ! -d "$src/.git"; then
+    git init -q "$src"
+    git -C "$src" remote add origin https://github.com/fxgl/steamac.git
+fi
+git -C "$src" cat-file -e "$steamac_commit^{commit}" 2>/dev/null ||
+    git -C "$src" fetch -q --depth 1 origin "$steamac_commit"
+git -C "$src" -c advice.detachedHead=false checkout -q -f --detach "$steamac_commit"
+repro=$src/host/moltenvk/repro
+headers=${LIMEN_VULKAN_HEADERS:-"$root/build/upstream/moltenvk-utm/External/Vulkan-Headers/include"}
+test -f "$headers/vulkan/vulkan.h"
+cp "$driver/build.lock" "$out/build.lock"
+shasum -a 256 "$driver/libMoltenVK.dylib" > "$out/driver.sha256"
+export MVK_CONFIG_LOG_LEVEL=1 MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert
+unset DYLD_LIBRARY_PATH VK_ICD_FILENAMES VK_DRIVER_FILES
+for shader in "$repro"/shaders/*.vert "$repro"/shaders/*.geom "$repro"/shaders/*.frag; do
+    glslangValidator -V --quiet "$shader" -o "$out/spv/$(basename "$shader").spv"
+done
+for shader in "$repro"/shaders/*.comp; do
+    glslangValidator -V --quiet --target-env vulkan1.3 "$shader" -o "$out/spv/$(basename "$shader").spv"
+done
+for shader in "$repro"/shaders/*.spvasm; do
+    spirv-as --target-env vulkan1.0 "$shader" -o "$out/spv/$(basename "$shader" .spvasm).spv"
+done
+spirv-as --target-env vulkan1.3 "$repro/shaders/heap/dh_loop_header.spvasm" -o "$out/spv/dh_loop_header.spv"
+# Limen variant: the SSBO-array arrayLength word hits a pre-existing robust2
+# descriptor-array MSL error (patches/moltenvk/candidates/0025); keep the rest.
+glslangValidator -V --quiet --target-env vulkan1.3 "$root/tools/tests/moltenvk_tb_read_nosb.comp" -o "$out/spv/tb_read_nosb.comp.spv"
+mkdir -p "$out/multi-entry" "$out/wgsize"
+for env in vulkan1.0 vulkan1.3; do
+    for stage in vs:vert fs:frag cs:comp; do
+        glslangValidator -V --quiet --target-env $env -e "${stage%:*}_main" --source-entrypoint main \
+            "$repro/shaders/multi_entry/${stage%:*}.${stage#*:}" -o "$out/multi-entry/${stage%:*}.$env.spv"
+    done
+    spirv-link --target-env $env "$out/multi-entry/vs.$env.spv" "$out/multi-entry/fs.$env.spv" \
+        "$out/multi-entry/cs.$env.spv" -o "$out/multi-entry/multi_entry.$env.spv"
+done
+for shader in "$repro"/shaders/wgsize/*.spvasm; do
+    spirv-as --target-env vulkan1.3 "$shader" -o "$out/wgsize/$(basename "$shader" .spvasm).spv"
+done
+build() {
+    xcrun clang -arch arm64 -std=c11 -Wall -Werror -O1 -I"$headers" "$1" -L"$driver" -lMoltenVK \
+        -Wl,-rpath,"$driver" -o "$out/bin/$2"
+}
+for program in zero_init wgsize multi_entry invalid_usage vertex_input device_address queries; do
+    build "$repro/$program.c" "$program"
+done
+sed 's/"tb_read.comp.spv"/"tb_read_nosb.comp.spv"/' "$repro/texel_buffer.c" > "$out/texel_buffer.c"
+build "$out/texel_buffer.c" texel_buffer
+# dh_read.comp also reads an SSBO array length; robustBufferAccess2 hits the
+# same pre-existing descriptor-array error. Robust image access stays on.
+sed 's/\.robustBufferAccess2 = VK_TRUE, \.robustImageAccess2 = VK_TRUE, \.nullDescriptor = VK_TRUE/.robustBufferAccess2 = VK_FALSE, .robustImageAccess2 = VK_TRUE, .nullDescriptor = VK_TRUE/' \
+    "$repro/descriptor_heap.c" > "$out/descriptor_heap.c"
+! cmp -s "$repro/descriptor_heap.c" "$out/descriptor_heap.c"
+build "$out/descriptor_heap.c" descriptor_heap
+status=0
+run() {
+    name=$1
+    shift
+    if "$@" > "$out/logs/$name.log" 2>&1; then rc=0; else rc=$?; fi
+    printf '%s exit=%s ok=%s fail=%s\n' "$name" "$rc" "$(grep -c '^OK' "$out/logs/$name.log" || true)" \
+        "$(grep -c '^FAIL' "$out/logs/$name.log" || true)" | tee -a "$out/summary.txt"
+    ! grep -q 'MVK-BUILD-ERROR' "$out/logs/$name.log" || status=1
+}
+run zero_init "$out/bin/zero_init" "$out/spv"
+run wgsize "$out/bin/wgsize" "$out/wgsize"
+run multi_entry "$out/bin/multi_entry" "$out/multi-entry"
+run invalid_usage "$out/bin/invalid_usage" "$out/spv"
+run vertex_input "$out/bin/vertex_input" "$out/spv"
+run device_address "$out/bin/device_address" "$out/spv"
+run queries "$out/bin/queries" "$out/spv"
+run texel_buffer "$out/bin/texel_buffer" "$out/spv"
+run descriptor_heap "$out/bin/descriptor_heap" "$out/spv"
+# Accepted, pre-existing: instance-rate attributes with geometry-shader
+# emulation (steamac MoltenVK 0013, not adopted).
+grep -h '^FAIL' "$out"/logs/*.log | grep -v '^FAIL gs_zero_stride_instance:' > "$out/unexpected-failures.txt" || true
+test ! -s "$out/unexpected-failures.txt" || status=1
+DYLD_PRINT_LIBRARIES=1 "$out/bin/zero_init" "$out/spv" 2>&1 | grep -i -E 'moltenvk|spirv|libvulkan' > "$out/dyld.txt" || true
+grep -q "$driver/libMoltenVK.dylib" "$out/dyld.txt" || status=1
+! grep -v "$driver/libMoltenVK.dylib" "$out/dyld.txt" | grep -q -i -E 'moltenvk|libvulkan' || status=1
+test "$status" = 0 && printf 'STEAMAC_MOLTENVK_REPROS_OK\n' || printf 'STEAMAC_MOLTENVK_REPROS_FAILED\n'
+exit "$status"

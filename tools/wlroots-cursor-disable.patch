@@ -1,0 +1,38 @@
+From: Limen local backports
+Subject: [OPT-IN] wlroots: avoid repeated cursor disables
+Upstream: https://gitlab.freedesktop.org/wlroots/wlroots/-/merge_requests/5454
+Commit: 65197727e7965c0f1e9728092cfdcf4afbe3b691
+Checked: 2026-10-11; open, review questions kernel-side handling.
+Rebased onto 0.19.0 (upstream has since split the cursor helper).
+Keep opt-in while the kernel/compositor ownership discussion remains open.
+
+--- a/backend/drm/atomic.c
++++ b/backend/drm/atomic.c
+@@ -328,6 +328,7 @@
+ 			state->base->signal_point, state->out_fence_fd);
+ 		close(state->out_fence_fd);
+ 	}
++	crtc->cursor_disabled = !state->active || !drm_connector_is_cursor_visible(conn);
+ }
+ 
+ void drm_atomic_connector_rollback_commit(struct wlr_drm_connector_state *state) {
+@@ -470,7 +471,7 @@
+ 					atomic_add(atom, crtc->cursor->id,
+ 						crtc->cursor->props.hotspot_y, conn->cursor_hotspot_y);
+ 				}
+-			} else {
++			} else if (modeset || !crtc->cursor_disabled) {
+ 				plane_disable(atom, crtc->cursor);
+ 			}
+ 		}
+--- a/include/backend/drm/drm.h
++++ b/include/backend/drm/drm.h
+@@ -74,6 +74,8 @@
+ 	bool own_mode_id;
+ 	uint32_t mode_id;
+ 	uint32_t gamma_lut;
++	// Whether a successful atomic commit has disabled the cursor.
++	bool cursor_disabled;
+ 
+ 	// Legacy only
+ 	int legacy_gamma_size;

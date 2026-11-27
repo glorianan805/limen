@@ -1,0 +1,20 @@
+Subject: [PATCH] kk: allow explicit Warframe-only occlusion draw omission
+
+The Part 12 ship diagnostic attributed all 23 graphics waits (1818.979 ms)
+to precise occlusion. Queries cover 1-8 draws, not whole passes. Preserve
+statistics/XFB guards; omit an occlusion contribution only under a separate
+Warframe-only off-by-default policy. Native controls cover missing samples.
+Upstream checked 2026-10-26: Mesa main 34d9ed80fc65 and DXVK cbd2206d;
+no equivalent opt-in. Local MSC integration; no upstream submission.
+Assisted-by: LLM
+---
+--- a/src/kosmickrisp/vulkan/kk_msc.h
++++ b/src/kosmickrisp/vulkan/kk_msc.h
+@@ -21,6 +21,7 @@
+ struct kk_msc_device {
+    void *future_pool;
+    unsigned draw_skip_mode, draw_skip_wait_ms, draw_skip_min_frames;
++   bool draw_skip_occlusion;
+    uint32_t draw_frame_epoch;
+    VkSemaphore draw_frame_semaphore;
+    void *cache;

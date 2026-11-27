@@ -1,0 +1,96 @@
+Venus: return native buffer/image/view and memory-allocation errors.
+Upstream reviewed 2026-10-15: Mesa main 5f63d33f95d0fcd463d8f547f61de53b7d8e3748.
+MR !42501 is NAK for masking fatal renderer errors: per-device recovery needs
+separate device rings and protocol status. This patch does not mask ring errors
+or change protocol. Known recoverable creation calls wait for their host result,
+including cache hits; cached requirements do not prove that creation succeeded.
+Keep cache contents and existing caller cleanup, preserving the actual VkResult.
+Local correctness policy. Cost qualification remains quiet. Assisted-by: LLM
+
+--- a/src/virtio/vulkan/vn_buffer.c
++++ b/src/virtio/vulkan/vn_buffer.c
+@@ -265,9 +265,8 @@
+ 
+    /* Check size instead of entry->valid to be lock free */
+    if (buf->requirements.memory.memoryRequirements.size) {
+-      vn_async_vkCreateBuffer(dev->primary_ring, dev_handle, create_info,
+-                              NULL, &buf_handle);
+-      return VK_SUCCESS;
++      return vn_call_vkCreateBuffer(dev->primary_ring, dev_handle, create_info,
++                                     NULL, &buf_handle);
+    }
+ 
+    /* If cache miss or not cacheable, make synchronous call */
+@@ -495,8 +494,14 @@
+    vn_object_base_init(&view->base, VK_OBJECT_TYPE_BUFFER_VIEW, &dev->base);
+ 
+    VkBufferView view_handle = vn_buffer_view_to_handle(view);
+-   vn_async_vkCreateBufferView(dev->primary_ring, device, pCreateInfo, NULL,
+-                               &view_handle);
++   VkResult result = vn_call_vkCreateBufferView(dev->primary_ring, device,
++                                               pCreateInfo, NULL, &view_handle);
++   if (result != VK_SUCCESS) {
++      vn_object_base_fini(&view->base);
++      vk_free(alloc, view);
++      *pView = VK_NULL_HANDLE;
++      return vn_error(dev->instance, result);
++   }
+ 
+    *pView = view_handle;
+ 
+--- a/src/virtio/vulkan/vn_device_memory.c
++++ b/src/virtio/vulkan/vn_device_memory.c
+@@ -31,20 +31,8 @@
+ {
+    VkDevice dev_handle = vn_device_to_handle(dev);
+    VkDeviceMemory mem_handle = vn_device_memory_to_handle(mem);
+-   if (VN_PERF(NO_ASYNC_MEM_ALLOC)) {
+-      return vn_call_vkAllocateMemory(dev->primary_ring, dev_handle,
+-                                      alloc_info, NULL, &mem_handle);
+-   }
+-
+-   struct vn_ring_submit_command ring_submit;
+-   vn_submit_vkAllocateMemory(dev->primary_ring, 0, dev_handle, alloc_info,
+-                              NULL, &mem_handle, &ring_submit);
+-   if (!ring_submit.ring_seqno_valid)
+-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+-
+-   mem->bo_ring_seqno_valid = true;
+-   mem->bo_ring_seqno = ring_submit.ring_seqno;
+-   return VK_SUCCESS;
++   return vn_call_vkAllocateMemory(dev->primary_ring, dev_handle,
++                                   alloc_info, NULL, &mem_handle);
+ }
+ 
+ static inline void
+--- a/src/virtio/vulkan/vn_image.c
++++ b/src/virtio/vulkan/vn_image.c
+@@ -387,9 +387,8 @@
+    const bool cacheable = vn_image_get_image_reqs_key(dev, create_info, key);
+ 
+    if (cacheable && vn_image_init_reqs_from_cache(dev, img, key)) {
+-      vn_async_vkCreateImage(dev->primary_ring, device, create_info, NULL,
+-                             &image);
+-      return VK_SUCCESS;
++      return vn_call_vkCreateImage(dev->primary_ring, device, create_info, NULL,
++                                    &image);
+    }
+ 
+    result = vn_call_vkCreateImage(dev->primary_ring, device, create_info,
+@@ -830,8 +829,14 @@
+    view->image = img;
+ 
+    VkImageView view_handle = vn_image_view_to_handle(view);
+-   vn_async_vkCreateImageView(dev->primary_ring, device, pCreateInfo, NULL,
+-                              &view_handle);
++   VkResult result = vn_call_vkCreateImageView(dev->primary_ring, device,
++                                              pCreateInfo, NULL, &view_handle);
++   if (result != VK_SUCCESS) {
++      vn_object_base_fini(&view->base);
++      vk_free(alloc, view);
++      *pView = VK_NULL_HANDLE;
++      return vn_error(dev->instance, result);
++   }
+ 
+    *pView = view_handle;
+ 

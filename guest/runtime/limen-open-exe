@@ -1,0 +1,98 @@
+#!/bin/sh
+# Launch a Windows program picked from the desktop or file manager.
+#
+# A file manager reports nothing when a program fails to start, so a bad
+# launch would be indistinguishable from a game that closed itself. This
+# wrapper keeps every run's log. The launch-scoped diagnostics adapter reports
+# fatal exits to the Mac; it never leaves a terminal over the guest desktop.
+set -u
+
+target=${1:-}
+if test -z "$target"; then
+    echo "usage: limen-open-exe <program.exe> [arguments...]" >&2
+    exit 2
+fi
+shift || true
+
+case "$target" in
+    /*) ;;
+    *) target="$(pwd)/$target" ;;
+esac
+
+if ! test -f "$target"; then
+    echo "program not found: $target" >&2
+    exit 1
+fi
+
+name=$(basename "$target" | sed -e 's/\.[Ee][Xx][Ee]$//' -e 's/\.[Mm][Ss][Ii]$//')
+slug=$(printf '%s' "$name" | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^-*//;s/-*$//')
+test -n "$slug" || slug=program
+
+# Key the prefix to the directory holding the program. A game's installer and
+# the program it installs then share one prefix, while a different game keeps
+# its own saves, registry and shader cache.  This is deliberately in the
+# logged-in user's data directory, never in a root-owned global tree.
+prefix_key=$(printf '%s' "$(dirname "$target")" | md5sum | cut -c1-12)
+user_home=${HOME:-/home/limen}
+user_data_root=${XDG_DATA_HOME:-"$user_home/.local/share"}/limen
+user_cache_root=${XDG_CACHE_HOME:-"$user_home/.cache"}/limen
+prefix="$user_data_root/proton-prefixes/$slug-$prefix_key"
+steam_prefix=$(python3 -I /usr/local/bin/limen-steam-prefix "$target")
+if test -n "$steam_prefix"; then
+    SteamAppId=$(printf '%s\n' "$steam_prefix" | head -n 1)
+    prefix=$(printf '%s\n' "$steam_prefix" | tail -n 1)
+    export SteamAppId
+fi
+
+# Limen.app points this at its log share (/mnt/mac/Shared/LimenLogs) so the
+# logs land on the Mac as they are written.
+log_dir="${LIMEN_GAME_LOG_DIR:-$user_cache_root/games}"
+mkdir -p "$log_dir" "$prefix"
+log="$log_dir/$slug.log"
+
+# Limen.app turns on Proton's log (PROTON_LOG=-fex) unless Settings > Advanced >
+# Game logs is Minimal. Proton names its file after the Steam app id, which
+# is the same for every program here and is deleted at each launch, so give
+# every run its own directory and keep the newest 20 per program.
+proton_log=
+if test -n "${PROTON_LOG:-}" && test "${PROTON_LOG}" != 0; then
+    proton_base="${PROTON_LOG_DIR:-/mnt/mac/Shared/LimenLogs/proton}"
+    run_dir="$proton_base/$slug/$(date -u '+%Y%m%dT%H%M%SZ')-$$"
+    mkdir -p "$run_dir"
+    export PROTON_LOG_DIR="$run_dir"
+    proton_log="$run_dir/steam-${SteamAppId:-480}.log"
+    ls -1d "$proton_base/$slug"/*/ 2>/dev/null | sort | head -n -20 | xargs -r rm -rf
+fi
+
+{
+    echo "=== $(date -u '+%Y-%m-%dT%H:%M:%SZ') ==="
+    echo "program: $target"
+    echo "prefix:  $prefix"
+    test -z "$steam_prefix" || echo "LIMEN_STEAM_PREFIX_REUSED:appid=$SteamAppId"
+    test -z "$proton_log" || echo "proton log: $proton_log"
+    echo
+} >>"$log"
+
+STEAM_COMPAT_DATA_PATH="$prefix" \
+    python3 -I /usr/local/bin/limen-run-logged "$log" proton-run "$target" "$@"
+status=$?
+echo "LIMEN_GAME_EXIT:status=$status" >>"$log"
+
+if test "$status" != 0 && test -n "$proton_log" && test -f "$proton_log"; then
+    if python3 -I /usr/local/bin/limen-run-logged "$log" \
+        python3 -I /usr/local/bin/limen-deps "$prefix" --offer --program "$target" \
+        --log "$proton_log" --appid "${SteamAppId:-}"; then
+        :
+    else
+        deps_status=$?
+        if test "$deps_status" = 10; then
+            cp "$proton_log" "$proton_log.before-dependencies"
+            LIMEN_DEPS_RELAUNCH=1 STEAM_COMPAT_DATA_PATH="$prefix" \
+                python3 -I /usr/local/bin/limen-run-logged "$log" proton-run "$target" "$@"
+            status=$?
+            echo "LIMEN_GAME_RELAUNCH_EXIT:status=$status" >>"$log"
+        fi
+    fi
+fi
+
+exit "$status"

@@ -1,0 +1,58 @@
+From: Limen local patch
+Subject: [PATCH] venus: let a process name its host driver lane
+
+Limen runs one host renderer worker per guest context. When
+VN_LIMEN_HOST_LANE is set, name the context "limen-lane=<lane>" through
+VIRTGPU_CONTEXT_PARAM_DEBUG_NAME so the host loads that Vulkan driver
+(MoltenVK or KosmicKrisp) for this process only. Unset keeps the kernel's
+default name and the session driver. Pairs with Limen's virglrenderer patch
+0022 (ADR 0006 phase 2).
+
+Upstream checked 2026-10-12: Venus doesn't set a debug name; no MR found.
+
+Assisted-by: LLM
+---
+--- a/src/virtio/vulkan/vn_renderer_virtgpu.c
++++ b/src/virtio/vulkan/vn_renderer_virtgpu.c
+@@ -5,6 +5,8 @@
+ 
+ #include <errno.h>
+ #include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
+@@ -138,7 +140,14 @@
+ static int
+ virtgpu_ioctl_context_init(struct virtgpu *gpu, uint32_t capset_id)
+ {
+-   struct drm_virtgpu_context_set_param ctx_set_params[3] = {
++   /* Limen: name the context "limen-lane=<lane>" so the host renderer
++    * worker loads that Vulkan driver for this process only. */
++   char debug_name[64];
++   const char *lane = getenv("VN_LIMEN_HOST_LANE");
++   if (lane && lane[0])
++      snprintf(debug_name, sizeof(debug_name), "limen-lane=%s", lane);
++
++   struct drm_virtgpu_context_set_param ctx_set_params[4] = {
+       {
+          .param = VIRTGPU_CONTEXT_PARAM_CAPSET_ID,
+          .value = capset_id,
+@@ -150,11 +159,15 @@
+       {
+          .param = VIRTGPU_CONTEXT_PARAM_POLL_RINGS_MASK,
+          .value = 0, /* don't generate drm_events on fence signaling */
++      },
++      {
++         .param = VIRTGPU_CONTEXT_PARAM_DEBUG_NAME,
++         .value = (uintptr_t)debug_name,
+       },
+    };
+ 
+    struct drm_virtgpu_context_init args = {
+-      .num_params = ARRAY_SIZE(ctx_set_params),
++      .num_params = ARRAY_SIZE(ctx_set_params) - !(lane && lane[0]),
+       .ctx_set_params = (uintptr_t)&ctx_set_params,
+    };
+ 

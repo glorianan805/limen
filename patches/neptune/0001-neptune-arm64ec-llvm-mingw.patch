@@ -1,0 +1,165 @@
+From: Limen build integration <limen@example.invalid>
+Subject: [PATCH] neptune: make LLVM-mingw ARM64EC builds target-aware
+
+LLVM-mingw's ARM64EC target deliberately retains the x86-64 compatibility
+predefines expected by Windows headers, but identifies its native execution
+architecture with `__arm64ec__`. Mesa's architecture detector consequently
+selected SSE helpers and tried to compile x86 intrinsics for ARM64EC.
+
+Keep the compiler's compatibility macros intact for system headers; teach
+Mesa's own detector and Neptune's x86-specific ring checks that
+`__arm64ec__` is AArch64 and not x86-64. Also include the standard definition
+of `NULL` where its inline helper uses it. The ring head stays const during
+normal use but receives its required one-time initialization through an
+explicit mutable view of the newly allocated shared mapping.
+
+The Limen DXMT lane is D3D10/11-only. Make the unused Neptune D3D12
+module optional so this build does not pull unrelated D3D12 code into the
+artifact set.
+
+---
+meson.options                 |  6 ++++++
+ src/util/detect_arch.h        | 10 +++++-----
+ src/util/os_misc.h            |  1 +
+ src/virtio/neptune/meson.build | 24 +++++++++++++-----------
+ src/virtio/neptune/nptunix/nptunix_pe.c | 2 +-
+ src/virtio/neptune/npt_ring.c |  8 ++++----
+ 6 files changed, 29 insertions(+), 22 deletions(-)
+
+Assisted-by: LLM
+
+diff --git a/meson.options b/meson.options
+--- a/meson.options
++++ b/meson.options
+@@ -240,6 +240,12 @@ option(
+   value : true,
+   description : 'Target the Wine PE backend (uses the unixlib bridge); when false, target native Windows.',
+ )
++option(
++  'npt_d3d12',
++  type : 'boolean',
++  value : true,
++  description : 'Build the Neptune D3D12 PE DLL alongside D3D11 and DXGI.',
++)
+ option(
+   'npt_umd',
+   type : 'combo',
+diff --git a/src/virtio/neptune/meson.build b/src/virtio/neptune/meson.build
+--- a/src/virtio/neptune/meson.build
++++ b/src/virtio/neptune/meson.build
+@@ -148,15 +148,17 @@ if npt_is_windows
+     install : true,
+   )
+ 
+-  libd3d12_npt = shared_library(
+-    'd3d12',
+-    [npt_common_src, files('npt_entry_d3d12.c')],
+-    include_directories : npt_incs,
+-    dependencies : npt_deps,
+-    c_args : npt_c_args,
+-    vs_module_defs : 'd3d12.def',
+-    name_prefix : '',
+-    gnu_symbol_visibility : 'hidden',
+-    install : true,
+-  )
++  if get_option('npt_d3d12')
++    libd3d12_npt = shared_library(
++      'd3d12',
++      [npt_common_src, files('npt_entry_d3d12.c')],
++      include_directories : npt_incs,
++      dependencies : npt_deps,
++      c_args : npt_c_args,
++      vs_module_defs : 'd3d12.def',
++      name_prefix : '',
++      gnu_symbol_visibility : 'hidden',
++      install : true,
++    )
++  endif
+ endif
+
+diff --git a/src/util/detect_arch.h b/src/util/detect_arch.h
+--- a/src/util/detect_arch.h
++++ b/src/util/detect_arch.h
+@@ -61,5 +61,5 @@
+-#if defined(__x86_64__) /* gcc */ || \
+-    ((defined(_M_X64) || defined(_M_AMD64)) && !defined(_M_ARM64EC)) /* msvc */ || \
+-    defined(__x86_64) /* Sun cc */
++#if (defined(__x86_64__) && !defined(__arm64ec__)) /* gcc */ || \
++    ((defined(_M_X64) || defined(_M_AMD64)) && !defined(_M_ARM64EC) && !defined(__arm64ec__)) /* msvc */ || \
++    (defined(__x86_64) && !defined(__arm64ec__)) /* Sun cc */
+ #define DETECT_ARCH_X86_64 1
+ #endif
+@@ -90,7 +90,7 @@
+-#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
++#if defined(__aarch64__) || defined(__arm64ec__) || defined(_M_ARM64) || defined(_M_ARM64EC)
+ #define DETECT_ARCH_AARCH64 1
+ #endif
+ 
+-#if defined(_M_ARM64EC)
++#if defined(__arm64ec__) || defined(_M_ARM64EC)
+ #define DETECT_ARCH_ARM64EC 1
+ #endif
+diff --git a/src/util/os_misc.h b/src/util/os_misc.h
+--- a/src/util/os_misc.h
++++ b/src/util/os_misc.h
+@@ -34,6 +34,7 @@
+ #define _OS_MISC_H_
+ 
+ #include <stdint.h>
++#include <stddef.h>
+ #include <stdbool.h>
+ 
+ #include "util/detect.h"
+diff --git a/src/virtio/neptune/nptunix/nptunix_pe.c b/src/virtio/neptune/nptunix/nptunix_pe.c
+--- a/src/virtio/neptune/nptunix/nptunix_pe.c
++++ b/src/virtio/neptune/nptunix/nptunix_pe.c
+@@ -9,7 +9,7 @@
+ 
+ #include <windows.h>
+ 
+-BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void *reserved);
++__declspec(dllexport) BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void *reserved);
+ 
+ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void *reserved)
+ {
+    (void)inst;
+    (void)reason;
+diff --git a/src/virtio/neptune/npt_ring.c b/src/virtio/neptune/npt_ring.c
+--- a/src/virtio/neptune/npt_ring.c
++++ b/src/virtio/neptune/npt_ring.c
+@@ -16,7 +16,7 @@
+ #include "util/os_time.h"
+ #endif
+ 
+-#if defined(__x86_64__) || defined(__i386__)
++#if (defined(__x86_64__) || defined(__i386__)) && !defined(__arm64ec__) && !defined(_M_ARM64EC)
+ #include <cpuid.h> /* __cpuid: detect x86-on-non-x86 translators (FEX/TCG) */
+ #endif
+ 
+@@ -74,7 +74,7 @@ npt_detect_wc_atomic_ok(void)
+     * faults on any wait that outlives the watchdog threshold.  Disable it;
+     * the watchdog degrades to a no-op, as on the x86-emulation path. */
+    return 0;
+-#elif defined(__x86_64__) || defined(__i386__)
++#elif (defined(__x86_64__) || defined(__i386__)) && !defined(__arm64ec__) && !defined(_M_ARM64EC)
+    unsigned a, b, c, d;
+ 
+    /* No hypervisor/emulator present bit -> bare-metal x86 -> atomics fine. */
+@@ -240,7 +240,7 @@ npt_ring_store_tail(struct npt_ring *ring)
+     * each other: the guest skips the notify and the host stays parked.
+     * seq_cst (STLR) supplies the required Dekker ordering. */
+ #if (defined(__x86_64__) || defined(__i386__)) && \
+-    __has_builtin(__builtin_ia32_sfence)
++    !defined(__arm64ec__) && !defined(_M_ARM64EC) && __has_builtin(__builtin_ia32_sfence)
+    __builtin_ia32_sfence();
+    atomic_store_explicit(ring->tail, ring->cur, memory_order_relaxed);
+ #elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)) && \
+@@ -1474,7 +1474,7 @@ npt_ring_create(struct npt_device *device,
+    ring->direct_size = layout->buffer_size >> NPT_RING_DIRECT_ORDER;
+    assert(ring->direct_size);
+ 
+-   atomic_store_explicit(ring->head, 0, memory_order_relaxed);
++   atomic_store_explicit((volatile atomic_uint *)ring->head, 0, memory_order_relaxed);
+    atomic_store_explicit(ring->tail, 0, memory_order_relaxed);
+    atomic_store_explicit(ring->status, 0, memory_order_relaxed);
+ 

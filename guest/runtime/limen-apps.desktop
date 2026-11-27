@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Apps
+Exec=/usr/local/bin/limen-apps
+Icon=applications-all
+NoDisplay=true
+StartupWMClass=limen-apps

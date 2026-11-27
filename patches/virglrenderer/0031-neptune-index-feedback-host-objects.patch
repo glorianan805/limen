@@ -1,0 +1,465 @@
+From: Limen local patches
+Subject: [PATCH] neptune: index feedback entries by host object
+
+Avoid walking every registered query on End/Signal. Resolve host objects at
+registration, retry only unresolved creates, and keep pointer reuse safe.
+Add a backend-independent regression with 10,000 queries and lifecycle cases.
+
+Upstream checked 2026-10-20: virglrenderer !1627 and public discussions;
+utmapp macos-next still scans. No matching upstream fix found.
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1627
+
+Assisted-by: LLM
+---
+diff --git a/src/neptune/npt_feedback.c b/src/neptune/npt_feedback.c
+--- a/src/neptune/npt_feedback.c
++++ b/src/neptune/npt_feedback.c
+@@ -47,6 +47,58 @@
+    return *(const uint64_t *)a == *(const uint64_t *)b;
+ }
+ 
++/* Caller holds feedback.mutex. A reused COM pointer may already name a
++ * newer entry; retiring the older registration must not erase that index. */
++static void
++feedback_unbind_host_locked(struct npt_feedback_state *st,
++                            struct npt_feedback_entry *entry)
++{
++   if (entry->host_obj) {
++      struct hash_entry *e =
++         _mesa_hash_table_search(st->by_host, entry->host_obj);
++      if (e && e->data == entry)
++         _mesa_hash_table_remove(st->by_host, e);
++   }
++   entry->host_obj = NULL;
++   list_delinit(&entry->unresolved_head);
++}
++
++static void
++feedback_bind_host_locked(struct npt_feedback_state *st,
++                          struct npt_feedback_entry *entry, void *host)
++{
++   feedback_unbind_host_locked(st, entry);
++   entry->host_obj = host;
++   if (!host || !_mesa_hash_table_insert(st->by_host, host, entry))
++      list_addtail(&entry->unresolved_head, &st->unresolved);
++}
++
++/* Registration normally resolves the object once. Only cross-ring creates
++ * that haven't reached the object table (or an index OOM) need a retry.
++ * IUNKNOWN lookup takes object_mutex, but never waits for another ring.
++ * Release drops object_mutex before feedback_unregister, so the existing
++ * feedback -> object lock order is preserved here. */
++static struct npt_feedback_entry *
++feedback_find_host_locked(struct npt_context *ctx, void *host)
++{
++   struct npt_feedback_state *st = &ctx->feedback;
++   struct hash_entry *e = _mesa_hash_table_search(st->by_host, host);
++   if (e)
++      return e->data;
++
++   list_for_each_entry_safe(struct npt_feedback_entry, entry,
++                            &st->unresolved, unresolved_head) {
++      void *resolved = npt_context_lookup_object(
++         ctx, NULL, entry->obj_id, NPT_OBJECT_TYPE_IUNKNOWN);
++      if (!resolved)
++         continue;
++      feedback_bind_host_locked(st, entry, resolved);
++      if (resolved == host)
++         return entry;
++   }
++   return NULL;
++}
++
+ void
+ npt_feedback_init(struct npt_context *ctx)
+ {
+@@ -54,23 +106,33 @@
+    memset(st, 0, sizeof(*st));
+    mtx_init(&st->mutex, mtx_plain);
+    list_inithead(&st->pending);
++   list_inithead(&st->unresolved);
+    st->table = _mesa_hash_table_create(NULL, fb_hash_u64, fb_equal_u64);
++   st->by_host = _mesa_pointer_hash_table_create(NULL);
++   if (!st->table || !st->by_host) {
++      _mesa_hash_table_destroy(st->table, NULL);
++      _mesa_hash_table_destroy(st->by_host, NULL);
++      st->table = st->by_host = NULL;
++      npt_log("feedback: OOM creating registry indexes");
++   }
+ }
+ 
+ void
+ npt_feedback_fini(struct npt_context *ctx)
+ {
+    struct npt_feedback_state *st = &ctx->feedback;
+-   if (!st->table)
+-      return;
+-
+    mtx_lock(&st->mutex);
+-   hash_table_foreach(st->table, e) {
+-      free(e->data);
++   if (st->table) {
++      hash_table_foreach(st->table, e) {
++         feedback_unbind_host_locked(st, e->data);
++         free(e->data);
++      }
+    }
+    _mesa_hash_table_destroy(st->table, NULL);
+-   st->table = NULL;
++   _mesa_hash_table_destroy(st->by_host, NULL);
++   st->table = st->by_host = NULL;
+    list_inithead(&st->pending);
++   list_inithead(&st->unresolved);
+    st->pending_count = 0;
+    mtx_unlock(&st->mutex);
+    mtx_destroy(&st->mutex);
+@@ -102,15 +164,12 @@
+                                        uint8_t type)
+ {
+    struct npt_feedback_state *st = &ctx->feedback;
+-   if (!st->table || !host_obj)
++   if (!st->by_host || !host_obj)
+       return NULL;
+ 
+-   hash_table_foreach(st->table, e) {
+-      struct npt_feedback_entry *entry = e->data;
+-      if (entry->type == type && entry->host_obj == host_obj)
+-         return entry;
+-   }
+-   return NULL;
++   struct hash_entry *e = _mesa_hash_table_search(st->by_host, host_obj);
++   struct npt_feedback_entry *entry = e ? e->data : NULL;
++   return entry && entry->type == type ? entry : NULL;
+ }
+ 
+ void
+@@ -159,11 +218,11 @@
+        * Clear type-specific fields so a stale resolve from the
+        * previous registration can't leak through. */
+       npt_feedback_clear_pending_locked(ctx, entry);
++      feedback_unbind_host_locked(st, entry);
+       entry->type = type;
+       entry->fb_res_id = fb_res_id;
+       entry->fb_offset = fb_offset;
+       entry->slot_size = slot_size;
+-      entry->host_obj = NULL;
+       entry->host_ctx = NULL;
+       entry->cookie = 0;
+       entry->version = 0;
+@@ -189,7 +248,12 @@
+    entry->fb_offset = fb_offset;
+    entry->slot_size = slot_size;
+    list_inithead(&entry->pending_head);
+-   _mesa_hash_table_insert(st->table, &entry->obj_id, entry);
++   list_inithead(&entry->unresolved_head);
++   if (!_mesa_hash_table_insert(st->table, &entry->obj_id, entry)) {
++      free(entry);
++      mtx_unlock(&st->mutex);
++      return NULL;
++   }
+    /* Keep mutex held: caller sets type-specific fields. */
+    return entry;
+ }
+@@ -208,6 +272,7 @@
+    if (e) {
+       struct npt_feedback_entry *entry = e->data;
+       npt_feedback_clear_pending_locked(ctx, entry);
++      feedback_unbind_host_locked(st, entry);
+       _mesa_hash_table_remove(st->table, e);
+       free(entry);
+    }
+@@ -365,6 +430,8 @@
+    if (!entry)
+       return;
+    /* Mutex held by register_locked. */
++   feedback_bind_host_locked(&ctx->feedback, entry,
++      npt_context_lookup_object(ctx, NULL, query_id, NPT_OBJECT_TYPE_IUNKNOWN));
+    entry->cookie = query_data_size;
+    entry->version = 0;
+    entry->persistent = false;
+@@ -382,26 +449,9 @@
+       return;
+ 
+    npt_feedback_state_lock(ctx);
+-   /* Linear scan: registered query counts are small in practice. */
+-   struct npt_feedback_entry *match = NULL;
+-   hash_table_foreach(ctx->feedback.table, e) {
+-      struct npt_feedback_entry *entry = e->data;
+-      if (entry->type != NPT_FEEDBACK_TYPE_QUERY)
+-         continue;
+-      if (entry->host_obj == host_query) {
+-         match = entry;
+-         break;
+-      }
+-      /* Resolve host_obj from guest_id on first encounter. */
+-      if (!entry->host_obj) {
+-         entry->host_obj = npt_context_lookup_object(
+-            ctx, NULL, entry->obj_id, NPT_OBJECT_TYPE_IUNKNOWN);
+-         if (entry->host_obj == host_query) {
+-            match = entry;
+-            break;
+-         }
+-      }
+-   }
++   struct npt_feedback_entry *match = feedback_find_host_locked(ctx, host_query);
++   if (match && match->type != NPT_FEEDBACK_TYPE_QUERY)
++      match = NULL;
+    if (match) {
+       if (!match->host_ctx)
+          match->host_ctx = host_ctx;
+@@ -459,9 +509,10 @@
+       sizeof(struct npt_d3d11_fence_feedback_slot));
+    if (!entry)
+       return;
++   feedback_bind_host_locked(&ctx->feedback, entry,
++      npt_context_lookup_object(ctx, NULL, fence_id, NPT_OBJECT_TYPE_IUNKNOWN));
+    /* Persistent: the entry stays for the fence's lifetime; each
+-    * Signal-driven poll updates the slot in place.  host_obj is
+-    * resolved lazily on first Signal. */
++    * Signal-driven poll updates the slot in place. */
+    entry->persistent = true;
+    npt_feedback_state_unlock(ctx);
+ }
+@@ -474,35 +525,9 @@
+       return;
+ 
+    npt_feedback_state_lock(ctx);
+-   /* Fast path: entry's host_obj already resolved (every Signal
+-    * after the first hits this).  Both fence types share one host
+-    * pointer namespace, so scan for either. */
+-   struct npt_feedback_entry *entry = NULL;
+-   hash_table_foreach(ctx->feedback.table, e) {
+-      struct npt_feedback_entry *cand = e->data;
+-      if (npt_feedback_type_is_fence(cand->type) &&
+-          cand->host_obj == host_fence) {
+-         entry = cand;
+-         break;
+-      }
+-   }
+-   if (!entry) {
+-      /* First-time resolve: fence registered before any Signal hasn't
+-       * had host_obj cached.  Walk fence entries with NULL host_obj
+-       * and bind via the object table.  Linear scan; fence counts are
+-       * small. */
+-      hash_table_foreach(ctx->feedback.table, e) {
+-         struct npt_feedback_entry *cand = e->data;
+-         if (!npt_feedback_type_is_fence(cand->type) || cand->host_obj)
+-            continue;
+-         cand->host_obj = npt_context_lookup_object(
+-            ctx, NULL, cand->obj_id, NPT_OBJECT_TYPE_IUNKNOWN);
+-         if (cand->host_obj == host_fence) {
+-            entry = cand;
+-            break;
+-         }
+-      }
+-   }
++   struct npt_feedback_entry *entry = feedback_find_host_locked(ctx, host_fence);
++   if (entry && !npt_feedback_type_is_fence(entry->type))
++      entry = NULL;
+    /* A fence the host has seen rewind owes no further polls: the guest
+     * reads such a fence over the wire rather than from the slot. */
+    const bool armed = entry && !entry->rewound;
+diff --git a/src/neptune/npt_feedback.h b/src/neptune/npt_feedback.h
+--- a/src/neptune/npt_feedback.h
++++ b/src/neptune/npt_feedback.h
+@@ -96,6 +96,7 @@
+    bool pending;
+    bool rewound;
+    struct list_head pending_head;
++   struct list_head unresolved_head;
+ };
+ 
+ /* Per-context feedback state, embedded in npt_context.  One mutex
+@@ -106,6 +107,8 @@
+ struct npt_feedback_state {
+    mtx_t mutex;
+    struct hash_table *table;       /* obj_id -> npt_feedback_entry */
++   struct hash_table *by_host;     /* host_obj -> npt_feedback_entry */
++   struct list_head unresolved;    /* entries whose object isn't registered yet */
+ 
+    struct list_head pending;
+    uint32_t pending_count;
+diff --git a/tests/meson.build b/tests/meson.build
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -119,6 +119,13 @@
+ endif
+ 
+ if with_neptune
++   # Compile the real feedback code against a mock object table. This test
++   # needs neither a render-server process nor a working graphics backend.
++   feedback_test = executable('test_neptune_feedback',
++      ['test_neptune_feedback.c', '../src/neptune/npt_feedback.c'],
++      dependencies: [libvirgl_dep, virgl_depends, drm_uapi_dep])
++   test('test_neptune_feedback', feedback_test)
++
+    neptune_test_depends = [
+       libvirglrenderer_dep,
+    ]
+diff --git a/tests/test_neptune_feedback.c b/tests/test_neptune_feedback.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_neptune_feedback.c
+@@ -0,0 +1,162 @@
++/* SPDX-License-Identifier: MIT
++ * Exercise the production feedback implementation with a mock object table.
++ * No D3D backend, render server, or GPU is needed.
++ */
++#include "config.h"
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <time.h>
++#include "neptune/npt_context.h"
++#include "neptune/npt_feedback.h"
++#include "neptune/npt_profile.h"
++#include "neptune/npt_transport_defs.h"
++
++#define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); abort(); } } while (0)
++static unsigned lookups, notifications;
++
++void *
++npt_context_lookup_object(struct npt_context *ctx, struct npt_cs_decoder *dec,
++                          uint64_t id, npt_object_type expected)
++{
++   (void)dec;
++   CHECK(expected == NPT_OBJECT_TYPE_IUNKNOWN);
++   lookups++;
++   struct hash_entry *e = _mesa_hash_table_search(ctx->object_table, &id);
++   return e ? e->data : NULL;
++}
++
++void
++npt_context_notify_rings_feedback(struct npt_context *ctx)
++{
++   /* End/Signal must not take ring locks while holding feedback.mutex. */
++   CHECK(mtx_trylock(&ctx->feedback.mutex) == thrd_success);
++   mtx_unlock(&ctx->feedback.mutex);
++   notifications++;
++}
++
++uint64_t
++npt_profile_now_ns(void)
++{
++   struct timespec ts;
++   timespec_get(&ts, TIME_UTC);
++   return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
++}
++
++void
++npt_log(const char *fmt, ...)
++{
++   va_list args;
++   va_start(args, fmt);
++   vfprintf(stderr, fmt, args);
++   va_end(args);
++}
++
++static uint32_t hash_id(const void *p) { return (uint32_t)*(const uint64_t *)p; }
++static bool equal_id(const void *a, const void *b) { return *(const uint64_t *)a == *(const uint64_t *)b; }
++
++static struct npt_feedback_entry *
++entry(struct npt_context *ctx, uint64_t id)
++{
++   return npt_feedback_lookup_locked(ctx, id);
++}
++
++int main(void)
++{
++   enum { COUNT = 10000, EXTRA = 16 };
++   uint64_t ids[COUNT + EXTRA];
++   unsigned char hosts[COUNT + EXTRA];
++   struct npt_context ctx = {0};
++   ctx.object_table = _mesa_hash_table_create(NULL, hash_id, equal_id);
++   CHECK(ctx.object_table);
++   npt_feedback_init(&ctx);
++   CHECK(ctx.feedback.table && ctx.feedback.by_host);
++   for (unsigned i = 0; i < COUNT + EXTRA; i++) ids[i] = i + 1;
++   for (unsigned i = 0; i < COUNT; i++) {
++      CHECK(_mesa_hash_table_insert(ctx.object_table, &ids[i], &hosts[i]));
++      npt_feedback_query_register(&ctx, ids[i], 1, 0, 4);
++   }
++   CHECK(lookups == COUNT);
++   CHECK(ctx.feedback.by_host->entries == COUNT);
++   CHECK(list_is_empty(&ctx.feedback.unresolved));
++   uint64_t start = npt_profile_now_ns();
++   for (unsigned i = 0; i < COUNT; i++) {
++      npt_feedback_query_mark_end(&ctx, &ctx, &hosts[i]);
++      CHECK(entry(&ctx, ids[i])->pending);
++      CHECK(entry(&ctx, ids[i])->host_ctx == &ctx);
++      CHECK(npt_feedback_lookup_by_host_obj_locked(&ctx, &hosts[i], NPT_FEEDBACK_TYPE_QUERY) == entry(&ctx, ids[i]));
++      CHECK(!npt_feedback_lookup_by_host_obj_locked(&ctx, &hosts[i], NPT_FEEDBACK_TYPE_FENCE));
++   }
++   CHECK(lookups == COUNT); /* No lazy object-table scans on resolved End. */
++   CHECK(ctx.feedback.pending_count == COUNT && notifications == COUNT);
++   printf("10000 registered queries, 10000 End calls: %.3f ms; extra object lookups=0\n",
++          (npt_profile_now_ns() - start) / 1000000.0);
++
++   /* A freed host pointer can be reused before an older feedback entry is
++    * retired. Unregistering the old id must not remove the newer binding. */
++   CHECK(_mesa_hash_table_insert(ctx.object_table, &ids[COUNT], &hosts[5]));
++   npt_feedback_query_register(&ctx, ids[COUNT], 1, 0, 4);
++   npt_feedback_unregister(&ctx, ids[5]);
++   CHECK(!entry(&ctx, ids[5]));
++   CHECK(npt_feedback_lookup_by_host_obj_locked(&ctx, &hosts[5], NPT_FEEDBACK_TYPE_QUERY) == entry(&ctx, ids[COUNT]));
++   npt_feedback_query_mark_end(&ctx, &ctx, &hosts[5]);
++   CHECK(entry(&ctx, ids[COUNT])->pending);
++
++   /* Ordinary unregister followed by pointer reuse. */
++   npt_feedback_unregister(&ctx, ids[6]);
++   CHECK(!npt_feedback_lookup_by_host_obj_locked(&ctx, &hosts[6], NPT_FEEDBACK_TYPE_QUERY));
++   CHECK(_mesa_hash_table_insert(ctx.object_table, &ids[COUNT + 1], &hosts[6]));
++   npt_feedback_query_register(&ctx, ids[COUNT + 1], 1, 0, 4);
++   npt_feedback_query_mark_end(&ctx, &ctx, &hosts[6]);
++   CHECK(entry(&ctx, ids[COUNT + 1])->pending);
++
++   /* Re-registration resets pending state and removes the old host key. */
++   CHECK(_mesa_hash_table_insert(ctx.object_table, &ids[7], &hosts[COUNT + 2]));
++   npt_feedback_query_register(&ctx, ids[7], 2, 16, 8);
++   CHECK(!entry(&ctx, ids[7])->pending && !entry(&ctx, ids[7])->host_ctx);
++   CHECK(!npt_feedback_lookup_by_host_obj_locked(&ctx, &hosts[7], NPT_FEEDBACK_TYPE_QUERY));
++   npt_feedback_query_mark_end(&ctx, &ctx, &hosts[COUNT + 2]);
++   CHECK(entry(&ctx, ids[7])->pending && entry(&ctx, ids[7])->cookie == 8);
++
++   /* A cross-ring Create can reach the object table after registration. */
++   uint64_t late = ids[COUNT + 3];
++   npt_feedback_query_register(&ctx, late, 1, 0, 4);
++   CHECK(!list_is_empty(&ctx.feedback.unresolved));
++   npt_feedback_query_mark_end(&ctx, &ctx, &hosts[COUNT + 3]);
++   CHECK(!entry(&ctx, late)->pending);
++   CHECK(_mesa_hash_table_insert(ctx.object_table, &ids[COUNT + 3], &hosts[COUNT + 3]));
++   npt_feedback_query_mark_end(&ctx, &ctx, &hosts[COUNT + 3]);
++   CHECK(entry(&ctx, late)->pending && list_is_empty(&ctx.feedback.unresolved));
++   npt_feedback_query_register(&ctx, ids[COUNT + 4], 1, 0, 4);
++   npt_feedback_unregister(&ctx, ids[COUNT + 4]);
++   CHECK(list_is_empty(&ctx.feedback.unresolved));
++
++   for (unsigned i = 0; i < 2; i++) {
++      unsigned at = COUNT + 5 + i;
++      if (!i) CHECK(_mesa_hash_table_insert(ctx.object_table, &ids[at], &hosts[at]));
++      npt_feedback_fence_register(&ctx, ids[at], 1, 0,
++         i ? NPT_FENCE_FEEDBACK_API_D3D12 : NPT_FENCE_FEEDBACK_API_D3D11);
++      if (i) CHECK(_mesa_hash_table_insert(ctx.object_table, &ids[at], &hosts[at]));
++      npt_feedback_fence_mark_signal(&ctx, &hosts[at], 100);
++      CHECK(entry(&ctx, ids[at])->pending && entry(&ctx, ids[at])->target_value == 100);
++      CHECK(list_is_empty(&ctx.feedback.unresolved));
++      npt_feedback_fence_mark_signal(&ctx, &hosts[at], 90);
++      CHECK(entry(&ctx, ids[at])->target_value == 100);
++      entry(&ctx, ids[at])->rewound = true;
++      unsigned before = notifications;
++      npt_feedback_fence_mark_signal(&ctx, &hosts[at], 200);
++      CHECK(entry(&ctx, ids[at])->target_value == 100 && notifications == before);
++      npt_feedback_unregister(&ctx, ids[at]);
++      CHECK(!npt_feedback_lookup_by_host_obj_locked(&ctx, &hosts[at], NPT_FEEDBACK_TYPE_FENCE));
++   }
++   /* Fini must also unlink unresolved entries left by an absent Create. */
++   npt_feedback_query_register(&ctx, ids[COUNT + 10], 1, 0, 4);
++   CHECK(!list_is_empty(&ctx.feedback.unresolved));
++   npt_feedback_fini(&ctx);
++   CHECK(!ctx.feedback.table && !ctx.feedback.by_host);
++   CHECK(list_is_empty(&ctx.feedback.unresolved));
++   CHECK(list_is_empty(&ctx.feedback.pending));
++   _mesa_hash_table_destroy(ctx.object_table, NULL);
++   puts("PASS query index, unregister/reuse, re-register, unresolved, fence types/targets, teardown");
++   return 0;
++}

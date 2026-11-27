@@ -1,0 +1,31 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+export VIRGL_VULKAN_LIBRARY="$project_dir/build/runtime/moltenvk/libMoltenVK.dylib"
+boot_dir="$project_dir/build/boot/alpine-3.24.2"
+guest_dir="$project_dir/build/guest"
+build_dir="$project_dir/build/upstream/virglrenderer/build-limen"
+lib_dir="$build_dir/src"
+server="$build_dir/server/virgl_render_server"
+binary="$project_dir/target/debug/limen-vmm"
+entitlements="$project_dir/config/limen-vmm.entitlements"
+command_line='console=ttyAMA0 earlycon=pl011,mmio32,0x0b000000 root=/dev/vda rootfstype=ext4 rw modules=virtio_blk,virtio_gpu,ext4 init=/usr/local/sbin/limen-direct-root-init limen.gpu_smoke=1'
+
+cd "$project_dir"
+scripts/build-bootstrap-guest
+scripts/build-venus-host
+LIMEN_VIRGL_LIB_DIR="$lib_dir" \
+LIMEN_ANGLE_LIB_DIR="$project_dir/build/runtime/angle/lib" \
+    cargo build -p limen-vmm --features venus
+codesign --force --sign - --entitlements "$entitlements" "$binary"
+RENDER_SERVER_EXEC_PATH="$server" \
+DYLD_LIBRARY_PATH="$project_dir/build/runtime/moltenvk:$project_dir/build/runtime/angle/lib:$project_dir/build/runtime/epoxy-angle/lib:$lib_dir:/opt/homebrew/opt/libslirp/lib:/opt/homebrew/opt/glib/lib:/opt/homebrew/opt/gettext/lib:/opt/homebrew/opt/pcre2/lib" \
+    "$binary" hvf-boot \
+        --kernel "$boot_dir/Image-virt" \
+        --initrd "$boot_dir/initramfs-limen" \
+        --disk "$guest_dir/bootstrap-root.ext4" \
+        --gpu \
+        --venus \
+        --command-line "$command_line" \
+        --success-marker LIMEN_VIRTIO_GPU_OK

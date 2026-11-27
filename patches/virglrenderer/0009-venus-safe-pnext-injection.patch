@@ -1,0 +1,124 @@
+Tracks-upstream: https://gitlab.freedesktop.org/virgl/virglrenderer/-/commit/b1fd28f2b68f894dd08fcfd372fb7b973dec321d
+Tracks-upstream: https://gitlab.freedesktop.org/virgl/virglrenderer/-/commit/8ea55ed204d378b2cdbf7c6a05da8d69dd84db8b
+
+From: Limen backport
+Subject: [PATCH] vkr: safely walk and rewrite pNext chains
+
+Backport the substance of upstream virglrenderer commits
+b1fd28f2b68f894dd08fcfd372fb7b973dec321d and
+8ea55ed204d378b2cdbf7c6a05da8d69dd84db8b onto the pinned UTM renderer.
+
+The pinned branch also has Limen/UTM's Metal dma-buf emulation path, so the
+same safe setter is used when that path removes VkExportMemoryAllocateInfo.
+
+diff --git a/src/venus/vkr_common.h b/src/venus/vkr_common.h
+index 283794b1..aaade6c2 100644
+--- a/src/venus/vkr_common.h
++++ b/src/venus/vkr_common.h
+@@ -221,14 +221,33 @@ object_array_init(struct vkr_context *ctx,
+ void
+ object_array_fini(struct object_array *arr);
+
++static inline VkStructureType
++vkr_pnext_get_stype(const void *s)
++{
++   return *(const VkStructureType *)s;
++}
++
++static inline const void *
++vkr_pnext_get_next(const void *s)
++{
++   void *next;
++   memcpy(&next, (const char *)s + offsetof(VkBaseInStructure, pNext), sizeof(next));
++   return next;
++}
++
++static inline void
++vkr_pnext_set_next(void *s, const void *next)
++{
++   memcpy((char *)s + offsetof(VkBaseInStructure, pNext), &next, sizeof(next));
++}
++
+ static inline void *
+-vkr_find_struct(const void *chain, VkStructureType type)
++vkr_find_struct(const void *s, VkStructureType type)
+ {
+-   VkBaseOutStructure *s = (VkBaseOutStructure *)chain;
+    while (s) {
+-      if (s->sType == type)
+-         return s;
+-      s = s->pNext;
++      if (vkr_pnext_get_stype(s) == type)
++         return (void *)s;
++      s = vkr_pnext_get_next(s);
+    }
+    return NULL;
+ }
+@@ -237,13 +256,12 @@ vkr_find_struct(const void *chain, VkStructureType type)
+  * Find struct in the pNext of chain and return its previous struct.
+  */
+ static inline void *
+-vkr_find_prev_struct(const void *chain, VkStructureType type)
++vkr_find_prev_struct(const void *s, VkStructureType type)
+ {
+-   VkBaseOutStructure *prev = (VkBaseOutStructure *)chain;
+-   while (prev->pNext) {
+-      if (prev->pNext->sType == type)
+-         return prev;
+-      prev = prev->pNext;
++   while (vkr_pnext_get_next(s)) {
++      if (vkr_pnext_get_stype(vkr_pnext_get_next(s)) == type)
++         return (void *)s;
++      s = vkr_pnext_get_next(s);
+    }
+    return NULL;
+ }
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index b2e606f7..4048ae1c 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -263,16 +263,16 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    /* translate VkImportMemoryResourceInfoMESA into VkImportMemoryFdInfoKHR in place */
+    VkImportMemoryFdInfoKHR local_import_info = { .fd = -1 };
+    VkImportMemoryResourceInfoMESA *res_info = NULL;
+-   VkBaseInStructure *prev_of_res_info = vkr_find_prev_struct(
++   void *prev_of_res_info = vkr_find_prev_struct(
+       alloc_info, VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA);
+    if (prev_of_res_info) {
+-      res_info = (VkImportMemoryResourceInfoMESA *)prev_of_res_info->pNext;
++      res_info = (VkImportMemoryResourceInfoMESA *)vkr_pnext_get_next(prev_of_res_info);
+       if (!vkr_get_fd_info_from_resource_info(ctx, res_info, &local_import_info)) {
+          args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+          return;
+       }
+
+-      prev_of_res_info->pNext = (const struct VkBaseInStructure *)&local_import_info;
++      vkr_pnext_set_next(prev_of_res_info, &local_import_info);
+    }
+
+    VkExportMemoryAllocateInfo *export_info =
+@@ -318,10 +318,10 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+           * guest asks for a dma_buf export when dma_buf is emulated, which
+           * the host can neither honour nor be shown.
+           */
+-         VkBaseInStructure *prev_of_export_info = vkr_find_prev_struct(
++         void *prev_of_export_info = vkr_find_prev_struct(
+             alloc_info, VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO);
+
+-         prev_of_export_info->pNext = export_info->pNext;
++         vkr_pnext_set_next(prev_of_export_info, export_info->pNext);
+          export_info = NULL;
+       }
+
+@@ -393,9 +393,9 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+          /* Allocate dma_buf externally and force to import. */
+          if (export_info) {
+             /* Strip export info since valid_fd_types can only be dma_buf here. */
+-            VkBaseInStructure *prev_of_export_info = vkr_find_prev_struct(
++            void *prev_of_export_info = vkr_find_prev_struct(
+                alloc_info, VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO);
+
+-            prev_of_export_info->pNext = export_info->pNext;
++            vkr_pnext_set_next(prev_of_export_info, export_info->pNext);
+             export_info = NULL;
+          }

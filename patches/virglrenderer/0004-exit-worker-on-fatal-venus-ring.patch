@@ -1,0 +1,26 @@
+Tracks-upstream: none (Limen local integration patch)
+
+diff --git a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -8,6 +8,7 @@
+ #include <stdio.h>
+ #include <sys/resource.h>
+ #include <time.h>
++#include <unistd.h>
+ 
+ #include "venus-protocol/vn_protocol_renderer_dispatches.h"
+ 
+@@ -343,6 +344,12 @@ out:
+    if (ret < 0) {
+       vkr_ring_set_status_bits(ring, VK_RING_STATUS_FATAL_BIT_MESA);
+       vkr_context_on_ring_fatal(ctx);
++#ifndef ENABLE_RENDER_SERVER_WORKER_THREAD
++      /* A process worker cannot recover a fatal command stream. Returning
++       * only stops this ring thread and strands the guest on a dead ring. */
++      vkr_log("fatal ring command stream error; terminating worker");
++      _exit(1);
++#endif
+    }
+ 
+    return ret;

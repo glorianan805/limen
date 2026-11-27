@@ -1,0 +1,904 @@
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdDispatch.mm b/MoltenVK/MoltenVK/Commands/MVKCmdDispatch.mm
+index c4f0aa9..de48421 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDispatch.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDispatch.mm
+@@ -69,6 +69,7 @@ VkResult MVKCmdDispatchIndirect::setContent(MVKCommandBuffer* cmdBuff, VkBuffer
+ }
+ 
+ void MVKCmdDispatchIndirect::encode(MVKCommandEncoder* cmdEncoder) {
++    cmdEncoder->getDevice()->limenTraceResourceRole(_mtlIndirectBuffer, cmdEncoder->_mtlCmdBuffer, "dispatch-indirect-buffer");
+     cmdEncoder->finalizeDispatchState();	// Ensure all updated state has been submitted to Metal
+     [cmdEncoder->getMTLComputeEncoder(kMVKCommandUseDispatch) dispatchThreadgroupsWithIndirectBuffer: _mtlIndirectBuffer
+ 																				indirectBufferOffset: _mtlIndirectBufferOffset
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+index 2ca70e0..bb93ef5 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+@@ -520,6 +520,7 @@ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
+     pipeline->getStages(stages);
+ 
+     MVKIndexMTLBufferBinding ibb = cmdEncoder->getVkGraphics()._indexBuffer;
++    cmdEncoder->getDevice()->limenTraceResourceRole(ibb.mtlBuffer, cmdEncoder->_mtlCmdBuffer, "index-buffer");
+     size_t idxSize = mvkMTLIndexTypeSizeInBytes((MTLIndexType)ibb.mtlIndexType);
+     VkDeviceSize idxBuffOffset = ibb.offset + ((VkDeviceSize)_firstIndex * idxSize);
+ 
+@@ -861,6 +862,7 @@ void MVKCmdDrawIndirect::encodeIndexedIndirect(MVKCommandEncoder* cmdEncoder) {
+ 
+ void MVKCmdDrawIndirect::encode(MVKCommandEncoder* cmdEncoder) {
+ 
++	cmdEncoder->getDevice()->limenTraceResourceRole(_mtlIndirectBuffer, cmdEncoder->_mtlCmdBuffer, "draw-indirect-buffer");
+ 	cmdEncoder->restartMetalRenderPassIfNeeded();
+ 
+ 	auto* pipeline = cmdEncoder->getGraphicsPipeline();
+@@ -1228,6 +1230,8 @@ void MVKCmdDrawIndexedIndirect::encode(MVKCommandEncoder* cmdEncoder, const MVKI
+ 
+     MVKIndexMTLBufferBinding ibb = ibbOrig;
+ 	MVKIndexMTLBufferBinding ibbTriFan = ibb;
++	cmdEncoder->getDevice()->limenTraceResourceRole(ibb.mtlBuffer, cmdEncoder->_mtlCmdBuffer, "index-buffer");
++	cmdEncoder->getDevice()->limenTraceResourceRole(_mtlIndirectBuffer, cmdEncoder->_mtlCmdBuffer, "draw-indexed-indirect-buffer");
+     auto* pipeline = cmdEncoder->getGraphicsPipeline();
+ 	auto& mtlFeats = cmdEncoder->getMetalFeatures();
+ 	auto& dvcLimits = cmdEncoder->getDeviceProperties().limits;
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdTransfer.mm b/MoltenVK/MoltenVK/Commands/MVKCmdTransfer.mm
+index a3ef8cb..64c889d 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdTransfer.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdTransfer.mm
+@@ -214,6 +214,8 @@ void MVKCmdCopyImage<N>::encode(MVKCommandEncoder* cmdEncoder, MVKCommandUse com
+             MTLPixelFormat fmt = (canReinterpretSrc ? _dstImage : _srcImage)->getMTLPixelFormat(canReinterpretSrc ? dstPlaneIndex : srcPlaneIndex);
+             id<MTLTexture> srcMTLTex = _srcImage->getMTLTexture(srcPlaneIndex, fmt);
+             id<MTLTexture> dstMTLTex = _dstImage->getMTLTexture(dstPlaneIndex, fmt);
++            cmdEncoder->getDevice()->limenTraceResourceRole(srcMTLTex, cmdEncoder->_mtlCmdBuffer, "blit-image-src", _srcImage);
++            cmdEncoder->getDevice()->limenTraceResourceRole(dstMTLTex, cmdEncoder->_mtlCmdBuffer, "blit-image-dst", _dstImage);
+             if ( !srcMTLTex || !dstMTLTex ) { return; }
+ 
+             id<MTLBlitCommandEncoder> mtlBlitEnc = cmdEncoder->getMTLBlitEncoder(commandUse);
+@@ -531,6 +533,8 @@ void MVKCmdBlitImage<N>::encode(MVKCommandEncoder* cmdEncoder, MVKCommandUse com
+ 
+         id<MTLTexture> srcMTLTex = _srcImage->getMTLTexture(srcPlaneIndex);
+         id<MTLTexture> dstMTLTex = _dstImage->getMTLTexture(dstPlaneIndex);
++        cmdEncoder->getDevice()->limenTraceResourceRole(srcMTLTex, cmdEncoder->_mtlCmdBuffer, "blit-render-src-base", _srcImage);
++        cmdEncoder->getDevice()->limenTraceResourceRole(dstMTLTex, cmdEncoder->_mtlCmdBuffer, "blit-render-dst-base", _dstImage);
+         if (blitCnt && srcMTLTex && dstMTLTex) {
+ 			if (_srcImage->needsSwizzle()) {
+ 				// Use a view that has a swizzle on it.
+@@ -539,6 +543,7 @@ void MVKCmdBlitImage<N>::encode(MVKCommandEncoder* cmdEncoder, MVKCommandUse com
+ 															  levels:NSMakeRange(0, srcMTLTex.mipmapLevelCount)
+ 															  slices:NSMakeRange(0, srcMTLTex.arrayLength)
+ 															 swizzle:_srcImage->getPixelFormats()->getMTLTextureSwizzleChannels(_srcImage->getVkFormat())];
++				cmdEncoder->getDevice()->limenTraceResourceRole(srcMTLTex, cmdEncoder->_mtlCmdBuffer, "blit-render-swizzled-src-view", _srcImage);
+ 				[cmdEncoder->_mtlCmdBuffer addCompletedHandler: ^(id<MTLCommandBuffer>) { [srcMTLTex release]; }];
+ 			}
+             cmdEncoder->endCurrentMetalEncoding();
+@@ -582,6 +587,7 @@ void MVKCmdBlitImage<N>::encode(MVKCommandEncoder* cmdEncoder, MVKCommandUse com
+                                                          textureType: MTLTextureType2DArray
+                                                               levels: NSMakeRange(0, srcMTLTex.mipmapLevelCount)
+                                                               slices: NSMakeRange(0, srcMTLTex.arrayLength)];
++                cmdEncoder->getDevice()->limenTraceResourceRole(srcMTLTex, cmdEncoder->_mtlCmdBuffer, "blit-render-cube-src-view", _srcImage);
+                 [cmdEncoder->_mtlCmdBuffer addCompletedHandler: ^(id<MTLCommandBuffer>) { [srcMTLTex release]; }];
+             }
+             blitKey.dstMTLPixelFormat = _dstImage->getMTLPixelFormat(dstPlaneIndex);
+@@ -643,6 +649,8 @@ void MVKCmdBlitImage<N>::encode(MVKCommandEncoder* cmdEncoder, MVKCommandUse com
+                     mtlDepthAttDesc.slice = mvkIBR.region.dstSubresource.baseArrayLayer + layIdx;
+                     mtlStencilAttDesc.slice = mvkIBR.region.dstSubresource.baseArrayLayer + layIdx;
+                 }
++                cmdEncoder->getDevice()->limenTraceResourceRole(dstMTLTex, cmdEncoder->_mtlCmdBuffer, "blit-render-dst-attachment", _dstImage);
++                cmdEncoder->getDevice()->limenTraceResourceRole(srcMTLTex, cmdEncoder->_mtlCmdBuffer, "blit-render-fragment-src", _srcImage);
+                 id<MTLRenderCommandEncoder> mtlRendEnc = [cmdEncoder->_mtlCmdBuffer renderCommandEncoderWithDescriptor: mtlRPD];
+ 				cmdEncoder->_cmdBuffer->setMetalObjectLabel(mtlRendEnc, mvkMTLRenderCommandEncoderLabel(commandUse));
+ 
+@@ -697,6 +705,7 @@ void MVKCmdBlitImage<N>::encode(MVKCommandEncoder* cmdEncoder, MVKCommandUse com
+ #endif
+                         }
+                         id<MTLTexture> stencilMTLTex = [srcMTLTex newTextureViewWithPixelFormat: stencilFmt];
++                        cmdEncoder->getDevice()->limenTraceResourceRole(stencilMTLTex, cmdEncoder->_mtlCmdBuffer, "blit-render-stencil-src-view", _srcImage);
+                         [cmdEncoder->_mtlCmdBuffer addCompletedHandler: ^(id<MTLCommandBuffer>) { [stencilMTLTex release]; }];
+                         [mtlRendEnc setFragmentTexture: stencilMTLTex atIndex: 1];
+                     } else {
+@@ -1014,6 +1023,8 @@ void MVKCmdCopyBuffer<N>::encode(MVKCommandEncoder* cmdEncoder) {
+ 
+ 	id<MTLBuffer> dstMTLBuff = _dstBuffer->getMTLBuffer();
+ 	NSUInteger dstMTLBuffOffset = _dstBuffer->getMTLBufferOffset();
++	cmdEncoder->getDevice()->limenTraceResourceRole(srcMTLBuff, cmdEncoder->_mtlCmdBuffer, "copy-buffer-src", _srcBuffer);
++	cmdEncoder->getDevice()->limenTraceResourceRole(dstMTLBuff, cmdEncoder->_mtlCmdBuffer, "copy-buffer-dst", _dstBuffer);
+ 
+ 	VkDeviceSize buffAlign = cmdEncoder->getMetalFeatures().mtlCopyBufferAlignment;
+ 
+@@ -1126,6 +1137,9 @@ inline VkResult MVKCmdBufferImageCopy<N>::validate(MVKCommandBuffer *cmdBuff) {
+ template <size_t N>
+ void MVKCmdBufferImageCopy<N>::encode(MVKCommandEncoder* cmdEncoder) {
+     id<MTLBuffer> mtlBuffer = _buffer->getMTLBuffer();
++    cmdEncoder->getDevice()->limenTraceResourceRole(mtlBuffer, cmdEncoder->_mtlCmdBuffer,
++                                                       _toImage ? "buffer-image-buffer-src" : "buffer-image-buffer-dst",
++                                                       _buffer);
+     if ( !mtlBuffer ) { return; }
+ 
+ 	NSUInteger mtlBuffOffsetBase = _buffer->getMTLBufferOffset();
+@@ -1136,6 +1150,9 @@ void MVKCmdBufferImageCopy<N>::encode(MVKCommandEncoder* cmdEncoder) {
+         uint8_t planeIndex = MVKImage::getPlaneFromVkImageAspectFlags(cpyRgn.imageSubresource.aspectMask);
+         MTLPixelFormat mtlPixFmt = _image->getMTLPixelFormat(planeIndex);
+         id<MTLTexture> mtlTexture = _image->getMTLTexture(planeIndex);
++        cmdEncoder->getDevice()->limenTraceResourceRole(mtlTexture, cmdEncoder->_mtlCmdBuffer,
++                                                           _toImage ? "buffer-image-texture-dst" : "buffer-image-texture-src",
++                                                           _image);
+         if ( !mtlTexture ) { continue; }
+ 
+ 		uint32_t mipLevel = cpyRgn.imageSubresource.mipLevel;
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
+index 7915564..4129594 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
+@@ -25,10 +25,49 @@
+ #include "MVKFoundation.h"
+ #include "MVKCmdDraw.h"
+ #include "MVKCmdRendering.h"
++#include <cstdio>
++#include <cstdlib>
++#include <limits.h>
+ #include <sys/mman.h>
++#include <unistd.h>
+ 
+ using namespace std;
+ 
++static FILE* mvkLimenFenceTraceStream() {
++	static FILE* stream = []() -> FILE* {
++		const char* base = getenv("LIMEN_MVK_RESOURCE_TRACE_FILE");
++		if (!base || !base[0]) { return nullptr; }
++		char path[PATH_MAX];
++		snprintf(path, sizeof(path), "%s.%d.fences.log", base, getpid());
++		FILE* file = fopen(path, "a");
++		if (file) { setvbuf(file, nullptr, _IOLBF, 0); }
++		return file;
++	}();
++	return stream;
++}
++
++static void mvkLimenTraceFence(const char* phase,
++								  MVKDevice* device,
++								  id<MTLCommandBuffer> commandBuffer,
++								  id<MTLFence> fence,
++								  int stage,
++								  int slot,
++								  int peerStage = -1) {
++	FILE* stream = mvkLimenFenceTraceStream();
++	if (!stream) { return; }
++	uint64_t commandBufferID = device ? device->limenTraceCommandBufferID(commandBuffer) : 0;
++	fprintf(stream,
++			"LIMEN_MVK_FENCE phase=%s cb_id=%llu cb=%p fence=%p stage=%d slot=%d peer_stage=%d label=%s\n",
++			phase,
++			(unsigned long long)commandBufferID,
++			(void*)commandBuffer,
++			(void*)fence,
++			stage,
++			slot,
++			peerStage,
++			fence.label ? fence.label.UTF8String : "");
++}
++
+ 
+ #pragma mark -
+ #pragma mark MVKCommandEncodingContext
+@@ -60,8 +99,12 @@ void MVKCommandEncodingContext::syncFences(MVKDevice *device, id<MTLCommandBuffe
+ 		if (!fenceIndex) continue;
+ 
+ 		auto encoder = [mtlCommandBuffer blitCommandEncoder];
+-		[encoder waitForFence:device->getFence((MVKBarrierStage)i, fenceIndex)];
+-		[encoder updateFence:device->getFence((MVKBarrierStage)i, 0)];
++		auto waitFence = device->getFence((MVKBarrierStage)i, fenceIndex);
++		auto resetFence = device->getFence((MVKBarrierStage)i, 0);
++		mvkLimenTraceFence("sync-wait", device, mtlCommandBuffer, waitFence, i, fenceIndex);
++		mvkLimenTraceFence("sync-update", device, mtlCommandBuffer, resetFence, i, 0);
++		[encoder waitForFence:waitFence];
++		[encoder updateFence:resetFence];
+ 		[encoder endEncoding];
+ 	}
+ }
+@@ -648,6 +691,7 @@ void MVKCommandEncoder::barrierWait(MVKBarrierStage stage, id<MTLRenderCommandEn
+ 	for (int i = 0; i < kMVKBarrierStageCount; ++i) {
+ 		auto fenceIndex = _pEncodingContext->fenceSlots.wait[stage][i];
+ 		auto fence = _device->getFence((MVKBarrierStage)i, fenceIndex);
++		mvkLimenTraceFence("render-wait", _device, _mtlCmdBuffer, fence, i, fenceIndex, stage);
+ 		[mtlEncoder waitForFence:fence beforeStages:beforeStages];
+ 	}
+ }
+@@ -657,6 +701,7 @@ void MVKCommandEncoder::barrierWait(MVKBarrierStage stage, id<MTLBlitCommandEnco
+ 	for (int i = 0; i < kMVKBarrierStageCount; ++i) {
+ 		auto fenceIndex = _pEncodingContext->fenceSlots.wait[stage][i];
+ 		auto fence = _device->getFence((MVKBarrierStage)i, fenceIndex);
++		mvkLimenTraceFence("blit-wait", _device, _mtlCmdBuffer, fence, i, fenceIndex, stage);
+ 		[mtlEncoder waitForFence:fence];
+ 	}
+ }
+@@ -666,6 +711,7 @@ void MVKCommandEncoder::barrierWait(MVKBarrierStage stage, id<MTLComputeCommandE
+ 	for (int i = 0; i < kMVKBarrierStageCount; ++i) {
+ 		auto fenceIndex = _pEncodingContext->fenceSlots.wait[stage][i];
+ 		auto fence = _device->getFence((MVKBarrierStage)i, fenceIndex);
++		mvkLimenTraceFence("compute-wait", _device, _mtlCmdBuffer, fence, i, fenceIndex, stage);
+ 		[mtlEncoder waitForFence:fence];
+ 	}
+ }
+@@ -696,8 +742,10 @@ id<MTLFence> MVKCommandEncoder::getBarrierStageFence(MVKBarrierStage stage) {
+ 		fenceSlots.update[stage] = (fenceSlots.update[stage] + 1) % kMVKBarrierFenceCount;
+ 		if (fenceSlots.update[stage] == 0) fenceSlots.update[stage] = 1;
+ 	}
+-
+-	return _device->getFence(stage, fenceSlots.update[stage]);
++	auto slot = fenceSlots.update[stage];
++	auto fence = _device->getFence(stage, slot);
++	mvkLimenTraceFence("update", _device, _mtlCmdBuffer, fence, stage, slot);
++	return fence;
+ }
+ 
+ void MVKCommandEncoder::setBarrier(uint64_t sourceStageMask, uint64_t destStageMask) {
+@@ -709,6 +757,13 @@ void MVKCommandEncoder::setBarrier(uint64_t sourceStageMask, uint64_t destStageM
+ 			if (!mvkIsAnyFlagEnabled(destStageMask, 1ull << j)) continue;
+ 
+ 			fenceSlots.wait[j][i] = fenceSlots.update[i];
++			mvkLimenTraceFence("set-barrier",
++								  _device,
++								  _mtlCmdBuffer,
++								  _device->getFence((MVKBarrierStage)i, fenceSlots.update[i]),
++								  i,
++								  fenceSlots.update[i],
++								  j);
+ 		}
+ 
+ 		fenceSlots.wait[i][i] = fenceSlots.update[i];
+@@ -780,6 +835,17 @@ void MVKCommandEncoder::beginMetalRenderPass(MVKCommandUse cmdUse) {
+ 		mtlRPDesc.visibilityResultBuffer = _pEncodingContext->visibilityResultBuffer.buffer();
+ 	}
+ 
++	for (uint32_t i = 0; i < 8; ++i) {
++		MTLRenderPassColorAttachmentDescriptor* color = mtlRPDesc.colorAttachments[i];
++		_device->limenTraceResourceRole(color.texture, _mtlCmdBuffer, "render-color-attachment");
++		_device->limenTraceResourceRole(color.resolveTexture, _mtlCmdBuffer, "render-color-resolve");
++	}
++	_device->limenTraceResourceRole(mtlRPDesc.depthAttachment.texture, _mtlCmdBuffer, "render-depth-attachment");
++	_device->limenTraceResourceRole(mtlRPDesc.depthAttachment.resolveTexture, _mtlCmdBuffer, "render-depth-resolve");
++	_device->limenTraceResourceRole(mtlRPDesc.stencilAttachment.texture, _mtlCmdBuffer, "render-stencil-attachment");
++	_device->limenTraceResourceRole(mtlRPDesc.stencilAttachment.resolveTexture, _mtlCmdBuffer, "render-stencil-resolve");
++	_device->limenTraceResourceRole(mtlRPDesc.visibilityResultBuffer, _mtlCmdBuffer, "render-visibility-buffer");
++
+ 	// Metal uses MTLRenderPassDescriptor properties renderTargetWidth, renderTargetHeight,
+ 	// and renderTargetArrayLength to preallocate tile memory storage on machines using tiled
+ 	// rendering. This memory preallocation is not necessary if we are not rendering to
+@@ -1190,6 +1256,7 @@ void MVKCommandEncoder::setComputeBytes(id<MTLComputeCommandEncoder> mtlEncoder,
+ // Return the MTLBuffer allocation to the pool once the command buffer is done with it
+ const MVKMTLBufferAllocation* MVKCommandEncoder::getTempMTLBuffer(NSUInteger length, bool isPrivate, bool isDedicated) {
+     MVKMTLBufferAllocation* mtlBuffAlloc = getCommandEncodingPool()->acquireMTLBufferAllocation(length, isPrivate, isDedicated);
++    _device->limenTraceResourceRole(mtlBuffAlloc->_mtlBuffer, _mtlCmdBuffer, "temp-buffer", mtlBuffAlloc);
+     [_mtlCmdBuffer addCompletedHandler: ^(id<MTLCommandBuffer> mcb) { mtlBuffAlloc->returnToPool(); }];
+     return mtlBuffAlloc;
+ }
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+index 6e4535b..cfdf456 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+@@ -555,6 +555,9 @@ static void executeBindOp(id<MTLCommandEncoder> encoder,
+ 	MVKDevice* dev = mvkEncoder.getDevice();
+ 	for (uint32_t i = 0; i < count; i++, src += stride) {
+ 		id resource = *reinterpret_cast<const id*>(src);
++		if (resource) {
++			dev->limenTraceResourceUse(resource, mvkEncoder._mtlCmdBuffer, "descriptor-bind");
++		}
+ 		switch (Op) {
+ 			case MVKDescriptorBindOperationCode::BindBytes:
+ 				assert(0); // Handled above
+@@ -747,6 +750,120 @@ static MVKResourceUsageStages combineStages(MVKResourceUsageStages a, MVKResourc
+ 	return MVKResourceUsageStages::All;
+ }
+ 
++static void limenTraceDescriptorObject(MVKCommandEncoder& mvkEncoder,
++									  id object,
++									  uint32_t setIndex,
++									  const MVKDescriptorBinding& binding,
++									  uint32_t element,
++									  const char* slot) {
++	if (!object) { return; }
++	char provenance[128];
++	snprintf(provenance,
++			 sizeof(provenance),
++			 "descriptor-set=%u binding=%u element=%u slot=%s",
++			 setIndex,
++			 binding.binding,
++			 element,
++			 slot);
++	mvkEncoder.getDevice()->limenTraceResourceUse(object, mvkEncoder._mtlCmdBuffer, provenance);
++}
++
++static void limenTraceDescriptorSetResources(MVKCommandEncoder& mvkEncoder,
++									 MVKDescriptorSet* set,
++									 const MVKDescriptorSetLayout* layout,
++									 uint32_t setIndex) {
++	if (!set || !layout) { return; }
++	if (set->gpuBufferObject) {
++		char provenance[160];
++		snprintf(provenance,
++				 sizeof(provenance),
++				 "descriptor-set=%u argument-buffer set=%p offset=%u size=%u",
++				 setIndex,
++				 (void*)set,
++				 set->gpuBufferOffset,
++				 set->gpuBufferSize);
++		mvkEncoder.getDevice()->limenTraceResourceUse(set->gpuBufferObject,
++													 mvkEncoder._mtlCmdBuffer,
++													 provenance);
++	}
++	if (!set->cpuBuffer) { return; }
++
++	for (const auto& binding : layout->bindings()) {
++		uint32_t count = binding.getDescriptorCount(set->variableDescriptorCount);
++		size_t stride = descriptorCPUSize(binding.cpuLayout);
++		if (!count || !stride) { continue; }
++		const char* src = set->cpuBuffer + binding.cpuOffset;
++		for (uint32_t element = 0; element < count; element++, src += stride) {
++			switch (binding.cpuLayout) {
++				case MVKDescriptorCPULayout::OneID: {
++					id object = *reinterpret_cast<const id*>(src);
++					limenTraceDescriptorObject(mvkEncoder, object, setIndex, binding, element, "primary");
++					break;
++				}
++				case MVKDescriptorCPULayout::OneIDMeta: {
++					auto* desc = reinterpret_cast<const MVKCPUDescriptorOneIDMeta*>(src);
++					limenTraceDescriptorObject(mvkEncoder, desc->a, setIndex, binding, element, "primary");
++					if (binding.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
++						if (auto immutable = layout->getImmutableSampler(binding, element)) {
++							MVKSampler* sampler = *immutable;
++							if (sampler) {
++								limenTraceDescriptorObject(mvkEncoder,
++														 sampler->getMTLSamplerState(),
++														 setIndex,
++														 binding,
++														 element,
++														 "immutable-sampler");
++								if (sampler->isYCBCR()) {
++									limenTraceDescriptorObject(mvkEncoder, desc->b, setIndex, binding, element, "plane-1");
++								}
++							}
++						} else {
++							limenTraceDescriptorObject(mvkEncoder, desc->b, setIndex, binding, element, "sampler");
++						}
++					}
++					break;
++				}
++				case MVKDescriptorCPULayout::TwoIDMeta: {
++					auto* desc = reinterpret_cast<const MVKCPUDescriptorTwoIDMeta*>(src);
++					limenTraceDescriptorObject(mvkEncoder, desc->a, setIndex, binding, element, "primary");
++					if (auto immutable = layout->getImmutableSampler(binding, element)) {
++						MVKSampler* sampler = *immutable;
++						if (sampler) {
++							limenTraceDescriptorObject(mvkEncoder,
++													 sampler->getMTLSamplerState(),
++													 setIndex,
++													 binding,
++													 element,
++													 "immutable-sampler");
++							if (sampler->isYCBCR()) {
++								limenTraceDescriptorObject(mvkEncoder, desc->b, setIndex, binding, element, "plane-1");
++								limenTraceDescriptorObject(mvkEncoder, desc->c, setIndex, binding, element, "plane-2");
++							}
++						}
++					} else {
++						limenTraceDescriptorObject(mvkEncoder, desc->b, setIndex, binding, element, "sampler");
++					}
++					break;
++				}
++				case MVKDescriptorCPULayout::OneID2Meta: {
++					auto* desc = reinterpret_cast<const MVKCPUDescriptorOneID2Meta*>(src);
++					limenTraceDescriptorObject(mvkEncoder, desc->a, setIndex, binding, element, "buffer");
++					break;
++				}
++				case MVKDescriptorCPULayout::TwoID2Meta: {
++					auto* desc = reinterpret_cast<const MVKCPUDescriptorTwoID2Meta*>(src);
++					limenTraceDescriptorObject(mvkEncoder, desc->a, setIndex, binding, element, "texture");
++					limenTraceDescriptorObject(mvkEncoder, desc->b, setIndex, binding, element, "backing-buffer");
++					break;
++				}
++				case MVKDescriptorCPULayout::None:
++				case MVKDescriptorCPULayout::InlineData:
++					break;
++			}
++		}
++	}
++}
++
+ static void bindMetalResources(id<MTLCommandEncoder> encoder,
+                                MVKCommandEncoder& mvkEncoder,
+                                const MVKVulkanCommonEncoderState& common,
+@@ -765,6 +882,7 @@ static void bindMetalResources(id<MTLCommandEncoder> encoder,
+ 		MVKDescriptorSet* set = common._descriptorSets[idx];
+ 		const MVKDescriptorSetLayout* layout = common._layout->getDescriptorSetLayout(idx);
+ 		bindings.descriptorSetResourceUse[idx].resizeAndClear(layout->bindings().size());
++		limenTraceDescriptorSetResources(mvkEncoder, set, layout, (uint32_t)idx);
+ 		bindBuffer(encoder, set->gpuBufferObject, set->gpuBufferOffset, idx, exists, bindings, binder);
+ 	}
+ 
+@@ -954,6 +1072,7 @@ static void bindVertexBuffersTemplate(id<MTLCommandEncoder> encoder,
+ 		VkDeviceSize offset = buffer.offset;
+ 		uint32_t stride = DynamicStride ? buffer.stride : pipeline->getVertexStride(static_cast<uint32_t>(vkidx));
+ 		mtlBuffer = getRobustBuffer(mtlBuffer, offset, stride);
++		mvkEncoder.getDevice()->limenTraceResourceRole(mtlBuffer, mvkEncoder._mtlCmdBuffer, "vertex-buffer");
+ 		bindVertexBuffer<DynamicStride>(encoder, mtlBuffer, offset, buffer.stride,
+ 		                                idx, exists, bindings, binder);
+ 	}
+@@ -964,6 +1083,7 @@ static void bindVertexBuffersTemplate(id<MTLCommandEncoder> encoder,
+ 		VkDeviceSize offset = buffer.offset + xltdBuffer.translationOffset;
+ 		uint32_t stride = DynamicStride ? buffer.stride : pipeline->getVertexStride(xltdBuffer.binding);
+ 		mtlBuffer = getRobustBuffer(mtlBuffer, offset, stride);
++		mvkEncoder.getDevice()->limenTraceResourceRole(mtlBuffer, mvkEncoder._mtlCmdBuffer, "translated-vertex-buffer");
+ 		bindVertexBuffer<DynamicStride>(encoder, mtlBuffer, offset, buffer.stride,
+ 		                                idx, exists, bindings, binder);
+ 	}
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
+index 6d96014..854a7a1 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
+@@ -30,6 +30,8 @@
+ #include <shared_mutex>
+ #include <string>
+ #include <mutex>
++#include <unordered_map>
++#include <unordered_set>
+ #include <os/lock.h>
+ 
+ #import <Metal/Metal.h>
+@@ -962,6 +964,21 @@ public:
+ 
+ 	void* getResourceIdFromHandle(const VkMemoryGetMetalHandleInfoEXT* pGetMetalHandleInfo) const;
+ 
++	uint64_t limenTraceCommandBufferCreate(id<MTLCommandBuffer> commandBuffer,
++											uint32_t queueFamily,
++											uint32_t queueIndex);
++	uint64_t limenTraceCommandBufferID(id<MTLCommandBuffer> commandBuffer);
++	void limenTraceCommandBufferCommit(id<MTLCommandBuffer> commandBuffer);
++	void limenTraceCommandBufferComplete(id<MTLCommandBuffer> commandBuffer);
++	void limenTraceResourceUse(id resource,
++								id<MTLCommandBuffer> commandBuffer,
++								const char* provenance);
++	void limenTraceResourceRole(id resource,
++								 id<MTLCommandBuffer> commandBuffer,
++								 const char* role,
++								 const void* mvkObject = nullptr);
++	void limenTraceResourceRelease(id resource, const char* provenance);
++
+ #if !MVK_XCODE_16
+ 	void makeResident(id allocation) {}
+ #else
+@@ -977,6 +994,7 @@ public:
+ 	void removeResidency(id allocation) {}
+ #else
+ 	void removeResidency(id<MTLAllocation> allocation) {
++		limenTraceResourceRelease(allocation, "residency-remove");
+ 		@synchronized(_residencySet) {
+ 			[_residencySet removeAllocation:allocation];
+ 			[_residencySet commit];
+@@ -1089,6 +1107,21 @@ protected:
+ 	MVKSmallVector<std::pair<MVKTimelineSemaphore*, uint64_t>> _awaitingTimelineSem4s;
+ 	MVKSmallVector<MVKVisibilityBuffer> _visibilityBuffers;
+ 	MVKLiveResourceSet _liveResources;
++	struct LimenCommandBufferTrace {
++		uint64_t id = 0;
++		bool committed = false;
++	};
++	struct LimenResourceTrace {
++		uint64_t id = 0;
++		uint64_t lastCommandBuffer = 0;
++	};
++	std::mutex _limenTraceLock;
++	std::unordered_map<void*, LimenCommandBufferTrace> _limenTraceCommandBuffers;
++	std::unordered_map<void*, LimenResourceTrace> _limenTraceResources;
++	std::unordered_map<void*, std::unordered_map<std::string, uint64_t>> _limenTraceResourceRoleCommandBuffers;
++	std::unordered_set<uint64_t> _limenTraceActiveCommandBuffers;
++	uint64_t _limenTraceNextCommandBuffer = 1;
++	uint64_t _limenTraceNextResource = 1;
+ 	std::mutex _rezLock;
+ 	std::mutex _sem4Lock;
+     std::mutex _perfLock;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+index 6b03a8d..eaf15f0 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -38,9 +38,245 @@
+ 
+ #include <sys/stat.h>
+ #include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <limits.h>
++#include <mach/mach_time.h>
++#include <objc/runtime.h>
++#include <unistd.h>
+ 
+ using namespace std;
+ 
++static bool mvkLimenResourceTraceEnabled() {
++	static bool enabled = getenv("LIMEN_MVK_RESOURCE_TRACE") != nullptr ||
++						  getenv("LIMEN_MVK_RESOURCE_TRACE_FILE") != nullptr;
++	return enabled;
++}
++
++static FILE* mvkLimenResourceTraceStream() {
++	static FILE* stream = []() -> FILE* {
++		const char* base = getenv("LIMEN_MVK_RESOURCE_TRACE_FILE");
++		if (!base || !base[0]) { return stderr; }
++		char path[PATH_MAX];
++		snprintf(path, sizeof(path), "%s.%d.log", base, getpid());
++		FILE* file = fopen(path, "a");
++		if (!file) { return stderr; }
++		setvbuf(file, nullptr, _IOLBF, 0);
++		return file;
++	}();
++	return stream;
++}
++
++static void mvkLimenDescribeResource(id resource,
++									 const char** className,
++									 long* storageMode,
++									 void** heap) {
++	*className = resource ? object_getClassName(resource) : "nil";
++	*storageMode = -1;
++	*heap = nullptr;
++	if (resource && [resource conformsToProtocol:@protocol(MTLResource)]) {
++		id<MTLResource> mtlResource = resource;
++		*storageMode = (long)mtlResource.storageMode;
++		*heap = (void*)mtlResource.heap;
++	}
++}
++
++uint64_t MVKDevice::limenTraceCommandBufferCreate(id<MTLCommandBuffer> commandBuffer,
++												  uint32_t queueFamily,
++												  uint32_t queueIndex) {
++	if (!mvkLimenResourceTraceEnabled() || !commandBuffer) { return 0; }
++	lock_guard<mutex> lock(_limenTraceLock);
++	uint64_t traceID = _limenTraceNextCommandBuffer++;
++	_limenTraceCommandBuffers[(void*)commandBuffer] = { traceID, false };
++	fprintf(mvkLimenResourceTraceStream(),
++			"LIMEN_MVK_CB t=%llu id=%llu phase=create queue=%u-%u ptr=%p label=%s\n",
++			(unsigned long long)mach_absolute_time(),
++			(unsigned long long)traceID,
++			queueFamily,
++			queueIndex,
++			(void*)commandBuffer,
++			commandBuffer.label.UTF8String ?: "");
++	return traceID;
++}
++
++uint64_t MVKDevice::limenTraceCommandBufferID(id<MTLCommandBuffer> commandBuffer) {
++	if (!mvkLimenResourceTraceEnabled() || !commandBuffer) { return 0; }
++	lock_guard<mutex> lock(_limenTraceLock);
++	auto it = _limenTraceCommandBuffers.find((void*)commandBuffer);
++	return it == _limenTraceCommandBuffers.end() ? 0 : it->second.id;
++}
++
++void MVKDevice::limenTraceCommandBufferCommit(id<MTLCommandBuffer> commandBuffer) {
++	if (!mvkLimenResourceTraceEnabled() || !commandBuffer) { return; }
++	lock_guard<mutex> lock(_limenTraceLock);
++	auto it = _limenTraceCommandBuffers.find((void*)commandBuffer);
++	if (it == _limenTraceCommandBuffers.end()) { return; }
++	it->second.committed = true;
++	_limenTraceActiveCommandBuffers.insert(it->second.id);
++	fprintf(mvkLimenResourceTraceStream(),
++			"LIMEN_MVK_CB t=%llu id=%llu phase=commit ptr=%p\n",
++			(unsigned long long)mach_absolute_time(),
++			(unsigned long long)it->second.id,
++			(void*)commandBuffer);
++}
++
++void MVKDevice::limenTraceCommandBufferComplete(id<MTLCommandBuffer> commandBuffer) {
++	if (!mvkLimenResourceTraceEnabled() || !commandBuffer) { return; }
++	lock_guard<mutex> lock(_limenTraceLock);
++	auto it = _limenTraceCommandBuffers.find((void*)commandBuffer);
++	if (it == _limenTraceCommandBuffers.end()) { return; }
++	uint64_t traceID = it->second.id;
++	_limenTraceActiveCommandBuffers.erase(traceID);
++	fprintf(mvkLimenResourceTraceStream(),
++			"LIMEN_MVK_CB t=%llu id=%llu phase=complete ptr=%p status=%ld error=%ld\n",
++			(unsigned long long)mach_absolute_time(),
++			(unsigned long long)traceID,
++			(void*)commandBuffer,
++			(long)commandBuffer.status,
++			(long)commandBuffer.error.code);
++	_limenTraceCommandBuffers.erase(it);
++}
++
++void MVKDevice::limenTraceResourceUse(id resource,
++										 id<MTLCommandBuffer> commandBuffer,
++										 const char* provenance) {
++	if (!mvkLimenResourceTraceEnabled() || !resource || !commandBuffer) { return; }
++	lock_guard<mutex> lock(_limenTraceLock);
++	auto cbIt = _limenTraceCommandBuffers.find((void*)commandBuffer);
++	if (cbIt == _limenTraceCommandBuffers.end()) { return; }
++	auto resIt = _limenTraceResources.find((void*)resource);
++	bool firstUse = resIt == _limenTraceResources.end();
++	bool firstUseInCommandBuffer = firstUse;
++	if (firstUse) {
++		LimenResourceTrace trace { _limenTraceNextResource++, cbIt->second.id };
++		resIt = _limenTraceResources.emplace((void*)resource, trace).first;
++	} else {
++		firstUseInCommandBuffer = resIt->second.lastCommandBuffer != cbIt->second.id;
++		resIt->second.lastCommandBuffer = cbIt->second.id;
++	}
++	if (!firstUseInCommandBuffer) { return; }
++	const char* className;
++	long storageMode;
++	void* heap;
++	mvkLimenDescribeResource(resource, &className, &storageMode, &heap);
++	fprintf(mvkLimenResourceTraceStream(),
++			"LIMEN_MVK_RESOURCE t=%llu id=%llu phase=%s cb=%llu ptr=%p class=%s storage=%ld heap=%p provenance=%s\n",
++			(unsigned long long)mach_absolute_time(),
++			(unsigned long long)resIt->second.id,
++			firstUse ? "first-use" : "use",
++			(unsigned long long)cbIt->second.id,
++			(void*)resource,
++			className,
++			storageMode,
++			heap,
++			provenance ?: "unknown");
++}
++
++void MVKDevice::limenTraceResourceRole(id resource,
++										 id<MTLCommandBuffer> commandBuffer,
++										 const char* role,
++										 const void* mvkObject) {
++	if (!mvkLimenResourceTraceEnabled() || !resource || !role) { return; }
++	lock_guard<mutex> lock(_limenTraceLock);
++
++	uint64_t commandBufferID = 0;
++	if (commandBuffer) {
++		auto cbIt = _limenTraceCommandBuffers.find((void*)commandBuffer);
++		if (cbIt == _limenTraceCommandBuffers.end()) { return; }
++		commandBufferID = cbIt->second.id;
++	}
++
++	auto resIt = _limenTraceResources.find((void*)resource);
++	if (resIt == _limenTraceResources.end()) {
++		LimenResourceTrace trace { _limenTraceNextResource++, commandBufferID };
++		resIt = _limenTraceResources.emplace((void*)resource, trace).first;
++	} else if (commandBufferID) {
++		resIt->second.lastCommandBuffer = commandBufferID;
++	}
++
++	if (commandBufferID) {
++		auto& roleCBs = _limenTraceResourceRoleCommandBuffers[(void*)resource];
++		auto roleIt = roleCBs.find(role);
++		if (roleIt != roleCBs.end() && roleIt->second == commandBufferID) { return; }
++		roleCBs[role] = commandBufferID;
++	}
++
++	const char* className;
++	long storageMode;
++	void* heap;
++	mvkLimenDescribeResource(resource, &className, &storageMode, &heap);
++
++	int resident = -1;
++#if MVK_XCODE_16
++	if (_residencySet && [resource conformsToProtocol:@protocol(MTLResource)]) {
++		@synchronized(_residencySet) {
++			resident = [_residencySet containsAllocation:static_cast<id<MTLAllocation>>(resource)] ? 1 : 0;
++		}
++	}
++#endif
++
++	void* parent = nullptr;
++	int parentResident = -1;
++	long pixelFormat = -1;
++	long textureType = -1;
++	if ([resource conformsToProtocol:@protocol(MTLTexture)]) {
++		id<MTLTexture> texture = static_cast<id<MTLTexture>>(resource);
++		parent = (void*)texture.parentTexture;
++		pixelFormat = (long)texture.pixelFormat;
++		textureType = (long)texture.textureType;
++#if MVK_XCODE_16
++		if (_residencySet && texture.parentTexture) {
++			@synchronized(_residencySet) {
++				parentResident = [_residencySet containsAllocation:static_cast<id<MTLAllocation>>(texture.parentTexture)] ? 1 : 0;
++			}
++		}
++#endif
++	}
++
++	fprintf(mvkLimenResourceTraceStream(),
++			"LIMEN_MVK_ROLE t=%llu id=%llu cb=%llu ptr=%p class=%s storage=%ld heap=%p resident=%d parent=%p parent_resident=%d pixel_format=%ld texture_type=%ld mvk=%p role=%s\n",
++			(unsigned long long)mach_absolute_time(),
++			(unsigned long long)resIt->second.id,
++			(unsigned long long)commandBufferID,
++			(void*)resource,
++			className,
++			storageMode,
++			heap,
++			resident,
++			parent,
++			parentResident,
++			pixelFormat,
++			textureType,
++			mvkObject,
++			role);
++}
++
++void MVKDevice::limenTraceResourceRelease(id resource, const char* provenance) {
++	if (!mvkLimenResourceTraceEnabled() || !resource) { return; }
++	lock_guard<mutex> lock(_limenTraceLock);
++	auto it = _limenTraceResources.find((void*)resource);
++	if (it == _limenTraceResources.end()) { return; }
++	bool active = _limenTraceActiveCommandBuffers.count(it->second.lastCommandBuffer) != 0;
++	const char* className;
++	long storageMode;
++	void* heap;
++	mvkLimenDescribeResource(resource, &className, &storageMode, &heap);
++	fprintf(mvkLimenResourceTraceStream(),
++			"LIMEN_MVK_RESOURCE%s t=%llu id=%llu phase=release last_cb=%llu active=%d ptr=%p class=%s storage=%ld heap=%p provenance=%s\n",
++			active ? "_HAZARD" : "",
++			(unsigned long long)mach_absolute_time(),
++			(unsigned long long)it->second.id,
++			(unsigned long long)it->second.lastCommandBuffer,
++			active ? 1 : 0,
++			(void*)resource,
++			className,
++			storageMode,
++			heap,
++			provenance ?: "unknown");
++	_limenTraceResourceRoleCommandBuffers.erase((void*)resource);
++	_limenTraceResources.erase(it);
++}
++
+ 
+ #if MVK_MACOS
+ #	include <AppKit/AppKit.h>
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm b/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm
+index 3063472..0fe159b 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm
+@@ -93,6 +93,7 @@ id<MTLTexture> MVKImagePlane::getMTLTexture() {
+             _image->_device->makeResident(tex);
+             _image->_device->getLiveResources().add(tex);
+         }
++        _image->_device->limenTraceResourceRole(tex, nil, "image-plane-base", _image);
+         _mtlTexture = tex;
+ 
+         [mtlTexDesc release];                                            // temp release
+@@ -113,6 +114,7 @@ id<MTLTexture> MVKImagePlane::getMTLTexture(MTLPixelFormat mtlPixFmt) {
+         mtlTex = _mtlTextureViews[mtlPixFmt];
+         if ( !mtlTex ) {
+             mtlTex = [baseTexture newTextureViewWithPixelFormat: mtlPixFmt];    // retained
++            _image->_device->limenTraceResourceRole(mtlTex, nil, "image-plane-format-view", _image);
+             _image->_device->getLiveResources().add(mtlTex);
+             _mtlTextureViews[mtlPixFmt] = mtlTex;
+         }
+@@ -123,15 +125,17 @@ void MVKImagePlane::releaseMTLTexture() {
+     MVKDevice* dev = _image->_device;
+     MVKLiveResourceSet& live = dev->getLiveResources();
+     if (id<MTLTexture> tex = _mtlTexture) {
++        dev->limenTraceResourceRelease(tex, "image-plane-base");
+         dev->removeResidency(tex);
+         live.remove(tex);
+         [tex release];
+         _mtlTexture = nil;
+     }
+ 
+     for (auto& elem : _mtlTextureViews) {
++        dev->limenTraceResourceRelease(elem.second, "image-plane-format-view");
+         live.remove(elem.second);
+         [elem.second release];
+     }
+     _mtlTextureViews.clear();
+ }
+@@ -1850,6 +1852,7 @@ id<MTLTexture> MVKImageViewPlane::getMTLTexture() {
+             if (_mtlTexture) { return _mtlTexture; }
+ 
+             id<MTLTexture> tex = newMTLTexture(); // retained
++            getDevice()->limenTraceResourceRole(tex, nil, "image-view-texture", _imageView);
+             getDevice()->getLiveResources().add(tex);
+             _mtlTexture = tex;
+ 
+@@ -2109,6 +2112,7 @@ VkResult MVKImageViewPlane::initSwizzledMTLPixelFormat(const VkImageViewCreateIn
+ 
+ MVKImageViewPlane::~MVKImageViewPlane() {
+ 	if (id<MTLTexture> tex = _mtlTexture) {
++		getDevice()->limenTraceResourceRelease(tex, "image-view-texture");
+ 		getDevice()->getLiveResources().remove(tex);
+ 		[tex release];
+ 	}
+@@ -2573,8 +2577,10 @@ void MVKSampler::destroy() {
+ // Potentially called twice, from destroy() and destructor, so ensure everything is nulled out.
+ void MVKSampler::detachMemory() {
+ 	@synchronized (getMTLDevice()) {
+-		if (_mtlSamplerState)
++		if (_mtlSamplerState) {
++			_device->limenTraceResourceRelease(_mtlSamplerState, "sampler-destroy");
+ 			_device->getLiveResources().remove(_mtlSamplerState);
++		}
+ 		[_mtlSamplerState release];
+ 		_mtlSamplerState = nil;
+ 	}
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm b/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
+index 42e5646..9884012 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
+@@ -157,6 +157,7 @@ VkResult MVKQueue::waitIdle(MVKCommandUse cmdUse) {
+ 	}
+ 	@autoreleasepool {
+ 		auto* mtlCmdBuff = getMTLCommandBuffer(cmdUse);
++		_device->limenTraceCommandBufferCommit(mtlCmdBuff);
+ 		[mtlCmdBuff commit];
+ 		[mtlCmdBuff waitUntilCompleted];
+ 	}
+@@ -178,7 +179,11 @@ id<MTLCommandBuffer> MVKQueue::getMTLCommandBuffer(MVKCommandUse cmdUse, bool re
+ 	addPerformanceInterval(getPerformanceStats().queue.retrieveMTLCommandBuffer, startTime);
+ 	NSString* mtlCmdBuffLabel = getMTLCommandBufferLabel(cmdUse);
+ 	setMetalObjectLabel(mtlCmdBuff, mtlCmdBuffLabel);
+-	[mtlCmdBuff addCompletedHandler: ^(id<MTLCommandBuffer> mtlCB) { handleMTLCommandBufferError(mtlCB); }];
++	_device->limenTraceCommandBufferCreate(mtlCmdBuff, _queueFamily->getIndex(), _index);
++	[mtlCmdBuff addCompletedHandler: ^(id<MTLCommandBuffer> mtlCB) {
++		_device->limenTraceCommandBufferComplete(mtlCB);
++		handleMTLCommandBufferError(mtlCB);
++	}];
+ 
+ 	if ( !mtlCmdBuff ) { reportError(VK_ERROR_OUT_OF_POOL_MEMORY, "%s could not be acquired.", mtlCmdBuffLabel.UTF8String); }
+ 	return mtlCmdBuff;
+@@ -553,6 +558,7 @@ VkResult MVKQueueCommandBufferSubmission::commitActiveMTLCommandBuffer(bool sign
+ 
+ 	// Retrieve the result before committing MTLCommandBuffer, because finish() will destroy this instance.
+ 	VkResult rslt = mtlCmdBuff ? getConfigurationResult() : VK_ERROR_OUT_OF_POOL_MEMORY;
++	_device->limenTraceCommandBufferCommit(mtlCmdBuff);
+ 	[mtlCmdBuff commit];
+ 	[mtlCmdBuff release];		// retained
+
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDescriptorSet.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDescriptorSet.mm
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDescriptorSet.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDescriptorSet.mm
+@@ -2008,6 +2008,9 @@ MVKDescriptorPool* MVKDescriptorPool::Create(MVKDevice* device, const VkDescript
+ }
+ 
+ MVKDescriptorPool::~MVKDescriptorPool() {
++	if (_gpuBufferObject) {
++		_device->limenTraceResourceRelease(_gpuBufferObject, "descriptor-pool-argument-buffer-destroy");
++	}
+ 	[_gpuBufferObject release];
+ }
+ 
+@@ -2125,8 +2128,15 @@ VkResult MVKDescriptorPool::initDescriptorSet(MVKDescriptorSetLayout* mvkDSL, ui
+ 	uint32_t gpuAllocSize = alignDescriptorOffset(gpuSize, _gpuBufferAlignment);
+ 	if (gpuAllocSize) {
+-		if (auto gpu = allocate(_freeAllowed, _gpuBufferFreeList, gpuAllocSize, _gpuBufferUsed, _gpuBuffer.size()))
++		if (auto gpu = allocate(_freeAllowed, _gpuBufferFreeList, gpuAllocSize, _gpuBufferUsed, _gpuBuffer.size())) {
+ 			set->setGPUBuffer(_gpuBufferObject, _gpuBuffer.data(), gpu->first, gpu->second);
+-		else
++			char role[160];
++			snprintf(role, sizeof(role),
++					 "descriptor-range-alloc:set=%p:offset=%u:size=%u",
++					 (void*)set,
++					 set->gpuBufferOffset,
++					 set->gpuBufferSize);
++			_device->limenTraceResourceRole(_gpuBufferObject, nil, role, set);
++		} else
+ 			return pickOOMError(_gpuBufferFreeList, _gpuBuffer, _gpuBufferUsed, gpuAllocSize);
+ 	}
+ 
+@@ -2197,10 +2207,19 @@ VkResult MVKDescriptorPool::freeDescriptorSets(uint32_t count, const VkDescripto
+ 				continue;
+ 			MVKDescriptorSetListItem* setItem = reinterpret_cast<MVKDescriptorSetListItem*>(pDescriptorSets[i]);
+ 			MVKDescriptorSet* set = &setItem->allocated;
++			if (set->gpuBufferSize) {
++				char role[160];
++				snprintf(role, sizeof(role),
++						 "descriptor-range-free:set=%p:offset=%u:size=%u",
++						 (void*)set,
++						 set->gpuBufferOffset,
++						 set->gpuBufferSize);
++				_device->limenTraceResourceRole(_gpuBufferObject, nil, role, set);
++			}
+ 			if (set->cpuBufferSize)
+ 				_cpuBufferFreeList.add(set->cpuBuffer - _cpuBuffer.data(), set->cpuBufferSize);
+ 			if (set->gpuBufferSize)
+ 				_gpuBufferFreeList.add(set->gpuBufferOffset, set->gpuBufferSize);
+ 			setItem->freed.next = _firstFreeDescriptorSet;
+ 			_firstFreeDescriptorSet = setItem;
+ 		}
+@@ -2218,6 +2237,7 @@ VkResult MVKDescriptorPool::freeDescriptorSets(uint32_t count, const VkDescripto
+ }
+ 
+ VkResult MVKDescriptorPool::reset(VkDescriptorPoolResetFlags flags) {
++	_device->limenTraceResourceRole(_gpuBufferObject, nil, "descriptor-pool-reset", this);
+ 	if (_freeAllowed) {
+ 		_firstFreeDescriptorSet = nullptr;
+ 		_cpuBufferFreeList.reset();
+ 

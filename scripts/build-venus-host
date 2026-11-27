@@ -1,0 +1,620 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+. "$project_dir/scripts/lib/public-build-env"
+source_dir=${LIMEN_VENUS_HOST_SOURCE_DIR:-"$project_dir/build/upstream/virglrenderer"}
+timeline_patch="$project_dir/patches/virglrenderer/0039-frame-timeline.patch"
+timeline_header="$project_dir/tools/limen_frame_timeline.h"
+test "$(shasum -a 256 "$timeline_patch" | awk '{print $1}')" = d0d06d2150084bfb0f49bbb7c2f9ceddf35417a72ed8453e7b3c2833be46193e || exit 1
+test "$(shasum -a 256 "$timeline_header" | awk '{print $1}')" = 50bf2905a9ec210cd42b4cc27753365f396cece5a743b72652e39663629eb126 || exit 1
+build_dir="$source_dir/build-limen"
+tool_dir="$project_dir/build/tools/meson"
+revision=a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e
+# codegen-class: patches/virglrenderer/0053-batch-descriptor-decode.patch diagnostic
+descriptor_decode_patch="$project_dir/patches/virglrenderer/0053-batch-descriptor-decode.patch"
+descriptor_decode_patch_sha256=0c19869e447cf579395636fe102c6f51701b1af351ed11787bb50d08193d1aad
+# codegen-class: patches/virglrenderer/0054-live-renderer-environment.patch diagnostic
+live_env_patch="$project_dir/patches/virglrenderer/0054-live-renderer-environment.patch"
+live_env_patch_sha256=ec575db32901597c160716d83918aa359af394d4e2e99ea1ff596dd7ee52acaa
+descriptor_decode_header="$project_dir/tools/limen_vkr_decode.h"
+descriptor_decode_header_sha256=a5578828882382c08a85966b49048010a0c0bc867106347d9616311fb915dd7f
+scanout_patch="$project_dir/patches/virglrenderer/0001-native-metal-scanout-without-egl.patch"
+scanout_patch_sha256=505bb55cd9e5db8dc2a96575a27233e73a073cebc7bfd22534647475457981ed
+worker_death_patch="$project_dir/patches/virglrenderer/0003-export-render-server-health.patch"
+worker_death_patch_sha256=1f381555ed7d7b7ce07355b288e571f5857e4b2152604385ccdddbc41259b9a6
+fatal_ring_patch="$project_dir/patches/virglrenderer/0004-exit-worker-on-fatal-venus-ring.patch"
+fatal_ring_patch_sha256=0615948e0daa27e7e8e913adc22215b2411af8a186f090e7ecc47133c1867724
+stream_proxy_eof_patch="$project_dir/patches/virglrenderer/0005-detect-stream-proxy-eof.patch"
+stream_proxy_eof_patch_sha256=3353f6e949b9b8f81def51c067280d61d85ba5d2b20db1496a7db890d317293f
+proxy_readability_patch="$project_dir/patches/virglrenderer/0006-request-proxy-readability.patch"
+proxy_readability_patch_sha256=64c30cd74f9434187d60aed345e74d6ddad55e1dbce4b27ae9275e0f74c8a7dd
+socket_framing_patch="$project_dir/patches/virglrenderer/0040-validate-stream-socket-framing.patch"
+socket_framing_patch_sha256=129812f9a2b8295ed75582f6227aef3d3aacef996777ff20a71863687fdf0aa1
+shared_blob_map_patch="$project_dir/patches/virglrenderer/0007-shared-blob-map-info.patch"
+shared_blob_map_patch_sha256=ebc45836d51ffe0306ba1757e704d444068e190d0a38999c3e767068565f6205
+parked_fence_patch="$project_dir/patches/virglrenderer/0008-neptune-bound-parked-fences.patch"
+parked_fence_patch_sha256=991046c0324e1af8f844bb2bcb66dff9230fa46b57006e49a036491f1fa1592e
+pnext_patch="$project_dir/patches/virglrenderer/0009-venus-safe-pnext-injection.patch"
+pnext_patch_sha256=98139e2a8bbfe40d77241d667eec45ea356b287df32d815aa8056da01b10c498
+host_memory_patch="$project_dir/patches/virglrenderer/0010-host-memory-import.patch"
+host_memory_cleanup_patch="$project_dir/patches/virglrenderer/0011-remove-metal-memory-path.patch"
+host_memory_patch_sha256=95a8d2f79e509b44ed08ec8f2ea8987e76512a5fd3ae02f4704ea903b64dcb9a
+host_memory_cleanup_patch_sha256=3bfe4c273f09f6180f98260b0c64ff543b7b417a866b2c5505b2a8059a58c480
+linear_caps_patch="$project_dir/patches/virglrenderer/0012-honest-linear-capabilities.patch"
+linear_caps_patch_sha256=b0d9b8f89db98af74cf7e3e80d14c5bef299d896a877c84a7b31d0341c4e4ab1
+exact_pitch_patch="$project_dir/patches/virglrenderer/0013-metal-exact-scanout-pitch.patch"
+exact_pitch_patch_sha256=52c133511ea6875038dba6437b898f429f9e7bde62e773fb52c797544ad66bce
+memory_import_details_patch="$project_dir/patches/virglrenderer/0014-memory-import-error-details.patch"
+memory_import_details_patch_sha256=2bb1aebb11d9034dc355172f889cdb8b0de768d4e7b4864fb67b19fbeb470eeb
+shm_import_patch="$project_dir/patches/virglrenderer/0015-import-shm-memory-resources.patch"
+shm_import_patch_sha256=2907c4e277c34f375a21c0a75e50774e71afd1812874ecc14041aa8afe901f99
+default_state_patch="$project_dir/patches/virglrenderer/0016-neptune-default-state-aliases.patch"
+default_state_patch_sha256=c0a5994c39addfee03d67ab7e92276c0b9f9f3f8b29c77e94b51a09986a409c6
+object_trace_patch="$project_dir/patches/virglrenderer/0017-neptune-object-lifetime-trace.patch"
+object_trace_patch_sha256=eb34580eec5f17936ade94bb3c3ba0bf0aa932f5c24a6b5ca8e407caa49dd8cd
+nullable_rtv_patch="$project_dir/patches/virglrenderer/0018-neptune-null-render-target-outputs.patch"
+nullable_rtv_patch_sha256=a099f34022d2e8b8442aca1bf4213bdaddba080a2ada64a8c17796cb1c689308
+device_loss_patch="$project_dir/patches/virglrenderer/0019-worker-local-device-loss-diagnostic.patch"
+device_loss_patch_sha256=f528fd9f8154e5612462aec457e0ce8200bfbd786afc235f7de3e3fb3b694a0d
+context_health_patch="$project_dir/patches/virglrenderer/0020-context-worker-health.patch"
+context_health_patch_sha256=38eefcf12332420a322b076be784f81d4e3edb621ffad7193ffec813bb17a10d
+pipeline_patch="$project_dir/patches/virglrenderer/0021-pipeline-creation-errors.patch"
+pipeline_patch_sha256=951a8c3b229134ca2f944b9c479626abbb589c2e8a4bd757c0f5335c070fb238
+pipeline_activity_patch="$project_dir/patches/virglrenderer/0025-pipeline-activity-and-failed-objects.patch"
+pipeline_activity_patch_sha256=fa0f61d36b801a6f06e0de33c152ddff6e053ebeb78596fddc78aa41ec0738a5
+null_pipeline_patch="$project_dir/patches/virglrenderer/0026-reject-null-pipeline-bind.patch"
+null_pipeline_patch_sha256=30e9fc9cb70dc3a32bc0aaccd8ea2977373b97898c42c6b6c21df305eb876ec5
+cache_patch="$project_dir/patches/virglrenderer/0027-persistent-pipeline-cache.patch"
+cache_patch_sha256=c1b9c9ac9146fe0cf560b208dce68467394aa46ad68dae0292635928568cd77f
+steamac_query_patch="$project_dir/patches/virglrenderer/0028-steamac-query-pool-errors.patch"
+steamac_query_patch_sha256=edb5effe8f5f5a6be23b9761982a0b45c1c7ac4d621823bb13926b712743d91f
+pipeline_containment_patch="$project_dir/patches/virglrenderer/0029-contain-failed-pipeline-device.patch"
+pipeline_containment_patch_sha256=cbb4150a4030292173827e7e4c49090d57f3194d10b53b01680d34352b626d38
+cache_header="$project_dir/tools/limen_pipeline_cache.h"
+cache_header_sha256=5c8f95039674cbfae0d6175ca1f7c086b97ac6ba80b5a672b43f0e5a5983159a
+cache_checkpoint_patch="$project_dir/patches/virglrenderer/0030-bound-large-cache-checkpoint-frequency.patch"
+cache_checkpoint_patch_sha256=31c040db3ce24b0a67e285fd226c525e58671b30f47be1a141225a1c1a0c71d6
+feedback_index_patch="$project_dir/patches/virglrenderer/0031-neptune-index-feedback-host-objects.patch"
+feedback_index_patch_sha256=180f82196658332d0d78c86b8e080257aa5b65d03580a61efcd847a895e2b533
+query_version_patch="$project_dir/patches/virglrenderer/0032-upstream-query-end-versions.patch"
+query_version_patch_sha256=1eeebe885c6b7e82ca8fa9ba82434421f67d7a6ecbadca0f746b63aeb2a0bf34
+parallel_cache_patch="$project_dir/patches/virglrenderer/0033-parallel-pipeline-cache-snapshots.patch"
+parallel_cache_patch_sha256=627af82e6bbb39793b7f1c9eed51f65b57d23fd4122ff2df87de22cd35d455d7
+worker_waitid_patch="$project_dir/patches/virglrenderer/0034-ignore-nonexit-worker-waitid-events.patch"
+worker_waitid_patch_sha256=5581cf666dceb1827fb40ac102268095c6f8242ea67c06a737d9b80e3e79c54c
+pipeline_timing_patch="$project_dir/patches/virglrenderer/0035-pipeline-thread-ring-timestamps.patch"
+pipeline_timing_patch_sha256=273816b6a9c6aab0b25e7ecbbd2e726cc4f9a8f555ab3e18bdbb1244719eb751
+deferred_failure_patch="$project_dir/patches/virglrenderer/0036-deferred-pipeline-failure-record.patch"
+deferred_failure_patch_sha256=2b3e3ebbadac74f81c76046057e28450e28063558e0a19de627c0aad764281ef
+compute_trace_patch="$project_dir/patches/virglrenderer/0037-compute-pipeline-trace.patch"
+compute_trace_patch_sha256=6d0deed689251035c3249d65d976251a70bbdbdbbaee6d4e5dfe8b4572b388b9
+compilation_policy_patch="$project_dir/patches/virglrenderer/0038-app-compilation-policy.patch"
+compilation_policy_patch_sha256=44fc3745d5fba434944fadce49afe2f950041af8244551e4901979bed82625f3
+compilation_policy_header="$project_dir/tools/limen_compilation_policy.h"
+compilation_policy_header_sha256=4b32a8a3241ad765e909b525f6a1feb6cd9e260d4c62e55d08156b0a4cbe0f35
+host_compilation_policy_header="$project_dir/tools/limen_host_compilation_policy.h"
+host_compilation_policy_header_sha256=64b929cd3936a7a156896266c2c35f9add76994784c37cd8d7864ace923f1fe1
+lane_patch="$project_dir/patches/virglrenderer/0022-per-context-vulkan-lane.patch"
+lane_patch_sha256=7ac36b42d5b276f825cc1034082c7dda980039fb824e82a65343350f81dbac89
+bgra_patch="$project_dir/patches/virglrenderer/0023-neptune-bgra-present-exports.patch"
+bgra_patch_sha256=34d80e988c17890931103f0c99c9f047409ba7d23600811cb7198ce48f0a7e82
+device_loss_header="$project_dir/tools/limen_device_loss.h"
+device_loss_header_sha256=f6c184b03f2f680007abc074d84de1b41a67bb53becc87db578a66b3cf630e0d
+ring_priority_patch="$project_dir/patches/virglrenderer/0056-upstream-vkr-macos-ring-priority.patch"
+ring_priority_patch_sha256=8dd5a563cc94262e206b07d7d9b89f95e65d66fad8bae3a79e1cfa1ff75f903c
+# Upstream hardening backports and local invalid-import recovery (0055).
+hardening_patches='
+0041-upstream-vkr-cs-fatal-on-decoder-blob-storage-failure.patch|ee99842950fe7729710dd791a344f20b783b159e8e03855ad80151282b85e2b7
+0042-upstream-vkr-validate-encoder-blob-storage.patch|d6c0d6ca7b52e2953d3f82dd420ec9ed464a7357181646cd983a7f118e678ae7
+0043-upstream-vkr-object-id-validation-toctou.patch|71a750d9112d7969195575605c55ccd70bdd0f3e4e38c98366531cfd1bbbda8c
+0044-upstream-vrend-zero-initialize-decode-context.patch|66135acb75b2d2b3874027c0cde35c6f7448d87bb8eb3b68f75b20880fded376
+0045-upstream-vrend-translate-load-bound-check.patch|3ee8034103ed9ef719621dc8a27613c18f7a6ba682b526ebd098c15ac0318182
+0046-upstream-vkr-calloc-cs-temp-storage.patch|5c4ee31732f7ff30c4923fb684b3d6053e4e58df0e855536ee554fcfa71708eb
+0047-upstream-vrend-plug-strbuf-leaks.patch|cf98452981c7595cd95c200a670a0dff76eaf27b4be1c30968449bf9c7c08d9b
+0048-upstream-vrend-validate-logicop-num-outputs.patch|0598daa7144c9978e97e6b3eabb9372634580cad48e1cb23f0ccfb638b801a07
+0049-upstream-vrend-validate-fill-sinfo-num-arrays.patch|7c804aa3204b7b332998b97f6bae5ed73ccd408373b4e3f3d8e7f1d70af81aca
+0050-upstream-vrend-check-iov-bounds-size-truncation.patch|5d0dec969ce0f23beada0b43ea1a8fa1a9a31576ff2fe01ec462f5197888d88b
+0051-upstream-proxy-lock-old-busy-mask.patch|d6a40c124f8f8d530a398b984d6b2766807bf96bb5f00d561b1ed2eda1eba64f
+0052-upstream-vkr-close-imported-shm-fd.patch|da1f1590e09b7992d86270785bb2fc18165a482a16e11eb309c9b9c37ee78ed1
+0055-reject-invalid-import-without-context-loss.patch|4ed152bb77f6ebfc95c811ee3868be638459e63fb7e046385018ff53d0e76ddb
+'
+hardening_reversed=
+for record in $hardening_patches; do
+    hardening_reversed="$record $hardening_reversed"
+done
+moltenvk_dir=${LIMEN_MOLTENVK_OUTPUT_DIR:-"$project_dir/build/runtime/moltenvk"}
+angle_dir="$project_dir/build/runtime/angle"
+epoxy_dir="$project_dir/build/runtime/epoxy-angle"
+moltenvk="$moltenvk_dir/libMoltenVK.dylib"
+epoxy="$epoxy_dir/lib/libepoxy.0.dylib"
+case "${LIMEN_VENUS_REUSE_DEPENDENCIES:-0}" in
+    0)
+        "$project_dir/scripts/build-moltenvk-host"
+        "$project_dir/scripts/build-angle-host"
+        "$project_dir/scripts/build-epoxy-angle-host"
+        ;;
+    1) ;; # Existing artifacts are still checked against their hash manifests below.
+    *) echo 'LIMEN_VENUS_REUSE_DEPENDENCIES must be 0 or 1' >&2; exit 2 ;;
+esac
+moltenvk_sha256=$(awk '$2 == "libMoltenVK.dylib" {print $1}' "$moltenvk_dir/artifacts.sha256")
+epoxy_sha256=$(awk '$2 == "lib/libepoxy.0.dylib" {print $1}' "$epoxy_dir/artifacts.sha256")
+angle_hashes=$(cat "$angle_dir/artifacts.sha256")
+(cd "$angle_dir" && shasum -a 256 -c artifacts.sha256 >/dev/null)
+export VIRGL_VULKAN_LIBRARY="$moltenvk"
+
+for command in git python3 pkg-config; do
+    command -v "$command" >/dev/null 2>&1 || {
+        printf '%s\n' "missing required command: $command" >&2
+        exit 1
+    }
+done
+
+test -f "$moltenvk" && test -f "$epoxy" || {
+    printf '%s\n' 'the pinned local MoltenVK and EGL libepoxy builds are required' >&2
+    exit 1
+}
+for dependency in "$moltenvk_sha256:$moltenvk" "$epoxy_sha256:$epoxy"; do
+    expected=${dependency%%:*}
+    path=${dependency#*:}
+    actual=$(shasum -a 256 "$path" | awk '{print $1}')
+    test "$actual" = "$expected" || {
+        printf '%s\n' "dependency checksum mismatch for $path: $actual" >&2
+        exit 1
+    }
+done
+export PKG_CONFIG_PATH="$epoxy_dir/lib/pkgconfig:$angle_dir/lib/pkgconfig"
+pkg-config --exists epoxy egl glesv2 || {
+    printf '%s\n' 'pinned EGL/ANGLE development metadata is incomplete' >&2
+    exit 1
+}
+test "$(pkg-config --variable=epoxy_has_egl epoxy)" = 1 || {
+    printf '%s\n' 'the pinned libepoxy build does not provide EGL dispatch' >&2
+    exit 1
+}
+actual_patch_sha256=$(shasum -a 256 "$scanout_patch" | awk '{print $1}')
+test "$actual_patch_sha256" = "$scanout_patch_sha256" || {
+    printf '%s\n' "scanout patch checksum mismatch: $actual_patch_sha256" >&2
+    exit 1
+}
+actual_worker_death_patch_sha256=$(shasum -a 256 "$worker_death_patch" | awk '{print $1}')
+test "$actual_worker_death_patch_sha256" = "$worker_death_patch_sha256" || {
+    printf '%s\n' "renderer server-health patch checksum mismatch: $actual_worker_death_patch_sha256" >&2
+    exit 1
+}
+actual_fatal_ring_patch_sha256=$(shasum -a 256 "$fatal_ring_patch" | awk '{print $1}')
+test "$actual_fatal_ring_patch_sha256" = "$fatal_ring_patch_sha256" || {
+    printf '%s\n' "renderer fatal-ring patch checksum mismatch: $actual_fatal_ring_patch_sha256" >&2
+    exit 1
+}
+actual_stream_proxy_eof_patch_sha256=$(shasum -a 256 "$stream_proxy_eof_patch" | awk '{print $1}')
+test "$(shasum -a 256 "$proxy_readability_patch" | awk '{print $1}')" = "$proxy_readability_patch_sha256" || {
+    printf '%s\n' 'renderer proxy-readability patch checksum mismatch' >&2
+    exit 1
+}
+test "$(shasum -a 256 "$socket_framing_patch" | awk '{print $1}')" = "$socket_framing_patch_sha256" || {
+    printf '%s\n' 'renderer socket-framing patch checksum mismatch' >&2
+    exit 1
+}
+test "$actual_stream_proxy_eof_patch_sha256" = "$stream_proxy_eof_patch_sha256" || {
+    printf '%s\n' "renderer stream-proxy EOF patch checksum mismatch: $actual_stream_proxy_eof_patch_sha256" >&2
+    exit 1
+}
+actual_parked_fence_patch_sha256=$(shasum -a 256 "$parked_fence_patch" | awk '{print $1}')
+test "$actual_parked_fence_patch_sha256" = "$parked_fence_patch_sha256" || {
+    printf '%s\n' "neptune parked-fence patch checksum mismatch: $actual_parked_fence_patch_sha256" >&2
+    exit 1
+}
+actual_shared_blob_map_patch_sha256=$(shasum -a 256 "$shared_blob_map_patch" | awk '{print $1}')
+test "$actual_shared_blob_map_patch_sha256" = "$shared_blob_map_patch_sha256" || {
+    printf '%s\n' "renderer shared-blob map-info patch checksum mismatch: $actual_shared_blob_map_patch_sha256" >&2
+    exit 1
+}
+actual_pnext_patch_sha256=$(shasum -a 256 "$pnext_patch" | awk '{print $1}')
+for patch_record in "$host_memory_patch|$host_memory_patch_sha256" "$host_memory_cleanup_patch|$host_memory_cleanup_patch_sha256" "$linear_caps_patch|$linear_caps_patch_sha256" "$exact_pitch_patch|$exact_pitch_patch_sha256"; do
+    patch_path=${patch_record%%|*}
+    expected=${patch_record#*|}
+    test "$(shasum -a 256 "$patch_path" | awk '{print $1}')" = "$expected" || {
+        printf '%s\n' "Venus host memory patch checksum mismatch: $patch_path" >&2
+        exit 1
+    }
+done
+test "$actual_pnext_patch_sha256" = "$pnext_patch_sha256" || {
+    printf '%s\n' "renderer Venus pNext backport checksum mismatch: $actual_pnext_patch_sha256" >&2
+    exit 1
+}
+for record in $hardening_patches; do
+    patch_path="$project_dir/patches/virglrenderer/${record%%|*}"
+    test "$(shasum -a 256 "$patch_path" | awk '{print $1}')" = "${record#*|}" || {
+        printf '%s\n' "virglrenderer hardening backport checksum mismatch: $patch_path" >&2
+        exit 1
+    }
+done
+
+mkdir -p "$project_dir/build/upstream" "$project_dir/build/tools"
+if test ! -d "$source_dir/.git"; then
+    git clone https://github.com/utmapp/virglrenderer "$source_dir"
+    git -C "$source_dir" checkout "$revision"
+fi
+test "$(shasum -a 256 "$compilation_policy_patch" | awk '{print $1}')" = "$compilation_policy_patch_sha256" || exit 1
+test "$(shasum -a 256 "$descriptor_decode_patch" | awk '{print $1}')" = "$descriptor_decode_patch_sha256" || exit 1
+test "$(shasum -a 256 "$descriptor_decode_header" | awk '{print $1}')" = "$descriptor_decode_header_sha256" || exit 1
+test "$(shasum -a 256 "$live_env_patch" | awk '{print $1}')" = "$live_env_patch_sha256" || exit 1
+test "$(shasum -a 256 "$ring_priority_patch" | awk '{print $1}')" = "$ring_priority_patch_sha256" || exit 1
+if git -C "$source_dir" apply --reverse --check "$ring_priority_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --reverse "$ring_priority_patch"
+fi
+# 0054 was applied after 0053, so peel it first.
+if git -C "$source_dir" apply --reverse --check "$live_env_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --reverse "$live_env_patch"
+fi
+if git -C "$source_dir" apply --reverse --check "$descriptor_decode_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --reverse "$descriptor_decode_patch"
+fi
+# Peel the hardening backports before the timeline and compilation patches.
+for record in $hardening_reversed; do
+    patch_path="$project_dir/patches/virglrenderer/${record%%|*}"
+    if git -C "$source_dir" apply --reverse --check "$patch_path" 2>/dev/null; then
+        git -C "$source_dir" apply --reverse "$patch_path"
+    fi
+done
+if git -C "$source_dir" apply --reverse --check "$timeline_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --reverse "$timeline_patch"
+fi
+test "$(shasum -a 256 "$compilation_policy_header" | awk '{print $1}')" = "$compilation_policy_header_sha256" || exit 1
+test "$(shasum -a 256 "$host_compilation_policy_header" | awk '{print $1}')" = "$host_compilation_policy_header_sha256" || exit 1
+if git -C "$source_dir" apply --reverse --check "$compilation_policy_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --reverse "$compilation_policy_patch"
+fi
+test "$(shasum -a 256 "$compute_trace_patch" | awk '{print $1}')" = "$compute_trace_patch_sha256" || exit 1
+if git -C "$source_dir" apply --reverse --check "$compute_trace_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --reverse "$compute_trace_patch"
+fi
+test "$(shasum -a 256 "$deferred_failure_patch" | awk '{print $1}')" = "$deferred_failure_patch_sha256" || exit 1
+if git -C "$source_dir" apply --reverse --check "$deferred_failure_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --reverse "$deferred_failure_patch"
+fi
+test "$(shasum -a 256 "$pipeline_timing_patch" | awk '{print $1}')" = "$pipeline_timing_patch_sha256" || exit 1
+if git -C "$source_dir" apply --reverse --check "$pipeline_timing_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --reverse "$pipeline_timing_patch"
+fi
+test "$(shasum -a 256 "$worker_waitid_patch" | awk '{print $1}')" = "$worker_waitid_patch_sha256" || exit 1
+if git -C "$source_dir" apply --reverse --check "$worker_waitid_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --reverse "$worker_waitid_patch"
+fi
+test "$(shasum -a 256 "$parallel_cache_patch" | awk '{print $1}')" = "$parallel_cache_patch_sha256" || exit 1
+if git -C "$source_dir" apply --reverse --check "$parallel_cache_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --reverse "$parallel_cache_patch"
+fi
+test "$(shasum -a 256 "$query_version_patch" | awk '{print $1}')" = "$query_version_patch_sha256" || exit 1
+if git -C "$source_dir" apply --reverse --check "$query_version_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --reverse "$query_version_patch"
+fi
+test "$(shasum -a 256 "$feedback_index_patch" | awk '{print $1}')" = "$feedback_index_patch_sha256" || exit 1
+if git -C "$source_dir" apply --reverse --check "$feedback_index_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --reverse "$feedback_index_patch"
+fi
+test "$(shasum -a 256 "$cache_checkpoint_patch" | awk '{print $1}')" = "$cache_checkpoint_patch_sha256" || exit 1
+if git -C "$source_dir" apply --reverse --check "$cache_checkpoint_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --reverse "$cache_checkpoint_patch"
+fi
+test "$(shasum -a 256 "$steamac_query_patch" | awk '{print $1}')" = "$steamac_query_patch_sha256" || exit 1
+test "$(shasum -a 256 "$pipeline_containment_patch" | awk '{print $1}')" = "$pipeline_containment_patch_sha256" || exit 1
+if git -C "$source_dir" apply --reverse --check "$pipeline_containment_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --reverse "$pipeline_containment_patch"
+fi
+if git -C "$source_dir" apply --reverse --check "$steamac_query_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --reverse "$steamac_query_patch"
+fi
+actual_revision=$(git -C "$source_dir" rev-parse HEAD)
+test "$actual_revision" = "$revision" || {
+    printf '%s\n' "virglrenderer is at $actual_revision, expected $revision" >&2
+    exit 1
+}
+test "$(shasum -a 256 "$cache_patch" | awk '{print $1}')" = "$cache_patch_sha256" || exit 1
+test "$(shasum -a 256 "$cache_header" | awk '{print $1}')" = "$cache_header_sha256" || exit 1
+if git -C "$source_dir" apply --reverse --check "$cache_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --reverse "$cache_patch"
+fi
+# Later patches change the context of 0009. Peel only these known patches
+# before the existing idempotence checks, then reapply them below.
+test "$(shasum -a 256 "$null_pipeline_patch" | awk '{print $1}')" = "$null_pipeline_patch_sha256" || exit 1
+if git -C "$source_dir" apply --reverse --check "$null_pipeline_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --reverse "$null_pipeline_patch"
+fi
+test "$(shasum -a 256 "$pipeline_activity_patch" | awk '{print $1}')" = "$pipeline_activity_patch_sha256" || exit 1
+if git -C "$source_dir" apply --reverse --check "$pipeline_activity_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --reverse "$pipeline_activity_patch"
+fi
+test "$(shasum -a 256 "$bgra_patch" | awk '{print $1}')" = "$bgra_patch_sha256" || exit 1
+if git -C "$source_dir" apply --reverse --check "$bgra_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --reverse "$bgra_patch"
+fi
+test "$(shasum -a 256 "$lane_patch" | awk '{print $1}')" = "$lane_patch_sha256" || exit 1
+if git -C "$source_dir" apply --reverse --check "$lane_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --reverse "$lane_patch"
+fi
+test "$(shasum -a 256 "$pipeline_patch" | awk '{print $1}')" = "$pipeline_patch_sha256" || exit 1
+if git -C "$source_dir" apply --reverse --check "$pipeline_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --reverse "$pipeline_patch"
+fi
+test "$(shasum -a 256 "$context_health_patch" | awk '{print $1}')" = "$context_health_patch_sha256" || exit 1
+if git -C "$source_dir" apply --reverse --check "$context_health_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --reverse "$context_health_patch"
+fi
+if git -C "$source_dir" apply --reverse --check "$device_loss_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --reverse "$device_loss_patch"
+fi
+if git -C "$source_dir" apply --reverse --check "$nullable_rtv_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --reverse "$nullable_rtv_patch"
+fi
+if git -C "$source_dir" apply --reverse --check "$object_trace_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --reverse "$object_trace_patch"
+fi
+for patch_path in "$shm_import_patch" "$memory_import_details_patch" "$exact_pitch_patch" "$linear_caps_patch" "$host_memory_cleanup_patch" "$host_memory_patch"; do
+    if git -C "$source_dir" apply --reverse --check "$patch_path" 2>/dev/null; then
+        git -C "$source_dir" apply --reverse "$patch_path"
+    fi
+done
+if git -C "$source_dir" apply --reverse --check "$scanout_patch" 2>/dev/null; then
+    :
+elif git -C "$source_dir" apply --check "$scanout_patch"; then
+    git -C "$source_dir" apply "$scanout_patch"
+else
+    printf '%s\n' 'virglrenderer native Metal scanout patch does not apply cleanly' >&2
+    exit 1
+fi
+library_patch="$project_dir/patches/virglrenderer/0002-explicit-vulkan-library.patch"
+if git -C "$source_dir" apply --reverse --check "$library_patch" 2>/dev/null; then
+    :
+else
+    git -C "$source_dir" apply --check "$library_patch"
+    git -C "$source_dir" apply "$library_patch"
+fi
+if git -C "$source_dir" apply --reverse --check "$worker_death_patch" 2>/dev/null; then
+    :
+else
+    git -C "$source_dir" apply --check "$worker_death_patch"
+    git -C "$source_dir" apply "$worker_death_patch"
+fi
+if git -C "$source_dir" apply --reverse --check "$fatal_ring_patch" 2>/dev/null; then
+    :
+else
+    git -C "$source_dir" apply --check "$fatal_ring_patch"
+    git -C "$source_dir" apply "$fatal_ring_patch"
+fi
+if git -C "$source_dir" apply --reverse --check "$stream_proxy_eof_patch" 2>/dev/null; then
+    :
+else
+    git -C "$source_dir" apply --check "$stream_proxy_eof_patch"
+    git -C "$source_dir" apply "$stream_proxy_eof_patch"
+fi
+if git -C "$source_dir" apply --reverse --check "$proxy_readability_patch" 2>/dev/null; then
+    :
+else
+    git -C "$source_dir" apply --check "$proxy_readability_patch"
+    git -C "$source_dir" apply "$proxy_readability_patch"
+fi
+if git -C "$source_dir" apply --reverse --check "$socket_framing_patch" 2>/dev/null; then
+    :
+else
+    git -C "$source_dir" apply --check "$socket_framing_patch"
+    git -C "$source_dir" apply "$socket_framing_patch"
+fi
+if git -C "$source_dir" apply --reverse --check "$parked_fence_patch" 2>/dev/null; then
+    :
+else
+    git -C "$source_dir" apply --check "$parked_fence_patch"
+    git -C "$source_dir" apply "$parked_fence_patch"
+fi
+if git -C "$source_dir" apply --reverse --check "$shared_blob_map_patch" 2>/dev/null; then
+    :
+else
+    git -C "$source_dir" apply --check "$shared_blob_map_patch"
+    git -C "$source_dir" apply "$shared_blob_map_patch"
+fi
+if git -C "$source_dir" apply --reverse --check "$pnext_patch" 2>/dev/null; then
+    :
+else
+    git -C "$source_dir" apply --check "$pnext_patch"
+    git -C "$source_dir" apply "$pnext_patch"
+fi
+if ! git -C "$source_dir" apply --reverse --check "$host_memory_cleanup_patch" 2>/dev/null; then
+    if ! git -C "$source_dir" apply --reverse --check "$host_memory_patch" 2>/dev/null; then
+        git -C "$source_dir" apply --check "$host_memory_patch"
+        git -C "$source_dir" apply "$host_memory_patch"
+    fi
+    git -C "$source_dir" apply --check "$host_memory_cleanup_patch"
+    git -C "$source_dir" apply "$host_memory_cleanup_patch"
+fi
+if ! git -C "$source_dir" apply --reverse --check "$linear_caps_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --check "$linear_caps_patch"
+    git -C "$source_dir" apply "$linear_caps_patch"
+fi
+git -C "$source_dir" apply --check "$exact_pitch_patch"
+git -C "$source_dir" apply "$exact_pitch_patch"
+test "$(shasum -a 256 "$memory_import_details_patch" | awk '{print $1}')" = "$memory_import_details_patch_sha256" || exit 1
+git -C "$source_dir" apply --check "$memory_import_details_patch"
+git -C "$source_dir" apply "$memory_import_details_patch"
+test "$(shasum -a 256 "$shm_import_patch" | awk '{print $1}')" = "$shm_import_patch_sha256" || exit 1
+git -C "$source_dir" apply --check "$shm_import_patch"
+git -C "$source_dir" apply "$shm_import_patch"
+test "$(shasum -a 256 "$default_state_patch" | awk '{print $1}')" = "$default_state_patch_sha256" || exit 1
+if git -C "$source_dir" apply --reverse --check "$default_state_patch" 2>/dev/null; then
+    :
+else
+    git -C "$source_dir" apply --check "$default_state_patch"
+    git -C "$source_dir" apply "$default_state_patch"
+fi
+git -C "$source_dir" diff --check
+
+if test ! -x "$tool_dir/bin/meson"; then
+    python3 -m venv "$tool_dir"
+fi
+"$tool_dir/bin/pip" install --quiet --require-hashes \
+    --requirement "$project_dir/tools/requirements-venus-build.txt"
+export PATH="$tool_dir/bin:/opt/homebrew/bin:$PATH"
+export CFLAGS="$CFLAGS -I$epoxy_dir/include -I$angle_dir/include"
+export CPPFLAGS="$CFLAGS"
+test "$(shasum -a 256 "$object_trace_patch" | awk '{print $1}')" = "$object_trace_patch_sha256" || exit 1
+git -C "$source_dir" apply --check "$object_trace_patch"
+git -C "$source_dir" apply "$object_trace_patch"
+test "$(shasum -a 256 "$nullable_rtv_patch" | awk '{print $1}')" = "$nullable_rtv_patch_sha256" || exit 1
+git -C "$source_dir" apply --check "$nullable_rtv_patch"
+git -C "$source_dir" apply "$nullable_rtv_patch"
+test "$(shasum -a 256 "$device_loss_patch" | awk '{print $1}')" = "$device_loss_patch_sha256" || exit 1
+test "$(shasum -a 256 "$device_loss_header" | awk '{print $1}')" = "$device_loss_header_sha256" || exit 1
+git -C "$source_dir" apply --check "$device_loss_patch"
+git -C "$source_dir" apply "$device_loss_patch"
+cp "$device_loss_header" "$source_dir/src/venus/limen_device_loss.h"
+git -C "$source_dir" apply --check "$context_health_patch"
+git -C "$source_dir" apply "$context_health_patch"
+git -C "$source_dir" apply --check "$pipeline_patch"
+git -C "$source_dir" apply "$pipeline_patch"
+git -C "$source_dir" apply --check "$pipeline_activity_patch"
+git -C "$source_dir" apply "$pipeline_activity_patch"
+git -C "$source_dir" apply --check "$null_pipeline_patch"
+git -C "$source_dir" apply "$null_pipeline_patch"
+git -C "$source_dir" apply --check "$lane_patch"
+git -C "$source_dir" apply "$lane_patch"
+git -C "$source_dir" apply --check "$bgra_patch"
+git -C "$source_dir" apply "$bgra_patch"
+git -C "$source_dir" apply --check "$cache_patch"
+git -C "$source_dir" apply "$cache_patch"
+cp "$cache_header" "$source_dir/src/venus/limen_pipeline_cache.h"
+git -C "$source_dir" diff --check
+git -C "$source_dir" apply --check "$steamac_query_patch"
+git -C "$source_dir" apply "$steamac_query_patch"
+git -C "$source_dir" apply --check "$pipeline_containment_patch"
+git -C "$source_dir" apply "$pipeline_containment_patch"
+git -C "$source_dir" apply --check "$cache_checkpoint_patch"
+git -C "$source_dir" apply "$cache_checkpoint_patch"
+git -C "$source_dir" apply --check "$feedback_index_patch"
+git -C "$source_dir" apply "$feedback_index_patch"
+git -C "$source_dir" apply --check "$query_version_patch"
+git -C "$source_dir" apply "$query_version_patch"
+git -C "$source_dir" apply --check "$parallel_cache_patch"
+git -C "$source_dir" apply "$parallel_cache_patch"
+git -C "$source_dir" apply --check "$worker_waitid_patch"
+git -C "$source_dir" apply "$worker_waitid_patch"
+git -C "$source_dir" apply --check "$pipeline_timing_patch"
+git -C "$source_dir" apply "$pipeline_timing_patch"
+git -C "$source_dir" apply --check "$deferred_failure_patch"
+git -C "$source_dir" apply "$deferred_failure_patch"
+git -C "$source_dir" apply --check "$compute_trace_patch"
+git -C "$source_dir" apply "$compute_trace_patch"
+if ! git -C "$source_dir" apply --reverse --check "$timeline_patch" 2>/dev/null; then
+    git -C "$source_dir" apply "$timeline_patch"
+fi
+cp "$timeline_header" "$source_dir/src/venus/limen_frame_timeline.h"
+cp "$compilation_policy_header" "$source_dir/src/venus/limen_compilation_policy.h"
+cp "$host_compilation_policy_header" "$source_dir/src/venus/limen_host_compilation_policy.h"
+git -C "$source_dir" apply --check "$compilation_policy_patch"
+git -C "$source_dir" apply "$compilation_policy_patch"
+for record in $hardening_patches; do
+    patch_path="$project_dir/patches/virglrenderer/${record%%|*}"
+    git -C "$source_dir" apply --check "$patch_path"
+    git -C "$source_dir" apply "$patch_path"
+done
+git -C "$source_dir" apply --check "$descriptor_decode_patch"
+git -C "$source_dir" apply "$descriptor_decode_patch"
+cp "$descriptor_decode_header" "$source_dir/src/venus/limen_vkr_decode.h"
+git -C "$source_dir" apply --check "$live_env_patch"
+git -C "$source_dir" apply "$live_env_patch"
+git -C "$source_dir" apply --check "$ring_priority_patch"
+git -C "$source_dir" apply "$ring_priority_patch"
+git -C "$source_dir" diff --check
+export LDFLAGS="-L$epoxy_dir/lib -L$angle_dir/lib -Wl,-rpath,$epoxy_dir/lib -Wl,-rpath,$angle_dir/lib"
+
+scanout_patch_actual=$(shasum -a 256 "$scanout_patch" | awk '{print $1}')
+library_patch_actual=$(shasum -a 256 "$library_patch" | awk '{print $1}')
+worker_death_patch_actual=$(shasum -a 256 "$worker_death_patch" | awk '{print $1}')
+fatal_ring_patch_actual=$(shasum -a 256 "$fatal_ring_patch" | awk '{print $1}')
+stream_proxy_eof_patch_actual=$(shasum -a 256 "$stream_proxy_eof_patch" | awk '{print $1}')
+dependency_inputs=$(
+    {
+        shasum -a 256 "$descriptor_decode_patch" "$descriptor_decode_header" "$live_env_patch"
+        shasum -a 256 "$timeline_patch" "$timeline_header"
+        shasum -a 256 "$compute_trace_patch"
+        shasum -a 256 "$compilation_policy_patch" "$compilation_policy_header" "$host_compilation_policy_header"
+        shasum -a 256 "$0" "$project_dir/scripts/lib/public-build-env"
+        printf '%s\n' "$CFLAGS" "$CXXFLAGS" "$OBJCFLAGS" "$OBJCXXFLAGS"
+        printf '%s\n' "$memory_import_details_patch_sha256"
+        printf '%s\n' "$shm_import_patch_sha256"
+        printf '%s\n' "$default_state_patch_sha256"
+        printf '%s\n' "$object_trace_patch_sha256"
+        printf '%s\n' "$nullable_rtv_patch_sha256"
+        printf '%s\n' "$device_loss_patch_sha256" "$device_loss_header_sha256"
+        printf '%s\n' "$context_health_patch_sha256"
+        shasum -a 256 "$steamac_query_patch"
+        shasum -a 256 "$pipeline_containment_patch"
+        shasum -a 256 "$pipeline_patch"
+        shasum -a 256 "$pipeline_activity_patch"
+        shasum -a 256 "$null_pipeline_patch" "$cache_patch" "$cache_header" "$cache_checkpoint_patch" "$feedback_index_patch" "$query_version_patch" "$parallel_cache_patch" "$worker_waitid_patch" "$pipeline_timing_patch" "$deferred_failure_patch"
+        printf '%s\n' "$lane_patch_sha256" "$bgra_patch_sha256"
+        printf '%s\n' "$revision" "$moltenvk_sha256" "$epoxy_sha256" "$angle_hashes" "$host_memory_patch_sha256" "$host_memory_cleanup_patch_sha256" "$linear_caps_patch_sha256" "$exact_pitch_patch_sha256"
+        printf '%s\n' "$scanout_patch_actual" "$library_patch_actual" "$worker_death_patch_actual" "$fatal_ring_patch_actual" "$stream_proxy_eof_patch_actual" "$proxy_readability_patch_sha256" "$socket_framing_patch_sha256" "$shared_blob_map_patch_sha256" "$parked_fence_patch_sha256" "$pnext_patch_sha256" 'platforms=egl'
+        printf '%s\n' "$hardening_patches" "$ring_priority_patch_sha256"
+    } | shasum -a 256 | awk '{print $1}'
+)
+if test -f "$build_dir/limen-dependency.inputs" &&
+   test "$(cat "$build_dir/limen-dependency.inputs")" != "$dependency_inputs"; then
+    rm -rf "$build_dir"
+elif test -d "$build_dir" && test ! -f "$build_dir/limen-dependency.inputs"; then
+    rm -rf "$build_dir"
+fi
+
+if test -f "$build_dir/build.ninja"; then
+    meson setup --reconfigure "$build_dir" "$source_dir" \
+        -Dc_args="$CFLAGS" -Dcpp_args="$CXXFLAGS" \
+        -Dobjc_args="$OBJCFLAGS" -Dobjcpp_args="$OBJCXXFLAGS" \
+        -Dtests=false -Dvtest=false -Dcheck-gl-errors=false \
+        -Dvenus=true -Dneptune=true -Dvulkan-dload=true \
+        -Drender-server-mode=process -Dplatforms=egl
+else
+    meson setup "$build_dir" "$source_dir" \
+        -Dc_args="$CFLAGS" -Dcpp_args="$CXXFLAGS" \
+        -Dobjc_args="$OBJCFLAGS" -Dobjcpp_args="$OBJCXXFLAGS" \
+        -Dtests=false -Dvtest=false -Dcheck-gl-errors=false \
+        -Dvenus=true -Dneptune=true -Dvulkan-dload=true \
+        -Drender-server-mode=process -Dplatforms=egl
+fi
+meson compile -C "$build_dir" -j "${LIMEN_BUILD_JOBS:-2}"
+python3 "$project_dir/scripts/check-virgl-proxy-liveness"
+printf '%s\n' "$dependency_inputs" > "$build_dir/limen-dependency.inputs"
+{
+    printf 'virglrenderer_revision=%s\nmoltenvk_sha256=%s\n' "$revision" "$moltenvk_sha256"
+    shasum -a 256 "$descriptor_decode_patch" "$descriptor_decode_header" "$live_env_patch"
+    shasum -a 256 "$timeline_patch" "$timeline_header"
+    shasum -a 256 "$compute_trace_patch"
+    shasum -a 256 "$compilation_policy_patch" "$compilation_policy_header" "$host_compilation_policy_header"
+    printf 'epoxy_sha256=%s\nangle_artifacts:\n%s\n' "$epoxy_sha256" "$angle_hashes"
+    printf 'platforms=egl\n'
+    shasum -a 256 "$memory_import_details_patch"
+    shasum -a 256 "$shm_import_patch"
+    shasum -a 256 "$default_state_patch"
+    shasum -a 256 "$object_trace_patch"
+    shasum -a 256 "$nullable_rtv_patch"
+    shasum -a 256 "$device_loss_patch" "$device_loss_header"
+    shasum -a 256 "$context_health_patch"
+    shasum -a 256 "$pipeline_patch"
+    shasum -a 256 "$pipeline_activity_patch"
+    shasum -a 256 "$null_pipeline_patch" "$cache_patch" "$cache_header" "$cache_checkpoint_patch" "$feedback_index_patch" "$query_version_patch" "$parallel_cache_patch" "$worker_waitid_patch" "$pipeline_timing_patch" "$deferred_failure_patch"
+    shasum -a 256 "$lane_patch" "$bgra_patch"
+    shasum -a 256 "$steamac_query_patch"
+    shasum -a 256 "$pipeline_containment_patch"
+    printf 'steamac_origin=fxgl/steamac@6ef3992d869e41291bb2841bef2e71ae318d2a02\n'
+    printf 'host_memory_upstream_head=99697d77c56bbf2fedbdb974e7cbc0a4f88a941c\n'
+    shasum -a 256 "$host_memory_patch" "$host_memory_cleanup_patch"
+    shasum -a 256 "$linear_caps_patch"
+    shasum -a 256 "$exact_pitch_patch"
+    shasum -a 256 "$scanout_patch" "$library_patch" "$worker_death_patch" "$fatal_ring_patch" "$stream_proxy_eof_patch" "$proxy_readability_patch" "$socket_framing_patch" "$shared_blob_map_patch" "$parked_fence_patch" "$pnext_patch"
+    for record in $hardening_patches; do
+        shasum -a 256 "$project_dir/patches/virglrenderer/${record%%|*}"
+    done
+    shasum -a 256 "$ring_priority_patch"
+    shasum -a 256 "$build_dir/src/libvirglrenderer.1.dylib" "$build_dir/server/virgl_render_server"
+} > "$build_dir/limen-artifacts.lock"
+
+file "$build_dir/src/libvirglrenderer.1.dylib"
+file "$build_dir/server/virgl_render_server"

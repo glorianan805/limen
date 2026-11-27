@@ -1,0 +1,58 @@
+#!/bin/sh
+# Offscreen correctness: compare all pixels to per-topology static GS pipelines.
+set -eu
+root=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$root"
+out=${1:?usage: check-moltenvk-effective-topology NEW_RESULT_DIRECTORY}
+runtime=${LIMEN_MOLTENVK_RUNTIME_DIR:-"$root/build/runtime/moltenvk"}
+source=${LIMEN_MOLTENVK_SOURCE_DIR:-"$root/build/upstream/moltenvk-utm"}
+mkdir -p "$out"
+test ! -e "$out/probe" || { echo 'use a fresh result directory' >&2; exit 2; }
+for topology in 3 4 5; do
+    glslangValidator -V -DTEST_TOPOLOGY="$topology" tools/tests/moltenvk_geometry_topology.vert -o "$out/vertex-$topology.spv"
+done
+glslangValidator -V tools/tests/moltenvk_geometry_topology.geom -o "$out/geometry.spv"
+glslangValidator -V tools/tests/moltenvk_geometry_topology.frag -o "$out/fragment.spv"
+xcrun clang -std=c11 -Wall -Wextra -Werror -I"$source/External/Vulkan-Headers/include" \
+    tools/tests/moltenvk_texture_view_residency.c -L"$runtime" -lMoltenVK \
+    -Wl,-rpath,"$runtime" -o "$out/probe"
+python3 - "$out" "$runtime" <<'PY'
+import hashlib, json, os, pathlib, subprocess, sys
+out, runtime = (pathlib.Path(x).resolve() for x in sys.argv[1:])
+(out/'icd.json').write_text(json.dumps({'file_format_version':'1.0.0',
+    'ICD':{'library_path':str(runtime/'libMoltenVK.dylib'),'api_version':'1.4.0'}}))
+results = []
+for argument_buffers in (0, 1):
+    for mode in ('direct', 'indexed', 'indirect', 'indexed-indirect'):
+        for dynamic in (0, 1):
+            for effective in (3, 4, 5):
+                for created in ((3, 4, 5) if dynamic else (effective,)):
+                    name = f'ab{argument_buffers}-{mode}-{created}-{effective}-{dynamic}'
+                    image = out/(name+'.rgba')
+                    env = dict(os.environ, VK_DRIVER_FILES=str(out/'icd.json'),
+                        DYLD_LIBRARY_PATH=str(runtime), DYLD_PRINT_LIBRARIES='1',
+                        MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=str(argument_buffers),
+                        TEST_CREATED_TOPOLOGY=str(created), TEST_EFFECTIVE_TOPOLOGY=str(effective),
+                        TEST_DYNAMIC_TOPOLOGY=str(dynamic), TEST_DRAW_MODE=mode,
+                        TEST_OUTPUT_IMAGE=str(image))
+                    with (out/(name+'.stdout')).open('w') as log, (out/(name+'.dyld')).open('w') as trace:
+                        run = subprocess.run([str(out/'probe'),str(out/f'vertex-{effective}.spv'),
+                            str(out/'fragment.spv'),'--geometry-topology',str(out/'geometry.spv')],
+                            env=env, stdout=log, stderr=trace, timeout=120)
+                    loaded = [s for s in (out/(name+'.dyld')).read_text().splitlines()
+                              if s.startswith('dyld[') and 'libMoltenVK.dylib' in s]
+                    assert loaded and all(str(runtime/'libMoltenVK.dylib') in s for s in loaded), loaded
+                    reference = out/f'ab{argument_buffers}-{mode}-{effective}-{effective}-0.rgba'
+                    pixels = image.read_bytes() if image.exists() else b''
+                    expected = reference.read_bytes() if reference.exists() else b''
+                    correct = run.returncode == 0 and len(pixels) == 4096 and pixels == expected
+                    # Static controls must be full coverage with both primitive-ID shades.
+                    if not dynamic:
+                        correct = correct and all(pixels[i+3] == 255 and pixels[i+2] > 0
+                            for i in range(0,len(pixels),4)) and len(set(pixels[2::4])) >= 2
+                    results.append({'case':name,'exit':run.returncode,'matches_static':correct,
+                                    'image_sha256':hashlib.sha256(pixels).hexdigest()})
+                    print(name, 'PASS' if correct else 'FAIL', flush=True)
+(out/'results.json').write_text(json.dumps(results,indent=2)+'\n')
+raise SystemExit(0 if all(x['matches_static'] for x in results) else 1)
+PY

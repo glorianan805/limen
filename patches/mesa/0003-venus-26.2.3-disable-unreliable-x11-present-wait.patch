@@ -1,0 +1,45 @@
+From: Limen contributors
+Subject: [PATCH] venus: do not advertise unreliable X11 present wait on 26.2.3
+
+Limen now presents Wine X11 clients through Xwayland under labwc. The
+original failure was on the retired virtual Xorg scanout: under an
+uncapped FIFO stream, X Present COMPLETE_NOTIFY did not provide the
+finite-progress guarantee required by common WSI present wait. DXVK can then
+block its frame-latency thread indefinitely once the queue fills.
+
+Mesa 26.2.3 replaced the old feedback-fence implementation with renderer-backed
+sync objects, so the previous stale-feedback workaround must not be ported.
+This patch retains a conservative extension policy pending qualification on
+the current Xwayland/labwc path: keep present IDs but do not expose either
+optional present-wait contract by default. The old failure is not evidence
+that today's compositor has the same defect. Local 0032 permits a per-process
+diagnostic opt-in; do not remove this default on the strength of a menu test.
+
+Upstream checked 2026-11-10: Mesa !45227 (merged, optional dedicated XCB
+Present-event connection) and !45575 (merged, resolved-mode image count),
+and !45915 (open, Xwayland cross-GPU pixmap copy). None proves finite
+progress on Limen.
+
+---
+
+Assisted-by: LLM
+
+diff --git a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physical_device.c
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -1148,8 +1148,13 @@ vn_physical_device_get_native_extensions(
+ #ifndef VK_USE_PLATFORM_WIN32_KHR
+    exts->KHR_present_id = true;
+    exts->KHR_present_id2 = true;
+-   exts->KHR_present_wait = true;
+-   exts->KHR_present_wait2 = true;
++   /* Limen's virtual X11 Present path cannot guarantee that every
++    * COMPLETE_NOTIFY needed by common WSI present-wait arrives under a
++    * sustained FIFO stream. Advertising either wait extension can leave
++    * DXVK's frame-latency thread blocked forever after the queue fills.
++    * Keep present IDs, but fail closed on the optional wait contract. */
++   exts->KHR_present_wait = false;
++   exts->KHR_present_wait2 = false;
+ #endif /* VK_USE_PLATFORM_WIN32_KHR */
+ 
+    /* VK_EXT_pci_bus_info is required by common wsi to decide whether native

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Browser
+Exec=env -u GTK_THEME /usr/local/bin/limen-browser
+Icon=/opt/limen/chromium/limen-browser.png
+NoDisplay=true
+StartupWMClass=chromium-browser

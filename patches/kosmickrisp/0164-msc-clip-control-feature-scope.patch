@@ -1,0 +1,52 @@
+Subject: [PATCH] kk: scope MSC clip control to devices that enabled it
+
+VK_EXT_depth_clip_control changes the coordinate convention only when the
+device enables depthClipControl. Keep ordinary Vulkan/DXVK vertex shaders
+unchanged on devices without that feature. Carry the bit through the existing
+compile-feature identity and isolated worker snapshot so those devices cannot
+share converted stages with Zink's clip-control device.
+
+Local MSC maintenance; no upstream MSC backend exists to adopt.
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -218,11 +218,13 @@
+    MSC_COMPILE_SAMPLER_MINMAX = 1u << 1,
+    MSC_COMPILE_VIEW_MIN_LOD = 1u << 5,
+    MSC_COMPILE_SPARSE = 1u << 6,
++   MSC_COMPILE_DEPTH_CLIP_CONTROL = 1u << 7,
+    MSC_COMPILE_EMULATION_SHIFT = 8,
+    MSC_COMPILE_FEATURE_MASK = MSC_COMPILE_CUSTOM_BORDER |
+                               MSC_COMPILE_SAMPLER_MINMAX |
+                               MSC_COMPILE_VIEW_MIN_LOD |
+                               MSC_COMPILE_SPARSE |
++                              MSC_COMPILE_DEPTH_CLIP_CONTROL |
+                               (KK_MSC_EMULATE_ALL << MSC_COMPILE_EMULATION_SHIFT),
+ };
+ 
+@@ -275,5 +277,6 @@
+           (features->samplerFilterMinmax ? MSC_COMPILE_SAMPLER_MINMAX : 0) |
+           (features->minLod ? MSC_COMPILE_VIEW_MIN_LOD : 0) |
+-          (features->sparseBinding ? MSC_COMPILE_SPARSE : 0);
++          (features->sparseBinding ? MSC_COMPILE_SPARSE : 0) |
++          (features->depthClipControl ? MSC_COMPILE_DEPTH_CLIP_CONTROL : 0);
+ }
+ 
+@@ -2005,4 +2008,5 @@
+    if (!msc_lower_buffer_pointer_shapes(nir, reason)) goto done;
+    msc_lower_vertex_inputs(nir);
+-   msc_lower_depth_clip_control(nir);
++   if (dev->vk.enabled_features.depthClipControl)
++      msc_lower_depth_clip_control(nir);
+    msc_lower_buffer_addresses(nir);
+--- a/src/kosmickrisp/vulkan/kk_msc_worker.h
++++ b/src/kosmickrisp/vulkan/kk_msc_worker.h
+@@ -544,5 +544,7 @@
+          dev.vk.enabled_features.minLod = (features & MSC_COMPILE_VIEW_MIN_LOD) != 0;
+          dev.vk.enabled_features.sparseBinding = (features & MSC_COMPILE_SPARSE) != 0;
++         dev.vk.enabled_features.depthClipControl =
++            (features & MSC_COMPILE_DEPTH_CLIP_CONTROL) != 0;
+          /* The parent chose the emulation set; lean mode is implied by it. */
+          msc.emulation = (features >> MSC_COMPILE_EMULATION_SHIFT) & KK_MSC_EMULATE_ALL;
+          struct blob compiled, response;

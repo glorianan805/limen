@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+# Build once with scripts/prepare-proton-validation. A test must not rebuild
+# kernels/disks, or change the runtime between cold and warm runs.
+exec python3 "$project_dir/tools/run_proton_validation.py" --mode benchmark "$@"

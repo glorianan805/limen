@@ -1,0 +1,94 @@
+#!/bin/sh
+# Offscreen GPU-written indirect arguments; exact XFB bytes, no CPU argument readback.
+set -eu
+root=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$root"
+out=${1:?usage: check-moltenvk-indirect-geometry NEW_RESULT_DIRECTORY}
+runtime=${LIMEN_MOLTENVK_RUNTIME_DIR:-"$root/build/runtime/moltenvk"}
+source=${LIMEN_MOLTENVK_SOURCE_DIR:-"$root/build/upstream/moltenvk-utm"}
+mkdir -p "$out"
+test ! -e "$out/probe" || { echo "use a new result directory" >&2; exit 2; }
+glslangValidator -V -DTEST_INDIRECT_INSTANCE=1 tools/tests/geometry_xfb.vert -o "$out/vertex.spv"
+glslangValidator -V tools/tests/geometry_xfb.geom -o "$out/point.spv"
+glslangValidator -V tools/tests/geometry_xfb_triangle.geom -o "$out/triangle.spv"
+glslangValidator -V tools/tests/xfb_indirect_count.vert -o "$out/count.spv"
+xcrun clang -std=c11 -Wall -Wextra -Werror -I"$source/External/Vulkan-Headers/include" \
+    tools/tests/geometry_xfb.c -L"$runtime" -lMoltenVK -Wl,-rpath,"$runtime" \
+    -o "$out/probe"
+python3 - "$out/icd.json" "$runtime/libMoltenVK.dylib" <<'PY'
+import json,sys
+from pathlib import Path
+Path(sys.argv[1]).write_text(json.dumps({'file_format_version':'1.0.0',
+    'ICD':{'library_path':str(Path(sys.argv[2]).resolve()),'api_version':'1.4.0'}}))
+PY
+status=0
+for topology in point triangle; do
+    extra=
+    test "$topology" != triangle || extra=--triangles
+    for variant in static dynamic; do
+      stride=
+      test "$variant" != dynamic || stride=--dynamic-stride
+      for mode in geometry-indirect geometry-indexed-indirect; do
+        name="$topology-$mode-$variant"
+        pmset -g | grep -i powermode > "$out/$name-power.txt"
+        pmset -g batt | head -1 > "$out/$name-source.txt"
+        /usr/bin/env VK_DRIVER_FILES="$out/icd.json" DYLD_LIBRARY_PATH="$runtime" \
+            DYLD_PRINT_LIBRARIES=1 "$out/probe" "$out/vertex.spv" "$out/$topology.spv" \
+            "$out/count.spv" --draw --geometry-only --counter "--$mode" $extra $stride \
+            > "$out/$name.stdout" 2> "$out/$name.dyld" || status=1
+        python3 - "$out/$name.dyld" "$runtime/libMoltenVK.dylib" <<'PY'
+import sys
+from pathlib import Path
+expected=str(Path(sys.argv[2]).resolve())
+lines=[line for line in Path(sys.argv[1]).read_text().splitlines()
+       if line.startswith('dyld[') and 'libMoltenVK.dylib' in line]
+assert lines and all(expected in line for line in lines),lines
+PY
+      done
+    done
+done
+for stage in vert geom; do
+    spirv-as --target-env vulkan1.0 "tools/tests/geometry_position_flat.asm.$stage" \
+        -o "$out/flat-$stage.spv"
+    spirv-val --target-env vulkan1.0 "$out/flat-$stage.spv"
+done
+pmset -g | grep -i powermode > "$out/flat-position-power.txt"
+pmset -g batt | head -1 > "$out/flat-position-source.txt"
+/usr/bin/env VK_DRIVER_FILES="$out/icd.json" DYLD_LIBRARY_PATH="$runtime" DYLD_PRINT_LIBRARIES=1 \
+    "$out/probe" "$out/flat-vert.spv" "$out/flat-geom.spv" "$out/count.spv" \
+    --draw --triangles --geometry-only --counter > "$out/flat-position.stdout" \
+    2> "$out/flat-position.dyld" || status=1
+glslangValidator -V tools/tests/moltenvk_geometry_raster.geom -o "$out/raster.geom.spv"
+glslangValidator -V tools/tests/moltenvk_adjacency_indirect.vert -o "$out/raster.vert.spv"
+glslangValidator -V tools/tests/moltenvk_texture_view_residency.frag -o "$out/raster.frag.spv"
+xcrun clang -std=c11 -Wall -Wextra -Werror -I"$source/External/Vulkan-Headers/include" \
+    tools/tests/moltenvk_texture_view_residency.c -L"$runtime" -lMoltenVK \
+    -Wl,-rpath,"$runtime" -o "$out/raster-probe"
+for mode in geometry-indirect geometry-indexed-indirect; do
+    pmset -g | grep -i powermode > "$out/raster-$mode-power.txt"
+    pmset -g batt | head -1 > "$out/raster-$mode-source.txt"
+    /usr/bin/env VK_DRIVER_FILES="$out/icd.json" DYLD_LIBRARY_PATH="$runtime" \
+        DYLD_PRINT_LIBRARIES=1 "$out/raster-probe" "$out/raster.vert.spv" \
+        "$out/raster.frag.spv" "--$mode" "$out/raster.geom.spv" \
+        > "$out/raster-$mode.stdout" 2> "$out/raster-$mode.dyld" || status=1
+done
+glslangValidator -V tools/tests/moltenvk_geometry_fan.vert -o "$out/fan.vert.spv"
+for mode in geometry-fan-indirect geometry-fan-indexed-indirect; do
+    pmset -g | grep -i powermode > "$out/raster-$mode-power.txt"
+    pmset -g batt | head -1 > "$out/raster-$mode-source.txt"
+    /usr/bin/env VK_DRIVER_FILES="$out/icd.json" DYLD_LIBRARY_PATH="$runtime" \
+        DYLD_PRINT_LIBRARIES=1 "$out/raster-probe" "$out/fan.vert.spv" \
+        "$out/raster.frag.spv" "--$mode" "$out/raster.geom.spv" \
+        > "$out/raster-$mode.stdout" 2> "$out/raster-$mode.dyld" || status=1
+done
+python3 - "$out" "$runtime/libMoltenVK.dylib" <<'PY'
+import sys
+from pathlib import Path
+expected = str(Path(sys.argv[2]).resolve())
+for name in ('flat-position', 'raster-geometry-indirect', 'raster-geometry-indexed-indirect',
+             'raster-geometry-fan-indirect', 'raster-geometry-fan-indexed-indirect'):
+    lines = [line for line in (Path(sys.argv[1]) / (name + '.dyld')).read_text().splitlines()
+             if line.startswith('dyld[') and 'libMoltenVK.dylib' in line]
+    assert lines and all(expected in line for line in lines), (name, lines)
+PY
+exit "$status"

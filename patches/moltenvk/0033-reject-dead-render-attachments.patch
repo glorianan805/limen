@@ -1,0 +1,198 @@
+Subject: reject dead render attachments
+Reference-commit: 5189f8de86ec365860f63bf1da736815cfaea5cd
+
+
+
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdRendering.h b/MoltenVK/MoltenVK/Commands/MVKCmdRendering.h
+index 6969caa..127247e 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdRendering.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdRendering.h
+@@ -22,6 +22,7 @@
+ #include "MVKDevice.h"
+ #include "MVKSmallVector.h"
+ #include "MVKCommandEncoderState.h"
++#include <memory>
+ 
+ #import <Metal/Metal.h>
+ 
+@@ -77,6 +78,9 @@ protected:
+ 
+ 	MVKSmallVector<VkClearValue, N_CV> _clearValues;
+     MVKSmallVector<MVKImageView*, N_A> _attachments;
++    // Keep the object shell alive if the application destroys a captured view.
++    // destroy() still releases its backing storage; encoding rejects that view.
++    MVKSmallVector<std::shared_ptr<MVKImageView>, N_A> _retainedAttachments;
+ };
+ 
+ // Concrete template class implementations.
+@@ -160,6 +164,7 @@ protected:
+ 	MVKSmallVector<VkRenderingAttachmentInfo, N> _colorAttachments;
+ 	VkRenderingAttachmentInfo _depthAttachment;
+ 	VkRenderingAttachmentInfo _stencilAttachment;
++    MVKSmallVector<std::shared_ptr<MVKImageView>, N> _retainedAttachments;
+ };
+ 
+ // Concrete template class implementations.
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdRendering.mm b/MoltenVK/MoltenVK/Commands/MVKCmdRendering.mm
+index a6578fe..95e19d9 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdRendering.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdRendering.mm
+@@ -54,6 +54,17 @@ VkResult MVKCmdBeginRenderPass<N_CV, N_A>::setContent(MVKCommandBuffer* cmdBuff,
+ 	MVKCmdBeginRenderPassBase::setContent(cmdBuff, pRenderPassBegin, pSubpassBeginInfo);
+ 
+ 	_attachments.assign(attachments.begin(), attachments.end());
++    _retainedAttachments.clear();
++    for (auto* view : _attachments) {
++        if (view) {
++            view->retain();
++            _retainedAttachments.emplace_back(view, [](MVKImageView* v) { v->release(); });
++            if (!view->getPlaneCount()) {
++                return cmdBuff->reportError(VK_ERROR_INITIALIZATION_FAILED,
++                                           "Render pass references a destroyed image view.");
++            }
++        }
++    }
+ 	_clearValues.assign(pRenderPassBegin->pClearValues,
+ 						pRenderPassBegin->pClearValues + pRenderPassBegin->clearValueCount);
+ 
+@@ -152,7 +163,22 @@ VkResult MVKCmdBeginRendering<N>::setContent(MVKCommandBuffer* cmdBuff,
+ 
+ 	cmdBuff->_currentSubpassInfo.beginRendering(pRenderingInfo->viewMask);
+ 
+-	return VK_SUCCESS;
++    _retainedAttachments.clear();
++    VkResult result = VK_SUCCESS;
++    MVKRenderingAttachmentIterator iterator(&_renderingInfo);
++    iterator.iterate([&](const VkRenderingAttachmentInfo*, VkImageAspectFlagBits,
++                        MVKImageView* view, bool) {
++        if (view) {
++            view->retain();
++            _retainedAttachments.emplace_back(view, [](MVKImageView* v) { v->release(); });
++            if (!view->getPlaneCount()) {
++                result = cmdBuff->reportError(VK_ERROR_INITIALIZATION_FAILED,
++                                             "Dynamic rendering references a destroyed image view.");
++            }
++        }
++    });
++
++	return result;
+ }
+ 
+ template <size_t N>
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
+index 7915564..774a107 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
+@@ -445,7 +445,7 @@ void MVKCommandEncoder::encodeCommands(MVKCommand* command) {
+ }
+ 
+ void MVKCommandEncoder::encodeCommandsImpl(MVKCommand* command) {
+-    while(command) {
++    while(command && _cmdBuffer->wasConfigurationSuccessful()) {
+         uint32_t prevMVPassIdx = _multiviewPassIndex;
+         command->encode(this);
+ 
+@@ -764,6 +764,18 @@ void MVKCommandEncoder::beginMetalRenderPass(MVKCommandUse cmdUse) {
+ 
+     endCurrentMetalEncoding();
+ 
++    // Validate before any attachment descriptor dereferences a plane, including
++    // resolves. A captured view may have been destroyed since command recording.
++    for (auto* view : _attachments) {
++        if (view && (!view->getPlaneCount() || !view->getMTLTexture())) {
++            _cmdBuffer->setConfigurationResult(_cmdBuffer->reportError(
++                VK_ERROR_INITIALIZATION_FAILED,
++                "Render pass attachment %p has no live Metal texture (planes=%u).",
++                view, view->getPlaneCount()));
++            return;
++        }
++    }
++
+ 	bool isRestart = cmdUse == kMVKCommandUseRestartSubpass;
+     MTLRenderPassDescriptor* mtlRPDesc = [MTLRenderPassDescriptor renderPassDescriptor];
+ 	getSubpass()->populateMTLRenderPassDescriptor(mtlRPDesc,
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKFramebuffer.mm b/MoltenVK/MoltenVK/GPUObjects/MVKFramebuffer.mm
+index c449e1b..a809acb 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKFramebuffer.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKFramebuffer.mm
+@@ -74,6 +74,7 @@ MVKFramebuffer::MVKFramebuffer(MVKDevice* device,
+ 		_attachments.reserve(pCreateInfo->attachmentCount);
+ 		for (uint32_t i = 0; i < pCreateInfo->attachmentCount; i++) {
+ 			_attachments.push_back((MVKImageView*)pCreateInfo->pAttachments[i]);
++            if (_attachments.back()) { _attachments.back()->retain(); }
+ 		}
+ 	}
+ }
+@@ -91,6 +92,7 @@ MVKFramebuffer::MVKFramebuffer(MVKDevice* device,
+ 	_attachments.reserve(attCnt);
+ 	attIter.iterate([&](const VkRenderingAttachmentInfo* pAttInfo, VkImageAspectFlagBits aspect, MVKImageView* imgView, bool isResolveAttachment)->void {
+ 		_attachments.push_back(imgView);
++		if (imgView) { imgView->retain(); }
+ 		if (imgView) {
+ 			_extent = mvkVkExtent2DFromVkExtent3D(imgView->getExtent3D());
+ 		}
+@@ -98,5 +100,6 @@ MVKFramebuffer::MVKFramebuffer(MVKDevice* device,
+ }
+ 
+ MVKFramebuffer::~MVKFramebuffer() {
++	for (auto* view : _attachments) { if (view) { view->release(); } }
+ 	[_mtlDummyTex release];
+ }
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm b/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm
+index 3063472..767b2cb 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm
+@@ -1000,11 +1000,11 @@ VkResult MVKImage::bindDeviceMemory2(const VkBindImageMemoryInfo* pBindInfo) {
+ #pragma mark Metal
+ 
+ id<MTLTexture> MVKImage::getMTLTexture(uint8_t planeIndex) {
+-	return _planes[planeIndex]->getMTLTexture();
++	return planeIndex < _planes.size() ? _planes[planeIndex]->getMTLTexture() : nil;
+ }
+ 
+ id<MTLTexture> MVKImage::getMTLTexture(uint8_t planeIndex, MTLPixelFormat mtlPixFmt) {
+-    return _planes[planeIndex]->getMTLTexture(mtlPixFmt);
++    return planeIndex < _planes.size() ? _planes[planeIndex]->getMTLTexture(mtlPixFmt) : nil;
+ }
+ 
+ VkResult MVKImage::setMTLTexture(uint8_t planeIndex, id<MTLTexture> mtlTexture) {
+@@ -2125,6 +2125,11 @@ void MVKImageView::propagateDebugName() {
+ }
+ 
+ void MVKImageView::populateMTLRenderPassAttachmentDescriptor(MTLRenderPassAttachmentDescriptor* mtlAttDesc) {
++    if (_planes.empty()) {
++        reportError(VK_ERROR_INITIALIZATION_FAILED, "Render attachment image view was destroyed.");
++        mtlAttDesc.texture = nil;
++        return;
++    }
+     MVKImageViewPlane* plane = _planes[0];
+     bool useView = plane->_useMTLTextureView;
+     mtlAttDesc.texture = plane->getMTLTexture();
+@@ -2145,6 +2150,11 @@ void MVKImageView::populateMTLRenderPassAttachmentDescriptor(MTLRenderPassAttach
+ }
+ 
+ void MVKImageView::populateMTLRenderPassAttachmentDescriptorResolve(MTLRenderPassAttachmentDescriptor* mtlAttDesc) {
++    if (_planes.empty()) {
++        reportError(VK_ERROR_INITIALIZATION_FAILED, "Resolve attachment image view was destroyed.");
++        mtlAttDesc.resolveTexture = nil;
++        return;
++    }
+     MVKImageViewPlane* plane = _planes[0];
+     bool useView = plane->_useMTLTextureView;
+     mtlAttDesc.resolveTexture = plane->getMTLTexture();
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm b/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
+index 42e5646..1a10b01 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
+@@ -666,7 +666,10 @@ template <size_t N>
+ void MVKQueueFullCommandBufferSubmission<N>::submitCommandBuffers() {
+ 	uint64_t startTime = getPerformanceTimestamp();
+ 
+-	for (auto& cbInfo : _cmdBuffers) { cbInfo.commandBuffer->submit(this, &_encodingContext); }
++	for (auto& cbInfo : _cmdBuffers) {
++        cbInfo.commandBuffer->submit(this, &_encodingContext);
++        setConfigurationResult(cbInfo.commandBuffer->getConfigurationResult());
++    }
+ 
+ 	addPerformanceInterval(getPerformanceStats().queue.submitCommandBuffers, startTime);
+ }

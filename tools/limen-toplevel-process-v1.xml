@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="limen_toplevel_process_v1">
+  <copyright>SPDX-License-Identifier: MIT
+Copyright 2026 Limen contributors</copyright>
+  <interface name="limen_toplevel_process_manager_v1" version="1">
+    <description summary="local, read-only process metadata for foreign handles">
+      Limen-only prototype, not an upstream protocol. Query uses an existing
+      zwlr_foreign_toplevel_handle_v1 on the same connection, never a title.
+      No process-control requests exist. Native PIDs come from socket peer
+      credentials; X11 supplies only an XID for an independent XRes query.
+      Zero/zero means unavailable, including closed handles. Consumers must
+      validate ownership and process lifetime before signalling anything.
+    </description>
+    <request name="query">
+      <arg name="toplevel" type="object" summary="zwlr foreign handle"/>
+    </request>
+    <request name="destroy" type="destructor"/>
+    <event name="process">
+      <arg name="toplevel" type="object"/>
+      <arg name="pid" type="uint"/>
+      <arg name="xid" type="uint"/>
+    </event>
+  </interface>
+</protocol>

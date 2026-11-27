@@ -1,0 +1,71 @@
+From: Limen local patches
+Subject: [LOCAL EXPERIMENT] Match PRIME exports to the receiver's linear pitch
+Base: Mesa 26.2.3 31e9a6b2e95e30d84bf3177d1f497d063e59b6b2, after 0007
+Upstream-checked: 2026-10-06; virglrenderer !1586 remains open. Its review
+NAKs renderer-side extension emulation and requires guest-side consistency.
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1586
+
+The macOS renderer translates LINEAR DRM modifiers to native linear images
+without honoring explicit plane pitch. PRIME exports independently align to
+256 bytes; at 3024 pixels Firefox exports 12288-byte rows but the receiver
+creates 12096-byte rows. Preserve the native linear pitch when creating our
+own PRIME export. This is opt-in with the existing developer WSI switch,
+uses GPU buffer blits, and doesn't alter feature bits or handle arbitrary
+foreign layouts. That general import limitation remains open.
+
+Assisted-by: LLM
+---
+diff --git a/src/vulkan/wsi/wsi_common_drm.c b/src/vulkan/wsi/wsi_common_drm.c
+--- a/src/vulkan/wsi/wsi_common_drm.c
++++ b/src/vulkan/wsi/wsi_common_drm.c
+@@ -32,6 +32,7 @@
+ #include "util/xmlconfig.h"
+ #include "vk_device.h"
+ #include "vk_physical_device.h"
++#include "vk_format.h"
+ #include "vk_log.h"
+ #include "vk_util.h"
+ #include "drm-uapi/drm_fourcc.h"
+@@ -898,6 +898,42 @@ wsi_configure_prime_image(UNUSED const struct wsi_swapchain *chain,
+                               WSI_PRIME_LINEAR_STRIDE_ALIGN, 4096,
+                               info);
+    info->prime_use_linear_modifier = use_modifier;
++
++   if (use_modifier &&
++       debug_get_bool_option("LIMEN_VENUS_WSI_RENDERABLE_MODIFIERS", false)) {
++      /* The receiving emulated LINEAR image has the native Vulkan layout.
++       * optimalBufferCopyRowPitchAlignment is a performance hint, not a
++       * license to change the external image's row interpretation. */
++      const VkImageCreateInfo linear = {
++         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++         .imageType = VK_IMAGE_TYPE_2D,
++         .format = pCreateInfo->imageFormat,
++         .extent = { pCreateInfo->imageExtent.width,
++                     pCreateInfo->imageExtent.height, 1 },
++         .mipLevels = 1,
++         .arrayLayers = 1,
++         .samples = VK_SAMPLE_COUNT_1_BIT,
++         .tiling = VK_IMAGE_TILING_LINEAR,
++         .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
++         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++      };
++      VkImage probe;
++      result = chain->wsi->CreateImage(chain->device, &linear, &chain->alloc, &probe);
++      if (result != VK_SUCCESS)
++         return result;
++      const VkImageSubresource sub = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
++      VkSubresourceLayout layout;
++      chain->wsi->GetImageSubresourceLayout(chain->device, probe, &sub, &layout);
++      chain->wsi->DestroyImage(chain->device, probe, &chain->alloc);
++      const uint32_t cpp = vk_format_get_blocksize(pCreateInfo->imageFormat);
++      if (layout.offset || layout.rowPitch > UINT32_MAX ||
++          layout.rowPitch < (uint64_t)pCreateInfo->imageExtent.width * cpp ||
++          layout.rowPitch % cpp)
++         return VK_ERROR_FORMAT_NOT_SUPPORTED;
++      info->linear_stride = (uint32_t)layout.rowPitch;
++      info->linear_size = align64(layout.rowPitch * pCreateInfo->imageExtent.height, 4096);
++   }
+ 
+    info->create_mem = wsi_create_prime_image_mem;
+    info->select_blit_dst_memory_type = select_buffer_memory_type;

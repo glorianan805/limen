@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""Native XFB size property regression; no timing or window."""
+import json
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+root = Path(__file__).resolve().parents[1]
+out = Path(sys.argv[1]).resolve()
+out.mkdir(parents=True, exist_ok=False)
+driver = Path(os.environ['LIMEN_MOLTENVK_RUNTIME_DIR']).resolve()
+source = root / 'tools/tests/xfb_buffer_size.c'
+subprocess.run(['xcrun', 'clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
+                '-I' + str(root / 'build/upstream/moltenvk-utm/External/Vulkan-Headers/include'),
+                str(source), '-L' + str(driver), '-lMoltenVK', '-Wl,-rpath,' + str(driver),
+                '-o', str(out / 'probe')], check=True)
+(out / 'icd.json').write_text(json.dumps({'file_format_version': '1.0.0',
+    'ICD': {'library_path': str(driver / 'libMoltenVK.dylib'), 'api_version': '1.4.0'}}))
+with (out / 'probe.log').open('w') as log:
+    run = subprocess.run([str(out / 'probe')], env=dict(os.environ,
+        DYLD_LIBRARY_PATH=str(driver), DYLD_PRINT_LIBRARIES='1', VK_DRIVER_FILES=str(out / 'icd.json')),
+        stdout=log, stderr=subprocess.STDOUT, timeout=30)
+loaded = [x for x in (out / 'probe.log').read_text().splitlines() if x.startswith('dyld[') and 'libMoltenVK.dylib' in x]
+assert loaded and all(str(driver / 'libMoltenVK.dylib') in x for x in loaded), loaded
+(out / 'results.json').write_text(json.dumps({
+    'exit': run.returncode, 'loaded': loaded,
+    'source_sha256': hashlib.sha256(source.read_bytes()).hexdigest(),
+    'driver_sha256': hashlib.sha256((driver / 'libMoltenVK.dylib').read_bytes()).hexdigest(),
+}, indent=2) + '\n')
+raise SystemExit(run.returncode)

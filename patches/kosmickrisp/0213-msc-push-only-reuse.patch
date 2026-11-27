@@ -1,0 +1,85 @@
+Subject: [PATCH 0213] kk: preserve the cheaper push-only MSC bind path, opt in
+
+What: when a compatible MSC draw changes only push constants, retain 0207's
+push-only update instead of entering 0208's general partial-record update.
+New descriptor, vertex-buffer or DrawID generations still select the latter.
+
+Why: 0208 includes push_changed alone in its partial-path predicate. That
+copies a 256-byte address table and 256-byte runtime table out to the stack,
+then copies both back, although the runtime table did not change. 0207 already
+updates only address 30, uploads immutable push/top records and rebinds them.
+The avoidable traffic is 1024 bytes per qualifying draw, before common upload
+copies. The existing game capture changes push data on 5797 of 5798 binds;
+that count does not establish how many also change other state.
+
+Switch: LIMEN_KK_MSC_PUSH_ONLY_REUSE=1. Default OFF. Only literal 1 enables
+it. Requires 0207 bind/argument reuse and 0208 partial binding to be active
+for an effect. It is independent of 0210, 0211 and 0212. Apply after 0208.
+
+The existing unchanged predicate still requires exact shader/original,
+invalidation generation, index mode/size, heap/table addresses and blend
+values. The new branch also requires unchanged descriptor and vertex-buffer
+generations and DrawID. Therefore runtime bytes and all descriptor addresses
+except the push pointer remain current. Argument slot 4 still tracks the
+current draw, and push generation/top pointer are updated by the original
+push-only code. Old command-owned GPU records are never overwritten.
+
+Verification retains the original full reconstruction: with partial mode
+or bind mode set to verify, the full record path checks that only push
+address 30 differs. Mixed descriptor/push, vertex/push and DrawID/push changes
+remain on the unchanged 0208 partial branch.
+
+Classification: runtime only; no compiler output, shader ABI or cache-key
+change. Source review and clean patch application only at creation; loader,
+visible output, interleaved timing and real-game checks remain required.
+
+Upstream checked 2026-11-24: Mesa main
+ afcfe21a2b90a78192e944777e0c9d3797d0af31, local pin
+ f5cb8ee032adabef599ae892ec4e42d796b84da9. Open KK MRs, 12 recently updated
+merged KK MRs and feature wish list #14209 were read through the GitLab API.
+Public discussions for !45831, !46361, !46247 and !46515 were read. The MSC
+binding cache is Limen-local; no matching upstream fix was found.
+https://gitlab.freedesktop.org/mesa/mesa/-/commit/afcfe21a2b90a78192e944777e0c9d3797d0af31
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests?scope=all&state=opened&search=kk%3A
+https://gitlab.freedesktop.org/mesa/mesa/-/issues/14209
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45831
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46361
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46247
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46515
+No upstream submission or comment. The human submitter must review the code
+and write any published prose personally.
+
+Generated-by: LLM
+---
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -3372,6 +3372,19 @@
+ }
+ 
+ static bool
++msc_push_only_reuse_enabled(void)
++{
++   static int cached_mode = -1;
++   int mode = __atomic_load_n(&cached_mode, __ATOMIC_RELAXED);
++   if (mode < 0) {
++      const char *value = getenv("LIMEN_KK_MSC_PUSH_ONLY_REUSE");
++      mode = value && !strcmp(value, "1");
++      __atomic_store_n(&cached_mode, mode, __ATOMIC_RELAXED);
++   }
++   return mode;
++}
++
++static bool
+ msc_partial_draw_records(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+                          uint32_t draw_id, bool descriptors, bool push,
+                          bool vertex, uint64_t addresses[32], uint32_t runtime[64])
+@@ -3460,7 +3473,8 @@
+    uint64_t partial_addresses[32];
+    uint32_t partial_runtime[64];
+    const bool partial = unchanged && partial_mode &&
+-      (desc_changed || draw_id_changed || push_changed || vb_changed);
++      (desc_changed || draw_id_changed || vb_changed ||
++       (push_changed && !msc_push_only_reuse_enabled()));
+    if (partial && !msc_partial_draw_records(cmd, shader, draw_id, desc_changed,
+                                            push_changed, vb_changed, partial_addresses,
+                                            partial_runtime)) {

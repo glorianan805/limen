@@ -1,0 +1,36 @@
+Tracks-upstream: none (Limen local integration patch)
+
+--- a/src/venus/vkr_library.c
++++ b/src/venus/vkr_library.c
+@@ -6,6 +6,7 @@
+ #include "vkr_common.h"
+ 
+ #include <dlfcn.h>
++#include <stdlib.h>
+ 
+ #include "vkr_library.h"
+ 
+@@ -42,6 +43,15 @@
+    if (lib->handle)
+       return true;
+ 
++   const char *override = getenv("VIRGL_VULKAN_LIBRARY");
++   if (override) {
++      if (override[0] != '/') {
++         vkr_log("VIRGL_VULKAN_LIBRARY must be an absolute path");
++         return false;
++      }
++      vkr_log("using explicit Vulkan library: %s", override);
++      lib->handle = dlopen(override, RTLD_NOW | RTLD_LOCAL);
++   } else {
+ #ifdef __APPLE__
+    lib->handle = dlopen("libvulkan.dylib", RTLD_NOW | RTLD_LOCAL);
+    if (lib->handle == NULL)
+@@ -53,6 +63,7 @@
+    if (lib->handle == NULL)
+       lib->handle = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+ #endif
++   }
+    if (lib->handle == NULL) {
+       vkr_log("failed to open libvulkan: %s", dlerror());
+       return false;

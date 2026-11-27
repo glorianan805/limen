@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_menu xmlns="http://openbox.org/3.4/menu">
+  <menu id="root-menu" label="Limen">
+    <item label="Steam">
+      <action name="Execute">
+        <execute>/usr/local/bin/limen-steam</execute>
+      </action>
+    </item>
+    <item label="Quit Steam">
+      <action name="Execute">
+        <execute>/usr/local/bin/limen-steam --quit</execute>
+      </action>
+    </item>
+    <item label="Browser">
+      <action name="Execute">
+        <execute>/usr/local/bin/limen-browser</execute>
+      </action>
+    </item>
+    <item label="Files">
+      <action name="Execute">
+        <execute>/usr/bin/pcmanfm</execute>
+      </action>
+    </item>
+    <item label="Downloads">
+      <action name="Execute">
+        <execute>/usr/bin/pcmanfm /home/limen/Downloads</execute>
+      </action>
+    </item>
+    <separator />
+    <item label="Terminal">
+      <action name="Execute">
+        <execute>/usr/local/bin/limen-terminal</execute>
+      </action>
+    </item>
+    <separator />
+    <item label="Shut Down">
+      <action name="Execute">
+        <execute>/usr/local/bin/limen-shutdown</execute>
+      </action>
+    </item>
+  </menu>
+</openbox_menu>

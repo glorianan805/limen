@@ -1,0 +1,129 @@
+Subject: [PATCH] kk: identify compiler path observations by process and thread
+
+Local observability only. Counts describe shader-stage selection, including
+cache reuse, not the number of converter invocations. Keep the old diagnostic
+with its detailed rejection text; emit only fixed reason classes in JSON.
+The renderer's pipeline begin/end records associate these thread-local
+observations with a context. No process-global "current pipeline" state.
+
+"MSC supports vertex/fragment stages only" (a geometry or tessellation
+stage, such as Zink's quad emulation) counts as unsupported, not other.
+
+Upstream checked 2026-10-25: Mesa main 18879c94176c; !41842 discussion
+retains the shared Metal compiler. No scheduling or compiler API changes.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/41842
+
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -35,6 +35,26 @@
+ #include "vk_nir_convert_ycbcr.h"
+ #include "vk_pipeline.h"
+ 
++#include <pthread.h>
++#include <unistd.h>
++
++static void
++kk_compiler_event(const char *path, unsigned stages, const char *reason)
++{
++   uint64_t thread = 0;
++   pthread_threadid_np(NULL, &thread);
++   const char *category = !reason ? "none" :
++      strstr(reason, "worker") ? "worker" :
++      strstr(reason, "transform feedback") ? "transform-feedback" :
++      strstr(reason, "unsupported") || strstr(reason, "stages only") ? "unsupported" : "other";
++   char line[320];
++   int size = snprintf(line, sizeof(line),
++      "LIMEN_SHADER_COMPILE:{\"worker\":%u,\"thread\":%llu,\"path\":\"%s\",\"stages\":%u,\"reason\":\"%s\"}\n",
++      (unsigned)getpid(), (unsigned long long)thread, path, stages, category);
++   if (size > 0 && size < (int)sizeof(line))
++      (void)write(STDERR_FILENO, line, size);
++}
++
+ static const nir_shader_compiler_options *
+ kk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
+                    UNUSED const struct vk_pipeline_robustness_state *rs)
+@@ -2354,3 +2374,6 @@
++   if (!kk_msc_requested())
++      kk_compiler_event("msl", shader_count, NULL);
+    if (kk_msc_requested() && meta) {
++      kk_compiler_event("meta-msl", shader_count, NULL);
+       fprintf(stderr, "LIMEN_KK_SHADER_COMPILER path=meta-msl stages=%u\n", shader_count);
+       for (uint32_t i = 0; i < shader_count; i++) {
+@@ -2363,5 +2386,6 @@
+          for (uint32_t i = 0; i < shader_count; i++)
+             ralloc_free(infos[i].nir);
++         kk_compiler_event("msc", shader_count, NULL);
+          fprintf(stderr, "LIMEN_KK_SHADER_COMPILER path=msc stages=%u\n", shader_count);
+          return VK_SUCCESS;
+       }
+@@ -2370,5 +2394,6 @@
+       fprintf(stderr, "LIMEN_KK_SHADER_COMPILER path=%s stages=%u reason=%s\n",
+               kk_msc_strict() ? "failed" : "msl", shader_count, reason);
++      kk_compiler_event(kk_msc_strict() ? "failed" : "msl", shader_count, reason);
+       if (kk_msc_strict()) {
+          for (uint32_t i = 0; i < shader_count; i++)
+             ralloc_free(infos[i].nir);
+
+
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -24,6 +24,7 @@
+ #include "kosmickrisp/compiler/nir_to_msl.h"
+ #include "util/half_float.h"
+ #include "util/blob.h"
++#include "util/os_time.h"
+ #include <Foundation/Foundation.h>
+ #include <Metal/Metal.h>
+ #include <CommonCrypto/CommonDigest.h>
+@@ -383,7 +384,7 @@
+ }
+ 
+ static bool
+-msc_cache_read(KKMSCCache *cache, const uint8_t key[32], uint32_t stage,
++msc_cache_read_impl(KKMSCCache *cache, const uint8_t key[32], uint32_t stage,
+                struct kk_msc_cache_record *record)
+ {
+    NSData *data = [cache read:key];
+@@ -394,6 +395,24 @@
+       return false;
+    }
+    return true;
++}
++
++static bool
++msc_cache_read(KKMSCCache *cache, const uint8_t key[32], uint32_t stage,
++               struct kk_msc_cache_record *record)
++{
++   const bool profile = debug_get_bool_option("LIMEN_KK_CACHE_TIMING", false);
++   const int64_t started = profile ? os_time_get_nano() : 0;
++   bool found = msc_cache_read_impl(cache, key, stage, record);
++   if (profile) {
++      uint64_t thread = 0;
++      pthread_threadid_np(NULL, &thread);
++      fprintf(stderr, "LIMEN_KK_MSC_CACHE_TIMING worker=%u thread=%llu stage=%u kind=%u result=%s elapsed_ns=%lld\n",
++              (unsigned)getpid(), (unsigned long long)thread, stage,
++              found ? record->kind : 0, found ? "hit" : "miss",
++              (long long)(os_time_get_nano() - started));
++   }
++   return found;
+ }
+ 
+ static void
+@@ -1847,7 +1866,15 @@
+                "injected converter failure return");
+       goto done;
+    }
++   const int64_t conversion_started = debug_get_bool_option("LIMEN_KK_MSC_WORKER_PROFILE", false) ? os_time_get_nano() : 0;
+    converted = p_IRCompilerAllocCompileAndLink(compiler, NULL, input, &error);
++   if (conversion_started) {
++      uint64_t thread = 0;
++      pthread_threadid_np(NULL, &thread);
++      fprintf(stderr, "LIMEN_KK_MSC_CONVERSION pid=%u thread=%llu stage=%u elapsed_ns=%lld success=%d\n",
++              (unsigned)getpid(), (unsigned long long)thread, info->stage,
++              (long long)(os_time_get_nano() - conversion_started), converted != NULL);
++   }
+    if (error) {
+       uint32_t code = p_IRErrorGetCode(error);
+       if (!converted) {

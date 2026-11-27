@@ -1,0 +1,59 @@
+#!/bin/sh
+# Rebuild paired media/thread-exit modules against pinned Proton, separately.
+set -eu
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+baseline="$project_dir/build/build/proton-arm64"
+source_dir="$project_dir/build/upstream/proton/wine"
+build_dir="$project_dir/build/build/proton-media-wine"
+output_dir="$project_dir/build/runtime/proton-media-wine"
+revision=dc26e61847081a1b5cb0733dc30feba6ee575482
+sdk=registry.gitlab.steamos.cloud/proton/steamrt4/sdk/arm64-llvm@sha256:99db33ac7a587feb12e91150787b5e7ca5380d5506ae019574b44d3c7b611f7a
+test "$(git -C "$source_dir" rev-parse HEAD)" = "$revision"
+mkdir -p "$build_dir" "$output_dir"
+if test ! -d "$build_dir/obj-wine-aarch64"; then
+    cp -cpR "$baseline/obj-wine-aarch64" "$build_dir/obj-wine-aarch64"
+fi
+if test ! -d "$build_dir/src-wine"; then
+    # Preserve the builder's other paired Wine patches and generated headers.
+    cp -cpR "$baseline/src-wine" "$build_dir/src-wine"
+fi
+for number in 0015 0016 0017 0019 0020 0021 0022; do
+    patch=$(find "$project_dir/patches/proton" -name "$number-*.patch")
+    if ! GIT_CEILING_DIRECTORIES="$build_dir" git -C "$build_dir/src-wine" apply --reverse --check "$patch" 2>/dev/null; then
+        GIT_CEILING_DIRECTORIES="$build_dir" git -C "$build_dir/src-wine" apply "$patch"
+    fi
+done
+docker run --rm --platform linux/arm64 --network none --memory 4g --cpus 2 \
+    -v "$baseline:/build/proton:ro" \
+    -v "$build_dir/obj-wine-aarch64:/build/proton/obj-wine-aarch64" \
+    -v "$build_dir/src-wine:/build/proton/src-wine:ro" \
+    -v "$output_dir:/out" "$sdk" sh -ec '
+    cd /build/proton/obj-wine-aarch64
+    make -j2 dlls/winegstreamer/aarch64-windows/winegstreamer.dll \
+      dlls/winegstreamer/i386-windows/winegstreamer.dll \
+      dlls/winegstreamer/winegstreamer.so dlls/winedmo/winedmo.so dlls/ntdll/ntdll.so \
+      dlls/wmvdecod/aarch64-windows/wmvdecod.dll dlls/wmvdecod/i386-windows/wmvdecod.dll \
+      dlls/msauddecmft/aarch64-windows/msauddecmft.dll dlls/msauddecmft/i386-windows/msauddecmft.dll
+    for arch in aarch64 i386; do
+        mkdir -p /out/$arch-windows
+        cp dlls/winegstreamer/$arch-windows/winegstreamer.dll /out/$arch-windows/
+        cp dlls/wmvdecod/$arch-windows/wmvdecod.dll /out/$arch-windows/
+        cp dlls/msauddecmft/$arch-windows/msauddecmft.dll /out/$arch-windows/
+    done
+    mkdir -p /out/aarch64-unix
+    cp dlls/winegstreamer/winegstreamer.so dlls/winedmo/winedmo.so /out/aarch64-unix/
+    cp dlls/ntdll/ntdll.so /out/aarch64-unix/
+    ' > "$output_dir/build.log" 2>&1 || { tail -60 "$output_dir/build.log" >&2; exit 1; }
+mkdir -p "$output_dir/source"
+git -C "$source_dir" archive --format=tar --prefix=wine/ "$revision" | gzip -n > "$output_dir/source/wine.tar.gz"
+cp "$project_dir/patches/proton/0015-upstream-wma-input-current-type.patch" \
+    "$project_dir/patches/proton/0016-upstream-wma-output-current-type.patch" "$0" "$output_dir/source/"
+cp "$project_dir/patches/proton/0017-media-format-coverage.patch" "$output_dir/source/"
+cp "$project_dir/patches/proton/0019-pull-source-buffer-offsets.patch" "$output_dir/source/"
+cp "$project_dir/patches/proton/0020-winedmo-release-filters-before-context.patch" "$output_dir/source/"
+cp "$project_dir/patches/proton/0021-upstream-winedmo-wow64-destroy-params.patch" "$output_dir/source/"
+cp "$project_dir/patches/proton/0022-wine-block-quit-during-pthread-teardown.patch" "$output_dir/source/"
+printf 'wine_revision=%s\nsdk=%s\nbuilder_sha256=%s\n' "$revision" "$sdk" \
+    "$(shasum -a 256 "$0" | awk '{print $1}')" > "$output_dir/build.lock"
+(cd "$output_dir" && find aarch64-windows i386-windows aarch64-unix source -type f \
+    -exec shasum -a 256 {} \; > artifacts.sha256)

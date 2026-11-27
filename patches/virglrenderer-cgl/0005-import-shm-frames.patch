@@ -1,0 +1,252 @@
+Tracks-upstream: none. ADR 0006 phase 4: import Venus/Neptune shared-memory
+frames into the CGL desktop. virglrenderer !1618 covers ANGLE through Metal
+heaps; CGL has no Metal-texture import, so mirror through an IOSurface.
+Checked 2026-10-12.
+Generated-by: LLM
+
+--- a/src/vrend/vrend_cgl.h
++++ b/src/vrend/vrend_cgl.h
+@@ -6,4 +6,9 @@
+ int virgl_cgl_allocate_scanout(unsigned width, unsigned height, unsigned format,
+                                void **surface, void **texture);
+ void virgl_cgl_release_surface(void *surface);
++int virgl_cgl_import_shm(int fd, uint64_t size, uint32_t offset, uint32_t stride,
++                         unsigned width, unsigned height, unsigned format,
++                         void **surface, void **texture, void **import);
++void virgl_cgl_refresh_import(void *import);
++void virgl_cgl_release_import(void *import);
+ #endif
+--- a/src/vrend/vrend_cgl.m
++++ b/src/vrend/vrend_cgl.m
+@@ -6,6 +6,10 @@
+ #include <Foundation/Foundation.h>
+ #include <Metal/Metal.h>
+ #include <stdio.h>
++#include <stdlib.h>
++#include <sys/mman.h>
++#include <time.h>
++#include <unistd.h>
+ #include "vrend_cgl.h"
+ #include "virgl_hw.h"
+ 
+@@ -117,4 +121,99 @@
+ void virgl_cgl_release_surface(void *surface)
+ {
+    if (surface) CFRelease(surface);
++}
++
++/* ADR 0006 phase 4: Venus and Neptune export frames as POSIX shared memory.
++ * Wrap that memory as a Metal buffer without copying and blit it into the
++ * IOSurface the CGL texture samples. */
++struct cgl_import {
++   void *mapping;
++   size_t length;
++   id<MTLBuffer> buffer;
++   id<MTLCommandQueue> queue;
++   id<MTLTexture> texture;
++   uint32_t offset, stride, width, height;
++   uint64_t last_refresh_ns;
++};
++
++int virgl_cgl_import_shm(int fd, uint64_t size, uint32_t offset, uint32_t stride,
++                         unsigned width, unsigned height, unsigned format,
++                         void **surface, void **texture, void **import)
++{
++   /* The IOSurface is BGRA; a byte copy keeps only BGRA/BGRX correct. */
++   if (format != VIRGL_FORMAT_B8G8R8A8_UNORM && format != VIRGL_FORMAT_B8G8R8X8_UNORM) {
++      fprintf(stderr, "CGL: shared-memory frame format %u is not imported\n", format);
++      return -1;
++   }
++   if (!stride || (uint64_t)offset + (uint64_t)stride * height > size) {
++      fprintf(stderr, "CGL: shared-memory frame layout exceeds its blob\n");
++      return -1;
++   }
++   size_t page = (size_t)getpagesize();
++   size_t length = ((size_t)size + page - 1) & ~(page - 1);
++   void *mapping = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++   if (mapping == MAP_FAILED)
++      return -1;
++   if (virgl_cgl_allocate_scanout(width, height, format, surface, texture)) {
++      munmap(mapping, length);
++      return -1;
++   }
++   id<MTLTexture> target = (id<MTLTexture>)*texture;
++   id<MTLBuffer> buffer = [target.device newBufferWithBytesNoCopy:mapping length:length
++                           options:MTLResourceStorageModeShared deallocator:nil];
++   id<MTLCommandQueue> queue = [target.device newCommandQueue];
++   struct cgl_import *state = calloc(1, sizeof(*state));
++   if (!buffer || !queue || !state) {
++      [buffer release];
++      [queue release];
++      free(state);
++      munmap(mapping, length);
++      return -1;
++   }
++   *state = (struct cgl_import){
++      .mapping = mapping, .length = length, .buffer = buffer, .queue = queue,
++      .texture = target, .offset = offset, .stride = stride,
++      .width = width, .height = height,
++   };
++   *import = state;
++   virgl_cgl_refresh_import(state);
++   return 0;
++}
++
++void virgl_cgl_refresh_import(void *import)
++{
++   struct cgl_import *state = import;
++   if (!state)
++      return;
++   /* Composition can sample one window many times per frame; one GPU copy
++    * per 2 ms is enough to pick up each new frame. */
++   struct timespec now;
++   clock_gettime(CLOCK_MONOTONIC, &now);
++   uint64_t now_ns = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
++   if (state->last_refresh_ns && now_ns - state->last_refresh_ns < 2000000ull)
++      return;
++   state->last_refresh_ns = now_ns;
++   glFlush();
++   id<MTLCommandBuffer> commands = [state->queue commandBuffer];
++   id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
++   [blit copyFromBuffer:state->buffer sourceOffset:state->offset
++        sourceBytesPerRow:state->stride
++      sourceBytesPerImage:(NSUInteger)state->stride * state->height
++               sourceSize:MTLSizeMake(state->width, state->height, 1)
++                toTexture:state->texture destinationSlice:0 destinationLevel:0
++        destinationOrigin:MTLOriginMake(0, 0, 0)];
++   [blit endEncoding];
++   [commands commit];
++   [commands waitUntilCompleted];
++}
++
++void virgl_cgl_release_import(void *import)
++{
++   struct cgl_import *state = import;
++   if (!state)
++      return;
++   [state->buffer release];
++   [state->queue release];
++   munmap(state->mapping, state->length);
++   free(state);
+ }
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -6050,6 +6050,19 @@
+    ctx->sub->prog = prev_prog;
+ }
+ 
++#ifdef ENABLE_CGL
++static void vrend_cgl_refresh_sampled_imports(struct vrend_sub_context *sub_ctx)
++{
++   for (int type = 0; type < PIPE_SHADER_TYPES; type++) {
++      for (int i = 0; i < sub_ctx->views[type].max_num_views; i++) {
++         struct vrend_sampler_view *view = sub_ctx->views[type].views[i];
++         if (view && view->texture && view->texture->cgl_import)
++            virgl_cgl_refresh_import(view->texture->cgl_import);
++      }
++   }
++}
++#endif
++
+ int vrend_draw_vbo(struct vrend_context *ctx,
+                    const struct pipe_draw_info *info,
+                    uint32_t cso, uint32_t indirect_handle,
+@@ -6063,6 +6076,10 @@
+    if (ctx->in_error)
+       return ENOTRECOVERABLE;
+ 
++#ifdef ENABLE_CGL
++   vrend_cgl_refresh_sampled_imports(sub_ctx);
++#endif
++
+    if (info->instance_count && !has_feature(feat_draw_instance))
+       return EINVAL;
+ 
+@@ -9235,6 +9252,7 @@
+       virgl_metal_release_texture(res->metal_texture);
+ #endif
+ #ifdef ENABLE_CGL
++   virgl_cgl_release_import(res->cgl_import);
+    virgl_cgl_release_surface(res->cgl_surface);
+ #endif
+    free(res);
+@@ -11162,6 +11180,9 @@
+       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, dst_handle);
+       return;
+    }
++#ifdef ENABLE_CGL
++   virgl_cgl_refresh_import(src_res->cgl_import);
++#endif
+ 
+    if (!resource_contains_box(src_res, src_box, src_level)) {
+       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_CMD_BUFFER, src_handle);
+@@ -11716,6 +11737,9 @@
+       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, dst_handle);
+       return;
+    }
++#ifdef ENABLE_CGL
++   virgl_cgl_refresh_import(src_res->cgl_import);
++#endif
+ 
+    if (ctx->in_error)
+       return;
+@@ -14247,6 +14271,37 @@
+ #else /* HAVE_EPOXY_EGL_H */
+       {
+ #endif /* HAVE_EPOXY_EGL_H */
++#ifdef ENABLE_CGL
++         /* ADR 0006 phase 4: a Venus or Neptune frame arrives as shared
++          * memory. Mirror it into an IOSurface-backed rectangle texture. */
++         if (res->fd_type == VIRGL_RESOURCE_FD_SHM) {
++            gr->target = GL_TEXTURE_RECTANGLE;
++            glGenTextures(1, &gr->gl_id);
++            glBindTexture(gr->target, gr->gl_id);
++            if (virgl_cgl_import_shm(res->fd, res->map_size, args->plane_offsets[0],
++                                     args->plane_strides[0], args->width, args->height,
++                                     res->export_format ? res->export_format : args->format,
++                                     &gr->cgl_surface, (void **)&gr->metal_texture,
++                                     &gr->cgl_import)) {
++               glBindTexture(gr->target, 0);
++               glDeleteTextures(1, &gr->gl_id);
++               FREE(gr);
++               virgl_error("%s: CGL could not import a shared-memory frame\n", __func__);
++               return EINVAL;
++            }
++            glTexParameteri(gr->target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++            glTexParameteri(gr->target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++            glTexParameteri(gr->target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++            glTexParameteri(gr->target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++            glTexParameteri(gr->target, GL_TEXTURE_MAX_LEVEL, 0);
++            glBindTexture(gr->target, 0);
++            gr->metal_native = true;
++            gr->storage_bits |= VREND_STORAGE_GL_TEXTURE | VREND_STORAGE_NATIVE_TEXTURE;
++            gr->is_imported = true;
++            res->pipe_resource = &gr->base;
++            goto insert_resource;
++         }
++#endif
+          int fd = -1;
+          GLenum internalformat = tex_conv_table[gr->base.format].internalformat;
+ 
+@@ -14286,6 +14341,9 @@
+       res->pipe_resource = &gr->base;
+    }
+ 
++#ifdef ENABLE_CGL
++insert_resource:
++#endif
+    vrend_ctx_resource_insert(ctx->res_hash,
+                              res->res_id,
+                              (struct vrend_resource *)res->pipe_resource);
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -114,6 +114,9 @@
+    MTLTexture_id metal_texture;
+ #ifdef ENABLE_CGL
+    void *cgl_surface;
++   /* Shared-memory frame from a Venus or Neptune context, mirrored into
++    * cgl_surface on the GPU before each use. */
++   void *cgl_import;
+ #endif
+    /* Backed by a Metal texture whose MTLPixelFormat already matches the virgl
+     * format (e.g. BGRA -> MTLPixelFormatBGRA8Unorm). Such resources are sampled

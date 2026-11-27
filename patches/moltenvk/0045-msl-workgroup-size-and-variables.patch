@@ -1,0 +1,115 @@
+Upstream-reference: https://github.com/fxgl/steamac/blob/6ef3992d869e41291bb2841bef2e71ae318d2a02/host/moltenvk/patches/spirv-cross/0017-MSL-Declare-gl_WorkGroupSize-for-the-zero-initializa.patch
+Upstream-reference: https://github.com/fxgl/steamac/blob/6ef3992d869e41291bb2841bef2e71ae318d2a02/host/moltenvk/patches/spirv-cross/0022-MSL-Keep-the-workgroup-size-of-a-synthesized-LocalSi.patch
+Upstream-reference: https://github.com/fxgl/steamac/blob/6ef3992d869e41291bb2841bef2e71ae318d2a02/host/moltenvk/patches/spirv-cross/0021-MSL-Leave-out-other-entry-points-workgroup-variables.patch
+
+MSL: declare gl_WorkGroupSize for workgroup zero-init, keep LocalSizeId sizes, drop other entry points' workgroup variables.
+
+Assisted-by: LLM
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+index b24e983..eaf568d 100644
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -356,7 +356,9 @@ void CompilerMSL::build_implicit_builtins()
+ 	bool need_local_invocation_index =
+ 		(msl_options.emulate_subgroups && active_input_builtins.get(BuiltInSubgroupId)) || is_mesh_shader() ||
+ 		needs_workgroup_zero_init || needs_local_invocation_index;
+-	bool need_workgroup_size = msl_options.emulate_subgroups && active_input_builtins.get(BuiltInNumSubgroups);
++	// The zero initialization of workgroup memory strides by the workgroup size (emit_workgroup_initialization()).
++	bool need_workgroup_size = (msl_options.emulate_subgroups && active_input_builtins.get(BuiltInNumSubgroups)) ||
++	                           needs_workgroup_zero_init;
+ 	bool force_frag_depth_passthrough =
+ 	    get_execution_model() == ExecutionModelFragment && !uses_explicit_early_fragment_test() && need_subpass_input &&
+ 	    msl_options.enable_frag_depth_builtin && msl_options.input_attachment_is_ds_attachment;
+@@ -1032,6 +1034,12 @@ void CompilerMSL::build_implicit_builtins()
+ 					bool specialized = init[0]->specialization || init[1]->specialization || init[2]->specialization;
+ 					set<SPIRConstant>(var_id, type_id, init, 3, specialized);
+ 					execution.workgroup_size.constant = var_id;
++					// With a WorkgroupSize constant, workgroup_size.x/y/z hold its (default) values, as the parser sets
++					// them for a WorkgroupSize builtin in the SPIR-V: the API reads them from there (MoltenVK sizes the
++					// threadgroups with them), and they are 0 for LocalSizeId.
++					execution.workgroup_size.x = init[0]->scalar();
++					execution.workgroup_size.y = init[1]->scalar();
++					execution.workgroup_size.z = init[2]->scalar();
+ 				}
+ 				else if (execution.flags.get(ExecutionModeLocalSize))
+ 				{
+@@ -2969,6 +2977,7 @@ void CompilerMSL::zero_missing_vertex_attributes()
+ 
+ // Move the Private and Workgroup global variables to the entry function.
+ // Non-constant variables cannot have global scope in Metal.
++// Workgroup variables of other entry points (see analyze_workgroup_variables()) are left out.
+ void CompilerMSL::localize_global_variables()
+ {
+ 	auto &entry_func = get<SPIRFunction>(ir.default_entry_point);
+@@ -2980,7 +2989,7 @@ void CompilerMSL::localize_global_variables()
+ 		if (var.storage == StorageClassPrivate || var.storage == StorageClassWorkgroup ||
+ 		    var.storage == StorageClassTaskPayloadWorkgroupEXT)
+ 		{
+-			if (!variable_is_lut(var))
++			if (!variable_is_lut(var) && !unreferenced_workgroup_variables.count(v_id))
+ 				entry_func.add_local_variable(v_id);
+ 			iter = global_variables.erase(iter);
+ 		}
+@@ -20809,9 +20818,46 @@ void CompilerMSL::analyze_sampled_image_usage()
+ 
+ void CompilerMSL::analyze_workgroup_variables()
+ {
+-	ir.for_each_typed_id<SPIRVariable>([&](uint32_t, SPIRVariable &var) {
++	// Only compute, mesh and task entry points may use workgroup memory, but a module with several entry points
++	// declares the workgroup variables of its compute entry points for all of them. Those cannot be declared in
++	// vertex or fragment functions ("variables in the threadgroup address space cannot be declared in a vertex
++	// function"), nor be zero-initialized there: leave out the ones this entry point does not reference.
++	unreferenced_workgroup_variables.clear();
++	switch (get_execution_model())
++	{
++	case ExecutionModelGLCompute:
++	case ExecutionModelKernel:
++	case ExecutionModelMeshEXT:
++	case ExecutionModelTaskEXT:
++	case ExecutionModelMeshNV:
++	case ExecutionModelTaskNV:
++		break;
++	default:
++	{
++		// Every ID an instruction reachable from the entry point uses (literals may add false positives, which
++		// only keep a variable).
++		struct IdUseHandler : OpcodeHandler
++		{
++			explicit IdUseHandler(Compiler &compiler_) : OpcodeHandler(compiler_) {}
++			bool handle(Op, const uint32_t *args, uint32_t length) override
++			{
++				ids.insert(args, args + length);
++				return true;
++			}
++			std::unordered_set<uint32_t> ids;
++		} handler(*this);
++		traverse_all_reachable_opcodes(get<SPIRFunction>(ir.default_entry_point), handler);
++		ir.for_each_typed_id<SPIRVariable>([&](uint32_t id, SPIRVariable &var) {
++			if (var.storage == StorageClassWorkgroup && !handler.ids.count(id))
++				unreferenced_workgroup_variables.insert(id);
++		});
++		break;
++	}
++	}
++
++	ir.for_each_typed_id<SPIRVariable>([&](uint32_t id, SPIRVariable &var) {
+ 		// If workgroup variables have initializer, it can only be ConstantNull (zero init)
+-		if (var.storage == StorageClassWorkgroup && var.initializer)
++		if (var.storage == StorageClassWorkgroup && var.initializer && !unreferenced_workgroup_variables.count(id))
+ 		{
+ 			needs_workgroup_zero_init = true;
+ 
+diff --git a/External/SPIRV-Cross/spirv_msl.hpp b/External/SPIRV-Cross/spirv_msl.hpp
+index 55897ee..540f0b7 100644
+--- a/External/SPIRV-Cross/spirv_msl.hpp
++++ b/External/SPIRV-Cross/spirv_msl.hpp
+@@ -1410,6 +1410,8 @@ protected:
+ 	bool needs_sample_id = false;
+ 	bool needs_helper_invocation = false;
+ 	bool needs_workgroup_zero_init = false;
++	// Workgroup variables of the module that this (non-compute) entry point does not reference.
++	std::unordered_set<uint32_t> unreferenced_workgroup_variables;
+ 	bool needs_point_size_output = false;
+ 	bool writes_to_depth = false;
+ 	bool writes_to_point_size = false;

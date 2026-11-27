@@ -1,0 +1,78 @@
+Reference-commit: 5285020de0b30dbdae7b44d0d83541af2d13d002
+
+Subject: [LOCAL ONLY] FEX 2610: opt-in WoW64 context diagnostics
+
+Limen GTA IV investigation, 2026-10-14. Based on FEX-2610
+14c92681f4d62cf84d901460e0358de09c8847a7. Diagnostic only; no
+CPU or exception semantics change. Enabled by LIMEN_FEX_CONTEXT_TRACE.
+
+
+
+Assisted-by: LLM
+
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 8c6b7f7..403bd28 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -114,6 +114,28 @@ WOW64_CONTEXT* GetWow64Context() {
+   return WowContext;
+ }
+ 
++// Local diagnostic only: observe the guest CPU contract without changing it.
++static void TraceWowContext(const char* Event, const WOW64_CONTEXT* Context, uint32_t Status = 0) {
++  static const bool Enabled = getenv("LIMEN_FEX_CONTEXT_TRACE") != nullptr;
++  if (!Enabled) {
++    return;
++  }
++  if (strcmp(Event, "exception") && strcmp(Event, "debug-active") && !(Context->ContextFlags & 0x10)) {
++    return;
++  }
++  static const auto Output = reinterpret_cast<void (*)(const char*)>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "__wine_dbg_output"));
++  if (!Output) {
++    return;
++  }
++  const auto Message = fextl::fmt::format(
++    "LIMEN_FEX_CONTEXT event={} tid={:x} status={:08x} flags={:08x} eip={:08x} esp={:08x} eflags={:08x} "
++    "eax={:08x} ebx={:08x} ecx={:08x} edx={:08x} ebp={:08x} dr0={:08x} dr1={:08x} dr2={:08x} dr3={:08x} dr6={:08x} dr7={:08x}\n",
++    Event, GetCurrentThreadId(), Status, Context->ContextFlags, Context->Eip, Context->Esp, Context->EFlags,
++    Context->Eax, Context->Ebx, Context->Ecx, Context->Edx, Context->Ebp, Context->Dr0, Context->Dr1, Context->Dr2,
++    Context->Dr3, Context->Dr6, Context->Dr7);
++  Output(Message.c_str());
++}
++
+ struct FrontendThreadData {
+   bool InLockedRWXRead {};
+   CHPE_V2_CPU_AREA_INFO CpuArea {};
+@@ -199,6 +221,9 @@ namespace Context {
+ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
+   auto& State = Thread->CurrentFrame->State;
+   WOW64_CONTEXT* Context = GetWow64Context();
++  if (Context->Dr7 & 0xff) {
++    TraceWowContext("debug-active", Context);
++  }
+ 
+   // General register state
+ 
+@@ -683,10 +708,13 @@ void* __wine_get_unix_opcode() {
+ }
+ 
+ NTSTATUS BTCpuGetContext(HANDLE Thread, HANDLE Process, void* Unknown, WOW64_CONTEXT* Context) {
+-  return RtlWow64GetThreadContext(Thread, Context);
++  auto Status = RtlWow64GetThreadContext(Thread, Context);
++  TraceWowContext("get", Context, Status);
++  return Status;
+ }
+ 
+ NTSTATUS BTCpuSetContext(HANDLE Thread, HANDLE Process, void* Unknown, WOW64_CONTEXT* Context) {
++  TraceWowContext("set", Context);
+   return RtlWow64SetThreadContext(Thread, Context);
+ }
+ 
+@@ -793,6 +821,7 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+   BOOL FirstChance = TRUE;
+   EXCEPTION_RECORD GuestException =
+     FEX::Windows::HandleGuestException(Fault, *Exception, WowContext->Eip, WowContext->Eax, WowContext->Ecx, FirstChance);
++  TraceWowContext("exception", WowContext, GuestException.ExceptionCode);
+   if (GuestException.ExceptionCode == EXCEPTION_SINGLE_STEP) {
+     WowContext->EFlags &= ~(1 << FEXCore::X86State::RFLAG_TF_RAW_LOC);
+   }

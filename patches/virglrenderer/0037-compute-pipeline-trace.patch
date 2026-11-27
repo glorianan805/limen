@@ -1,0 +1,24 @@
+From: Limen local changes <noreply@openai.com>
+Subject: [PATCH] vkr: opt-in compute protocol ID to operation trace
+
+Join Venus compute object IDs with existing operation/future timing.
+Off by default; no creation or priority changes.
+Assisted-by: LLM
+
+--- a/src/venus/vkr_pipeline.c
++++ b/src/venus/vkr_pipeline.c
+@@ -300,5 +300,14 @@
+    pthread_rwlock_unlock(&dev->limen_cache_lock);
+    vkr_pipeline_event(dispatch, operation, arr.count, false, host_ns, args->ret);
++   const char *trace = getenv("LIMEN_VKR_COMPUTE_TRACE");
++   if (trace && !strcmp(trace, "1")) {
++      for (uint32_t i = 0; i < arr.count; i++) {
++         const struct vkr_object *obj = arr.objects[i];
++         fprintf(stderr, "LIMEN_VKR_COMPUTE worker=%u context=%u object=%llu operation=%llu index=%u result=%d\n",
++                 (unsigned)getpid(), ctx->ctx_id, (unsigned long long)obj->id,
++                 (unsigned long long)operation, i, args->ret);
++      }
++   }
+    uint64_t checkpoint_started = timing ? vkr_pipeline_clock() : 0;
+    atomic_fetch_add_explicit(&dev->limen_cache_dirty, 1, memory_order_relaxed);
+    limen_cache_schedule(dev, args->pipelineCache);

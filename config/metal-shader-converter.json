@@ -1,0 +1,152 @@
+{
+  "schema_version": 1,
+  "name": "Metal Shader Converter",
+  "release": "4.0 beta 3",
+  "cli_version": "4.0.3",
+  "stable_path": "build/sdk/metal-shader-converter-4.0-beta3",
+  "product_url": "https://developer.apple.com/metal/shader-converter/",
+  "download_url": "https://developer.apple.com/download/all/?q=metal+shader+converter",
+  "package_name": "Metal Shader Converter 4.0 beta 3.pkg",
+  "files": {
+    "LICENSE-EA1844.txt": {
+      "sha256": "f3c681e55d6f8f39b5b47fa124e16946697f4d7963d60b3e004472ae92d6326e",
+      "size": 16088,
+      "executable": false
+    },
+    "bin/metal-shaderconverter": {
+      "sha256": "f05e0ebefc08a79fa339335310be678df39ed9e2c55c02c31ea0263b135c8f2c",
+      "size": 61078992,
+      "executable": true
+    },
+    "docs/UserManual.md": {
+      "sha256": "baaf3a15248de995e643b9981ee946bfbfbf1aebde0cb3b20e2c86487df39cd6",
+      "size": 97981,
+      "executable": false
+    },
+    "include/metal_irconverter/Acknowledgements.rtf": {
+      "sha256": "01ed5de80de6e1ca7c074ef602d867ef0bdbf0be3abc97adb7199c1ad380c3ba",
+      "size": 11348,
+      "executable": false
+    },
+    "include/metal_irconverter/LICENSE.txt": {
+      "sha256": "60911e90d17eb7373139890425e6d0f93f43bfe5c81b91eed71841c175436e94",
+      "size": 11349,
+      "executable": false
+    },
+    "include/metal_irconverter/ir_comparison_function.h": {
+      "sha256": "4c28be7de78172a636b26950c1d870ff9528008fcb45fddf4c9cfff8e345c382",
+      "size": 1412,
+      "executable": false
+    },
+    "include/metal_irconverter/ir_descriptor_range_flags.h": {
+      "sha256": "fb5dd9cb4887efcf0864042294fe0378e1dbca3c2cc75030916ca1d5e09a035c",
+      "size": 1538,
+      "executable": false
+    },
+    "include/metal_irconverter/ir_filter.h": {
+      "sha256": "1c49c699b0394b1c30f69e7e968061e7ff8f63f7199aa9937c1a9d36562e8eff",
+      "size": 3080,
+      "executable": false
+    },
+    "include/metal_irconverter/ir_format.h": {
+      "sha256": "a5c5dc3b4fb62d50094e249411a84d9292d9f94186942ea31faacaf8c5ea232d",
+      "size": 7501,
+      "executable": false
+    },
+    "include/metal_irconverter/ir_input_classification.h": {
+      "sha256": "aaed03daacc97e09e1549e0f4aea2e26c5c1ef2f00b8075bb4c13886dba7f90b",
+      "size": 1173,
+      "executable": false
+    },
+    "include/metal_irconverter/ir_input_primitive.h": {
+      "sha256": "5024e02b551c8d7f8e9c29d7c7e95000d46cb36e2699371f5607b390a5fee0e2",
+      "size": 2796,
+      "executable": false
+    },
+    "include/metal_irconverter/ir_input_topology.h": {
+      "sha256": "a9e348895d56c28dce102e6a89a44b463f69242e99adda4bcab62f5503ed769c",
+      "size": 1271,
+      "executable": false
+    },
+    "include/metal_irconverter/ir_root_descriptor_flags.h": {
+      "sha256": "8a12a6978ac40709a25d0d304d3dedc0a2465d2104818ce9ac72aca92ad185ee",
+      "size": 1315,
+      "executable": false
+    },
+    "include/metal_irconverter/ir_root_signature_flags.h": {
+      "sha256": "b831373e53a245e6fdc1270b990224d15096c49d4d8090b4858c962efe9392f2",
+      "size": 1918,
+      "executable": false
+    },
+    "include/metal_irconverter/ir_shader_visibility.h": {
+      "sha256": "afc564b04bce32b2ef8784acaf08a9b5a79e2f70ad883f7d368c4fa695e7501e",
+      "size": 1394,
+      "executable": false
+    },
+    "include/metal_irconverter/ir_tessellator_domain.h": {
+      "sha256": "c92ee473bb141ce882e855aa76446d846317aad81d915401fbdeaca93c633cb1",
+      "size": 1223,
+      "executable": false
+    },
+    "include/metal_irconverter/ir_tessellator_output_primitive.h": {
+      "sha256": "8d9a0f5b0bee0432ef7c4c481e6389e762ecb437d47cbf99c9f05c3c8238ae0a",
+      "size": 1316,
+      "executable": false
+    },
+    "include/metal_irconverter/ir_tessellator_partitioning.h": {
+      "sha256": "3dbdf5dcb68a17267e6cdeabda9287d88d0485262831af80b5266dfa379539cc",
+      "size": 1346,
+      "executable": false
+    },
+    "include/metal_irconverter/ir_texture_address_mode.h": {
+      "sha256": "7f4539f270127323290d62beda0cea774a37e47de7cc1e6e11f879a955811cdc",
+      "size": 1276,
+      "executable": false
+    },
+    "include/metal_irconverter/ir_version.h": {
+      "sha256": "097452ce72de05e1de9d24f3a00785f827630df6c856e14494919f7f91bae59a",
+      "size": 1309,
+      "executable": false
+    },
+    "include/metal_irconverter/metal_irconverter.h": {
+      "sha256": "a642a54fff238efcc7d27842c65e7a60685b65070a4775a4f8e488cdb03b184d",
+      "size": 67547,
+      "executable": false
+    },
+    "include/metal_irconverter_ext/Metal_HLSL.inc": {
+      "sha256": "9937689fe7159960b14653fb3346c810224fdec6337a0f948c44a96adfb42d08",
+      "size": 2370,
+      "executable": false
+    },
+    "include/metal_irconverter_runtime/Acknowledgements.rtf": {
+      "sha256": "01ed5de80de6e1ca7c074ef602d867ef0bdbf0be3abc97adb7199c1ad380c3ba",
+      "size": 11348,
+      "executable": false
+    },
+    "include/metal_irconverter_runtime/LICENSE.txt": {
+      "sha256": "60911e90d17eb7373139890425e6d0f93f43bfe5c81b91eed71841c175436e94",
+      "size": 11349,
+      "executable": false
+    },
+    "include/metal_irconverter_runtime/ir_raytracing.h": {
+      "sha256": "738cbc24a3763f2832a46cb891b9c13c938b030e61b212e2bc6f1119cf7a94e1",
+      "size": 13141,
+      "executable": false
+    },
+    "include/metal_irconverter_runtime/ir_tessellator_tables.h": {
+      "sha256": "a7a799d47795674216d686d7dd077fd5a455af689bdf57c79770fd0f35120ebb",
+      "size": 1739272,
+      "executable": false
+    },
+    "include/metal_irconverter_runtime/metal_irconverter_runtime.h": {
+      "sha256": "d83db88b41945fc23340e8def1f401998ef5597e9f104505a02dbf4ff7db53a5",
+      "size": 94588,
+      "executable": false
+    },
+    "lib/libmetalirconverter.dylib": {
+      "sha256": "cc487a757f431c83483346c06a3ae8558910ecc510ce59b1e4f905d5d6d72bd4",
+      "size": 60073520,
+      "executable": true
+    }
+  }
+}

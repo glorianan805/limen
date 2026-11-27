@@ -1,0 +1,63 @@
+Subject: neptune: adopt upstream End-based query versions
+
+Upstream: https://github.com/utmapp/virglrenderer/commit/211dd05199cae9ba073a7e325d0f3796e300d235
+Checked 2026-10-20. Carry the paired host/guest commits together.
+Assisted-by: LLM (backport integration)
+
+diff --git a/src/neptune/npt_feedback.c b/src/neptune/npt_feedback.c
+--- a/src/neptune/npt_feedback.c
++++ b/src/neptune/npt_feedback.c
+@@ -405,6 +405,11 @@ npt_feedback_query_mark_end(struct npt_context *ctx,
+    if (match) {
+       if (!match->host_ctx)
+          match->host_ctx = host_ctx;
++      /* The version counts Ends, in lockstep with the guest, which
++       * bumps its own count before sending each End.  The poll stamps
++       * this on the result, so a result for an earlier End can never
++       * satisfy a guest GetData for a later one. */
++      match->version++;
+       npt_feedback_set_pending_locked(ctx, match);
+    }
+    npt_feedback_state_unlock(ctx);
+diff --git a/src/neptune/npt_overrides_d3d11_query.c b/src/neptune/npt_overrides_d3d11_query.c
+--- a/src/neptune/npt_overrides_d3d11_query.c
++++ b/src/neptune/npt_overrides_d3d11_query.c
+@@ -2,11 +2,12 @@
+  * Copyright 2026 Turing Software LLC
+  * SPDX-License-Identifier: MIT
+  *
+- * Host-side ID3D11DeviceContext::End hook that queues the query's
+- * feedback entry for the next poll.  Begin and GetData need no host
+- * hook: the guest bumps the slot version at Begin so a stale-flag
+- * observation hits a version mismatch (S_FALSE), and the guest's
+- * local GetData reads the feedback slot directly.
++ * Host-side ID3D11DeviceContext::End hook that counts the End and
++ * queues the query's feedback entry for the next poll.  Begin and
++ * GetData need no host hook: the guest counts Ends the same way and
++ * clears the slot under its new count before sending each End, so a
++ * stale-flag observation hits a version mismatch (S_FALSE), and the
++ * guest's local GetData reads the feedback slot directly.
+  */
+ 
+ #include "npt_context.h"
+diff --git a/tests/test_neptune_feedback.c b/tests/test_neptune_feedback.c
+--- a/tests/test_neptune_feedback.c
++++ b/tests/test_neptune_feedback.c
+@@ -83,6 +83,7 @@
+    for (unsigned i = 0; i < COUNT; i++) {
+       npt_feedback_query_mark_end(&ctx, &ctx, &hosts[i]);
+       CHECK(entry(&ctx, ids[i])->pending);
++      CHECK(entry(&ctx, ids[i])->version == 1);
+       CHECK(entry(&ctx, ids[i])->host_ctx == &ctx);
+       CHECK(npt_feedback_lookup_by_host_obj_locked(&ctx, &hosts[i], NPT_FEEDBACK_TYPE_QUERY) == entry(&ctx, ids[i]));
+       CHECK(!npt_feedback_lookup_by_host_obj_locked(&ctx, &hosts[i], NPT_FEEDBACK_TYPE_FENCE));
+@@ -117,6 +118,9 @@
+    CHECK(!npt_feedback_lookup_by_host_obj_locked(&ctx, &hosts[7], NPT_FEEDBACK_TYPE_QUERY));
+    npt_feedback_query_mark_end(&ctx, &ctx, &hosts[COUNT + 2]);
+    CHECK(entry(&ctx, ids[7])->pending && entry(&ctx, ids[7])->cookie == 8);
++   CHECK(entry(&ctx, ids[7])->version == 1);
++   npt_feedback_query_mark_end(&ctx, &ctx, &hosts[COUNT + 2]);
++   CHECK(entry(&ctx, ids[7])->version == 2);
+ 
+    /* A cross-ring Create can reach the object table after registration. */
+    uint64_t late = ids[COUNT + 3];

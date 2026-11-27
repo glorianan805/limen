@@ -1,0 +1,35 @@
+Tracks-upstream: https://gitlab.winehq.org/wine/wine/-/commit/0e36c06949adbd1a409990fce171060968c6935b
+Upstream-status: merged (checked 2026-10-02)
+Limen adaptation: preserve the client VAO; this Proton pin blits in the client context.
+Generated-by: LLM
+
+diff --git a/dlls/win32u/opengl.c b/dlls/win32u/opengl.c
+--- a/dlls/win32u/opengl.c
++++ b/dlls/win32u/opengl.c
+@@ -829,6 +829,7 @@ static void blit_framebuffer_surface( struct opengl_drawable *drawable )
+     else
+     {
+         GLint front_texture;
++        GLuint vao = 0, prev_vao = 0;
+ 
+         for (int i = 0; i < ARRAY_SIZE(draw_state_handlers); i++)
+             draw_state_handlers[i]( SET, ctx, &state );
+@@ -851,7 +852,18 @@ static void blit_framebuffer_surface( struct opengl_drawable *drawable )
+             surface->last_gamma_serial = gamma_serial;
+         }
+ 
++        if (ctx->is_core)
++        {
++            funcs->p_glGetIntegerv( GL_VERTEX_ARRAY_BINDING, (GLint *)&prev_vao );
++            funcs->p_glGenVertexArrays( 1, &vao );
++            funcs->p_glBindVertexArray( vao );
++        }
+         funcs->p_glDrawArrays( GL_TRIANGLE_STRIP, 0, 4 );
++        if (ctx->is_core)
++        {
++            funcs->p_glBindVertexArray( prev_vao );
++            funcs->p_glDeleteVertexArrays( 1, &vao );
++        }
+ 
+         for (int i = 0; i < ARRAY_SIZE(draw_state_handlers); i++)
+             draw_state_handlers[i]( RESET, ctx, &state );

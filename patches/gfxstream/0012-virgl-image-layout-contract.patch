@@ -1,0 +1,227 @@
+From: Limen local patch
+Subject: [PATCH] Carry queried image layout across renderer workers
+
+Upstream checked 2026-10-06: google/gfxstream main 07ee40efb0e7037a9a9b7fe59071e7c4997e7cbe.
+PR https://github.com/google/gfxstream/pull/168 remains open and leaves
+cross-process image sharing as follow-up. Local only; no upstream submission.
+Apply after virgl prerequisites, 0001 and 0010. Version 1 supports queried linear, single-plane RGBA/BGRA
+images; it does not invent layout metadata for optimal-tiled images.
+Native diagnostic readback is a test only, absent from the production build.
+Cross-worker asynchronous GPU synchronization remains unqualified.
+
+--- a/server/render_protocol.h
++++ b/server/render_protocol.h
+@@ -160,6 +160,7 @@
+     * to it as a bare fd, and the guest's own idea of the format is a
+     * depth/bpp guess with no channel order in it. */
+    uint32_t export_format;
++   uint8_t image_layout[128]; /* local gfxstream image-layout ABI v1, or all zero */
+    /* followed by 1 fd if not VIRGL_RESOURCE_FD_INVALID */
+ };
+ 
+@@ -174,6 +175,7 @@
+    uint32_t res_id;
+    enum virgl_resource_fd_type fd_type;
+    uint64_t size;
++   uint8_t image_layout[128];
+    /* followed by 1 fd */
+ };
+ 
+--- a/server/render_state.h
++++ b/server/render_state.h
+@@ -42,14 +42,15 @@
+                              int *out_res_fd,
+                              uint32_t *out_map_info,
+                              struct virgl_resource_vulkan_info *out_vulkan_info,
+-                             uint32_t *out_export_format);
++                             uint32_t *out_export_format,
++                             uint8_t *image_layout);
+ 
+ bool
+ render_state_import_resource(uint32_t ctx_id,
+                              uint32_t res_id,
+                              enum virgl_resource_fd_type fd_type,
+                              int fd,
+-                             uint64_t size);
++                             uint64_t size, const uint8_t *image_layout);
+ 
+ void
+ render_state_destroy_resource(uint32_t ctx_id, uint32_t res_id);
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -185,7 +185,7 @@
+    const struct render_context_op_import_resource_request *req =
+       &request->import_resource;
+    return render_state_import_resource(ctx->ctx_id, req->res_id, req->fd_type, fds[0],
+-                                       req->size);
++                                       req->size, req->image_layout);
+ }
+ 
+ static bool
+@@ -203,7 +203,7 @@
+    bool ok = render_state_create_resource(ctx->ctx_id, req->res_id, req->blob_id,
+                                           req->blob_size, req->blob_flags, &reply.fd_type,
+                                           &res_fd, &reply.map_info, &reply.vulkan_info,
+-                                          &reply.export_format);
++                                          &reply.export_format, reply.image_layout);
+    if (!ok)
+       return render_socket_send_reply(&ctx->socket, &reply, sizeof(reply));
+ 
+--- a/server/render_state.c
++++ b/server/render_state.c
+@@ -403,7 +403,7 @@
+                              int *out_res_fd,
+                              uint32_t *out_map_info,
+                              struct virgl_resource_vulkan_info *out_vulkan_info,
+-                             uint32_t *out_export_format)
++                             uint32_t *out_export_format, uint8_t *image_layout)
+ {
+    struct render_context *ctx = render_state_lookup_context(ctx_id);
+    if (!ctx)
+@@ -414,7 +414,7 @@
+ #ifdef ENABLE_GFXSTREAM
+    case RENDER_BACKEND_GFXSTREAM:
+       return gfxstream_bridge_blob(ctx_id, res_id, blob_id, blob_size, blob_flags,
+-                                  out_fd_type, out_res_fd, out_map_info);
++                                  out_fd_type, out_res_fd, out_map_info, image_layout);
+ #endif
+ #ifdef ENABLE_VENUS
+    case RENDER_BACKEND_VENUS:
+@@ -438,7 +438,7 @@
+                              uint32_t res_id,
+                              enum virgl_resource_fd_type fd_type,
+                              int fd,
+-                             uint64_t size)
++                             uint64_t size, const uint8_t *image_layout)
+ {
+    struct render_context *ctx = render_state_lookup_context(ctx_id);
+    if (!ctx)
+@@ -448,7 +448,7 @@
+    switch (ctx->backend) {
+ #ifdef ENABLE_GFXSTREAM
+    case RENDER_BACKEND_GFXSTREAM:
+-      return gfxstream_bridge_import(ctx_id, res_id, fd_type, fd, size);
++      return gfxstream_bridge_import(ctx_id, res_id, fd_type, fd, size, image_layout);
+ #endif
+ #ifdef ENABLE_VENUS
+    case RENDER_BACKEND_VENUS:
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -1275,6 +1275,7 @@
+                                           blob.export_format);
+       if (!res)
+          return -ENOMEM;
++      memcpy(res->image_layout, blob.image_layout, sizeof(res->image_layout));
+    } else {
+       res = virgl_resource_create_from_pipe(args->res_handle,
+                                             blob.u.pipe_resource,
+--- a/src/virgl_context.h
++++ b/src/virgl_context.h
+@@ -51,6 +51,7 @@
+    /* enum virgl_formats the exporting context actually created this
+     * blob's texture with, or 0 if unknown.  See virgl_resource. */
+    uint32_t export_format;
++   uint8_t image_layout[128];
+ 
+    struct virgl_resource_vulkan_info vulkan_info;
+ };
+--- a/src/gfxstream_bridge.c
++++ b/src/gfxstream_bridge.c
+@@ -5,6 +5,12 @@
+ #include "virgl_util.h"
+ #include "gfxstream_bridge.h"
+ #include <virtio-gpu-gfxstream-renderer.h>
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wstrict-prototypes"
++#include <virtio-gpu-gfxstream-renderer-unstable.h>
++#pragma clang diagnostic pop
++
++_Static_assert(sizeof(struct stream_renderer_image_layout) == 128, "image layout ABI drift");
+ #include <fcntl.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -74,7 +80,7 @@
+ }
+ bool gfxstream_bridge_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size,
+                           uint32_t flags, enum virgl_resource_fd_type *type,
+-                          int *fd, uint32_t *map_info)
++                          int *fd, uint32_t *map_info, uint8_t *image_layout)
+ {
+    struct stream_renderer_create_blob args = {
+       .blob_mem = STREAM_BLOB_MEM_HOST3D, .blob_flags = flags,
+@@ -103,10 +109,13 @@
+       return false;
+    }
+    stream_renderer_ctx_attach_resource(ctx, res);
++   struct stream_renderer_image_layout layout = {0};
++   if (stream_renderer_resource_get_image_layout(res, &layout)) memset(&layout, 0, sizeof(layout));
++   memcpy(image_layout, &layout, sizeof(layout));
+    return true;
+ }
+ bool gfxstream_bridge_import(uint32_t ctx, uint32_t res, enum virgl_resource_fd_type type,
+-                            int fd, uint64_t size)
++                            int fd, uint64_t size, const uint8_t *image_layout)
+ {
+    if (type != VIRGL_RESOURCE_FD_SHM || fd < 0 || !size) return false;
+    struct stream_renderer_create_blob args = {
+@@ -118,6 +127,12 @@
+       .os_handle = fd, .handle_type = STREAM_HANDLE_TYPE_MEM_SHM,
+    };
+    if (stream_renderer_create_blob(ctx, res, &args, NULL, 0, &handle)) return false;
++   struct stream_renderer_image_layout layout;
++   memcpy(&layout, image_layout, sizeof(layout));
++   if (layout.version && stream_renderer_resource_set_image_layout(res, &layout)) {
++      stream_renderer_resource_unref(res);
++      return false;
++   }
+    stream_renderer_ctx_attach_resource(ctx, res);
+    return true;
+ }
+--- a/src/virgl_resource.h
++++ b/src/virgl_resource.h
+@@ -118,6 +118,7 @@
+     * bytes need this instead.
+     */
+    uint32_t export_format;
++   uint8_t image_layout[128];
+ 
+    void *private_data;
+ };
+--- a/src/gfxstream_bridge.h
++++ b/src/gfxstream_bridge.h
+@@ -14,8 +14,8 @@
+ bool gfxstream_bridge_fence(uint32_t id, uint32_t ring, uint64_t fence);
+ bool gfxstream_bridge_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size,
+                           uint32_t flags, enum virgl_resource_fd_type *type,
+-                          int *fd, uint32_t *map_info);
++                          int *fd, uint32_t *map_info, uint8_t *image_layout);
+ bool gfxstream_bridge_import(uint32_t ctx, uint32_t res, enum virgl_resource_fd_type type,
+-                            int fd, uint64_t size);
++                            int fd, uint64_t size, const uint8_t *image_layout);
+ void gfxstream_bridge_unref(uint32_t ctx, uint32_t res);
+ #endif
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -512,6 +512,7 @@
+       blob->vulkan_info = reply.vulkan_info;
+ 
+    blob->export_format = reply.export_format;
++   memcpy(blob->image_layout, reply.image_layout, sizeof(blob->image_layout));
+ 
+    proxy_context_resource_add(ctx, res_id);
+ 
+@@ -596,12 +597,13 @@
+    }
+ 
+    /* the proxy ignores iovs since transfer_3d is not supported */
+-   const struct render_context_op_import_resource_request req = {
++   struct render_context_op_import_resource_request req = {
+       .header.op = RENDER_CONTEXT_OP_IMPORT_RESOURCE,
+       .res_id = res_id,
+       .fd_type = res_fd_type,
+       .size = res_size,
+    };
++   memcpy(req.image_layout, res->image_layout, sizeof(req.image_layout));
+    if (!proxy_socket_send_request_with_fds(&ctx->socket, &req, sizeof(req), &res_fd, 1))
+       proxy_log("failed to attach res %d", res_id);
+ 

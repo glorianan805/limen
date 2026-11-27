@@ -1,0 +1,37 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+builder=limen-presentation-smoke-builder:alpine-3.24.2-arm64
+output_dir="$project_dir/build/guest/presentation-smoke"
+
+docker build \
+    --platform linux/arm64 \
+    --file "$project_dir/tools/presentation-smoke-builder/Dockerfile" \
+    --tag "$builder" \
+    "$project_dir/tools/presentation-smoke-builder"
+mkdir -p "$output_dir"
+docker run --rm \
+    --platform linux/arm64 \
+    --entrypoint /bin/sh \
+    --env "LIMEN_HOST_UID=$(id -u)" \
+    --env "LIMEN_HOST_GID=$(id -g)" \
+    --volume "$project_dir:/workspace" \
+    "$builder" -c '
+        set -eu
+        cc -std=c11 -O2 -Wall -Wextra -Werror \
+            $(pkg-config --cflags libdrm) \
+            /workspace/guest/presentation-smoke/blob-scanout.c \
+            -o /workspace/build/guest/presentation-smoke/blob-scanout \
+            $(pkg-config --libs libdrm)
+        cc -std=c11 -O2 -Wall -Wextra -Werror \
+            $(pkg-config --cflags libdrm vulkan) \
+            /workspace/guest/presentation-smoke/venus-scanout.c \
+            -o /workspace/build/guest/presentation-smoke/venus-scanout \
+            $(pkg-config --libs libdrm vulkan)
+        chown "$LIMEN_HOST_UID:$LIMEN_HOST_GID" \
+            /workspace/build/guest/presentation-smoke/blob-scanout \
+            /workspace/build/guest/presentation-smoke/venus-scanout
+    '
+
+printf '%s\n' "built $output_dir/blob-scanout and venus-scanout"

@@ -1,0 +1,59 @@
+Implement point-geometry transform-feedback capture for the pinned mesh-shader
+translation. The existing fork emitted the Metal argument but never bound the
+buffer, and its geometry wrapper did not carry the object-stage primitive index.
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -1946,2 +1946,3 @@
+ 		begin_scope();
++		statement("uint primitiveIndex;");
+ 		statement(join(type_to_glsl(out_var_type), " vertices[", std::to_string(vertex_count_in_primitive(msl_options.input_primitive_type)), "];"));
+@@ -1993 +1993,2 @@
+ 		begin_scope();
++		statement("payload.primitiveIndex = positionInGrid.x;");
+@@ -2184,2 +2184,3 @@
+ 		begin_scope();
++		statement("uint primitiveIndex;");
+ 		statement("struct");
+@@ -2234 +2234,4 @@
+-		statement("uint lid [[thread_index_in_threadgroup]], uint tid [[threadgroup_position_in_grid]])");
++		if (xfb_buffer_id)
++			statement("uint lid [[thread_index_in_threadgroup]])");
++		else
++			statement("uint lid [[thread_index_in_threadgroup]], uint tid [[threadgroup_position_in_grid]])");
+@@ -2266 +2266,4 @@
+-		statement(join(execution.name, "(outputMesh, ", to_name(stage_in_var_id)));
++		if (xfb_buffer_id)
++			statement(join(execution.name, "(outputMesh, payload.primitiveIndex, ", to_name(stage_in_var_id)));
++		else
++			statement(join(execution.name, "(outputMesh, ", to_name(stage_in_var_id)));
+@@ -13314 +13314,3 @@
+ 			decl += "mesh_stream_t::mesh_t spvMeshOut, ";
++			if (xfb_buffer_id)
++				decl += "uint spvPrimitiveIndex, ";
+@@ -17506 +17506 @@
+-					statement("int gl_VertexIndex = 0; // HACK: not implemented for geometry shaders!");
++					statement("int gl_VertexIndex = spvPrimitiveIndex; // one XFB record per geometry invocation");
+
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+@@ -370 +370,8 @@
+ 					DrawInfo drawInfo = {};
++					if (cmdEncoder->_transformFeedbackBinding.mtlBuffer) {
++						const auto& xfb = cmdEncoder->_transformFeedbackBinding;
++						MVKResourceBinder::Mesh().setBuffer(cmdEncoder->_mtlRenderEncoder,
++																	   xfb.mtlBuffer, xfb.offset, xfb.index);
++						[cmdEncoder->_mtlRenderEncoder useResource:xfb.mtlBuffer
++																 usage:MTLResourceUsageWrite stages:MTLRenderStageMesh];
++					}
+@@ -653 +653,8 @@
+ 					DrawInfo drawInfo = {};
++					if (cmdEncoder->_transformFeedbackBinding.mtlBuffer) {
++						const auto& xfb = cmdEncoder->_transformFeedbackBinding;
++						MVKResourceBinder::Mesh().setBuffer(cmdEncoder->_mtlRenderEncoder,
++																	   xfb.mtlBuffer, xfb.offset, xfb.index);
++						[cmdEncoder->_mtlRenderEncoder useResource:xfb.mtlBuffer
++																 usage:MTLResourceUsageWrite stages:MTLRenderStageMesh];
++					}

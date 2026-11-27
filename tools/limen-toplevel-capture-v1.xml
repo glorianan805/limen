@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="limen_toplevel_capture_v1">
+  <copyright>SPDX-License-Identifier: MIT
+Copyright 2026 Limen contributors</copyright>
+  <interface name="limen_toplevel_capture_manager_v1" version="1">
+    <description summary="local capture-lane identity bridge">
+      Read-only, owner-only prototype. Associates an exact wlr management
+      handle with its ext-foreign-toplevel identifier. Empty means unavailable.
+      No title matching, capture, activation or process control is performed.
+      This global is built only in the unqualified capture compositor.
+    </description>
+    <request name="query">
+      <arg name="toplevel" type="object" summary="wlr foreign handle on this connection"/>
+    </request>
+    <request name="destroy" type="destructor"/>
+    <event name="identity">
+      <arg name="toplevel" type="object"/>
+      <arg name="identifier" type="string"/>
+    </event>
+  </interface>
+</protocol>

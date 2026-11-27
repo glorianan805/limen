@@ -1,0 +1,125 @@
+Venus: preserve partial pipeline success and log failed creation object IDs.
+Upstream checked 2026-10-10: main c8e3fc3bd2f367d92fb1027061fe51afeec5136e.
+!568 and !890 discussions reviewed; the generated negative-result cleanup
+still discards non-null pipeline handles. Use init/create/add explicitly for
+all three pipeline APIs; null outputs are removed by the existing add helper.
+Local only. Assisted-by: LLM
+
+--- a/src/venus/vkr_pipeline.c
++++ b/src/venus/vkr_pipeline.c
+@@ -105,64 +105,109 @@
+                                        args->pSrcCaches);
+ }
+ 
+ static void
+ vkr_dispatch_vkCreateGraphicsPipelines(struct vn_dispatch_context *dispatch,
+                                        struct vn_command_vkCreateGraphicsPipelines *args)
+ {
+    TRACE_FUNC();
+    struct vkr_context *ctx = dispatch->data;
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct object_array arr;
+ 
+-   if (vkr_graphics_pipeline_create_array(ctx, args, &arr) < VK_SUCCESS)
+-      return;
++   if (vkr_graphics_pipeline_init_array(ctx, args, &arr) != VK_SUCCESS) {
++      memset(args->pPipelines, 0, args->createInfoCount * sizeof(*args->pPipelines));
++      return;
++   }
++
++   /* A negative result can still contain successfully created pipelines.
++    * Register each non-null handle and return the original result to the guest.
++    */
++   vkr_graphics_pipeline_create_driver_handles(ctx, args, &arr);
++   if (args->ret != VK_SUCCESS) {
++      for (uint32_t i = 0; i < arr.count; i++) {
++         const struct vkr_object *obj = arr.objects[i];
++         vkr_log("graphics pipeline creation result %d: object %llu, index %u, created %d\n",
++                 args->ret, (unsigned long long)obj->id, i,
++                 ((VkPipeline *)arr.handle_storage)[i] != VK_NULL_HANDLE);
++      }
++   }
+ 
+    vkr_pipeline_add_array(ctx, dev, &arr, args->pPipelines);
+ }
+ 
+ static void
+ vkr_dispatch_vkCreateComputePipelines(struct vn_dispatch_context *dispatch,
+                                       struct vn_command_vkCreateComputePipelines *args)
+ {
+    TRACE_FUNC();
+    struct vkr_context *ctx = dispatch->data;
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct object_array arr;
+ 
+-   if (vkr_compute_pipeline_create_array(ctx, args, &arr) < VK_SUCCESS)
+-      return;
++   if (vkr_compute_pipeline_init_array(ctx, args, &arr) != VK_SUCCESS) {
++      memset(args->pPipelines, 0, args->createInfoCount * sizeof(*args->pPipelines));
++      return;
++   }
++
++   /* A negative result can still contain successfully created pipelines.
++    * Register each non-null handle and return the original result to the guest.
++    */
++   vkr_compute_pipeline_create_driver_handles(ctx, args, &arr);
++   if (args->ret != VK_SUCCESS) {
++      for (uint32_t i = 0; i < arr.count; i++) {
++         const struct vkr_object *obj = arr.objects[i];
++         vkr_log("compute pipeline creation result %d: object %llu, index %u, created %d\n",
++                 args->ret, (unsigned long long)obj->id, i,
++                 ((VkPipeline *)arr.handle_storage)[i] != VK_NULL_HANDLE);
++      }
++   }
+ 
+    vkr_pipeline_add_array(ctx, dev, &arr, args->pPipelines);
+ }
+ 
+ static void
+ vkr_dispatch_vkDestroyPipeline(struct vn_dispatch_context *dispatch,
+                                struct vn_command_vkDestroyPipeline *args)
+ {
+    vkr_pipeline_destroy_and_remove(dispatch->data, args);
+ }
+ 
+ static void
+ vkr_dispatch_vkCreateRayTracingPipelinesKHR(
+    struct vn_dispatch_context *dispatch,
+    struct vn_command_vkCreateRayTracingPipelinesKHR *args)
+ {
+    TRACE_FUNC();
+    struct vkr_context *ctx = dispatch->data;
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct object_array arr;
+ 
+-   if (vkr_ray_tracing_pipeline_create_array(ctx, args, &arr) < VK_SUCCESS)
+-      return;
++   if (vkr_ray_tracing_pipeline_init_array(ctx, args, &arr) != VK_SUCCESS) {
++      memset(args->pPipelines, 0, args->createInfoCount * sizeof(*args->pPipelines));
++      return;
++   }
++
++   /* A negative result can still contain successfully created pipelines.
++    * Register each non-null handle and return the original result to the guest.
++    */
++   vkr_ray_tracing_pipeline_create_driver_handles(ctx, args, &arr);
++   if (args->ret != VK_SUCCESS) {
++      for (uint32_t i = 0; i < arr.count; i++) {
++         const struct vkr_object *obj = arr.objects[i];
++         vkr_log("ray_tracing pipeline creation result %d: object %llu, index %u, created %d\n",
++                 args->ret, (unsigned long long)obj->id, i,
++                 ((VkPipeline *)arr.handle_storage)[i] != VK_NULL_HANDLE);
++      }
++   }
+ 
+    vkr_pipeline_add_array(ctx, dev, &arr, args->pPipelines);
+ }
+ 
+ static void
+ vkr_dispatch_vkGetRayTracingCaptureReplayShaderGroupHandlesKHR(
+    UNUSED struct vn_dispatch_context *dispatch,
+    struct vn_command_vkGetRayTracingCaptureReplayShaderGroupHandlesKHR *args)
+ {
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 

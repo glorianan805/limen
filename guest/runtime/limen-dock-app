@@ -1,0 +1,280 @@
+#!/usr/bin/python3
+"""Application-level dock actions and the dock's generated right-click menu.
+
+sfwbar's grouped taskbar knows one window at a time: its menu actions carry the
+clicked window, not the application. The dock needs more than that - the list of
+an application's open windows, a new instance, hide-all and quit - so this
+helper answers those from the desktop's own
+wlr-foreign-toplevel bridge (`limen-window-control`) and prints the window list
+back as sfwbar configuration for `Config(ExecRead(...))` to parse.
+
+Nothing here is privileged: the bridge socket is the unprivileged per-session
+one, closing a window sends the compositor's polite close (WM_DELETE_WINDOW for
+X11 clients) and no process is ever signalled. Window titles are client data, so
+they are sanitised before they reach generated configuration.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import socket
+import subprocess
+import sys
+
+
+HELPER = "/usr/local/bin/limen-dock-app"
+# The compositor's app_id reaches us through sfwbar's command line, so accept
+# only ids that cannot change the meaning of an argument vector or of generated
+# configuration. The dock applies the same guard before calling us.
+SAFE_APPID = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._+-]{0,63}\Z")
+SAFE_WINDOW_ID = re.compile(r"\A[0-9a-f]{32}:[0-9]{1,6}\Z")
+TITLE_LIMIT = 48
+
+
+def request(action: str, **extra) -> dict:
+    """Ask the desktop's window bridge for one action; never raise on failure."""
+    endpoint = Path(os.environ.get("XDG_RUNTIME_DIR", "/run/user/1000")) / "limen-windows.sock"
+    payload = json.dumps({"action": action, **extra}).encode() + b"\n"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(3)
+            client.connect(str(endpoint))
+            client.sendall(payload)
+            answer = client.makefile("rb").readline(65537)
+        if len(answer) > 65536:
+            raise ValueError("window bridge answer is too large")
+        result = json.loads(answer)
+        if not isinstance(result, dict):
+            raise ValueError("window bridge answer must be an object")
+        return result
+    except (OSError, ValueError) as error:
+        print(f"limen-dock-app: window control unavailable: {error}", file=sys.stderr)
+        return {"windows": [], "message": str(error), "error": True}
+
+
+def windows_for(app_id: str) -> list[dict]:
+    """Every open window of one application, most recently active first."""
+    found = [
+        window for window in request("list").get("windows", [])
+        if isinstance(window, dict) and window.get("app_id") == app_id
+        and SAFE_WINDOW_ID.match(str(window.get("id", "")))
+    ]
+    found.sort(key=lambda window: not window.get("active"))
+    return found
+
+
+def desktop_entry(app_id: str) -> Path | None:
+    """Find the launcher for an app_id without trusting the name as a path.
+
+    The dock's own pins are named after the app_id, so they match first. Other
+    applications are matched on StartupWMClass, which is the only declaration
+    that ties a desktop entry to a window's class.
+    """
+    dirs = os.environ.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share")
+    roots = [Path(part) / "applications" for part in dirs.split(":") if part.startswith("/")]
+    # The dock puts its pin entries on XDG_DATA_DIRS for its own children, so
+    # this is already on the list when sfwbar runs us. Name it anyway, so the
+    # same command works from a terminal when someone debugs the dock.
+    pins = Path("/opt/limen/sfwbar/limen/applications")
+    if pins not in roots:
+        roots.append(pins)
+    for root in roots:
+        candidate = root / f"{app_id}.desktop"
+        if candidate.is_file():
+            return candidate
+    for root in roots:
+        try:
+            entries = sorted(root.glob("*.desktop"))
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                text = entry.read_text(errors="replace")
+            except OSError:
+                continue
+            for line in text.splitlines():
+                if line.strip() == f"StartupWMClass={app_id}":
+                    return entry
+    return None
+
+
+def launch(app_id: str) -> int:
+    """Start another instance from the application's own desktop entry."""
+    entry = desktop_entry(app_id)
+    if entry is None:
+        print(f"limen-dock-app: no desktop entry for {app_id}", file=sys.stderr)
+        return 1
+    command = None
+    for line in entry.read_text(errors="replace").splitlines():
+        if line.startswith("Exec="):
+            command = line[len("Exec="):]
+            break
+    if not command:
+        print(f"limen-dock-app: {entry} has no Exec line", file=sys.stderr)
+        return 1
+    try:
+        argv = [word for word in shlex.split(command)
+                if word not in ("%f", "%F", "%u", "%U", "%i", "%c", "%k")]
+    except ValueError as error:
+        print(f"limen-dock-app: {entry} has an unparsable Exec line: {error}", file=sys.stderr)
+        return 1
+    if not argv:
+        return 1
+    # The dock sets GTK_THEME for its own menus; applications it starts must not
+    # inherit it. The pinned entries strip it themselves, so do the same here
+    # for any other launcher.
+    environment = dict(os.environ)
+    environment.pop("GTK_THEME", None)
+    try:
+        subprocess.Popen(argv, env=environment, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError as error:
+        print(f"limen-dock-app: cannot start {argv[0]}: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def quote(value: str) -> str:
+    """Quote client-supplied text for sfwbar's scanner."""
+    clean = "".join(character if character.isprintable() else " " for character in value)
+    clean = clean.strip() or "Untitled window"
+    if len(clean) > TITLE_LIMIT:
+        clean = clean[:TITLE_LIMIT - 1].rstrip() + "…"
+    return '"' + clean.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def labelled(windows: list[dict]) -> list[tuple[dict, str]]:
+    """Each window with a menu label. Two windows of one application often
+    carry the same title, and two identical entries tell the player nothing, so
+    repeats are numbered. The activation list and the Hide/Close submenus use
+    the same labels, so one window reads the same way everywhere."""
+    seen: dict[str, int] = {}
+    pairs = []
+    for window in windows:
+        title = str(window.get("title", ""))
+        seen[title] = seen.get(title, 0) + 1
+        pairs.append((window, title if seen[title] == 1 else f"{title} ({seen[title]})"))
+    return pairs
+
+
+def menu(app_id: str) -> str:
+    """Print the dock's right-click menu for one application, as sfwbar config.
+
+    With one window the clicked window's own actions stay native (`Minimize`,
+    `Close`): sfwbar hands the menu the window the player clicked, which no
+    identifier of ours could name as reliably. A grouped launcher has no such
+    window - sfwbar resolves a group's actions through whichever source is
+    active - so each window gets its own entry under a Hide and a Close
+    submenu, addressed by the bridge's window id, with the whole-application
+    action at the bottom of each. Everything that spans the application goes
+    through this helper.
+    """
+    open_windows = windows_for(app_id) if app_id else []
+    entry = desktop_entry(app_id) if app_id else None
+    lines = [f'menu({quote("limen-app")}) {{']
+
+    def item(label: str, action: str) -> None:
+        lines.append(f"  item {{ value = {quote(label)}; action = {action}; }}")
+
+    if not app_id:
+        # A window whose application id is not a plain word: the native
+        # actions still reach the window the player clicked, so offer those
+        # rather than an empty menu.
+        item("Hide", "Minimize()")
+        item("Close", "Close()")
+        lines.append("}")
+        return "\n".join(lines) + "\n"
+
+    if len(open_windows) > 1:
+        for window, label in labelled(open_windows):
+            item(label, f'Exec("{HELPER} activate {window["id"]}")')
+        lines.append("  separator")
+    if entry is not None:
+        item("New Window" if open_windows else "Open",
+             f'Exec("{HELPER} new {app_id}")')
+    if open_windows:
+        if entry is not None:
+            lines.append("  separator")
+        if len(open_windows) > 1:
+            for label, command, group_label, group_command in (
+                ("Hide", "hide-window", "All Windows", "hide"),
+                ("Close", "close-window", "Quit", "quit"),
+            ):
+                lines.append(f"  submenu({quote(label)}) {{")
+                for window, window_label in labelled(open_windows):
+                    lines.append(
+                        f"    item {{ value = {quote(window_label)}; "
+                        f'action = Exec("{HELPER} {command} {window["id"]}"); }}'
+                    )
+                lines.append("    separator")
+                lines.append(
+                    f"    item {{ value = {quote(group_label)}; "
+                    f'action = Exec("{HELPER} {group_command} {app_id}"); }}'
+                )
+                lines.append("  }")
+        else:
+            item("Hide", "Minimize()")
+            item("Close", "Close()")
+    # Steam keeps running after its last window closes. Its permanent pin must
+    # offer a process shutdown even when the bridge has no window to close.
+    if app_id in ('steamwebhelper', 'steam', 'Steam'):
+        if len(lines) > 1:
+            lines.append('  separator')
+        item('Quit Steam', 'Exec("/usr/local/bin/limen-steam --quit")')
+    if len(lines) == 1:
+        # Nothing is running and nothing can be launched: an empty menu would
+        # pop up as a stray empty frame, so offer the one honest entry.
+        item("No Windows", 'Exec("/bin/true")')
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) == 2 and argv[1] == "menu":
+        # The dock passes an empty application id for a window whose class is
+        # not a plain word; shell-style argument splitting then drops it.
+        sys.stdout.write(menu(""))
+        return 0
+    if len(argv) != 3:
+        print(__doc__, file=sys.stderr)
+        return 2
+    command, target = argv[1], argv[2]
+    # One window of a group, named by the bridge's own id rather than by
+    # whichever source sfwbar happens to consider active.
+    per_window = {"activate": "activate", "hide-window": "minimize",
+                  "close-window": "close"}
+    if command in per_window:
+        if not SAFE_WINDOW_ID.match(target):
+            print("limen-dock-app: malformed window id", file=sys.stderr)
+            return 2
+        return 0 if not request(per_window[command], id=target).get("error") else 1
+    if not SAFE_APPID.match(target):
+        if command == "menu":
+            sys.stdout.write(menu(""))
+            return 0
+        print("limen-dock-app: malformed application id", file=sys.stderr)
+        return 2
+    if command == "menu":
+        sys.stdout.write(menu(target))
+        return 0
+    if command == "new":
+        return launch(target)
+    if command in ("hide", "quit"):
+        if command == 'quit' and target in ('steamwebhelper', 'steam', 'Steam'):
+            return subprocess.call(['/usr/local/bin/limen-steam', '--quit'])
+        action = "minimize" if command == "hide" else "close"
+        failures = 0
+        for window in windows_for(target):
+            if request(action, id=window["id"]).get("error"):
+                failures += 1
+        return 1 if failures else 0
+    print(f"limen-dock-app: unknown command {command!r}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

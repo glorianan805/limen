@@ -1,0 +1,5 @@
+#!/bin/sh
+# Default mode only prints the isolated live-check plan.
+set -eu
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+exec python3 "$project_dir/tools/check_app_controller.py" "$@"

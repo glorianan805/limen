@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Connect to the running app VM. Use --data-root for an isolated test app.
+
+limen-ssh [--data-root PATH] [--print-command] [-- command ...]
+limen-ssh [--data-root PATH] --scp local.txt :/home/limen/upload.txt
+limen-ssh [--data-root PATH] --scp :/home/limen/upload.txt downloaded.txt
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--data-root', type=Path, default=Path(os.environ.get(
+        'LIMEN_DATA_ROOT', str(Path.home() / 'Library/Application Support/Limen'))))
+    parser.add_argument('--print-command', action='store_true')
+    parser.add_argument('--scp', action='store_true')
+    parser.add_argument('arguments', nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    try:
+        session = json.loads((args.data_root / 'DeveloperAccess/running.json').read_text())
+        pid, port, key = session['pid'], session['port'], Path(session['key'])
+        if not isinstance(pid, int) or not isinstance(port, int) or not 1 <= port <= 65535:
+            raise ValueError('SSH is off for this session')
+        os.kill(pid, 0)
+        name = subprocess.check_output(['/bin/ps', '-p', str(pid), '-o', 'comm='], text=True).strip()
+        if Path(name).name != 'limen-vmm':
+            raise ValueError('the recorded VMM is no longer running')
+        if not key.is_file() or key.stat().st_mode & 0o077:
+            raise ValueError('the developer key is missing or is not private (0600)')
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f'Cannot connect: {error}. Enable SSH in Advanced and start Linux.\n')
+    extra = args.arguments
+    if extra[:1] == ['--']:
+        extra = extra[1:]
+    command = ['/usr/bin/scp' if args.scp else '/usr/bin/ssh', '-o', 'IdentitiesOnly=yes',
+               '-i', str(key), '-P' if args.scp else '-p', str(port)]
+    if args.scp:
+        if len(extra) != 2 or sum(value.startswith(':') for value in extra) != 1:
+            parser.error('--scp requires two paths, one beginning with : for the guest')
+        command += [f'limen@127.0.0.1{value}' if value.startswith(':') else value for value in extra]
+    else:
+        command += ['limen@127.0.0.1', *extra]
+    if args.print_command:
+        print(shlex.join(command))
+    else:
+        os.execv(command[0], command)
+
+
+if __name__ == '__main__':
+    main()

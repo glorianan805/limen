@@ -1,0 +1,204 @@
+Venus: report host pipeline activity and retain failed async pipeline identities.
+Upstream checked 2026-10-15: main 07a5bc398dfffdc36ad20a3476348753aa10a322.
+Read !1045, !568 and !890 discussions. Keep decoder/object locks and real protocol
+validation. Failed synchronous outputs remain NULL; legacy async creates retain
+a device-owned tombstone that only DestroyPipeline may consume. Arbitrary IDs,
+type mismatches and binding a failed object remain protocol errors.
+Applies after local 0021. Local only; Assisted-by: LLM
+
+diff --git a/src/venus/vkr_cs.h b/src/venus/vkr_cs.h
+index c72c5cc1..aafc3ec3 100644
+--- a/src/venus/vkr_cs.h
++++ b/src/venus/vkr_cs.h
+@@ -61,6 +61,8 @@ struct vkr_cs_decoder_temp_pool {
+ };
+ 
+ struct vkr_cs_decoder {
++   uint32_t command_type;
++   uint32_t command_flags;
+    const struct hash_table *object_table;
+    mtx_t *object_mutex;
+ 
+@@ -244,8 +246,12 @@ vkr_cs_decoder_check_stream(struct vkr_cs_decoder *dec, const struct vkr_resourc
+ }
+ 
+ static inline bool
+-vkr_cs_decoder_has_command(const struct vkr_cs_decoder *dec)
++vkr_cs_decoder_has_command(struct vkr_cs_decoder *dec)
+ {
++   if (dec->end - dec->cur >= 8) {
++      memcpy(&dec->command_type, dec->cur, sizeof(dec->command_type));
++      memcpy(&dec->command_flags, dec->cur + 4, sizeof(dec->command_flags));
++   }
+    return dec->cur < dec->end;
+ }
+ 
+@@ -312,6 +318,25 @@ vkr_cs_decoder_lookup_object(const struct vkr_cs_decoder *dec,
+    const struct hash_entry *entry =
+       _mesa_hash_table_search((struct hash_table *)dec->object_table, &id);
+    obj = likely(entry) ? entry->data : NULL;
++   /* Keep failed asynchronous creates recognizable until destruction. Only
++    * that exact operation may consume the tombstone; using it is invalid.
++    */
++   if (obj && obj->type == VK_OBJECT_TYPE_PIPELINE &&
++       obj->handle.pipeline == VK_NULL_HANDLE) {
++      if (type == VK_OBJECT_TYPE_PIPELINE &&
++          dec->command_type == 67 /* vkDestroyPipeline wire opcode */) {
++         list_del(&obj->track_head);
++         _mesa_hash_table_remove((struct hash_table *)dec->object_table,
++                                (struct hash_entry *)entry);
++         free(obj);
++         mtx_unlock(dec->object_mutex);
++         return NULL;
++      }
++      mtx_unlock(dec->object_mutex);
++      vkr_log("protocol error: use of failed pipeline %" PRIu64, id);
++      vkr_cs_decoder_set_fatal(dec);
++      return NULL;
++   }
+    mtx_unlock(dec->object_mutex);
+    if (unlikely(!obj || obj->type != type)) {
+       if (obj)
+diff --git a/src/venus/vkr_device_object.py b/src/venus/vkr_device_object.py
+index 343b9ba3..7da6ae2a 100644
+--- a/src/venus/vkr_device_object.py
++++ b/src/venus/vkr_device_object.py
+@@ -260,7 +260,8 @@ vkr_{create_func_name}_add_array(
+    struct vkr_context *ctx,
+    struct vkr_device *dev,
+    struct object_array *arr,
+-   {vk_type} *args_{create_objs})
++   {vk_type} *args_{create_objs},
++   bool keep_failed)
+ {{
+    for (uint32_t i = 0; i < arr->count; i++) {{
+       struct vkr_{vkr_type} *obj = arr->objects[i];
+@@ -269,9 +270,13 @@ vkr_{create_func_name}_add_array(
+ 
+       /* Individual pipelines may fail creation. */
+       if (obj->base.handle.{vkr_type} == VK_NULL_HANDLE) {{
+-         free(obj);
+-         arr->objects[i] = NULL;
+          args_{create_objs}[i] = VK_NULL_HANDLE;
++         if (keep_failed) {{
++            vkr_device_add_object(ctx, dev, &obj->base);
++         }} else {{
++            free(obj);
++            arr->objects[i] = NULL;
++         }}
+       }} else {{
+          vkr_device_add_object(ctx, dev, &obj->base);
+       }}
+diff --git a/src/venus/vkr_pipeline.c b/src/venus/vkr_pipeline.c
+index aff78a01..f7491f75 100644
+--- a/src/venus/vkr_pipeline.c
++++ b/src/venus/vkr_pipeline.c
+@@ -4,9 +4,44 @@
+  */
+ 
+ #include "vkr_pipeline.h"
+-
+ #include "vkr_pipeline_gen.h"
+ 
++#include <stdio.h>
++#include <unistd.h>
++#include <time.h>
++_Static_assert(VK_COMMAND_TYPE_vkDestroyPipeline_EXT == 67, "pipeline destruction wire opcode changed");
++
++static uint64_t
++vkr_pipeline_clock(void)
++{
++   struct timespec now;
++   if (clock_gettime(CLOCK_MONOTONIC, &now))
++      return 0;
++   return (uint64_t)now.tv_sec * 1000000000ull + now.tv_nsec;
++}
++
++static uint64_t
++vkr_pipeline_event(struct vkr_context *ctx, uint64_t operation, uint32_t count,
++                   bool begin, uint64_t host_ns, VkResult result)
++{
++   static atomic_uint_fast64_t next_operation = 1;
++   if (begin)
++      operation = atomic_fetch_add(&next_operation, 1);
++   char line[320];
++   int size = snprintf(line, sizeof(line),
++      "LIMEN_PIPELINE_EVENT:{\"context\":%u,\"worker\":%u,\"operation\":%" PRIu64
++      ",\"count\":%u,\"begin\":%s,\"host_ns\":%" PRIu64 ",\"result\":%d}\n",
++      ctx->ctx_id, (unsigned)getpid(), operation, count,
++      begin ? "true" : "false", host_ns, result);
++   if (size > 0 && size < (int)sizeof(line)) {
++      ssize_t written;
++      do {
++         written = write(STDERR_FILENO, line, size);
++      } while (written < 0 && errno == EINTR);
++   }
++   return operation;
++}
++
+ static void
+ vkr_dispatch_vkCreateShaderModule(struct vn_dispatch_context *dispatch,
+                                   struct vn_command_vkCreateShaderModule *args)
+@@ -122,7 +157,11 @@ vkr_dispatch_vkCreateGraphicsPipelines(struct vn_dispatch_context *dispatch,
+    /* A negative result can still contain successfully created pipelines.
+     * Register each non-null handle and return the original result to the guest.
+     */
++   const bool keep_failed = !(((struct vkr_cs_decoder *)dispatch->decoder)->command_flags & VK_COMMAND_GENERATE_REPLY_BIT_EXT);
++   uint64_t operation = vkr_pipeline_event(ctx, 0, arr.count, true, 0, VK_SUCCESS);
++   uint64_t started = vkr_pipeline_clock();
+    vkr_graphics_pipeline_create_driver_handles(ctx, args, &arr);
++   vkr_pipeline_event(ctx, operation, arr.count, false, vkr_pipeline_clock() - started, args->ret);
+    if (args->ret != VK_SUCCESS) {
+       for (uint32_t i = 0; i < arr.count; i++) {
+          const struct vkr_object *obj = arr.objects[i];
+@@ -132,7 +171,7 @@ vkr_dispatch_vkCreateGraphicsPipelines(struct vn_dispatch_context *dispatch,
+       }
+    }
+ 
+-   vkr_pipeline_add_array(ctx, dev, &arr, args->pPipelines);
++   vkr_pipeline_add_array(ctx, dev, &arr, args->pPipelines, keep_failed);
+ }
+ 
+ static void
+@@ -152,7 +191,11 @@ vkr_dispatch_vkCreateComputePipelines(struct vn_dispatch_context *dispatch,
+    /* A negative result can still contain successfully created pipelines.
+     * Register each non-null handle and return the original result to the guest.
+     */
++   const bool keep_failed = !(((struct vkr_cs_decoder *)dispatch->decoder)->command_flags & VK_COMMAND_GENERATE_REPLY_BIT_EXT);
++   uint64_t operation = vkr_pipeline_event(ctx, 0, arr.count, true, 0, VK_SUCCESS);
++   uint64_t started = vkr_pipeline_clock();
+    vkr_compute_pipeline_create_driver_handles(ctx, args, &arr);
++   vkr_pipeline_event(ctx, operation, arr.count, false, vkr_pipeline_clock() - started, args->ret);
+    if (args->ret != VK_SUCCESS) {
+       for (uint32_t i = 0; i < arr.count; i++) {
+          const struct vkr_object *obj = arr.objects[i];
+@@ -162,7 +205,7 @@ vkr_dispatch_vkCreateComputePipelines(struct vn_dispatch_context *dispatch,
+       }
+    }
+ 
+-   vkr_pipeline_add_array(ctx, dev, &arr, args->pPipelines);
++   vkr_pipeline_add_array(ctx, dev, &arr, args->pPipelines, keep_failed);
+ }
+ 
+ static void
+@@ -190,7 +233,11 @@ vkr_dispatch_vkCreateRayTracingPipelinesKHR(
+    /* A negative result can still contain successfully created pipelines.
+     * Register each non-null handle and return the original result to the guest.
+     */
++   const bool keep_failed = !(((struct vkr_cs_decoder *)dispatch->decoder)->command_flags & VK_COMMAND_GENERATE_REPLY_BIT_EXT);
++   uint64_t operation = vkr_pipeline_event(ctx, 0, arr.count, true, 0, VK_SUCCESS);
++   uint64_t started = vkr_pipeline_clock();
+    vkr_ray_tracing_pipeline_create_driver_handles(ctx, args, &arr);
++   vkr_pipeline_event(ctx, operation, arr.count, false, vkr_pipeline_clock() - started, args->ret);
+    if (args->ret != VK_SUCCESS) {
+       for (uint32_t i = 0; i < arr.count; i++) {
+          const struct vkr_object *obj = arr.objects[i];
+@@ -200,7 +247,7 @@ vkr_dispatch_vkCreateRayTracingPipelinesKHR(
+       }
+    }
+ 
+-   vkr_pipeline_add_array(ctx, dev, &arr, args->pPipelines);
++   vkr_pipeline_add_array(ctx, dev, &arr, args->pPipelines, keep_failed);
+ }
+ 
+ static void

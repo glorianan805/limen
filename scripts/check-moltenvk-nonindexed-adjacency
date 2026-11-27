@@ -1,0 +1,42 @@
+#!/bin/sh
+# Offscreen correctness regression. GPU-produced counts, no pre-draw readback.
+set -eu
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+runtime_dir=${LIMEN_MOLTENVK_RUNTIME_DIR:-"$project_dir/build/runtime/moltenvk"}
+output_dir=${LIMEN_MOLTENVK_ADJACENCY_OUTPUT_DIR:-"$project_dir/build/results/moltenvk-nonindexed-adjacency"}
+mkdir -p "$output_dir"
+runtime_dir=$(CDPATH= cd -- "$runtime_dir" && pwd)
+output_dir=$(CDPATH= cd -- "$output_dir" && pwd)
+loader_dir="$project_dir/build/runtime/kosmickrisp/loader/lib"
+python3 -c 'import json,sys; print(json.dumps({"file_format_version":"1.0.0","ICD":{"library_path":sys.argv[1],"api_version":"1.4.0","is_portability_driver":True}}))' \
+    "$runtime_dir/libMoltenVK.dylib" > "$output_dir/icd.json"
+export VK_DRIVER_FILES="$output_dir/icd.json"
+export DYLD_LIBRARY_PATH="$runtime_dir:$loader_dir"
+pmset -g > "$output_dir/power.txt"
+pmset -g batt >> "$output_dir/power.txt"
+shasum -a 256 "$runtime_dir/libMoltenVK.dylib" "$0" \
+    "$project_dir/tools/tests/moltenvk_texture_view_residency.c" \
+    "$project_dir/tools/tests/moltenvk_adjacency_nonindexed.vert" > "$output_dir/components.sha256"
+cp "$runtime_dir/build.lock" "$output_dir/build.lock"
+xcrun clang -std=c11 -Wall -Wextra -Werror \
+    -I"$project_dir/build/upstream/moltenvk-utm/External/Vulkan-Headers/include" \
+    "$project_dir/tools/tests/moltenvk_texture_view_residency.c" \
+    -L"$runtime_dir" -lMoltenVK -Wl,-rpath,"$runtime_dir" -o "$output_dir/probe"
+glslangValidator -V "$project_dir/tools/tests/moltenvk_texture_view_residency.frag" -o "$output_dir/fragment.spv"
+glslangValidator -V "$project_dir/tools/tests/moltenvk_adjacency_nonindexed.vert" -o "$output_dir/small.spv"
+glslangValidator -V -DLAST_PRIMITIVE=131070 "$project_dir/tools/tests/moltenvk_adjacency_nonindexed.vert" -o "$output_dir/large.spv"
+status=0
+for mode in direct small multi large; do
+    case "$mode" in
+        direct) flag=--adjacency-nonindexed-direct; shader=small ;;
+        small) flag=--adjacency-nonindexed; shader=small ;;
+        multi) flag=--adjacency-nonindexed-multi; shader=small ;;
+        large) flag=--adjacency-nonindexed-large; shader=large ;;
+    esac
+    code=0
+    DYLD_PRINT_LIBRARIES=1 "$output_dir/probe" "$output_dir/$shader.spv" "$output_dir/fragment.spv" "$flag" \
+        > "$output_dir/$mode.stdout" 2> "$output_dir/$mode.dyld" || code=$?
+    printf '%s\n' "$code" > "$output_dir/$mode.exit"
+    if test "$code" != 0; then status=1; fi
+done
+exit "$status"

@@ -1,0 +1,6 @@
+"manifest"
+{
+  "version" "2"
+  "commandline" "/limen-linux-run %verb%"
+  "require_tool_appid" "1628350"
+}

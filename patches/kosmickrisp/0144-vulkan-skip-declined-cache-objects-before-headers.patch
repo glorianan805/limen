@@ -1,0 +1,50 @@
+Limen local fix: do not overflow cache exports for declined serializers.
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 plus local patches through 0143.
+Upstream checked 2026-10-23: current main still writes the object header before
+calling its serializer. Read public discussions and changes for merged !39454
+(KK cache import), !21967 (common cache infrastructure) and !44522 (lavapipe size
+reporting); none fixes this common-cache failure path.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/39454
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/21967
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/44522
+https://gitlab.freedesktop.org/mesa/mesa/-/blob/main/src/vulkan/runtime/vk_pipeline_cache.c
+
+MSC shaders intentionally decline application-cache serialization while their
+precompiled inputs and fallback-MSL shaders remain serializable. The size-query
+call omits a declined object, but the data call currently writes its header first
+and can overflow an exactly sized output buffer before learning it must skip it.
+Probe unknown serialization sizes before reserving headers, preserving normal
+records, actual insufficient-buffer results, and cache import/reuse. Cached sizes
+retain the existing fast path; declined objects remain in the in-memory cache.
+
+Assisted-by: LLM
+--- a/src/vulkan/runtime/vk_pipeline_cache.c
++++ b/src/vulkan/runtime/vk_pipeline_cache.c
+@@ -762,6 +762,27 @@
+          if (object->ops->serialize == NULL)
+             continue;
+ 
++         /* A callback may decline serialization even when it is present.
++          * Probe an unknown size before reserving the object's header: an
++          * exactly sized destination excludes declined objects, and writing
++          * their headers first could otherwise report a false overflow.
++          */
++         if (p_atomic_read(&object->data_size) == 0) {
++            struct blob probe;
++            uint32_t data_size;
++            blob_init_fixed(&probe, NULL, SIZE_MAX);
++            bool serializable = vk_pipeline_cache_object_serialize(cache, object,
++                                                                  &probe, &data_size);
++            bool out_of_memory = probe.out_of_memory;
++            blob_finish(&probe);
++            if (out_of_memory) {
++               result = VK_INCOMPLETE;
++               break;
++            }
++            if (!serializable)
++               continue;
++         }
++
+          size_t blob_size_save = blob.size;
+ 
+          int32_t type = find_type_for_ops(device->physical, object->ops);

@@ -1,0 +1,49 @@
+Subject: [PATCH] venus: retain the process name in Limen's host-lane tag
+
+Limen's VMM must distinguish the compositor from a fullscreen game's buffer
+producer when a worker fails. The existing per-context lane tag replaced the
+kernel's process name, making every process in a lane indistinguishable.
+Append Mesa's process name using the suffix already accepted by host patch
+0022. Also supply it without a lane override: the kernel's default is the
+calling thread's comm, which can be a worker name rather than the app.
+The launcher owns the compositor-name policy; the VMM stores the role.
+
+Upstream checked 2026-10-16: Mesa main 22f6a6b638737434351e5cb354bafb91902c4b48
+still sets no debug name in Venus or the virgl DRM winsys. Linux main
+2f2f7eeef8b0a1a9b9ca998231419873ccae8d4e accepts the existing debug-name
+parameter but sends no PID in CTX_CREATE. No protocol or driver selection changes.
+Assisted-by: LLM
+
+--- a/src/virtio/vulkan/vn_renderer_virtgpu.c
++++ b/src/virtio/vulkan/vn_renderer_virtgpu.c
+@@ -23,6 +23,7 @@
+ #include "drm-uapi/virtgpu_drm.h"
+ #include "util/os_file.h"
+ #include "util/sparse_array.h"
++#include "util/u_process.h"
+ #include "util/u_sync_provider.h"
+ 
+ #include "vn_renderer_internal.h"
+@@ -144,8 +145,12 @@
+     * worker loads that Vulkan driver for this process only. */
+    char debug_name[64];
+    const char *lane = getenv("VN_LIMEN_HOST_LANE");
++   const char *process = util_get_process_name();
+    if (lane && lane[0])
+-      snprintf(debug_name, sizeof(debug_name), "limen-lane=%s", lane);
++      snprintf(debug_name, sizeof(debug_name), "limen-lane=%s:%s", lane,
++               process ? process : "");
++   else
++      snprintf(debug_name, sizeof(debug_name), "%s", process ? process : "");
+ 
+    struct drm_virtgpu_context_set_param ctx_set_params[4] = {
+       {
+@@ -168,7 +173,7 @@
+    };
+ 
+    struct drm_virtgpu_context_init args = {
+-      .num_params = ARRAY_SIZE(ctx_set_params) - !(lane && lane[0]),
++      .num_params = ARRAY_SIZE(ctx_set_params) - !debug_name[0],
+       .ctx_set_params = (uintptr_t)&ctx_set_params,
+    };
+ 

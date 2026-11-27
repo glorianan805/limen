@@ -1,0 +1,84 @@
+Subject: [Limen] Refresh media registration in existing Proton prefixes
+
+Apply the bundled ABI-58 path to every Proton verb. Register the new generic
+MF input types once for each exact media build, including existing prefixes.
+Both Windows bitnesses must succeed before the marker advances. Each helper
+waits for wineserver to exit before the next one starts, because a client
+that connects while the server is exiting is reset. A failed refresh is
+logged and retried on the next launch; it never stops the game. Prefix locks
+serialize refresh with normal Proton updates; no prefix reset is performed.
+
+The prefix's GStreamer registry is cleared in the same refresh. GStreamer
+rescans a plugin only when the plugin file itself changes, so a registry
+written while Steam's restricted FFmpeg 58 was first on the library path
+kept advertising only its 12 decoders after the update. On 2026-11-06 every
+existing prefix on the games disk (12210, 2231770, 230410, 231250, 3132990)
+still lacked avdec_wmv3, and Revelations showed Proton's placeholder video.
+
+Assisted-by: LLM
+
+diff --git a/proton b/proton
+index 0f14fe0..e8c36cf 100755
+--- a/proton
++++ b/proton
+@@ -1988,8 +1988,12 @@ class Session:
+         else:
+             self.remote_debug_cmd = None
+ 
++        # Keep the same coherent ABI-58 family for every verb, including
++        # prepareprefix and runinprefix (which do not set up Steam's drive).
++        prepend_to_env_str(self.env, "LD_LIBRARY_PATH", g_proton.path("files/lib/limen-media"), ":")
+         if update_prefix_files:
+             g_compatdata.setup_prefix()
++            self.update_media_registration()
+ 
+         if "nod3d11" in self.compat_config:
+             self.dlloverrides["d3d11"] = ""
+@@ -2048,6 +2052,47 @@ class Session:
+ 
+             self.env["FEX_APP_CONFIG_LOCATION"] = os.path.join(g_proton.dist_dir, "share/fex-emu/")
+ 
++    def update_media_registration(self):
++        with open(g_proton.path("limen-media.version"), "r") as source:
++            version = source.read().strip()
++        if len(version) != 64 or any(c not in "0123456789abcdef" for c in version):
++            raise RuntimeError("Invalid media registration identity")
++        marker = g_compatdata.path("limen-media.version")
++        with g_compatdata.prefix_lock:
++            if os.path.isfile(marker):
++                with open(marker, "r") as source:
++                    if source.read().strip() == version:
++                        return
++            try:
++                # GStreamer keeps a plugin's cached features while the plugin
++                # file is unchanged, even when its FFmpeg dependency changed.
++                # Drop the prefix registry so the next scan sees this build.
++                registry = g_compatdata.path("gstreamer-1.0")
++                if os.path.isdir(registry):
++                    for name in os.listdir(registry):
++                        if name.startswith("registry.") and name.endswith(".bin"):
++                            os.remove(os.path.join(registry, name))
++                for directory in ("system32", "syswow64"):
++                    for dll in ("wmvdecod.dll", "msauddecmft.dll"):
++                        subprocess.run([g_proton.wine_bin,
++                                        "C:\\windows\\" + directory + "\\regsvr32.exe", "/s", dll],
++                                       env=self.env, stderr=self.log_file, stdout=self.log_file,
++                                       check=True, timeout=60)
++                        # wineserver exits shortly after its last client. A
++                        # client that connects during that exit is reset, so
++                        # let it finish before starting the next helper.
++                        subprocess.run([g_proton.wineserver_bin, "-w"], env=self.env,
++                                       stderr=self.log_file, stdout=self.log_file,
++                                       check=True, timeout=60)
++            except (OSError, subprocess.SubprocessError) as error:
++                # The game still starts; the next launch retries the refresh.
++                log("Media registration refresh failed: " + str(error))
++                return
++            # A failed registration never marks an existing prefix as updated.
++            with open(marker + ".tmp", "w") as target:
++                target.write(version + "\n")
++            os.replace(marker + ".tmp", marker)
++
+     def run_proc(self, args, local_env=None):
+         if local_env is None:
+             local_env = self.env

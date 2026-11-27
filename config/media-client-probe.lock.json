@@ -1,0 +1,7 @@
+{
+  "repository": "https://github.com/websocket-client/websocket-client.git",
+  "revision": "b6cff278b0bfa515884da4037a175e2fe9318c7e",
+  "version": "1.10.0",
+  "archive_sha256": "94ff5947bbc45ad3bf49d701ff01fcce16e8d894fe1e3d0b36b6227591188d0d",
+  "license": "Apache-2.0"
+}

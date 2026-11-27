@@ -1,0 +1,93 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+. "$project_dir/scripts/lib/public-build-env"
+source_dir="$project_dir/build/upstream/vulkan-loader"
+headers_dir="$project_dir/build/upstream/vulkan-headers"
+build_dir="$project_dir/build/upstream/vulkan-loader-build"
+headers_build_dir="$project_dir/build/upstream/vulkan-headers-build"
+stage_dir="$project_dir/build/runtime/kosmickrisp-loader-stage"
+output_dir=${LIMEN_VULKAN_LOADER_OUTPUT_DIR:-"$project_dir/build/runtime/kosmickrisp/loader"}
+loader_revision=5f157b62e333c63260d05d81bf66faa216ab0fb8
+headers_revision=e3b1eec08173d6b825cd3ac88c885a63b621504a
+jobs=${LIMEN_BUILD_JOBS:-2}
+case "$jobs" in ''|*[!0-9]*|0) echo 'LIMEN_BUILD_JOBS must be a positive integer' >&2; exit 2;; esac
+
+test "$(uname -m)" = arm64 || { printf '%s\n' 'KosmicKrisp host lane requires an ARM64 macOS host' >&2; exit 1; }
+command -v cmake >/dev/null 2>&1 || { printf '%s\n' 'missing required command: cmake' >&2; exit 1; }
+command -v git >/dev/null 2>&1 || { printf '%s\n' 'missing required command: git' >&2; exit 1; }
+
+checkout() {
+    directory=$1
+    repository=$2
+    revision=$3
+    if test ! -d "$directory/.git"; then
+        mkdir -p "$directory"
+        git -C "$directory" init -q
+        git -C "$directory" remote add origin "$repository"
+        git -C "$directory" fetch --depth 1 origin "$revision"
+        git -C "$directory" -c advice.detachedHead=false checkout --detach FETCH_HEAD
+    fi
+    test "$(git -C "$directory" rev-parse HEAD)" = "$revision" || { printf '%s\n' "unexpected revision in $directory; refusing to reset it" >&2; exit 1; }
+    test -z "$(git -C "$directory" status --porcelain --untracked-files=no)" || { printf '%s\n' "modified dependency source: $directory" >&2; exit 1; }
+}
+
+mkdir -p "$project_dir/build/upstream" "$project_dir/build/runtime/kosmickrisp"
+checkout "$source_dir" https://github.com/KhronosGroup/Vulkan-Loader.git "$loader_revision"
+checkout "$headers_dir" https://github.com/KhronosGroup/Vulkan-Headers.git "$headers_revision"
+
+headers_prefix="$headers_build_dir/install"
+cmake -S "$headers_dir" -B "$headers_build_dir" \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
+    "-DCMAKE_C_FLAGS=$CFLAGS" "-DCMAKE_CXX_FLAGS=$CXXFLAGS" \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 -DCMAKE_INSTALL_PREFIX="$headers_prefix" \
+    -DBUILD_TESTS=OFF
+cmake --build "$headers_build_dir" --parallel "$jobs"
+cmake --install "$headers_build_dir"
+
+loader_inputs=$(
+    {
+        printf '%s\n' "$loader_revision" "$headers_revision" \
+            "$(xcodebuild -version)" "$(xcrun --sdk macosx --show-sdk-version)" \
+            'arm64 Release deployment=26.0'
+        shasum -a 256 "$0"
+    } | shasum -a 256 | awk '{print $1}'
+)
+if test -f "$output_dir/build.inputs" && test "$(cat "$output_dir/build.inputs")" = "$loader_inputs" &&
+   test -f "$output_dir/lib/libvulkan.1.dylib" &&
+   (cd "$output_dir" && shasum -a 256 -c artifacts.sha256 >/dev/null 2>&1); then
+    printf '%s\n' 'pinned ARM64 Vulkan loader is already built'
+    exit 0
+fi
+
+cmake -S "$source_dir" -B "$build_dir" \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
+    "-DCMAKE_C_FLAGS=$CFLAGS" "-DCMAKE_CXX_FLAGS=$CXXFLAGS" \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 -DCMAKE_INSTALL_PREFIX=/usr/local \
+    -DVULKAN_HEADERS_INSTALL_DIR="$headers_prefix" -DUPDATE_DEPS=OFF \
+    -DBUILD_TESTS=OFF -DLOADER_CODEGEN=OFF
+cmake --build "$build_dir" --parallel "$jobs"
+DESTDIR="$stage_dir" cmake --install "$build_dir"
+
+loader="$stage_dir/usr/local/lib/libvulkan.1.dylib"
+test -f "$loader" || { printf '%s\n' "Vulkan loader install did not produce $loader" >&2; exit 1; }
+test "$(lipo -archs "$loader")" = arm64 || { printf '%s\n' 'Vulkan loader is not ARM64-only' >&2; exit 1; }
+mkdir -p "$output_dir/lib"
+install -m 0755 "$loader" "$output_dir/lib/libvulkan.1.dylib"
+if test -f "$stage_dir/usr/local/lib/libvulkan.dylib"; then install -m 0755 "$stage_dir/usr/local/lib/libvulkan.dylib" "$output_dir/lib/libvulkan.dylib"; fi
+mkdir -p "$output_dir/vulkan"
+cp -R "$headers_prefix/include/vulkan/." "$output_dir/vulkan/"
+mkdir -p "$output_dir/vk_video"
+cp -R "$headers_prefix/include/vk_video/." "$output_dir/vk_video/"
+{
+    printf 'vulkan_loader_revision=%s\n' "$loader_revision"
+    printf 'vulkan_headers_revision=%s\n' "$headers_revision"
+    printf 'architecture=arm64\nminimum_macos=26.0\n'
+    xcodebuild -version
+    xcrun --sdk macosx --show-sdk-version
+} > "$output_dir/build.lock"
+(cd "$output_dir" && shasum -a 256 lib/libvulkan.1.dylib > artifacts.sha256)
+printf '%s\n' "$loader_inputs" > "$output_dir/build.inputs"
+file "$output_dir/lib/libvulkan.1.dylib"
+cat "$output_dir/artifacts.sha256"

@@ -1,0 +1,32 @@
+From: Limen contributors
+Subject: [PATCH] kk: test switch to skip robustness unrolls of indirect indexed draws
+
+DIAGNOSTIC TEST ONLY, not for release. With robustBufferAccess2 and
+KK_WORKAROUND_13 (index buffers that are not 4-byte aligned), every indirect
+indexed draw is unrolled by a compute kernel, which ends the render encoder
+and reloads the attachments. This skips that unroll unless
+LIMEN_KK_INDEX_UNROLL=1, to measure its cost in RE4. An indirect draw that
+really reads past its index buffer is then not bounds-checked. Counted as
+robust_indirect_skipped. Requires 0172.
+
+Assisted-by: LLM
+---
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 48c7dea..f4b8026 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -2508,8 +2508,13 @@ requires_unroll_robustness(struct kk_cmd_buffer *cmd,
+ 
+    /* We can't tell if the draw over-reads up-front with indirect draws, so we
+     * always have to handle it */
+-   if (data->indirect)
++   if (data->indirect) {
++      if (!kk_es_index_unroll()) {
++         kk_es_add(KK_ES_ROBUST_INDIRECT_SKIPPED);
++         return false;
++      }
+       return true;
++   }
+ 
+    /* For direct draws, we can check now if any over-read the index buffer */
+    for (uint32_t i = 0; i < data->draw_count; i++) {

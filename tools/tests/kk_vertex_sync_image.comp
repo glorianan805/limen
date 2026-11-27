@@ -1,0 +1,13 @@
+#version 450
+// Spins, then stores to an image; binds no buffers, so a driver may class the
+// dispatch as writing images only.
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, rgba8) uniform writeonly image2D img;
+layout(push_constant) uniform P { uint value; uint spins; uint zero; } pc;
+void main() {
+    uint x = 12345u;
+    for (uint i = 0u; i < pc.spins; i++)
+        x = x * 1664525u + 1013904223u;
+    uint v = pc.value + (x & pc.zero);
+    imageStore(img, ivec2(0), vec4(float(v & 255u) / 255.0, float((v >> 8) & 255u) / 255.0, 0.0, 1.0));
+}

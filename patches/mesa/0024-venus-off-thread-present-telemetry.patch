@@ -1,0 +1,622 @@
+From: Limen contributors <limen@localhost>
+Date: Fri, 23 Oct 2026 12:00:00 +0000
+Subject: [PATCH] venus: add opt-in off-thread present-call telemetry for Limen
+
+Record per-device QueuePresentKHR call intervals, durations and results only
+when Limen supplies a fresh per-launch telemetry prefix. The present path
+uses monotonic clocks and lock-free counters. A separate sleeping worker
+writes bounded cumulative snapshots every two seconds; device destruction
+joins it to avoid leaving code executing after ICD unload.
+
+These are API call measurements, not displayed-frame/scanout measurements.
+The host must not add unrelated process/device streams into one game FPS.
+No ring, wait, present synchronization, failure, or abort policy is changed.
+
+2026-10-28: dynamic_present_modes counts the mode used for each submitted
+swapchain, including fixed modes and persistent per-swapchain overrides.
+Previously it counted only explicit VkSwapchainPresentModeInfoKHR entries,
+so fixed-mode applications misleadingly had all-zero mode counters.
+
+Upstream checked 2026-10-23 (including discussion threads):
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/42501
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/39283
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/42853
+
+!42501 is open and has a maintainer NAK on changing fatal ring behavior.
+This patch does not adopt that proposal. The merged async-present and WSI
+fence changes already in the pin are preserved on both dispatch branches.
+
+Local instrumentation pending live overhead/HUD validation; no VM needed
+for the C histogram/thread/lifecycle tests.
+
+Assisted-by: LLM
+---
+diff --git a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -83,6 +83,7 @@
+   'vn_instance.c',
+   'vn_physical_device.c',
+   'vn_pipeline.c',
++  'vn_present_telemetry.c',
+   'vn_query_pool.c',
+   'vn_queue.c',
+   'vn_render_pass.c',
+diff --git a/src/virtio/vulkan/vn_device.c b/src/virtio/vulkan/vn_device.c
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -17,6 +17,7 @@
+ #include "vn_android.h"
+ #include "vn_instance.h"
+ #include "vn_physical_device.h"
++#include "vn_present_telemetry.h"
+ #include "vn_queue.h"
+ #include "vn_ring.h"
+ 
+@@ -615,6 +616,9 @@
+ 
+    vn_tls_set_async_pipeline_create();
+ 
++   dev->present_telemetry =
++      vn_present_telemetry_create(instance->base.vk.app_info.app_name);
++
+    *pDevice = vn_device_to_handle(dev);
+ 
+    return VK_SUCCESS;
+@@ -630,6 +634,8 @@
+ 
+    if (!dev)
+       return;
++
++   vn_present_telemetry_destroy(dev->present_telemetry);
+ 
+    assert(list_is_empty(&dev->chains));
+    simple_mtx_destroy(&dev->mutex);
+diff --git a/src/virtio/vulkan/vn_device.h b/src/virtio/vulkan/vn_device.h
+--- a/src/virtio/vulkan/vn_device.h
++++ b/src/virtio/vulkan/vn_device.h
+@@ -47,6 +47,8 @@
+ 
+    simple_mtx_t mutex;
+    struct list_head chains;
++
++   struct vn_present_telemetry *present_telemetry;
+ };
+ VK_DEFINE_HANDLE_CASTS(vn_device,
+                        base.vk.base,
+diff --git a/src/virtio/vulkan/vn_present_telemetry.c b/src/virtio/vulkan/vn_present_telemetry.c
+new file mode 100644
+--- /dev/null
++++ b/src/virtio/vulkan/vn_present_telemetry.c
+@@ -0,0 +1,421 @@
++/* SPDX-License-Identifier: MIT
++ *
++ * Limen-local, opt-in per-process QueuePresentKHR call counters.
++ * Present paths read a monotonic clock and update lock-free counters only.
++ * A device-owned worker publishes cumulative snapshots every two seconds.
++ * It owns all file I/O, including final publication. No Vulkan operation,
++ * fence, ring, renderer, or swapchain lifetime is changed.
++ */
++#include "vn_present_telemetry.h"
++
++#if defined(__linux__) || defined(LIMEN_PRESENT_TELEMETRY_TEST)
++#include <errno.h>
++#include <fcntl.h>
++#include <inttypes.h>
++#include <limits.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++
++#define VN_PRESENT_BINS 1024
++
++struct vn_present_histogram {
++   atomic_uint_fast64_t bins[VN_PRESENT_BINS];
++   atomic_uint_fast64_t total_us;
++   atomic_uint_fast64_t maximum_us;
++};
++
++struct vn_present_telemetry {
++   char path[PATH_MAX];
++   char session_id[65];
++   char app_name[257];
++   uint64_t serial;
++   uint64_t sequence;
++   atomic_uint_fast64_t calls;
++   atomic_uint_fast64_t successes;
++   atomic_uint_fast64_t errors;
++   atomic_uint_fast64_t first_ns;
++   atomic_uint_fast64_t last_ns;
++   struct vn_present_histogram intervals;
++   struct vn_present_histogram durations;
++   atomic_uint_fast64_t swapchains_created;
++   atomic_uint_fast64_t swapchains_replaced;
++   atomic_uint_fast64_t swapchains_destroyed;
++   atomic_uint_fast64_t last_created_mode;
++   atomic_uint_fast64_t created_modes[8];
++   atomic_uint_fast64_t dynamic_modes[8];
++   atomic_bool stop;
++   pthread_t worker;
++   pthread_mutex_t mutex;
++   pthread_cond_t cond;
++};
++
++static atomic_uint_fast64_t vn_present_serial;
++
++static uint64_t
++vn_present_now_ns(void)
++{
++   struct timespec now;
++   if (clock_gettime(CLOCK_MONOTONIC, &now))
++      return 0;
++   return (uint64_t)now.tv_sec * 1000000000u + now.tv_nsec;
++}
++
++static void
++vn_present_atomic_max(atomic_uint_fast64_t *target, uint64_t value)
++{
++   uint_fast64_t previous = atomic_load_explicit(target, memory_order_relaxed);
++   while (previous < value &&
++          !atomic_compare_exchange_weak_explicit(target, &previous, value,
++             memory_order_relaxed, memory_order_relaxed))
++      ;
++}
++
++static void
++vn_present_histogram_add(struct vn_present_histogram *hist, uint64_t ns)
++{
++   const uint64_t us = ns / 1000u ? ns / 1000u : 1;
++   const uint32_t bounded = us > UINT32_MAX ? UINT32_MAX : (uint32_t)us;
++   unsigned index;
++   if (bounded < 32) {
++      index = bounded;
++   } else {
++      const unsigned power = 31u - (unsigned)__builtin_clz(bounded);
++      const uint64_t base = (uint64_t)1 << power;
++      index = power * 32u + (unsigned)(((bounded - base) * 32u) / base);
++   }
++   atomic_fetch_add_explicit(&hist->bins[index], 1, memory_order_relaxed);
++   atomic_fetch_add_explicit(&hist->total_us, us, memory_order_relaxed);
++   vn_present_atomic_max(&hist->maximum_us, us);
++}
++
++static void
++vn_present_write_histogram(FILE *file, const char *name,
++                          const struct vn_present_histogram *hist)
++{
++   fprintf(file, ",\"%s\":{\"total_us\":%" PRIuFAST64
++                 ",\"maximum_us\":%" PRIuFAST64 ",\"bins\":[",
++           name, atomic_load_explicit(&hist->total_us, memory_order_relaxed),
++           atomic_load_explicit(&hist->maximum_us, memory_order_relaxed));
++   for (unsigned i = 0; i < VN_PRESENT_BINS; i++)
++      fprintf(file, "%s%" PRIuFAST64, i ? "," : "",
++              atomic_load_explicit(&hist->bins[i], memory_order_relaxed));
++   fputs("]}", file);
++}
++
++/* Bounded local enum: immediate, mailbox, fifo, fifo-relaxed, shared-demand,
++ * shared-continuous, fifo-latest-ready, other. Values are from Vulkan headers;
++ * no extension enablement or selected presentation mode is changed. */
++static unsigned
++vn_present_mode_index(uint32_t mode)
++{
++   if (mode < 4)
++      return mode;
++   if (mode == 1000111000u)
++      return 4;
++   if (mode == 1000111001u)
++      return 5;
++   if (mode == 1000361000u)
++      return 6;
++   return 7;
++}
++
++static void
++vn_present_write_wsi(FILE *file, const struct vn_present_telemetry *stats)
++{
++   fprintf(file, ",\"wsi\":{\"swapchains_created\":%" PRIuFAST64
++                 ",\"swapchains_replaced\":%" PRIuFAST64
++                 ",\"swapchains_destroyed\":%" PRIuFAST64
++                 ",\"last_created_present_mode\":%" PRIuFAST64
++                 ",\"created_present_modes\":[",
++           atomic_load_explicit(&stats->swapchains_created, memory_order_relaxed),
++           atomic_load_explicit(&stats->swapchains_replaced, memory_order_relaxed),
++           atomic_load_explicit(&stats->swapchains_destroyed, memory_order_relaxed),
++           atomic_load_explicit(&stats->last_created_mode, memory_order_relaxed));
++   for (unsigned i = 0; i < 8; i++)
++      fprintf(file, "%s%" PRIuFAST64, i ? "," : "",
++              atomic_load_explicit(&stats->created_modes[i], memory_order_relaxed));
++   fputs("],\"dynamic_present_modes\":[", file);
++   for (unsigned i = 0; i < 8; i++)
++      fprintf(file, "%s%" PRIuFAST64, i ? "," : "",
++              atomic_load_explicit(&stats->dynamic_modes[i], memory_order_relaxed));
++   fputs("]}", file);
++}
++
++static void
++vn_present_publish(struct vn_present_telemetry *stats, bool completed)
++{
++   char temporary[PATH_MAX];
++   if (snprintf(temporary, sizeof(temporary), "%s.tmp", stats->path) >=
++       (int)sizeof(temporary))
++      return;
++   const int fd = open(temporary, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC |
++                                  O_NOFOLLOW, 0600);
++   if (fd < 0)
++      return;
++   FILE *file = fdopen(fd, "w");
++   if (!file) {
++      close(fd);
++      unlink(temporary);
++      return;
++   }
++   fprintf(file, "{\"schema_version\":1,\"producer\":\"venus-queue-present-call\","
++                 "\"session_id\":\"%s\",\"pid\":%ld,\"device\":%" PRIu64
++                 ",\"sequence\":%" PRIu64
++                 ",\"completed\":%s,\"app_name\":\"%s\""
++                 ",\"present_calls\":%" PRIuFAST64
++                 ",\"present_successes\":%" PRIuFAST64
++                 ",\"present_errors\":%" PRIuFAST64
++                 ",\"first_present_ns\":%" PRIuFAST64
++                 ",\"last_present_ns\":%" PRIuFAST64,
++           stats->session_id, (long)getpid(), stats->serial, ++stats->sequence,
++           completed ? "true" : "false", stats->app_name,
++           atomic_load_explicit(&stats->calls, memory_order_relaxed),
++           atomic_load_explicit(&stats->successes, memory_order_relaxed),
++           atomic_load_explicit(&stats->errors, memory_order_relaxed),
++           atomic_load_explicit(&stats->first_ns, memory_order_relaxed),
++           atomic_load_explicit(&stats->last_ns, memory_order_relaxed));
++   vn_present_write_histogram(file, "intervals", &stats->intervals);
++   vn_present_write_histogram(file, "durations", &stats->durations);
++   vn_present_write_wsi(file, stats);
++   fprintf(file, ",\"sample_monotonic_ns\":%" PRIu64 "}\n",
++           vn_present_now_ns());
++   const bool failed = ferror(file);
++   const int closed = fclose(file);
++   if (failed || closed || rename(temporary, stats->path))
++      unlink(temporary);
++}
++
++static void *
++vn_present_worker(void *data)
++{
++   struct vn_present_telemetry *stats = data;
++   for (;;) {
++      pthread_mutex_lock(&stats->mutex);
++      struct timespec deadline;
++      /* The Linux condition variable uses CLOCK_MONOTONIC. The portable CPU
++       * test uses the platform's default realtime condition clock on macOS. */
++#ifdef __linux__
++      clock_gettime(CLOCK_MONOTONIC, &deadline);
++#else
++      clock_gettime(CLOCK_REALTIME, &deadline);
++#endif
++      deadline.tv_sec += 2;
++      while (!atomic_load_explicit(&stats->stop, memory_order_relaxed)) {
++         const int result = pthread_cond_timedwait(&stats->cond, &stats->mutex,
++                                                   &deadline);
++         if (result == ETIMEDOUT)
++            break;
++         if (result)
++            atomic_store_explicit(&stats->stop, true, memory_order_relaxed);
++      }
++      const bool stopped = atomic_load_explicit(&stats->stop, memory_order_relaxed);
++      pthread_mutex_unlock(&stats->mutex);
++      vn_present_publish(stats, stopped);
++      if (stopped)
++         return NULL;
++   }
++}
++
++struct vn_present_telemetry *
++vn_present_telemetry_create(const char *app_name)
++{
++   const char *prefix = getenv("LIMEN_VN_TELEMETRY_PREFIX");
++   if (!prefix || prefix[0] != '/' || strlen(prefix) > PATH_MAX - 128)
++      return NULL;
++   const char *id = strrchr(prefix, '/');
++   id = id ? id + 1 : prefix;
++   const size_t length = strlen(id);
++   if (length < 32 || length > 64 ||
++       strspn(id, "0123456789abcdefABCDEF") != length)
++      return NULL;
++   /* Bound worker count and files even for applications repeatedly creating
++    * devices. Extra devices simply have unavailable telemetry. */
++   const uint64_t serial = atomic_fetch_add_explicit(&vn_present_serial, 1,
++                                                      memory_order_relaxed);
++   if (serial >= 16)
++      return NULL;
++   struct vn_present_telemetry *stats = calloc(1, sizeof(*stats));
++   if (!stats)
++      return NULL;
++   atomic_init(&stats->calls, 0);
++   atomic_init(&stats->successes, 0);
++   atomic_init(&stats->errors, 0);
++   atomic_init(&stats->first_ns, 0);
++   atomic_init(&stats->last_ns, 0);
++   atomic_init(&stats->stop, false);
++   atomic_init(&stats->swapchains_created, 0);
++   atomic_init(&stats->swapchains_replaced, 0);
++   atomic_init(&stats->swapchains_destroyed, 0);
++   atomic_init(&stats->last_created_mode, 7);
++   for (unsigned i = 0; i < 8; i++) {
++      atomic_init(&stats->created_modes[i], 0);
++      atomic_init(&stats->dynamic_modes[i], 0);
++   }
++   atomic_init(&stats->intervals.total_us, 0);
++   atomic_init(&stats->intervals.maximum_us, 0);
++   atomic_init(&stats->durations.total_us, 0);
++   atomic_init(&stats->durations.maximum_us, 0);
++   for (unsigned i = 0; i < VN_PRESENT_BINS; i++) {
++      atomic_init(&stats->intervals.bins[i], 0);
++      atomic_init(&stats->durations.bins[i], 0);
++   }
++   /* ARM64 uses native 64-bit atomics. Never put a libatomic lock on present. */
++   if (!atomic_is_lock_free(&stats->calls)) {
++      free(stats);
++      return NULL;
++   }
++   stats->serial = serial;
++   snprintf(stats->path, sizeof(stats->path), "%s.%ld.%" PRIu64 ".present.json",
++            prefix, (long)getpid(), stats->serial);
++   memcpy(stats->session_id, id, length + 1);
++   if (!app_name)
++      app_name = "";
++   /* Application metadata is untrusted. A bounded ASCII basename is enough
++    * for local foreground matching; never put paths or JSON escapes here. */
++   for (size_t i = 0; i < 256 && app_name[i]; i++) {
++      const unsigned char c = app_name[i];
++      stats->app_name[i] = (c >= 32 && c < 127 && c != '"' &&
++                            c != '\\' && c != '/') ? (char)c : '_';
++   }
++   if (pthread_mutex_init(&stats->mutex, NULL)) {
++      free(stats);
++      return NULL;
++   }
++   pthread_condattr_t attributes;
++   if (pthread_condattr_init(&attributes)) {
++      pthread_mutex_destroy(&stats->mutex);
++      free(stats);
++      return NULL;
++   }
++#ifdef __linux__
++   if (pthread_condattr_setclock(&attributes, CLOCK_MONOTONIC)) {
++      pthread_condattr_destroy(&attributes);
++      pthread_mutex_destroy(&stats->mutex);
++      free(stats);
++      return NULL;
++   }
++#endif
++   const int cond_result = pthread_cond_init(&stats->cond, &attributes);
++   pthread_condattr_destroy(&attributes);
++   if (cond_result) {
++      pthread_mutex_destroy(&stats->mutex);
++      free(stats);
++      return NULL;
++   }
++   if (pthread_create(&stats->worker, NULL, vn_present_worker, stats)) {
++      pthread_cond_destroy(&stats->cond);
++      pthread_mutex_destroy(&stats->mutex);
++      free(stats);
++      return NULL;
++   }
++   return stats;
++}
++
++uint64_t
++vn_present_telemetry_begin(struct vn_present_telemetry *stats)
++{
++   if (!stats)
++      return 0;
++   const uint64_t now = vn_present_now_ns();
++   if (!now)
++      return 0;
++   atomic_fetch_add_explicit(&stats->calls, 1, memory_order_relaxed);
++   uint_fast64_t first = 0;
++   atomic_compare_exchange_strong_explicit(&stats->first_ns, &first, now,
++                                           memory_order_relaxed,
++                                           memory_order_relaxed);
++   uint_fast64_t previous = atomic_load_explicit(&stats->last_ns,
++                                                 memory_order_relaxed);
++   while (previous < now &&
++          !atomic_compare_exchange_weak_explicit(&stats->last_ns, &previous,
++             now, memory_order_relaxed, memory_order_relaxed))
++      ;
++   if (previous && now > previous)
++      vn_present_histogram_add(&stats->intervals, now - previous);
++   return now;
++}
++
++void
++vn_present_telemetry_end(struct vn_present_telemetry *stats,
++                         uint64_t begin_ns, bool success)
++{
++   if (!stats || !begin_ns)
++      return;
++   const uint64_t end = vn_present_now_ns();
++   atomic_fetch_add_explicit(success ? &stats->successes : &stats->errors,
++                              1, memory_order_relaxed);
++   if (end >= begin_ns)
++      vn_present_histogram_add(&stats->durations, end - begin_ns);
++}
++
++void
++vn_present_telemetry_swapchain_create(struct vn_present_telemetry *stats,
++                                      uint32_t mode, bool replacement)
++{
++   if (!stats)
++      return;
++   const unsigned index = vn_present_mode_index(mode);
++   atomic_fetch_add_explicit(&stats->swapchains_created, 1, memory_order_relaxed);
++   if (replacement)
++      atomic_fetch_add_explicit(&stats->swapchains_replaced, 1, memory_order_relaxed);
++   atomic_fetch_add_explicit(&stats->created_modes[index], 1, memory_order_relaxed);
++   atomic_store_explicit(&stats->last_created_mode, index, memory_order_relaxed);
++}
++
++void
++vn_present_telemetry_swapchain_destroy(struct vn_present_telemetry *stats)
++{
++   if (stats)
++      atomic_fetch_add_explicit(&stats->swapchains_destroyed, 1, memory_order_relaxed);
++}
++
++void
++vn_present_telemetry_present_mode(struct vn_present_telemetry *stats, uint32_t mode)
++{
++   if (stats)
++      atomic_fetch_add_explicit(&stats->dynamic_modes[vn_present_mode_index(mode)],
++                                1, memory_order_relaxed);
++}
++
++void
++vn_present_telemetry_destroy(struct vn_present_telemetry *stats)
++{
++   if (!stats)
++      return;
++   pthread_mutex_lock(&stats->mutex);
++   atomic_store_explicit(&stats->stop, true, memory_order_relaxed);
++   pthread_cond_signal(&stats->cond);
++   pthread_mutex_unlock(&stats->mutex);
++   /* Device destruction is externally synchronized. Joining keeps the worker
++    * from outliving this ICD's dlclose; final file I/O stays on the worker. */
++   pthread_join(stats->worker, NULL);
++   pthread_cond_destroy(&stats->cond);
++   pthread_mutex_destroy(&stats->mutex);
++   free(stats);
++}
++#else
++struct vn_present_telemetry *
++vn_present_telemetry_create(const char *app_name) { (void)app_name; return 0; }
++uint64_t
++vn_present_telemetry_begin(struct vn_present_telemetry *stats) { (void)stats; return 0; }
++void
++vn_present_telemetry_end(struct vn_present_telemetry *stats, uint64_t begin_ns,
++                         bool success) { (void)stats; (void)begin_ns; (void)success; }
++void
++vn_present_telemetry_swapchain_create(struct vn_present_telemetry *stats,
++                                      uint32_t mode, bool replacement)
++{ (void)stats; (void)mode; (void)replacement; }
++void
++vn_present_telemetry_swapchain_destroy(struct vn_present_telemetry *stats)
++{ (void)stats; }
++void
++vn_present_telemetry_present_mode(struct vn_present_telemetry *stats, uint32_t mode)
++{ (void)stats; (void)mode; }
++void
++vn_present_telemetry_destroy(struct vn_present_telemetry *stats) { (void)stats; }
++#endif
+diff --git a/src/virtio/vulkan/vn_present_telemetry.h b/src/virtio/vulkan/vn_present_telemetry.h
+new file mode 100644
+--- /dev/null
++++ b/src/virtio/vulkan/vn_present_telemetry.h
+@@ -0,0 +1,19 @@
++/* SPDX-License-Identifier: MIT
++ * Local Limen session counters. Never interprets an API present as scanout.
++ */
++#ifndef VN_PRESENT_TELEMETRY_H
++#define VN_PRESENT_TELEMETRY_H
++#include <stdbool.h>
++#include <stdint.h>
++struct vn_present_telemetry;
++struct vn_present_telemetry *vn_present_telemetry_create(const char *app_name);
++uint64_t vn_present_telemetry_begin(struct vn_present_telemetry *stats);
++void vn_present_telemetry_end(struct vn_present_telemetry *stats,
++                              uint64_t begin_ns, bool success);
++void vn_present_telemetry_swapchain_create(struct vn_present_telemetry *stats,
++                                           uint32_t mode, bool replacement);
++void vn_present_telemetry_swapchain_destroy(struct vn_present_telemetry *stats);
++void vn_present_telemetry_present_mode(struct vn_present_telemetry *stats,
++                                      uint32_t mode);
++void vn_present_telemetry_destroy(struct vn_present_telemetry *stats);
++#endif
+diff --git a/src/virtio/vulkan/vn_wsi.c b/src/virtio/vulkan/vn_wsi.c
+--- a/src/virtio/vulkan/vn_wsi.c
++++ b/src/virtio/vulkan/vn_wsi.c
+@@ -8,6 +8,7 @@
+  * Copyright © 2016 Bas Nieuwenhuizen
+  */
+ 
++#include <stdatomic.h>
+ #include "vn_wsi.h"
+ 
+ #include "vk_enum_to_str.h"
+@@ -17,6 +17,7 @@
+ #include "vn_image.h"
+ #include "vn_instance.h"
+ #include "vn_physical_device.h"
++#include "vn_present_telemetry.h"
+ #include "vn_queue.h"
+ 
+ #ifndef DRM_FORMAT_MOD_LINEAR
+@@ -64,5 +66,6 @@
+ struct vn_swapchain {
+    VkSwapchainKHR handle;
++   atomic_uint_fast32_t telemetry_present_mode;
+    /* lock chain access */
+    simple_mtx_t mutex;
+    /* sub-lock for image acquire */
+@@ -845,6 +846,10 @@
+       return vn_error(dev->instance, result);
+    }
+ 
++   atomic_init(&chain->telemetry_present_mode, pCreateInfo->presentMode);
++   vn_present_telemetry_swapchain_create(dev->present_telemetry,
++      pCreateInfo->presentMode, pCreateInfo->oldSwapchain != VK_NULL_HANDLE);
++
+    chain->handle = *pSwapchain;
+    simple_mtx_init(&chain->mutex, mtx_plain);
+    simple_mtx_init(&chain->acquire_mutex, mtx_plain);
+@@ -882,6 +886,7 @@
+    simple_mtx_destroy(&chain->mutex);
+    vk_free2(&dev->base.vk.alloc, pAllocator, chain);
+ 
++   vn_present_telemetry_swapchain_destroy(dev->present_telemetry);
+    return wsi_DestroySwapchainKHR(device, swapchain, pAllocator);
+ }
+ 
+@@ -1002,12 +1007,34 @@
+    VK_FROM_HANDLE(vk_queue, queue_vk, _queue);
+    struct vn_device *dev = vn_device_from_vk(queue_vk->base.device);
+ 
++   const uint64_t telemetry_begin =
++      vn_present_telemetry_begin(dev->present_telemetry);
++   if (dev->present_telemetry) {
++      const VkSwapchainPresentModeInfoKHR *modes = vk_find_struct_const(
++         pPresentInfo->pNext, SWAPCHAIN_PRESENT_MODE_INFO_KHR);
++      for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
++         struct vn_swapchain *chain =
++            vn_wsi_chain_lookup(dev, pPresentInfo->pSwapchains[i]);
++         uint32_t mode = atomic_load_explicit(&chain->telemetry_present_mode,
++                                               memory_order_relaxed);
++         if (modes && modes->pPresentModes && i < modes->swapchainCount) {
++            mode = modes->pPresentModes[i];
++            atomic_store_explicit(&chain->telemetry_present_mode, mode,
++                                  memory_order_relaxed);
++         }
++         vn_present_telemetry_present_mode(dev->present_telemetry, mode);
++      }
++   }
++   VkResult result;
+    if (!dev->renderer->info.has_implicit_fencing &&
+        !VN_PERF(NO_ASYNC_PRESENT)) {
+       struct vn_queue *queue = vn_queue_from_handle(_queue);
+-      return vn_wsi_present_async(dev, queue, pPresentInfo);
+-   }
+-
+-   return wsi_common_queue_present(
+-      queue_vk->base.device->physical->wsi_device, queue_vk, pPresentInfo);
+-}
++      result = vn_wsi_present_async(dev, queue, pPresentInfo);
++   } else {
++      result = wsi_common_queue_present(
++         queue_vk->base.device->physical->wsi_device, queue_vk, pPresentInfo);
++   }
++   vn_present_telemetry_end(dev->present_telemetry, telemetry_begin,
++                           result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR);
++   return result;
++}

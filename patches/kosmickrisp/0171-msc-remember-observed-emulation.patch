@@ -1,0 +1,113 @@
+Subject: [PATCH] kk: remember an application's lean MSC emulation across runs
+
+Lean MSC compiles only the texture/sparse emulation whose trigger objects the
+device has created, and that mask is part of every AIR and Metal cache key.
+A Fossilize replay holds no buffers or image views, so a launch-time replay
+never sees the triggers and builds lean variants the game cannot reuse: the
+game creates them at startup (VKD3D-Proton's sparse buffers). RE4 Chainsaw
+Demo on 2026-11-07: game set sparse emulation (0x8) early; the replay compiled
+without it and only 55 of 2,499 replayed Metal keys matched the game's 7,499,
+so Apple's compiler rebuilt every pipeline for minutes before launch.
+
+Record the observed mask beside the per-application Metal archive
+(LIMEN_KK_METAL_CACHE_DIR/msc-observed-emulation) whenever it grows, and seed
+each new device with it before any shader compiles. Game and replay then
+request the same variant from the first pipeline on. Extra emulation is always
+correct, so a lost or stale record only costs a lean variant; the mask stays
+in the cache key, so existing converted stages keep their meaning. Lean mode
+off (LIMEN_KK_MSC_LEAN=0) is unchanged.
+
+MSC lowering is Limen-only; no upstream equivalent to check.
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -326,6 +326,61 @@
+          return msc_prune() ? msc_supported_emulation(dev) : KK_MSC_EMULATE_ALL;
+    }
+    return msc_effective_emulation(dev);
++}
++
++/* Lean emulation an application needed in earlier runs. A replay recording
++ * holds no buffers or image views, so without this a launch-time replay never
++ * sees the trigger objects and builds lean AIR that the game, which creates
++ * them at startup, then cannot reuse (RE4 Chainsaw Demo, 2026-11-07: sparse
++ * emulation; 55 of 2,499 replayed Metal keys matched the game's 7,499).
++ * Stored beside the per-application Metal archive; extra emulation is always
++ * correct, so a stale or lost record only costs a lean variant. */
++static bool
++msc_observed_path(char *path, size_t size)
++{
++   const char *dir = getenv("LIMEN_KK_METAL_CACHE_DIR");
++   if (!dir || !*dir || !strcmp(dir, "0")) return false;
++   int count = snprintf(path, size, "%s/msc-observed-emulation", dir);
++   return count > 0 && (size_t)count < size;
++}
++
++static uint32_t
++msc_load_observed(void)
++{
++   char path[4096], text[64];
++   if (!msc_observed_path(path, sizeof(path))) return 0;
++   int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
++   if (fd < 0) return 0;
++   ssize_t length = read(fd, text, sizeof(text) - 1);
++   close(fd);
++   if (length <= 0) return 0;
++   text[length] = 0;
++   unsigned bits = 0;
++   char extra;
++   if (sscanf(text, "limen-msc-observed-v1 %x %c", &bits, &extra) != 1) return 0;
++   return bits & KK_MSC_EMULATE_ALL;
++}
++
++static void
++msc_store_observed(uint32_t bits)
++{
++   char path[4096], temporary[4160], text[64];
++   bits &= KK_MSC_EMULATE_ALL;
++   if (!bits || !msc_observed_path(path, sizeof(path))) return;
++   uint32_t merged = msc_load_observed() | bits;
++   if (merged == msc_load_observed()) return;
++   int count = snprintf(temporary, sizeof(temporary), "%s.%d", path, getpid());
++   int length = snprintf(text, sizeof(text), "limen-msc-observed-v1 %x\n", merged);
++   if (count <= 0 || (size_t)count >= sizeof(temporary) || length <= 0) return;
++   int fd = open(temporary, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
++   if (fd < 0) return;
++   bool written = write(fd, text, length) == length;
++   close(fd);
++   if (!written || rename(temporary, path)) {
++      unlink(temporary);
++      return;
++   }
++   fprintf(stderr, "LIMEN_MSC_OBSERVED_STORE:bits=0x%x\n", merged);
+ }
+ 
+ void
+@@ -346,9 +401,12 @@
+    if ((kinds & kind) != kind)
+       fprintf(stderr, "LIMEN_MSC_OBJECT:worker=%d kinds=%u required=%u total=%u observed=%d\n",
+               getpid(), kinds | kind, bits, old | bits, kk_msc_observed_enabled());
+-   if ((old & bits) != bits)
++   if ((old & bits) != bits) {
+       fprintf(stderr, "LIMEN_KK_MSC emulation-triggered bits=0x%x total=0x%x lean=%d\n",
+               bits & ~old, old | bits, msc_lean());
++      if (msc_lean())
++         msc_store_observed((old | bits) & msc_supported_emulation(dev));
++   }
+    if ((old & bits) != bits && kk_msc_observed_enabled())
+       msc_prepare_observed_variants(dev, (old | bits) & msc_supported_emulation(dev));
+ }
+@@ -732,6 +790,12 @@
+    util_vma_heap_init(&msc->slots, MSC_RESOURCE_READ_SLOT + 1,
+                        MSC_SLOTS - MSC_RESOURCE_READ_SLOT - 1);
+    list_inithead(&msc->address_buffers);
++   /* Seed before any shader compiles, so replay and game build one variant. */
++   if (msc_lean()) {
++      msc->emulation = msc_load_observed() & msc_supported_emulation(dev);
++      if (msc->emulation)
++         fprintf(stderr, "LIMEN_MSC_OBSERVED_SEED:worker=%d bits=0x%x\n", getpid(), msc->emulation);
++   }
+    dev->msc = msc;
+    @autoreleasepool { msc->cache = [[KKMSCCache alloc] initWithDevice:dev]; }
+    if (!msc_worker_pool_hold(true)) {

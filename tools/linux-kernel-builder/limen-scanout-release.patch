@@ -1,0 +1,153 @@
+From: Limen local patches
+Subject: [LOCAL EXPERIMENT] defer host-blob page flips until source-read completion
+
+Linux 6.18.52, opt-in virtio_gpu.limen_scanout_release=1 only.
+Checked torvalds/master on 2026-10-05 through kernel.googlesource.com;
+the host-blob early return and ignored 50 ms flush wait remain unchanged.
+RESOURCE_FLUSH response contract: completion follows Metal source reads.
+Other virtio-gpu hosts must not enable it. Deferred events own their callback
+storage, leaving the atomic state free to retire after the event is sent.
+No timeout is turned into a successful flip. Host failure/reset qualification
+is still required; this patch remains off by default.
+
+Assisted-by: LLM
+---
+diff --git a/drivers/gpu/drm/virtio/virtgpu_drv.h b/drivers/gpu/drm/virtio/virtgpu_drv.h
+index 2f35319..5979b83 100644
+--- a/drivers/gpu/drm/virtio/virtgpu_drv.h
++++ b/drivers/gpu/drm/virtio/virtgpu_drv.h
+@@ -198,6 +198,7 @@ struct virtio_gpu_framebuffer {
+ struct virtio_gpu_plane_state {
+ 	struct drm_plane_state base;
+ 	struct virtio_gpu_fence *fence;
++	struct virtio_gpu_scanout_release *scanout_release;
+ };
+ #define to_virtio_gpu_plane_state(x) \
+ 	container_of(x, struct virtio_gpu_plane_state, base)
+diff --git a/drivers/gpu/drm/virtio/virtgpu_plane.c b/drivers/gpu/drm/virtio/virtgpu_plane.c
+index 1923277..08d1503 100644
+--- a/drivers/gpu/drm/virtio/virtgpu_plane.c
++++ b/drivers/gpu/drm/virtio/virtgpu_plane.c
+@@ -30,9 +30,36 @@
+ #include <linux/virtio_dma_buf.h>
+ #include <drm/drm_managed.h>
+ #include <drm/drm_panic.h>
++#include <drm/drm_vblank.h>
++#include <linux/moduleparam.h>
+ 
+ #include "virtgpu_drv.h"
+ 
++static bool limen_scanout_release;
++module_param(limen_scanout_release, bool, 0400);
++MODULE_PARM_DESC(limen_scanout_release,
++		"Experimental Limen source-read completion fences (Limen host only)");
++
++struct virtio_gpu_scanout_release {
++	struct dma_fence_cb callback;
++	struct drm_crtc *crtc;
++	struct drm_pending_vblank_event *event;
++};
++
++static void virtio_gpu_scanout_released(struct dma_fence *fence,
++				       struct dma_fence_cb *callback)
++{
++	struct virtio_gpu_scanout_release *release =
++		container_of(callback, struct virtio_gpu_scanout_release, callback);
++	struct drm_device *dev = release->crtc->dev;
++	unsigned long flags;
++
++	spin_lock_irqsave(&dev->event_lock, flags);
++	drm_crtc_send_vblank_event(release->crtc, release->event);
++	spin_unlock_irqrestore(&dev->event_lock, flags);
++	kfree(release);
++}
++
+ static const uint32_t virtio_gpu_formats[] = {
+ 	DRM_FORMAT_HOST_XRGB8888,
+ };
+@@ -221,9 +248,25 @@ static void virtio_gpu_resource_flush(struct drm_plane *plane,
+ 		virtio_gpu_cmd_resource_flush(vgdev, bo->hw_res_handle, x, y,
+ 					      width, height, objs,
+ 					      vgplane_st->fence);
++		if (vgplane_st->scanout_release && plane->state->crtc->state->event) {
++			struct virtio_gpu_scanout_release *release = vgplane_st->scanout_release;
++
++			release->crtc = plane->state->crtc;
++			release->event = release->crtc->state->event;
++			release->crtc->state->event = NULL;
++			vgplane_st->scanout_release = NULL;
++			if (dma_fence_add_callback(&vgplane_st->fence->f, &release->callback,
++						   virtio_gpu_scanout_released))
++				virtio_gpu_scanout_released(&vgplane_st->fence->f, &release->callback);
++			virtio_gpu_notify(vgdev);
++			return;
++		}
+ 		virtio_gpu_notify(vgdev);
+-		dma_fence_wait_timeout(&vgplane_st->fence->f, true,
+-				       msecs_to_jiffies(50));
++		if (vgplane_st->scanout_release)
++			dma_fence_wait(&vgplane_st->fence->f, false);
++		else
++			dma_fence_wait_timeout(&vgplane_st->fence->f, true,
++					       msecs_to_jiffies(50));
+ 	} else {
+ 		virtio_gpu_cmd_resource_flush(vgdev, bo->hw_res_handle, x, y,
+ 					      width, height, NULL, NULL);
+@@ -345,6 +388,8 @@ err:
+ 	return ret;
+ }
+ 
++static void virtio_gpu_cleanup_imported_obj(struct drm_gem_object *obj);
++
+ static int virtio_gpu_plane_prepare_fb(struct drm_plane *plane,
+ 				       struct drm_plane_state *new_state)
+ {
+@@ -354,6 +399,7 @@ static int virtio_gpu_plane_prepare_fb(struct drm_plane *plane,
+ 	struct virtio_gpu_plane_state *vgplane_st;
+ 	struct virtio_gpu_object *bo;
+ 	struct drm_gem_object *obj;
++	bool release_scanout;
+ 	int ret;
+ 
+ 	if (!new_state->fb)
+@@ -365,11 +411,13 @@ static int virtio_gpu_plane_prepare_fb(struct drm_plane *plane,
+ 
+ 	drm_gem_plane_helper_prepare_fb(plane, new_state);
+ 
+-	if (!bo || (plane->type == DRM_PLANE_TYPE_PRIMARY && !bo->guest_blob))
++	release_scanout = limen_scanout_release && bo && bo->host3d_blob &&
++		plane->type == DRM_PLANE_TYPE_PRIMARY;
++	if (!bo || (plane->type == DRM_PLANE_TYPE_PRIMARY && !bo->guest_blob && !release_scanout))
+ 		return 0;
+ 
+ 	obj = new_state->fb->obj[0];
+-	if (bo->dumb || drm_gem_is_imported(obj)) {
++	if (bo->dumb || drm_gem_is_imported(obj) || release_scanout) {
+ 		vgplane_st->fence = virtio_gpu_fence_alloc(vgdev,
+ 						     vgdev->fence_drv.context,
+ 						     0);
+@@ -382,6 +430,15 @@ static int virtio_gpu_plane_prepare_fb(struct drm_plane *plane,
+ 		if (ret)
+ 			goto err_fence;
+ 	}
++	if (release_scanout) {
++		vgplane_st->scanout_release = kzalloc(sizeof(*vgplane_st->scanout_release), GFP_KERNEL);
++		if (!vgplane_st->scanout_release) {
++			if (drm_gem_is_imported(obj))
++				virtio_gpu_cleanup_imported_obj(obj);
++			ret = -ENOMEM;
++			goto err_fence;
++		}
++	}
+ 
+ 	return 0;
+ 
+@@ -414,6 +471,8 @@ static void virtio_gpu_plane_cleanup_fb(struct drm_plane *plane,
+ 		return;
+ 
+ 	vgplane_st = to_virtio_gpu_plane_state(state);
++	kfree(vgplane_st->scanout_release);
++	vgplane_st->scanout_release = NULL;
+ 	if (vgplane_st->fence) {
+ 		dma_fence_put(&vgplane_st->fence->f);
+ 		vgplane_st->fence = NULL;

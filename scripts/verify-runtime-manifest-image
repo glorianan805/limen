@@ -1,0 +1,115 @@
+#!/bin/sh
+# Verify a sealed guest image exactly as the guest probe will consume it.
+# This is deliberately image-level: a hash from the host staging directory is
+# not evidence that the same bytes and links reached ext4.
+set -eu
+
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+debugfs=${LIMEN_DEBUGFS:-/opt/homebrew/opt/e2fsprogs/sbin/debugfs}
+if test "$(uname -s)" = Linux; then debugfs=${LIMEN_DEBUGFS:-/usr/sbin/debugfs}; fi
+
+test -x "$debugfs" || {
+    printf '%s\n' 'Homebrew e2fsprogs debugfs is required' >&2
+    exit 1
+}
+
+test "$#" -gt 0 || {
+    printf '%s\n' "usage: $0 IMAGE.ext4 [IMAGE.ext4 ...]" >&2
+    exit 2
+}
+
+key_settings=$("$project_dir/scripts/runtime-manifest-key")
+IFS='|' read -r signing_key public_key key_id <<EOF
+$key_settings
+EOF
+test -r "$public_key" || {
+    printf '%s\n' "runtime-manifest public key is unreadable: $public_key" >&2
+    exit 1
+}
+
+work_dir=$(mktemp -d /tmp/limen-runtime-manifest.XXXXXX)
+cleanup() { rm -rf "$work_dir"; }
+trap cleanup EXIT HUP INT TERM
+
+resolve_ext4_path() {
+    image=$1
+    resolved=$2
+    depth=0
+    while :; do
+        depth=$((depth + 1))
+        test "$depth" -le 16 || {
+            printf '%s\n' "too many symbolic links while resolving $2" >&2
+            return 1
+        }
+        link_target=$("$debugfs" -R "stat $resolved" "$image" 2>/dev/null \
+            | sed -n 's/^Fast link dest: "\(.*\)"$/\1/p')
+        test -n "$link_target" || break
+        case "$link_target" in
+            /*) resolved=$link_target ;;
+            *)
+                parent=${resolved%/*}
+                test -n "$parent" || parent=/
+                resolved="$parent/$link_target"
+                ;;
+        esac
+    done
+    printf '%s\n' "$resolved"
+}
+
+for image in "$@"; do
+    test -f "$image" || {
+        printf '%s\n' "guest image is missing: $image" >&2
+        exit 1
+    }
+    image_name=$(basename "$image")
+    manifest="$work_dir/$image_name.toml"
+    signature="$work_dir/$image_name.toml.sig"
+    artifacts="$work_dir/$image_name.artifacts"
+    "$debugfs" -R "dump -p /usr/local/share/limen/runtime-manifest.toml $manifest" \
+        "$image" >/dev/null 2>&1
+    "$debugfs" -R "dump -p /usr/local/share/limen/runtime-manifest.toml.sig $signature" \
+        "$image" >/dev/null 2>&1
+    cargo run --quiet --manifest-path "$project_dir/Cargo.toml" \
+        -p limen-core --bin limen-manifest-tool -- \
+        verify --manifest "$manifest" --signature "$signature" \
+        --public-key "$public_key" --key-id "$key_id"
+    cargo run --quiet --manifest-path "$project_dir/Cargo.toml" \
+        -p limen-core --bin limen-manifest-tool -- \
+        validate --manifest "$manifest"
+    python3 - "$manifest" <<'PY'
+from pathlib import Path
+import sys
+import tomllib
+
+with Path(sys.argv[1]).open('rb') as stream:
+    document = tomllib.load(stream)
+for category in ('components', 'backends'):
+    for name, entry in document.get(category, {}).items():
+        if not entry.get('artifacts'):
+            raise SystemExit(f'{category}.{name} declares no artifacts')
+PY
+    awk -F'"' '
+        /^path = / {
+            path = $2
+            if (getline <= 0 || $1 != "sha256 = ") exit 1
+            print path "|" $2
+        }
+    ' "$manifest" >"$artifacts"
+    test -s "$artifacts" || {
+        printf '%s\n' "runtime manifest has no artifact entries: $image" >&2
+        exit 1
+    }
+    artifact_count=0
+    while IFS='|' read -r guest_path expected_hash; do
+        resolved_path=$(resolve_ext4_path "$image" "$guest_path")
+        extracted="$work_dir/artifact-$artifact_count"
+        "$debugfs" -R "dump -p $resolved_path $extracted" "$image" >/dev/null 2>&1
+        observed_hash=$(shasum -a 256 "$extracted" | awk '{print $1}')
+        test "$observed_hash" = "$expected_hash" || {
+            printf '%s\n' "runtime artifact hash mismatch: $guest_path in $image" >&2
+            exit 1
+        }
+        artifact_count=$((artifact_count + 1))
+    done <"$artifacts"
+    printf '%s\n' "verified signed runtime manifest: $image ($artifact_count artifacts)"
+done

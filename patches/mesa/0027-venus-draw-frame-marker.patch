@@ -1,0 +1,117 @@
+Subject: [PATCH] venus: optional present epochs for Warframe draw safeguards
+
+Use an isolated timeline semaphore, outside every GPU dependency, to carry real
+QueuePresent boundaries to the opted-in host driver. Existing core wire commands
+only; no protocol version change. No marker when timeline semaphores are disabled.
+Both the logical device and its marker keep their normal Vulkan synchronization.
+Host 0153 consumes these markers only for the explicit Warframe draw policy.
+
+Upstream checked 2026-10-26: Mesa 2a1bd57e0817, !45577/!45415 are descriptor and
+synchronization changes; neither supplies an application draw-skipping policy.
+Assisted-by: LLM
+
+diff --git a/src/virtio/vulkan/vn_device.h b/src/virtio/vulkan/vn_device.h
+--- a/src/virtio/vulkan/vn_device.h
++++ b/src/virtio/vulkan/vn_device.h
+@@ -28,6 +28,8 @@
+    struct vn_ring *primary_ring;
+    struct vn_fence *limen_status_fence;
+    int limen_status_lost;
++   VkSemaphore limen_draw_frame_semaphore;
++   uint64_t limen_draw_frame_count;
+ 
+    /* unique queue family indices in which to create the device queues */
+    uint32_t *queue_families;
+diff --git a/src/virtio/vulkan/vn_wsi.h b/src/virtio/vulkan/vn_wsi.h
+--- a/src/virtio/vulkan/vn_wsi.h
++++ b/src/virtio/vulkan/vn_wsi.h
+@@ -104,4 +104,7 @@
+ 
+ #endif /* VN_USE_WSI_PLATFORM */
+ 
++void vn_limen_draw_frame_init(struct vn_device *dev);
++void vn_limen_draw_frame_fini(struct vn_device *dev);
++
+ #endif /* VN_WSI_H */
+diff --git a/src/virtio/vulkan/vn_wsi.c b/src/virtio/vulkan/vn_wsi.c
+--- a/src/virtio/vulkan/vn_wsi.c
++++ b/src/virtio/vulkan/vn_wsi.c
+@@ -20,6 +20,8 @@
+ #include "vn_physical_device.h"
+ #include "vn_present_telemetry.h"
+ #include "vn_queue.h"
++#include "vn_sync.h"
++#include "vn_entrypoints.h"
+ 
+ #ifndef DRM_FORMAT_MOD_LINEAR
+ #define DRM_FORMAT_MOD_LINEAR 0
+@@ -1049,6 +1051,33 @@
+    return vn_result(dev->instance, result);
+ }
+ 
++#define VN_DRAW_FRAME_MAGIC UINT64_C(0x4c494d4500000000)
++void
++vn_limen_draw_frame_init(struct vn_device *dev)
++{
++   if (!debug_get_bool_option("VN_LIMEN_DRAW_SKIP", false) ||
++       !dev->base.vk.enabled_features.timelineSemaphore)
++      return;
++   VkSemaphoreTypeCreateInfo type = {
++      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
++      .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
++      .initialValue = VN_DRAW_FRAME_MAGIC,
++   };
++   VkSemaphoreCreateInfo info = {
++      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &type,
++   };
++   VkResult result = vn_CreateSemaphore(vn_device_to_handle(dev), &info, NULL,
++                                       &dev->limen_draw_frame_semaphore);
++   fprintf(stderr, "LIMEN_DRAW_FRAME:enabled=%d result=%d\n", result == VK_SUCCESS, result);
++}
++
++void
++vn_limen_draw_frame_fini(struct vn_device *dev)
++{
++   if (dev->limen_draw_frame_semaphore)
++      vn_DestroySemaphore(vn_device_to_handle(dev), dev->limen_draw_frame_semaphore, NULL);
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ vn_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
+ {
+@@ -1076,6 +1105,15 @@
+       result = wsi_common_queue_present(
+          queue_vk->base.device->physical->wsi_device, queue_vk, pPresentInfo);
+    }
++   if (dev->limen_draw_frame_semaphore &&
++       (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)) {
++      const VkSemaphoreSignalInfo signal = {
++         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
++         .semaphore = dev->limen_draw_frame_semaphore,
++         .value = VN_DRAW_FRAME_MAGIC + p_atomic_inc_return(&dev->limen_draw_frame_count),
++      };
++      vn_SignalSemaphore(vn_device_to_handle(dev), &signal);
++   }
+    vn_present_telemetry_end(dev->present_telemetry, telemetry_begin,
+                            result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR);
+    return result;
+diff --git a/src/virtio/vulkan/vn_device.c b/src/virtio/vulkan/vn_device.c
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -645,6 +645,8 @@
+ 
+    vn_tls_set_async_pipeline_create();
+ 
++   vn_limen_draw_frame_init(dev);
++
+    dev->present_telemetry =
+       vn_present_telemetry_create(instance->base.vk.app_info.app_name);
+ 
+@@ -665,6 +667,7 @@
+       return;
+ 
+    vn_present_telemetry_destroy(dev->present_telemetry);
++   vn_limen_draw_frame_fini(dev);
+ 
+    assert(list_is_empty(&dev->chains));
+    simple_mtx_destroy(&dev->mutex);

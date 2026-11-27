@@ -1,0 +1,1144 @@
+Subject: polygon point logical nir
+
+
+
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_nir_polygon_point.c b/src/kosmickrisp/vulkan/kk_nir_polygon_point.c
+new file mode 100644
+index 000000000000..9ba2f2616bf9
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_nir_polygon_point.c
+@@ -0,0 +1,860 @@
++/*
++ * Copyright 2026
++ * SPDX-License-Identifier: MIT
++ *
++ * Logical Vulkan VK_POLYGON_MODE_POINT primitive processing for KosmicKrisp.
++ *
++ * This is intentionally only the semantic/NIR stage.  It emits a synthetic
++ * geometry-like POINT stream and lowers through Mesa's poly_nir_lower_gs().
++ * Backend allocation, dispatch, and Metal point-draw materialization are owned
++ * by the later integration step.
++ */
++
++#include "kk_nir_polygon_point.h"
++
++#include "compiler/nir/nir_builder.h"
++#include "util/bitscan.h"
++#include "util/macros.h"
++#include "vulkan/vulkan_core.h"
++
++struct kk_pp_arrays {
++   nir_variable *slot[NUM_TOTAL_VARYING_SLOTS];
++};
++
++struct kk_pp_builder {
++   nir_builder *b;
++   const struct kk_polygon_point_key *key;
++};
++
++enum kk_pp_plane {
++   KK_PP_PLANE_LEFT,
++   KK_PP_PLANE_RIGHT,
++   KK_PP_PLANE_BOTTOM,
++   KK_PP_PLANE_TOP,
++   KK_PP_PLANE_NEAR,
++   KK_PP_PLANE_FAR,
++   KK_PP_PLANE_USER,
++};
++
++
++static_assert(KK_POLYGON_POINT_MAX_VERTICES ==
++                 3 + 6 + KK_POLYGON_POINT_MAX_USER_CLIP_PLANES,
++              "triangle + six frustum planes + user clip planes");
++static_assert(offsetof(struct kk_polygon_point_params, poly) == 0,
++              "poly geometry params must be the POINT parameter prefix");
++static_assert(offsetof(struct kk_polygon_point_params, viewports) ==
++                 sizeof(struct poly_geometry_params),
++              "POINT parameter tail must immediately follow poly params");
++
++static const struct glsl_type *
++kk_pp_raw_type(unsigned bit_size, unsigned components)
++{
++   enum glsl_base_type base;
++
++   switch (bit_size) {
++   case 16:
++      base = GLSL_TYPE_UINT16;
++      break;
++   case 32:
++      base = GLSL_TYPE_UINT;
++      break;
++   case 64:
++      base = GLSL_TYPE_UINT64;
++      break;
++   default:
++      UNREACHABLE("unsupported polygon POINT varying bit size");
++   }
++
++   return glsl_vector_type(base, components);
++}
++
++static bool
++kk_pp_is_clip_cull(unsigned loc)
++{
++   return loc == VARYING_SLOT_CLIP_DIST0 ||
++          loc == VARYING_SLOT_CLIP_DIST1 ||
++          loc == VARYING_SLOT_CULL_DIST0 ||
++          loc == VARYING_SLOT_CULL_DIST1;
++}
++
++static uint8_t
++kk_pp_flat_mask(const struct kk_polygon_point_key *key, unsigned loc)
++{
++   uint8_t all = (uint8_t)BITFIELD_MASK(key->output_components[loc]);
++
++   if (loc == VARYING_SLOT_LAYER || loc == VARYING_SLOT_VIEWPORT ||
++       loc == VARYING_SLOT_PSIZ)
++      return all;
++
++   if (kk_pp_is_clip_cull(loc) || loc == VARYING_SLOT_POS)
++      return 0;
++
++   return key->flat_components[loc] & all;
++}
++
++static uint8_t
++kk_pp_noperspective_mask(const struct kk_polygon_point_key *key, unsigned loc)
++{
++   if (kk_pp_is_clip_cull(loc) || loc == VARYING_SLOT_POS)
++      return 0;
++
++   return key->noperspective_components[loc] &
++          BITFIELD_MASK(key->output_components[loc]);
++}
++
++static nir_def *
++kk_pp_load_param(struct kk_pp_builder *ctx, uint32_t offset, unsigned bit_size)
++{
++   nir_builder *b = ctx->b;
++   nir_def *base = nir_load_geometry_param_buffer_poly(b);
++   nir_def *addr = nir_iadd_imm(b, base, offset);
++
++   return nir_load_global_constant(b, 1, bit_size, addr);
++}
++
++#define KK_PP_LOAD_PARAM(ctx, field)                                           \
++   kk_pp_load_param((ctx),                                                     \
++                    offsetof(struct kk_polygon_point_params, field),           \
++                    sizeof(((struct kk_polygon_point_params *)0)->field) * 8)
++
++static nir_def *
++kk_pp_load_viewport_field(struct kk_pp_builder *ctx, nir_def *viewport_index,
++                          uint32_t field_offset)
++{
++   nir_builder *b = ctx->b;
++   nir_def *base = nir_load_geometry_param_buffer_poly(b);
++   nir_def *stride = nir_imul_imm(
++      b, nir_u2u64(b, viewport_index), sizeof(struct kk_polygon_point_viewport));
++   nir_def *addr =
++      nir_iadd(b, base,
++               nir_iadd_imm(
++                  b, stride,
++                  offsetof(struct kk_polygon_point_params, viewports) +
++                     field_offset));
++
++   return nir_load_global_constant(b, 1, 32, addr);
++}
++
++static nir_def *
++kk_pp_load_input(struct kk_pp_builder *ctx, unsigned loc, nir_def *vertex)
++{
++   nir_builder *b = ctx->b;
++   const struct kk_polygon_point_key *key = ctx->key;
++   unsigned adjusted_loc = loc;
++   unsigned num_slots = 1;
++   unsigned components = key->output_components[loc];
++   nir_def *offset = nir_imm_int(b, 0);
++
++   if (loc == VARYING_SLOT_CLIP_DIST1 || loc == VARYING_SLOT_CULL_DIST1) {
++      adjusted_loc--;
++      offset = nir_imm_int(b, 1);
++   }
++
++   if (adjusted_loc == VARYING_SLOT_CLIP_DIST0 ||
++       adjusted_loc == VARYING_SLOT_CULL_DIST0) {
++      num_slots =
++         key->clip_distance_array_size + key->cull_distance_array_size;
++      if (loc > adjusted_loc)
++         components = num_slots - 4;
++      else
++         components = MIN2(num_slots, 4);
++   }
++
++   nir_alu_type type = key->output_types[loc];
++   unsigned bit_size = nir_alu_type_get_type_size(type);
++
++   return nir_load_per_vertex_input(
++      b, components, bit_size, vertex, offset,
++      .io_semantics =
++         (nir_io_semantics){
++            .location = adjusted_loc,
++            .num_slots = num_slots,
++         },
++      .dest_type = type);
++}
++
++static void
++kk_pp_store_output(struct kk_pp_builder *ctx, unsigned loc, nir_def *value)
++{
++   nir_builder *b = ctx->b;
++   const struct kk_polygon_point_key *key = ctx->key;
++   unsigned adjusted_loc = loc;
++   unsigned num_slots = 1;
++   unsigned components = key->output_components[loc];
++   nir_def *offset = nir_imm_int(b, 0);
++
++   if (loc == VARYING_SLOT_CLIP_DIST1 || loc == VARYING_SLOT_CULL_DIST1) {
++      adjusted_loc--;
++      offset = nir_imm_int(b, 1);
++   }
++
++   if (adjusted_loc == VARYING_SLOT_CLIP_DIST0 ||
++       adjusted_loc == VARYING_SLOT_CULL_DIST0) {
++      num_slots =
++         key->clip_distance_array_size + key->cull_distance_array_size;
++      if (loc > adjusted_loc)
++         components = num_slots - 4;
++      else
++         components = MIN2(num_slots, 4);
++   }
++
++   nir_io_semantics sem = {
++      .location = adjusted_loc,
++      .num_slots = num_slots,
++   };
++   nir_alu_type type = key->output_types[loc];
++
++   for (unsigned c = 0; c < components; ++c) {
++      nir_store_output(b, nir_channel(b, value, c), offset,
++                       .io_semantics = sem, .src_type = type, .component = c);
++   }
++}
++
++static void
++kk_pp_create_arrays(struct kk_pp_builder *ctx, struct kk_pp_arrays *arrays,
++                    const char *name)
++{
++   nir_builder *b = ctx->b;
++   const struct kk_polygon_point_key *key = ctx->key;
++
++   memset(arrays, 0, sizeof(*arrays));
++
++   u_foreach_bit64 (loc, key->outputs) {
++      unsigned components = key->output_components[loc];
++      nir_alu_type type = key->output_types[loc];
++      unsigned bit_size = nir_alu_type_get_type_size(type);
++      const struct glsl_type *element =
++         kk_pp_raw_type(bit_size, components);
++      arrays->slot[loc] = nir_local_variable_create(
++         b->impl,
++         glsl_array_type(element, KK_POLYGON_POINT_MAX_VERTICES, 0), name);
++   }
++}
++
++static nir_def *
++kk_pp_load_slot(struct kk_pp_builder *ctx, const struct kk_pp_arrays *arrays,
++                unsigned loc, nir_def *index)
++{
++   assert(arrays->slot[loc] != NULL);
++   return nir_load_array_var(ctx->b, arrays->slot[loc], index);
++}
++
++static void
++kk_pp_store_slot(struct kk_pp_builder *ctx, struct kk_pp_arrays *arrays,
++                 unsigned loc, nir_def *index, nir_def *value)
++{
++   assert(arrays->slot[loc] != NULL);
++   nir_store_array_var(ctx->b, arrays->slot[loc], index, value,
++                       BITFIELD_MASK(value->num_components));
++}
++
++static void
++kk_pp_copy_vertex(struct kk_pp_builder *ctx,
++                  const struct kk_pp_arrays *src, nir_def *src_index,
++                  struct kk_pp_arrays *dst, nir_def *dst_index)
++{
++   u_foreach_bit64 (loc, ctx->key->outputs) {
++      kk_pp_store_slot(ctx, dst, loc, dst_index,
++                       kk_pp_load_slot(ctx, src, loc, src_index));
++   }
++}
++
++static nir_def *
++kk_pp_lerp(struct kk_pp_builder *ctx, nir_def *a, nir_def *b, nir_def *t)
++{
++   nir_builder *nb = ctx->b;
++   nir_def *typed_t = nir_f2fN(nb, t, a->bit_size);
++
++   return nir_fadd(nb, a, nir_fmul(nb, nir_fsub(nb, b, a), typed_t));
++}
++
++static nir_def *
++kk_pp_screen_t(struct kk_pp_builder *ctx, nir_def *a, nir_def *b,
++               nir_def *dst, nir_def *fallback)
++{
++   nir_builder *nb = ctx->b;
++
++   nir_def *aw = nir_channel(nb, a, 3);
++   nir_def *bw = nir_channel(nb, b, 3);
++   nir_def *dw = nir_channel(nb, dst, 3);
++
++   nir_def *ax = nir_channel(nb, a, 0);
++   nir_def *bx = nir_channel(nb, b, 0);
++   nir_def *dx = nir_channel(nb, dst, 0);
++   nir_def *ay = nir_channel(nb, a, 1);
++   nir_def *by = nir_channel(nb, b, 1);
++   nir_def *dy = nir_channel(nb, dst, 1);
++
++   nir_def *andcx = nir_fdiv(nb, ax, aw);
++   nir_def *bndcx = nir_fdiv(nb, bx, bw);
++   nir_def *dndcx = nir_fdiv(nb, dx, dw);
++   nir_def *denom_x = nir_fsub(nb, bndcx, andcx);
++   nir_def *tx = nir_fdiv(nb, nir_fsub(nb, dndcx, andcx), denom_x);
++
++   nir_def *andcy = nir_fdiv(nb, ay, aw);
++   nir_def *bndcy = nir_fdiv(nb, by, bw);
++   nir_def *dndcy = nir_fdiv(nb, dy, dw);
++   nir_def *denom_y = nir_fsub(nb, bndcy, andcy);
++   nir_def *ty = nir_fdiv(nb, nir_fsub(nb, dndcy, andcy), denom_y);
++
++   nir_def *x_usable =
++      nir_iand(nb, nir_fneu(nb, ax, bx), nir_fneu_imm(nb, denom_x, 0.0));
++   nir_def *y_usable =
++      nir_iand(nb, nir_fneu(nb, ay, by), nir_fneu_imm(nb, denom_y, 0.0));
++
++   return nir_bcsel(nb, x_usable, tx,
++                    nir_bcsel(nb, y_usable, ty, fallback));
++}
++
++static void
++kk_pp_intersect_vertex(struct kk_pp_builder *ctx,
++                       const struct kk_pp_arrays *src, nir_def *a_index,
++                       nir_def *b_index, nir_def *da, nir_def *db,
++                       struct kk_pp_arrays *dst, nir_def *dst_index)
++{
++   nir_builder *nb = ctx->b;
++   const struct kk_polygon_point_key *key = ctx->key;
++
++   nir_def *a_pos =
++      kk_pp_load_slot(ctx, src, VARYING_SLOT_POS, a_index);
++   nir_def *b_pos =
++      kk_pp_load_slot(ctx, src, VARYING_SLOT_POS, b_index);
++
++   nir_def *t = nir_fdiv(nb, da, nir_fsub(nb, da, db));
++   nir_def *clip_pos = kk_pp_lerp(ctx, a_pos, b_pos, t);
++   nir_def *nopersp_t = kk_pp_screen_t(ctx, a_pos, b_pos, clip_pos, t);
++
++   u_foreach_bit64 (loc, key->outputs) {
++      nir_def *value;
++
++      if (loc == VARYING_SLOT_POS) {
++         value = clip_pos;
++      } else {
++         nir_def *a = kk_pp_load_slot(ctx, src, loc, a_index);
++         nir_def *b = kk_pp_load_slot(ctx, src, loc, b_index);
++         uint8_t flat_mask = kk_pp_flat_mask(key, loc);
++         uint8_t nopersp_mask = kk_pp_noperspective_mask(key, loc);
++         nir_def *components[NIR_MAX_VEC_COMPONENTS];
++
++         for (unsigned c = 0; c < a->num_components; ++c) {
++            nir_def *av = nir_channel(nb, a, c);
++
++            if (flat_mask & BITFIELD_BIT(c)) {
++               /* Flat values were resolved from the provoking vertex up front. */
++               components[c] = av;
++               continue;
++            }
++
++            assert(nir_alu_type_get_base_type(key->output_types[loc]) ==
++                      nir_type_float &&
++                   "interpolated polygon POINT varying must be float");
++
++            nir_def *bv = nir_channel(nb, b, c);
++            nir_def *it =
++               (nopersp_mask & BITFIELD_BIT(c)) ? nopersp_t : t;
++            components[c] = kk_pp_lerp(ctx, av, bv, it);
++         }
++
++         value = nir_vec(nb, components, a->num_components);
++      }
++
++      kk_pp_store_slot(ctx, dst, loc, dst_index, value);
++   }
++}
++
++static nir_def *
++kk_pp_distance(struct kk_pp_builder *ctx, const struct kk_pp_arrays *arrays,
++               nir_def *index, enum kk_pp_plane plane, unsigned user_index)
++{
++   nir_builder *b = ctx->b;
++   nir_def *pos = kk_pp_load_slot(ctx, arrays, VARYING_SLOT_POS, index);
++   nir_def *x = nir_channel(b, pos, 0);
++   nir_def *y = nir_channel(b, pos, 1);
++   nir_def *z = nir_channel(b, pos, 2);
++   nir_def *w = nir_channel(b, pos, 3);
++
++   switch (plane) {
++   case KK_PP_PLANE_LEFT:
++      return nir_fadd(b, x, w);
++   case KK_PP_PLANE_RIGHT:
++      return nir_fsub(b, w, x);
++   case KK_PP_PLANE_BOTTOM:
++      return nir_fadd(b, y, w);
++   case KK_PP_PLANE_TOP:
++      return nir_fsub(b, w, y);
++   case KK_PP_PLANE_NEAR: {
++      nir_def *negative_one_to_one =
++         nir_i2b(b, KK_PP_LOAD_PARAM(ctx, depth_clip_negative_one_to_one));
++      return nir_bcsel(b, negative_one_to_one, nir_fadd(b, z, w), z);
++   }
++   case KK_PP_PLANE_FAR:
++      return nir_fsub(b, w, z);
++   case KK_PP_PLANE_USER: {
++      unsigned loc = VARYING_SLOT_CLIP_DIST0 + (user_index / 4);
++      unsigned component = user_index % 4;
++      return nir_channel(b, kk_pp_load_slot(ctx, arrays, loc, index),
++                         component);
++   }
++   default:
++      UNREACHABLE("invalid polygon POINT clip plane");
++   }
++}
++
++static void
++kk_pp_clip_plane(struct kk_pp_builder *ctx,
++                 const struct kk_pp_arrays *src, nir_variable *src_count,
++                 struct kk_pp_arrays *dst, nir_variable *dst_count,
++                 enum kk_pp_plane plane, unsigned user_index,
++                 nir_def *enabled)
++{
++   nir_builder *b = ctx->b;
++   nir_def *count = nir_load_var(b, src_count);
++
++   nir_store_var(b, dst_count, nir_imm_int(b, 0), 1);
++
++   nir_if *enabled_if = nir_push_if(b, enabled);
++   {
++      nir_variable *i =
++         nir_local_variable_create(b->impl, glsl_uint_type(), "clip_i");
++      nir_store_var(b, i, nir_imm_int(b, 0), 1);
++
++      nir_loop *loop = nir_push_loop(b);
++      {
++         nir_def *cur = nir_load_var(b, i);
++         nir_break_if(b, nir_uge(b, cur, count));
++
++         nir_def *prev =
++            nir_bcsel(b, nir_ieq_imm(b, cur, 0), nir_iadd_imm(b, count, -1),
++                      nir_iadd_imm(b, cur, -1));
++
++         nir_def *dprev =
++            kk_pp_distance(ctx, src, prev, plane, user_index);
++         nir_def *dcur =
++            kk_pp_distance(ctx, src, cur, plane, user_index);
++         nir_def *prev_inside = nir_fge_imm(b, dprev, 0.0);
++         nir_def *cur_inside = nir_fge_imm(b, dcur, 0.0);
++
++         nir_if *cur_if = nir_push_if(b, cur_inside);
++         {
++            nir_if *enter_if = nir_push_if(b, nir_inot(b, prev_inside));
++            {
++               nir_def *out = nir_load_var(b, dst_count);
++               kk_pp_intersect_vertex(ctx, src, prev, cur, dprev, dcur, dst,
++                                      out);
++               nir_store_var(b, dst_count, nir_iadd_imm(b, out, 1), 1);
++            }
++            nir_pop_if(b, enter_if);
++
++            nir_def *out = nir_load_var(b, dst_count);
++            kk_pp_copy_vertex(ctx, src, cur, dst, out);
++            nir_store_var(b, dst_count, nir_iadd_imm(b, out, 1), 1);
++         }
++         nir_push_else(b, cur_if);
++         {
++            nir_if *exit_if = nir_push_if(b, prev_inside);
++            {
++               nir_def *out = nir_load_var(b, dst_count);
++               kk_pp_intersect_vertex(ctx, src, prev, cur, dprev, dcur, dst,
++                                      out);
++               nir_store_var(b, dst_count, nir_iadd_imm(b, out, 1), 1);
++            }
++            nir_pop_if(b, exit_if);
++         }
++         nir_pop_if(b, cur_if);
++
++         nir_store_var(b, i, nir_iadd_imm(b, cur, 1), 1);
++      }
++      nir_pop_loop(b, loop);
++   }
++   nir_push_else(b, enabled_if);
++   {
++      nir_variable *i =
++         nir_local_variable_create(b->impl, glsl_uint_type(), "copy_i");
++      nir_store_var(b, i, nir_imm_int(b, 0), 1);
++
++      nir_loop *loop = nir_push_loop(b);
++      {
++         nir_def *cur = nir_load_var(b, i);
++         nir_break_if(b, nir_uge(b, cur, count));
++         kk_pp_copy_vertex(ctx, src, cur, dst, cur);
++         nir_store_var(b, i, nir_iadd_imm(b, cur, 1), 1);
++      }
++      nir_pop_loop(b, loop);
++      nir_store_var(b, dst_count, count, 1);
++   }
++   nir_pop_if(b, enabled_if);
++}
++
++static nir_def *
++kk_pp_cull_distance_reject(struct kk_pp_builder *ctx,
++                           const struct kk_pp_arrays *arrays)
++{
++   nir_builder *b = ctx->b;
++   nir_def *reject = nir_imm_false(b);
++
++   for (unsigned d = 0; d < ctx->key->cull_distance_array_size; ++d) {
++      /*
++       * Vulkan NIR merges ClipDistance and CullDistance into compact
++       * CLIP_DIST slots before lowering I/O. Cull components begin immediately
++       * after the active clip components.
++       */
++      unsigned merged = ctx->key->clip_distance_array_size + d;
++      unsigned loc = VARYING_SLOT_CLIP_DIST0 + (merged / 4);
++      unsigned component = merged % 4;
++      nir_def *all_negative = nir_imm_true(b);
++
++      for (unsigned v = 0; v < 3; ++v) {
++         nir_def *dist =
++            nir_channel(b,
++                        kk_pp_load_slot(ctx, arrays, loc, nir_imm_int(b, v)),
++                        component);
++         all_negative =
++            nir_iand(b, all_negative, nir_flt_imm(b, dist, 0.0));
++      }
++
++      reject = nir_ior(b, reject, all_negative);
++   }
++
++   return reject;
++}
++
++static nir_def *
++kk_pp_viewport_index(struct kk_pp_builder *ctx,
++                     const struct kk_pp_arrays *arrays)
++{
++   if (!(ctx->key->outputs & VARYING_BIT_VIEWPORT))
++      return nir_imm_int(ctx->b, 0);
++
++   nir_def *raw =
++      kk_pp_load_slot(ctx, arrays, VARYING_SLOT_VIEWPORT,
++                      nir_imm_int(ctx->b, 0));
++   return nir_umin(ctx->b, nir_channel(ctx->b, raw, 0),
++                   nir_imm_int(ctx->b, KK_POLYGON_POINT_MAX_VIEWPORTS - 1));
++}
++
++static void
++kk_pp_window_xy(struct kk_pp_builder *ctx, nir_def *pos,
++                nir_def *viewport_index, nir_def **x, nir_def **y)
++{
++   nir_builder *b = ctx->b;
++   nir_def *vp_x = kk_pp_load_viewport_field(
++      ctx, viewport_index, offsetof(struct kk_polygon_point_viewport, x));
++   nir_def *vp_y = kk_pp_load_viewport_field(
++      ctx, viewport_index, offsetof(struct kk_polygon_point_viewport, y));
++   nir_def *vp_w = kk_pp_load_viewport_field(
++      ctx, viewport_index, offsetof(struct kk_polygon_point_viewport, width));
++   nir_def *vp_h = kk_pp_load_viewport_field(
++      ctx, viewport_index, offsetof(struct kk_polygon_point_viewport, height));
++
++   nir_def *inv_w = nir_frcp(b, nir_channel(b, pos, 3));
++   nir_def *ndc_x = nir_fmul(b, nir_channel(b, pos, 0), inv_w);
++   nir_def *ndc_y = nir_fmul(b, nir_channel(b, pos, 1), inv_w);
++
++   *x = nir_fadd(
++      b, vp_x,
++      nir_fmul(b, nir_fadd_imm(b, ndc_x, 1.0), nir_fmul_imm(b, vp_w, 0.5)));
++   *y = nir_fadd(
++      b, vp_y,
++      nir_fmul(b, nir_fadd_imm(b, ndc_y, 1.0), nir_fmul_imm(b, vp_h, 0.5)));
++}
++
++static nir_def *
++kk_pp_front_facing(struct kk_pp_builder *ctx,
++                   const struct kk_pp_arrays *arrays, nir_variable *count)
++{
++   nir_builder *b = ctx->b;
++   nir_def *num = nir_load_var(b, count);
++   nir_def *viewport_index = kk_pp_viewport_index(ctx, arrays);
++
++   nir_variable *sum =
++      nir_local_variable_create(b->impl, glsl_float_type(), "area_sum");
++   nir_store_var(b, sum, nir_imm_float(b, 0.0), 1);
++
++   nir_variable *i =
++      nir_local_variable_create(b->impl, glsl_uint_type(), "area_i");
++   nir_store_var(b, i, nir_imm_int(b, 0), 1);
++
++   nir_loop *loop = nir_push_loop(b);
++   {
++      nir_def *cur = nir_load_var(b, i);
++      nir_break_if(b, nir_uge(b, cur, num));
++
++      nir_def *next =
++         nir_bcsel(b, nir_ieq(b, nir_iadd_imm(b, cur, 1), num),
++                   nir_imm_int(b, 0), nir_iadd_imm(b, cur, 1));
++
++      nir_def *p0 =
++         kk_pp_load_slot(ctx, arrays, VARYING_SLOT_POS, cur);
++      nir_def *p1 =
++         kk_pp_load_slot(ctx, arrays, VARYING_SLOT_POS, next);
++      nir_def *x0, *y0, *x1, *y1;
++      kk_pp_window_xy(ctx, p0, viewport_index, &x0, &y0);
++      kk_pp_window_xy(ctx, p1, viewport_index, &x1, &y1);
++
++      nir_def *cross =
++         nir_fsub(b, nir_fmul(b, x0, y1), nir_fmul(b, x1, y0));
++      nir_store_var(b, sum, nir_fadd(b, nir_load_var(b, sum), cross), 1);
++
++      nir_store_var(b, i, nir_iadd_imm(b, cur, 1), 1);
++   }
++   nir_pop_loop(b, loop);
++
++   /*
++    * Vulkan framebuffer coordinates define CCW as the negative of the usual
++    * shoelace sign.  Zero-area polygons are treated as not-front-facing here,
++    * matching the semantic oracle.
++    */
++   nir_def *cross_sum = nir_load_var(b, sum);
++   nir_def *ccw = nir_flt_imm(b, cross_sum, 0.0);
++   nir_def *cw = nir_fgt_imm(b, cross_sum, 0.0);
++   nir_def *front_face = KK_PP_LOAD_PARAM(ctx, front_face);
++   nir_def *front_is_ccw =
++      nir_ieq_imm(b, front_face, VK_FRONT_FACE_COUNTER_CLOCKWISE);
++
++   return nir_bcsel(b, front_is_ccw, ccw, cw);
++}
++
++static nir_def *
++kk_pp_cull_pass(struct kk_pp_builder *ctx, nir_def *front)
++{
++   nir_builder *b = ctx->b;
++   nir_def *mode = KK_PP_LOAD_PARAM(ctx, cull_mode);
++   nir_def *cull_front =
++      nir_ine_imm(b, nir_iand_imm(b, mode, VK_CULL_MODE_FRONT_BIT), 0);
++   nir_def *cull_back =
++      nir_ine_imm(b, nir_iand_imm(b, mode, VK_CULL_MODE_BACK_BIT), 0);
++
++   nir_def *discard =
++      nir_ior(b, nir_iand(b, front, cull_front),
++              nir_iand(b, nir_inot(b, front), cull_back));
++   return nir_inot(b, discard);
++}
++
++static void
++kk_pp_emit_points(struct kk_pp_builder *ctx,
++                  const struct kk_pp_arrays *arrays, nir_variable *count)
++{
++   nir_builder *b = ctx->b;
++   nir_def *front = kk_pp_front_facing(ctx, arrays, count);
++   nir_def *pass = kk_pp_cull_pass(ctx, front);
++   nir_def *primitive_id = nir_load_primitive_id(b);
++
++   nir_if *pass_if = nir_push_if(b, pass);
++   {
++      nir_variable *i =
++         nir_local_variable_create(b->impl, glsl_uint_type(), "emit_i");
++      nir_store_var(b, i, nir_imm_int(b, 0), 1);
++
++      nir_loop *loop = nir_push_loop(b);
++      {
++         nir_def *cur = nir_load_var(b, i);
++         nir_def *num = nir_load_var(b, count);
++         nir_break_if(b, nir_uge(b, cur, num));
++
++         u_foreach_bit64 (loc, ctx->key->outputs) {
++            if (loc == VARYING_SLOT_PSIZ)
++               continue;
++            kk_pp_store_output(ctx, loc,
++                               kk_pp_load_slot(ctx, arrays, loc, cur));
++         }
++
++         /* polygonModePointSize is false: polygon POINTs are always 1.0. */
++         nir_store_output(
++            b, nir_imm_float(b, 1.0), nir_imm_int(b, 0),
++            .io_semantics = (nir_io_semantics){.location = VARYING_SLOT_PSIZ},
++            .src_type = nir_type_float32);
++
++         if (ctx->key->primitive_id) {
++            nir_store_output(
++               b, primitive_id, nir_imm_int(b, 0),
++               .io_semantics =
++                  (nir_io_semantics){.location = VARYING_SLOT_PRIMITIVE_ID},
++               .src_type = nir_type_uint32);
++         }
++
++         /*
++          * VARYING_SLOT_FACE is internal sideband here, not an application
++          * varying.  The later raster materialization step consumes/removes it
++          * before final Metal linkage.
++          */
++         nir_store_output(
++            b, nir_b2i32(b, front), nir_imm_int(b, 0),
++            .io_semantics = (nir_io_semantics){.location = VARYING_SLOT_FACE},
++            .src_type = nir_type_uint32);
++
++         nir_emit_vertex(b, 0);
++         nir_store_var(b, i, nir_iadd_imm(b, cur, 1), 1);
++      }
++      nir_pop_loop(b, loop);
++   }
++   nir_pop_if(b, pass_if);
++}
++
++nir_shader *
++kk_nir_polygon_point(const nir_shader_compiler_options *options,
++                     const struct kk_polygon_point_key *key)
++{
++   assert(key->outputs & VARYING_BIT_POS);
++   assert(key->clip_distance_array_size <=
++          KK_POLYGON_POINT_MAX_USER_CLIP_PLANES);
++   assert(key->cull_distance_array_size <=
++          KK_POLYGON_POINT_MAX_USER_CLIP_PLANES);
++   assert(key->clip_distance_array_size +
++             key->cull_distance_array_size <=
++          8);
++
++   unsigned compact_clip_cull =
++      key->clip_distance_array_size + key->cull_distance_array_size;
++   assert((key->outputs &
++           (VARYING_BIT_CULL_DIST0 | VARYING_BIT_CULL_DIST1)) == 0 &&
++          "POINT stage expects Vulkan's merged compact clip/cull I/O");
++   if (compact_clip_cull > 0) {
++      assert(key->outputs & VARYING_BIT_CLIP_DIST0);
++      assert(key->output_components[VARYING_SLOT_CLIP_DIST0] ==
++             MIN2(compact_clip_cull, 4));
++   }
++   if (compact_clip_cull > 4) {
++      assert(key->outputs & VARYING_BIT_CLIP_DIST1);
++      assert(key->output_components[VARYING_SLOT_CLIP_DIST1] ==
++             compact_clip_cull - 4);
++   }
++
++   u_foreach_bit64 (loc, key->outputs) {
++      assert(key->output_components[loc] >= 1 &&
++             key->output_components[loc] <= 4);
++   }
++
++   nir_builder b =
++      nir_builder_init_simple_shader(MESA_SHADER_GEOMETRY, options,
++                                     "kosmickrisp polygon POINT");
++   nir_shader *nir = b.shader;
++   struct kk_pp_builder ctx = {
++      .b = &b,
++      .key = key,
++   };
++
++   nir->info.inputs_read = key->outputs;
++   nir->info.outputs_written =
++      key->outputs | VARYING_BIT_PSIZ | VARYING_BIT_FACE;
++   if (key->primitive_id)
++      nir->info.outputs_written |= VARYING_BIT_PRIMITIVE_ID;
++
++   nir->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
++   nir->info.gs.output_primitive = MESA_PRIM_POINTS;
++   nir->info.gs.vertices_in = 3;
++   nir->info.gs.vertices_out = KK_POLYGON_POINT_MAX_VERTICES;
++   nir->info.gs.invocations = 1;
++   nir->info.gs.active_stream_mask = 1;
++   nir->info.io_lowered = true;
++   nir->info.clip_distance_array_size = key->clip_distance_array_size;
++   nir->info.cull_distance_array_size = key->cull_distance_array_size;
++
++   struct kk_pp_arrays ping, pong;
++   kk_pp_create_arrays(&ctx, &ping, "pp_ping");
++   kk_pp_create_arrays(&ctx, &pong, "pp_pong");
++
++   nir_variable *ping_count =
++      nir_local_variable_create(b.impl, glsl_uint_type(), "pp_ping_count");
++   nir_variable *pong_count =
++      nir_local_variable_create(b.impl, glsl_uint_type(), "pp_pong_count");
++
++   nir_def *provoking_mode = KK_PP_LOAD_PARAM(&ctx, provoking_vertex);
++   nir_def *provoking =
++      nir_bcsel(&b,
++                nir_ieq_imm(&b, provoking_mode,
++                            VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT),
++                nir_imm_int(&b, 2), nir_imm_int(&b, 0));
++
++   for (unsigned v = 0; v < 3; ++v) {
++      u_foreach_bit64 (loc, key->outputs) {
++         nir_def *value;
++
++         if (loc == VARYING_SLOT_PSIZ) {
++            value = nir_imm_float(&b, 1.0);
++         } else {
++            nir_def *vertex = nir_imm_int(&b, v);
++            nir_def *ordinary = kk_pp_load_input(&ctx, loc, vertex);
++            uint8_t flat_mask = kk_pp_flat_mask(key, loc);
++
++            if (flat_mask == 0) {
++               value = ordinary;
++            } else {
++               nir_def *flat = kk_pp_load_input(&ctx, loc, provoking);
++               nir_def *components[NIR_MAX_VEC_COMPONENTS];
++
++               for (unsigned c = 0; c < ordinary->num_components; ++c) {
++                  components[c] =
++                     (flat_mask & BITFIELD_BIT(c))
++                        ? nir_channel(&b, flat, c)
++                        : nir_channel(&b, ordinary, c);
++               }
++
++               value = nir_vec(&b, components, ordinary->num_components);
++            }
++         }
++
++         kk_pp_store_slot(&ctx, &ping, loc, nir_imm_int(&b, v), value);
++      }
++   }
++   nir_store_var(&b, ping_count, nir_imm_int(&b, 3), 1);
++
++   nir_def *cull_reject = kk_pp_cull_distance_reject(&ctx, &ping);
++   nir_if *survives_cull_distance = nir_push_if(&b, nir_inot(&b, cull_reject));
++   {
++      struct kk_pp_arrays *src = &ping;
++      struct kk_pp_arrays *dst = &pong;
++      nir_variable *src_count = ping_count;
++      nir_variable *dst_count = pong_count;
++
++#define KK_PP_CLIP(plane_, user_, enabled_)                                    \
++      do {                                                                      \
++         kk_pp_clip_plane(&ctx, src, src_count, dst, dst_count, (plane_),      \
++                          (user_), (enabled_));                                  \
++         struct kk_pp_arrays *tmp_arrays = src;                                 \
++         src = dst;                                                             \
++         dst = tmp_arrays;                                                      \
++         nir_variable *tmp_count = src_count;                                   \
++         src_count = dst_count;                                                 \
++         dst_count = tmp_count;                                                 \
++      } while (0)
++
++      nir_def *always = nir_imm_true(&b);
++      KK_PP_CLIP(KK_PP_PLANE_LEFT, 0, always);
++      KK_PP_CLIP(KK_PP_PLANE_RIGHT, 0, always);
++      KK_PP_CLIP(KK_PP_PLANE_BOTTOM, 0, always);
++      KK_PP_CLIP(KK_PP_PLANE_TOP, 0, always);
++
++      nir_def *depth_clip =
++         nir_i2b(&b, KK_PP_LOAD_PARAM(&ctx, depth_clip_enable));
++      KK_PP_CLIP(KK_PP_PLANE_NEAR, 0, depth_clip);
++      KK_PP_CLIP(KK_PP_PLANE_FAR, 0, depth_clip);
++
++      for (unsigned p = 0; p < key->clip_distance_array_size; ++p)
++         KK_PP_CLIP(KK_PP_PLANE_USER, p, always);
++
++#undef KK_PP_CLIP
++
++      nir_if *enough_vertices =
++         nir_push_if(&b, nir_uge_imm(&b, nir_load_var(&b, src_count), 3));
++      {
++         kk_pp_emit_points(&ctx, src, src_count);
++      }
++      nir_pop_if(&b, enough_vertices);
++   }
++   nir_pop_if(&b, survives_cull_distance);
++
++   nir_validate_shader(nir, "kk_nir_polygon_point");
++
++   return nir;
++}
++
++bool
++kk_nir_polygon_point_lower(nir_shader *gs,
++                           struct kk_polygon_point_lowered *lowered)
++{
++   memset(lowered, 0, sizeof(*lowered));
++   lowered->gs = gs;
++
++   return poly_nir_lower_gs(gs, &lowered->gs_count, &lowered->gs_copy,
++                            &lowered->pre_gs, &lowered->info);
++}
+diff --git a/src/kosmickrisp/vulkan/kk_nir_polygon_point.h b/src/kosmickrisp/vulkan/kk_nir_polygon_point.h
+new file mode 100644
+index 000000000000..8e6711edd465
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_nir_polygon_point.h
+@@ -0,0 +1,81 @@
++/*
++ * Copyright 2026
++ * SPDX-License-Identifier: MIT
++ */
++
++#pragma once
++
++#include "compiler/nir/nir.h"
++#include "poly/geometry.h"
++#include "poly/nir/poly_nir.h"
++
++#define KK_POLYGON_POINT_MAX_USER_CLIP_PLANES 8
++#define KK_POLYGON_POINT_MAX_VERTICES 17
++#define KK_POLYGON_POINT_MAX_VIEWPORTS 16
++
++struct kk_polygon_point_viewport {
++   float x;
++   float y;
++   float width;
++   float height;
++   float min_depth;
++   float max_depth;
++};
++
++/*
++ * The generic poly geometry parameters must remain first.  The logical POINT
++ * stage accesses this block through nir_load_geometry_param_buffer_poly(), so a
++ * future backend can bind one address for both poly_nir_lower_gs and these
++ * driver-private rasterization inputs.
++ */
++struct kk_polygon_point_params {
++   struct poly_geometry_params poly;
++
++   struct kk_polygon_point_viewport viewports[KK_POLYGON_POINT_MAX_VIEWPORTS];
++
++   uint32_t cull_mode;
++   uint32_t front_face;
++   uint32_t depth_clip_enable;
++   uint32_t depth_clip_negative_one_to_one;
++   uint32_t provoking_vertex;
++};
++
++struct kk_polygon_point_key {
++   /* Logical inputs copied from the application VS/TES. */
++   uint64_t outputs;
++   nir_alu_type output_types[NUM_TOTAL_VARYING_SLOTS];
++   uint8_t output_components[NUM_TOTAL_VARYING_SLOTS];
++
++   /*
++    * Fragment interpolation qualifiers, component-granular so Component
++    * decorations sharing a location retain their own semantics. Bits are local
++    * component indices within output_components[location]. Anything in neither
++    * mask is smooth/perspective interpolation, except fixed-function/system
++    * slots which the builder handles explicitly.
++    */
++   uint8_t flat_components[NUM_TOTAL_VARYING_SLOTS];
++   uint8_t noperspective_components[NUM_TOTAL_VARYING_SLOTS];
++
++   uint8_t clip_distance_array_size;
++   uint8_t cull_distance_array_size;
++
++   /* Whether the final logical stream must carry the source primitive ID. */
++   bool primitive_id;
++};
++
++struct kk_polygon_point_lowered {
++   /* poly_nir_lower_gs mutates the synthetic GS in place. */
++   nir_shader *gs;
++   nir_shader *gs_count;
++   nir_shader *gs_copy;
++   nir_shader *pre_gs;
++   struct poly_gs_info info;
++};
++
++nir_shader *
++kk_nir_polygon_point(const nir_shader_compiler_options *options,
++                     const struct kk_polygon_point_key *key);
++
++bool
++kk_nir_polygon_point_lower(nir_shader *gs,
++                           struct kk_polygon_point_lowered *lowered);
+diff --git a/src/kosmickrisp/vulkan/kk_nir_polygon_point_test.c b/src/kosmickrisp/vulkan/kk_nir_polygon_point_test.c
+new file mode 100644
+index 000000000000..94969a5d3c5d
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_nir_polygon_point_test.c
+@@ -0,0 +1,128 @@
++/*
++ * Copyright 2026
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "kk_nir_polygon_point.h"
++
++#include "kosmickrisp/compiler/nir_to_msl.h"
++
++#include "compiler/glsl_types.h"
++
++#include <assert.h>
++
++struct kk_pp_test_seen {
++   bool emit;
++   bool primitive_id;
++   bool point_size;
++   bool polygon_face;
++};
++
++static void
++kk_pp_test_scan(const nir_shader *nir, struct kk_pp_test_seen *seen)
++{
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            switch (intr->intrinsic) {
++            case nir_intrinsic_emit_vertex:
++               seen->emit = true;
++               break;
++            case nir_intrinsic_load_primitive_id:
++               seen->primitive_id = true;
++               break;
++            case nir_intrinsic_store_output: {
++               nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
++               if (sem.location == VARYING_SLOT_PSIZ)
++                  seen->point_size = true;
++               else if (sem.location == VARYING_SLOT_FACE)
++                  seen->polygon_face = true;
++               break;
++            }
++            default:
++               break;
++            }
++         }
++      }
++   }
++}
++
++int
++main(void)
++{
++   glsl_type_singleton_init_or_ref();
++
++   struct kk_polygon_point_key key = {
++      .outputs = VARYING_BIT_POS | VARYING_BIT_CLIP_DIST0 |
++                 VARYING_BIT_VIEWPORT | BITFIELD64_BIT(VARYING_SLOT_VAR0),
++      .clip_distance_array_size = 1,
++      .cull_distance_array_size = 1,
++      .primitive_id = true,
++   };
++
++   key.output_types[VARYING_SLOT_POS] = nir_type_float32;
++   key.output_components[VARYING_SLOT_POS] = 4;
++
++   /*
++    * One location deliberately mixes all three interpolation modes. This
++    * guards the component-granular key contract used by Component decorations.
++    */
++   key.output_types[VARYING_SLOT_VAR0] = nir_type_float32;
++   key.output_components[VARYING_SLOT_VAR0] = 3;
++   key.noperspective_components[VARYING_SLOT_VAR0] = BITFIELD_BIT(1);
++   key.flat_components[VARYING_SLOT_VAR0] = BITFIELD_BIT(2);
++
++   /* Vulkan NIR compact layout: clip[0], then cull[0], in CLIP_DIST0. */
++   key.output_types[VARYING_SLOT_CLIP_DIST0] = nir_type_float32;
++   key.output_components[VARYING_SLOT_CLIP_DIST0] = 2;
++
++   key.output_types[VARYING_SLOT_VIEWPORT] = nir_type_uint32;
++   key.output_components[VARYING_SLOT_VIEWPORT] = 1;
++
++   nir_shader *gs = kk_nir_polygon_point(&kk_nir_options, &key);
++   assert(gs != NULL);
++   assert(gs->info.stage == MESA_SHADER_GEOMETRY);
++   assert(gs->info.gs.input_primitive == MESA_PRIM_TRIANGLES);
++   assert(gs->info.gs.output_primitive == MESA_PRIM_POINTS);
++   assert(gs->info.gs.vertices_in == 3);
++   assert(gs->info.gs.vertices_out == KK_POLYGON_POINT_MAX_VERTICES);
++   assert(gs->info.clip_distance_array_size == 1);
++   assert(gs->info.cull_distance_array_size == 1);
++   assert(gs->info.outputs_written & VARYING_BIT_PSIZ);
++   assert(gs->info.outputs_written & VARYING_BIT_FACE);
++   assert(gs->info.outputs_written & VARYING_BIT_PRIMITIVE_ID);
++
++   struct kk_pp_test_seen seen = {0};
++   kk_pp_test_scan(gs, &seen);
++   assert(seen.emit);
++   assert(seen.primitive_id);
++   assert(seen.point_size);
++   assert(seen.polygon_face);
++
++   struct kk_polygon_point_lowered lowered;
++   assert(kk_nir_polygon_point_lower(gs, &lowered));
++   assert(lowered.gs == gs);
++   assert(lowered.info.mode == MESA_PRIM_POINTS);
++   assert(lowered.info.shape == POLY_GS_SHAPE_DYNAMIC_INDEXED);
++   assert(lowered.info.max_indices == KK_POLYGON_POINT_MAX_VERTICES);
++   assert(lowered.gs_count != NULL);
++   assert(lowered.gs_copy != NULL);
++   assert(lowered.pre_gs != NULL);
++
++   nir_validate_shader(lowered.gs, "kk polygon point lowered gs");
++   nir_validate_shader(lowered.gs_count, "kk polygon point count");
++   nir_validate_shader(lowered.gs_copy, "kk polygon point raster copy");
++   nir_validate_shader(lowered.pre_gs, "kk polygon point pre-gs");
++
++   ralloc_free(lowered.gs_count);
++   ralloc_free(lowered.gs_copy);
++   ralloc_free(lowered.pre_gs);
++   ralloc_free(lowered.gs);
++
++   glsl_type_singleton_decref();
++   return 0;
++}
+diff --git a/src/kosmickrisp/vulkan/meson.build b/src/kosmickrisp/vulkan/meson.build
+index f82e80fd..35e6539a 100644
+--- a/src/kosmickrisp/vulkan/meson.build
++++ b/src/kosmickrisp/vulkan/meson.build
+@@ -88,6 +88,8 @@ kk_files = files(
+   'kk_image.c',
+   'kk_instance.h',
+   'kk_instance.c',
++  'kk_nir_polygon_point.h',
++  'kk_nir_polygon_point.c',
+   'kk_nir_lower_custom_border.c',
+   'kk_nir_lower_descriptors.c',
+   'kk_nir_lower_image_view_min_lod.c',
+@@ -141,6 +143,7 @@ kk_deps = [
+   idep_mtl_bridge,
+   idep_libkk,
+   idep_libkk_shaders_h,
++  idep_libpoly,
+ ]
+ 
+ libkk = static_library(
+@@ -155,9 +158,29 @@ libkk = static_library(
+     inc_src,
+   ],
+   dependencies : [kk_deps],
++  link_with : [libpoly_nir],
+   gnu_symbol_visibility : 'hidden',
+ )
+ 
++if with_tests
++  kk_nir_polygon_point_test = executable(
++    'kk_nir_polygon_point_test',
++    files(
++      'kk_nir_polygon_point.c',
++      'kk_nir_polygon_point_test.c',
++    ),
++    include_directories : [inc_include, inc_src],
++    dependencies : [idep_nir, idep_mesautil, idep_libpoly],
++    link_with : [libpoly_nir],
++  )
++
++  test(
++    'kk_nir_polygon_point',
++    kk_nir_polygon_point_test,
++    suite : ['kosmickrisp'],
++  )
++endif
++
+ # Happens with macOS ld linker:
+ # "-Wl,-undefined,dynamic_lookup" required, otherwise, linker will complain about undefined symbols
+ libvulkan_kosmickrisp = shared_library(

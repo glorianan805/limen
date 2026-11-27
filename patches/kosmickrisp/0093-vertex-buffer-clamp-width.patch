@@ -1,0 +1,28 @@
+Generated-by: LLM
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -951,11 +951,11 @@
+ 
+ static inline uint32_t
+ kk_calculate_vbo_clamp(uint64_t vbuf, uint64_t sink, enum pipe_format format,
+-                       uint32_t size_B, uint32_t stride_B, uint32_t offset_B,
++                       uint64_t size_B, uint32_t stride_B, uint32_t offset_B,
+                        uint64_t *vbuf_out)
+ {
+    unsigned elsize_B = util_format_get_blocksize(format);
+-   unsigned subtracted_B = offset_B + elsize_B;
++   uint64_t subtracted_B = (uint64_t)offset_B + elsize_B;
+ 
+    /* If at least one index is valid, determine the max. Otherwise, direct reads
+     * to zero.
+@@ -965,7 +965,7 @@
+ 
+       /* If stride is zero, do not clamp, everything is valid. */
+       if (stride_B)
+-         return ((size_B - subtracted_B) / stride_B);
++         return MIN2((size_B - subtracted_B) / stride_B, UINT32_MAX);
+       else
+          return UINT32_MAX;
+    } else {

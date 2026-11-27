@@ -1,0 +1,499 @@
+#!/usr/bin/python3
+"""Small guest controls for devices Limen actually provides."""
+
+from __future__ import annotations
+
+import fcntl
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import threading
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import Gdk, GLib, Gtk, GtkLayerShell  # noqa: E402
+
+
+def command(*args: str) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(args, text=True, capture_output=True, timeout=3, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return subprocess.CompletedProcess(args, 1, "", str(error))
+
+
+def mixer_level() -> int | None:
+    result = command("/usr/local/bin/limen-volume", "get")
+    if result.returncode == 0 and result.stdout.strip().isdigit():
+        return max(0, min(100, int(result.stdout.strip())))
+    return None
+
+
+def brightness_level() -> int | None:
+    result = command("/usr/local/bin/limen-display-dimmer", "--get")
+    value = result.stdout.strip()
+    if result.returncode == 0 and value.isdigit() and 20 <= int(value) <= 100:
+        return int(value)
+    return None
+
+
+class QuickSettings(Gtk.Window):
+    def __init__(self, standalone: bool = False) -> None:
+        super().__init__(title="Settings" if standalone else "Quick Settings")
+        self.standalone = standalone
+        screen = Gdk.Screen.get_default()
+        visual = screen.get_rgba_visual()
+        if visual is not None:
+            self.set_visual(visual)
+        monitor = screen.get_primary_monitor()
+        self.bounds = screen.get_monitor_geometry(monitor if monitor >= 0 else 0)
+        self.compact = self.bounds.height <= 500
+        self.set_name("limen-quick-settings")
+        self.set_decorated(standalone)
+        self.set_resizable(standalone)
+        self.set_keep_above(not standalone)
+        self.set_skip_taskbar_hint(not standalone)
+        if standalone:
+            self.set_position(Gtk.WindowPosition.CENTER)
+        else:
+            self.set_type_hint(Gdk.WindowTypeHint.UTILITY)
+        self.wayland = os.environ.get("XDG_SESSION_TYPE") == "wayland"
+        if self.wayland and not standalone:
+            GtkLayerShell.init_for_window(self)
+            GtkLayerShell.set_layer(self, GtkLayerShell.Layer.OVERLAY)
+            GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.TOP, True)
+            GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.RIGHT, True)
+            GtkLayerShell.set_margin(self, GtkLayerShell.Edge.TOP, 6)
+            GtkLayerShell.set_margin(self, GtkLayerShell.Edge.RIGHT, 8)
+            GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.ON_DEMAND)
+            GtkLayerShell.set_exclusive_zone(self, 0)
+        if standalone:
+            self.set_default_size(min(620, self.bounds.width - 40),
+                                  min(550, self.bounds.height - 80))
+        else:
+            self.set_default_size(min(380, self.bounds.width - 24), -1)
+        self.connect("key-press-event", self.on_key)
+        if not standalone:
+            self.connect("focus-out-event", self.on_focus_out)
+        self.connect("destroy", self.on_destroy)
+        self.controls_closed = False
+        self.controls_refreshing = False
+        self.controls_refresh_timeout = 0
+        self.control_revisions = {"volume": 0, "brightness": 0}
+        self.control_drags = {"volume": False, "brightness": False}
+        self.volume_timeout = 0
+        self.brightness_timeout = 0
+        self.last_nonzero_volume = 75
+
+        css = Gtk.CssProvider()
+        css.load_from_data(b"""
+            #limen-quick-settings { background: transparent; }
+            #limen-quick-settings.standalone { background: #172234; }
+            #limen-quick-settings .panel { background: rgba(24, 34, 51, 0.97);
+                border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 14px; }
+            #limen-quick-settings.standalone .panel { border: 0; border-radius: 0; }
+            #limen-quick-settings label { color: #f0f4fa; }
+            #limen-quick-settings .title { font-size: 16px; font-weight: bold; }
+            #limen-quick-settings .section-title { font-size: 13px; font-weight: bold; }
+            #limen-quick-settings .secondary { color: #a9b8cb; font-size: 12px; }
+            #limen-quick-settings .card { background: rgba(255, 255, 255, 0.06);
+                                        border-radius: 11px; padding: 10px 12px; }
+            #limen-quick-settings .value { color: #c9d6e6; font-size: 12px;
+                                          font-feature-settings: "tnum"; }
+            #limen-quick-settings .badge { background: #3b6ea5; border-radius: 16px;
+                                         min-width: 32px; min-height: 32px; }
+            #limen-quick-settings .badge.off { background: #44536a; }
+            #limen-quick-settings .badge image { color: #ffffff; }
+            #limen-quick-settings button { background: transparent; color: #dceafa;
+                                            box-shadow: none; text-shadow: none;
+                                            border: 1px solid transparent;
+                                            border-radius: 8px; padding: 5px 9px; }
+            #limen-quick-settings button:hover { background: rgba(255, 255, 255, 0.10); }
+            #limen-quick-settings button:focus { border-color: #91bfea; }
+            #limen-quick-settings button.icon { padding: 4px; border-radius: 16px;
+                                                min-width: 24px; min-height: 24px; }
+            #limen-quick-settings button.icon:checked { background: #723d4b; }
+            #limen-quick-settings button.destructive-action { background: #9b3b4f;
+                                                              color: #ffffff; }
+            #limen-quick-settings button.destructive-action:hover { background: #b2465d; }
+            #limen-quick-settings scale { padding: 8px 0; }
+            #limen-quick-settings scale trough { background: #394a60;
+                                                   border-radius: 6px; min-height: 6px; }
+            #limen-quick-settings scale highlight { background: #55a9e9;
+                                                     border-radius: 6px; }
+            #limen-quick-settings scale slider { background: #e6f2ff;
+                border: 1px solid #172234; border-radius: 50%;
+                min-width: 16px; min-height: 16px; box-shadow: none; }
+            #limen-quick-settings.compact .card { padding: 6px 10px; }
+        """)
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        if self.compact:
+            self.get_style_context().add_class("compact")
+        if standalone:
+            self.get_style_context().add_class("standalone")
+        gap = 8 if self.compact else 10
+        frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        frame.get_style_context().add_class("panel")
+        self.add(frame)
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=gap)
+        outer.set_border_width(10 if self.compact else 14)
+        frame.pack_start(outer, True, True, 0)
+        if standalone:
+            heading = Gtk.Label(label="Settings", xalign=0)
+            heading.get_style_context().add_class("title")
+            outer.pack_start(heading, False, False, 0)
+        else:
+            # Esc and a click elsewhere also close the pop-over.
+            header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            heading = Gtk.Label(label="Quick Settings", xalign=0)
+            heading.get_style_context().add_class("section-title")
+            header.pack_start(heading, True, True, 0)
+            close = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.MENU)
+            close.get_style_context().add_class("icon")
+            close.set_relief(Gtk.ReliefStyle.NONE)
+            close.set_tooltip_text("Close")
+            close.get_accessible().set_name("Close")
+            close.connect("clicked", lambda _button: self.destroy())
+            header.pack_end(close, False, False, 0)
+            outer.pack_start(header, False, False, 0)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_shadow_type(Gtk.ShadowType.NONE)
+        scroll.set_propagate_natural_height(True)
+        scroll.set_max_content_height(max(150, self.bounds.height - (90 if self.compact else 120)))
+        outer.pack_start(scroll, True, True, 0)
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=gap)
+        scroll.add(body)
+
+        # Network: one row, the address inline instead of behind a toggle.
+        addresses = command("/usr/bin/ip", "-br", "address", "show", "eth0").stdout
+        route = command("/usr/bin/ip", "route", "show", "default").stdout
+        connected = " UP " in f" {addresses} " and bool(route.strip())
+        address = re.search(r"\b(?:\d{1,3}\.){3}\d{1,3}(?:/\d+)?\b", addresses)
+        network_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        network_card.get_style_context().add_class("card")
+        body.pack_start(network_card, False, False, 0)
+        network_card.pack_start(self.badge(
+            "network-wired-symbolic" if connected else "network-offline-symbolic", connected),
+            False, False, 0)
+        network_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        network_text.set_valign(Gtk.Align.CENTER)
+        network_card.pack_start(network_text, True, True, 0)
+        title = Gtk.Label(label="Internet" if connected else "Offline", xalign=0)
+        title.get_style_context().add_class("section-title")
+        network_text.pack_start(title, False, False, 0)
+        detail = (f"Connected · {address.group().split('/')[0]}" if connected and address
+                  else "Connected" if connected else "No network connection")
+        note = Gtk.Label(label=detail, xalign=0)
+        note.get_style_context().add_class("secondary")
+        network_text.pack_start(note, False, False, 0)
+
+        sound = self.control_card(body, "Sound")
+        self.mute = Gtk.ToggleButton()
+        self.mute.get_style_context().add_class("icon")
+        self.mute.set_relief(Gtk.ReliefStyle.NONE)
+        self.mute.get_accessible().set_name("Mute")
+        self.mute.set_tooltip_text("Mute")
+        self.mute_icon = Gtk.Image.new_from_icon_name("audio-volume-high-symbolic",
+                                                      Gtk.IconSize.BUTTON)
+        self.mute.add(self.mute_icon)
+        self.volume_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        self.volume_value = self.slider_row(sound, self.mute, self.volume_scale, "Volume")
+        level = mixer_level()
+        self.volume_scale.set_sensitive(level is not None)
+        self.mute.set_sensitive(level is not None)
+        self.volume_scale.set_value(level or 0)
+        self.volume_value.set_text(f"{level}%" if level is not None else "Unavailable")
+        self.mute.set_active(level == 0)
+        if level and level > 0:
+            self.last_nonzero_volume = level
+        self.update_mute_icon(self.mute)
+        self.volume_handler = self.volume_scale.connect("value-changed", self.volume_changed)
+        self.mute_handler = self.mute.connect("toggled", self.mute_changed)
+        # Separate from mute_handler, which refreshes block; the icon follows always.
+        self.mute.connect("toggled", self.update_mute_icon)
+        self.watch_drag(self.volume_scale, "volume")
+
+        display = self.control_card(body, "Brightness")
+        sun = Gtk.Image.new_from_icon_name("display-brightness-symbolic", Gtk.IconSize.BUTTON)
+        sun.set_size_request(34, -1)
+        self.brightness_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 20, 100, 1)
+        self.brightness_value = self.slider_row(display, sun, self.brightness_scale,
+                                                "Brightness")
+        brightness = brightness_level()
+        self.brightness_scale.set_sensitive(brightness is not None)
+        self.brightness_scale.set_value(brightness if brightness is not None else 100)
+        self.brightness_value.set_text(f"{brightness}%" if brightness is not None else "Unavailable")
+        self.brightness_handler = self.brightness_scale.connect(
+            "value-changed", self.brightness_changed)
+        self.watch_drag(self.brightness_scale, "brightness")
+
+        # Power stays last and asks once, in place.
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        body.pack_start(footer, False, False, 0)
+        power = Gtk.Button()
+        power_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        power_box.pack_start(Gtk.Image.new_from_icon_name("system-shutdown-symbolic",
+                                                          Gtk.IconSize.BUTTON), False, False, 0)
+        power_box.pack_start(Gtk.Label(label="Shut Down…"), False, False, 0)
+        power.add(power_box)
+        power.set_tooltip_text("Shut Down Limen")
+        power.connect("clicked", self.confirm_shutdown)
+        footer.pack_end(power, False, False, 0)
+        self.power_button = power
+        self.shutdown_confirmation = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.shutdown_confirmation.get_style_context().add_class("card")
+        self.shutdown_confirmation.set_no_show_all(True)
+        self.shutdown_confirmation.pack_start(Gtk.Label(label="Shut down Limen?", xalign=0),
+                                              False, False, 0)
+        warning = Gtk.Label(label="Open apps will quit.", xalign=0)
+        warning.get_style_context().add_class("secondary")
+        self.shutdown_confirmation.pack_start(warning, False, False, 0)
+        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.shutdown_confirmation.pack_start(actions, False, False, 0)
+        cancel = Gtk.Button(label="Cancel")
+        cancel.connect("clicked", self.cancel_shutdown)
+        actions.pack_start(cancel, True, True, 0)
+        shutdown = Gtk.Button(label="Shut Down")
+        shutdown.get_style_context().add_class("destructive-action")
+        shutdown.connect("clicked", self.shutdown)
+        actions.pack_start(shutdown, True, True, 0)
+        body.pack_start(self.shutdown_confirmation, False, False, 0)
+        self.controls_refresh_timeout = GLib.timeout_add_seconds(1, self.refresh_controls)
+
+    def watch_drag(self, scale: Gtk.Scale, name: str) -> None:
+        scale.connect("button-press-event", lambda *_: self.control_drag(name, True))
+        scale.connect("button-release-event", lambda *_: self.control_drag(name, False))
+        scale.connect("grab-broken-event", lambda *_: self.control_drag(name, False))
+
+    def control_drag(self, name: str, active: bool) -> bool:
+        self.control_drags[name] = active
+        return False
+
+    def refresh_controls(self) -> bool:
+        if self.controls_closed:
+            return False
+        if self.controls_refreshing:
+            return True
+        self.controls_refreshing = True
+        revisions = {
+            name: revision if not getattr(self, f"{name}_timeout")
+            and not self.control_drags[name] else -1
+            for name, revision in self.control_revisions.items()
+        }
+
+        def read_controls() -> None:
+            # Helpers have bounded timeouts. Keep slow/disconnected guest
+            # services off GTK's event loop, with at most one sample in flight.
+            values = {"volume": mixer_level(), "brightness": brightness_level()}
+            GLib.idle_add(self.show_controls, revisions, values)
+
+        threading.Thread(target=read_controls, daemon=True).start()
+        return True
+
+    def show_controls(self, revisions: dict[str, int], values: dict[str, int | None]) -> bool:
+        self.controls_refreshing = False
+        if self.controls_closed:
+            return False
+        for name, value in values.items():
+            # A read begun before the player's edit must not undo that edit.
+            # Holding a slider still also counts as editing.
+            if (revisions[name] != self.control_revisions[name]
+                    or getattr(self, f"{name}_timeout") or self.control_drags[name]):
+                continue
+            scale = getattr(self, f"{name}_scale")
+            handler = getattr(self, f"{name}_handler")
+            scale.set_sensitive(value is not None)
+            getattr(self, f"{name}_value").set_text(
+                f"{value}%" if value is not None else "Unavailable")
+            if value is not None:
+                scale.handler_block(handler)
+                scale.set_value(value)
+                scale.handler_unblock(handler)
+            if name == "volume":
+                self.mute.set_sensitive(value is not None)
+                if value is not None:
+                    self.mute.handler_block(self.mute_handler)
+                    self.mute.set_active(value == 0)
+                    self.mute.handler_unblock(self.mute_handler)
+                    if value > 0:
+                        self.last_nonzero_volume = value
+        return False
+
+    def on_destroy(self, *_args: object) -> None:
+        self.controls_closed = True
+        for name in ("controls_refresh_timeout", "volume_timeout", "brightness_timeout"):
+            source = getattr(self, name)
+            if source:
+                GLib.source_remove(source)
+                setattr(self, name, 0)
+        Gtk.main_quit()
+
+    def control_card(self, body: Gtk.Box, title: str) -> Gtk.Box:
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        card.get_style_context().add_class("card")
+        body.pack_start(card, False, False, 0)
+        label = Gtk.Label(label=title, xalign=0)
+        label.get_style_context().add_class("section-title")
+        card.pack_start(label, False, False, 0)
+        return card
+
+    def slider_row(self, card: Gtk.Box, leading: Gtk.Widget, scale: Gtk.Scale,
+                   name: str) -> Gtk.Label:
+        """Icon, slider and value on one line; every card aligns the same way."""
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        card.pack_start(row, False, False, 0)
+        row.pack_start(leading, False, False, 0)
+        scale.set_digits(0)
+        scale.set_draw_value(False)
+        scale.get_accessible().set_name(name)
+        row.pack_start(scale, True, True, 0)
+        value = Gtk.Label(xalign=1)
+        value.set_width_chars(5)
+        value.get_style_context().add_class("value")
+        row.pack_start(value, False, False, 0)
+        return value
+
+    @staticmethod
+    def badge(icon: str, active: bool) -> Gtk.Widget:
+        holder = Gtk.Box()
+        holder.get_style_context().add_class("badge")
+        if not active:
+            holder.get_style_context().add_class("off")
+        holder.set_valign(Gtk.Align.CENTER)
+        image = Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.BUTTON)
+        holder.set_halign(Gtk.Align.CENTER)
+        holder.pack_start(image, True, True, 0)
+        return holder
+
+    def update_mute_icon(self, button: Gtk.ToggleButton) -> None:
+        muted = button.get_active()
+        self.mute_icon.set_from_icon_name(
+            "audio-volume-muted-symbolic" if muted else "audio-volume-high-symbolic",
+            Gtk.IconSize.BUTTON)
+        button.set_tooltip_text("Unmute" if muted else "Mute")
+
+    def on_key(self, _window: Gtk.Window, event: Gdk.EventKey) -> bool:
+        if event.keyval == Gdk.KEY_Escape:
+            self.destroy()
+            return True
+        return False
+
+    def on_focus_out(self, *_args: object) -> bool:
+        GLib.idle_add(self.destroy)
+        return False
+
+    def volume_changed(self, scale: Gtk.Scale) -> None:
+        self.control_revisions["volume"] += 1
+        if self.volume_timeout:
+            GLib.source_remove(self.volume_timeout)
+        level = int(scale.get_value())
+        self.volume_value.set_text(f"{level}%")
+        self.mute.handler_block(self.mute_handler)
+        self.mute.set_active(level == 0)
+        self.mute.handler_unblock(self.mute_handler)
+        if level > 0:
+            self.last_nonzero_volume = level
+        self.volume_timeout = GLib.timeout_add(120, self.apply_volume, level)
+
+    def apply_volume(self, level: int) -> bool:
+        self.volume_timeout = 0
+        result = command("/usr/local/bin/limen-volume", "set", str(level))
+        if result.returncode != 0:
+            self.volume_scale.set_sensitive(False)
+            self.mute.set_sensitive(False)
+            self.volume_value.set_text("Unavailable")
+        return False
+
+    def mute_changed(self, button: Gtk.ToggleButton) -> None:
+        value = 0 if button.get_active() else self.last_nonzero_volume
+        self.volume_scale.set_value(value)
+
+    def brightness_changed(self, scale: Gtk.Scale) -> None:
+        self.control_revisions["brightness"] += 1
+        self.brightness_value.set_text(f"{int(scale.get_value())}%")
+        if self.brightness_timeout:
+            GLib.source_remove(self.brightness_timeout)
+        self.brightness_timeout = GLib.timeout_add(120, self.apply_brightness, int(scale.get_value()))
+
+    def apply_brightness(self, level: int) -> bool:
+        self.brightness_timeout = 0
+        result = command("/usr/local/bin/limen-display-dimmer", "--set", str(level))
+        if result.returncode != 0:
+            self.brightness_scale.set_sensitive(False)
+            self.brightness_value.set_text("Unavailable")
+        return False
+
+    def confirm_shutdown(self, _button: Gtk.Button) -> None:
+        self.power_button.hide()
+        self.shutdown_confirmation.set_no_show_all(False)
+        self.shutdown_confirmation.show_all()
+
+    def cancel_shutdown(self, _button: Gtk.Button) -> None:
+        self.shutdown_confirmation.hide()
+        self.shutdown_confirmation.set_no_show_all(True)
+        self.power_button.show()
+
+    def shutdown(self, _button: Gtk.Button) -> None:
+        # Steam may need up to 30 seconds to finish writes. The generic
+        # settings command helper has a three-second timeout.
+        subprocess.Popen(["/usr/local/bin/limen-shutdown"], stdin=subprocess.DEVNULL)
+        self.destroy()
+
+
+def main() -> None:
+    if len(sys.argv) == 4 and sys.argv[1] == "--confirm":
+        dialog = Gtk.MessageDialog(message_type=Gtk.MessageType.QUESTION,
+                                   buttons=Gtk.ButtonsType.NONE, text=sys.argv[2])
+        dialog.format_secondary_text(sys.argv[3])
+        dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dialog.add_button("Restart Steam", Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.CANCEL)
+        response = dialog.run()
+        dialog.destroy()
+        raise SystemExit(0 if response == Gtk.ResponseType.OK else 1)
+    if len(sys.argv) == 4 and sys.argv[1] in ("--error", "--info"):
+        kind = Gtk.MessageType.ERROR if sys.argv[1] == "--error" else Gtk.MessageType.INFO
+        dialog = Gtk.MessageDialog(message_type=kind, buttons=Gtk.ButtonsType.CLOSE,
+                                   text=sys.argv[2])
+        dialog.format_secondary_text(sys.argv[3])
+        dialog.set_focus_on_map(False)
+        dialog.run()
+        dialog.destroy()
+        return
+    if len(sys.argv) > 2 or (len(sys.argv) == 2 and sys.argv[1] != "--window"):
+        raise SystemExit("usage: limen-quick-settings [--window|--error|--info|--confirm TITLE MESSAGE]")
+    standalone = len(sys.argv) == 2
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/tmp/limen-{os.getuid()}"))
+    runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_name = "limen-settings-window.lock" if standalone else "limen-quick-settings.lock"
+    with (runtime / lock_name).open("w", encoding="ascii") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        window = QuickSettings(standalone=standalone)
+        window.show_all()
+        bounds = window.bounds
+        if not window.wayland and not standalone:
+            window.move(bounds.x + bounds.width - window.get_allocated_width() - 12,
+                        bounds.y + 30)
+        window.present()
+        if not standalone:
+            window.set_focus(None)  # No focus ring on the close button at open.
+        Gtk.main()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError) as error:
+        print(f"Limen quick settings failed: {error}", file=sys.stderr)
+        raise SystemExit(1) from error

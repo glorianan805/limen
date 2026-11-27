@@ -1,0 +1,32 @@
+[package]
+name = "limen-render-sandbox"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+# Applies a deny-by-default Seatbelt profile, then execs the real
+# virgl_render_server. Its workers inherit the sandbox.
+[[bin]]
+name = "limen-render-sandbox"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+# The Seatbelt FFI is isolated in src/macos.rs.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"

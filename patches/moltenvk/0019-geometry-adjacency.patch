@@ -1,0 +1,339 @@
+Local UTM mesh-lowering adjacency and scalar input correction.
+
+Upstream checked 2026-10-06: Khronos main fae55a18779ee59da2cc5373a367a0282779c171
+has no geometry path; UTM main 8961682137e3db280100bb7b2b2645153610e560.
+PRs 2786 and 2812 remain drafts; their draw counts still reduce Vulkan
+adjacency to ordinary Metal primitives. Review/discussions were read.
+https://github.com/KhronosGroup/MoltenVK/pull/2812
+
+Keep full adjacency payloads and Vulkan primitive assembly. Triangle-strip
+neighbor ordering follows Vulkan assembly, cross-checked against native
+CTS rrPrimitiveAssembler.hpp. Append topology enum values to preserve
+existing archive ordinals. Pass PrimitiveId as a scalar argument rather
+than indexing it as a per-vertex payload array.
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -1932,6 +1932,12 @@
+ 
+ static int vertex_count_in_primitive(CompilerMSL::Options::PrimitiveTopology top)
+ {
++	if (top == CompilerMSL::Options::PrimitiveTopology::LinesAdjacency ||
++	    top == CompilerMSL::Options::PrimitiveTopology::LineStripAdjacency)
++		return 4;
++	if (top == CompilerMSL::Options::PrimitiveTopology::TrianglesAdjacency ||
++	    top == CompilerMSL::Options::PrimitiveTopology::TriangleStripAdjacency)
++		return 6;
+ 	if (top == CompilerMSL::Options::PrimitiveTopology::TriangleStrip)
+ 		return 3;
+ 	else if (top == CompilerMSL::Options::PrimitiveTopology::Triangles)
+@@ -2002,11 +2008,11 @@
+ 	if (execution.flags.get(ExecutionModeInputLines))
+ 		return 2;
+ 	if (execution.flags.get(ExecutionModeInputLinesAdjacency))
+-		return 2;
++		return 4;
+ 	if (execution.flags.get(ExecutionModeTriangles))
+ 		return 3;
+ 	if (execution.flags.get(ExecutionModeInputTrianglesAdjacency))
+-		return 3;
++		return 6;
+ 
+ 	return 1;
+ }
+@@ -2059,6 +2065,7 @@
+ 		statement("int32_t indexSize;");
+ 		statement("int64_t indexBuffer;");
+ 		statement("uint8_t topoStrip;");
++		statement("uint32_t vertexCount;");
+ 
+ 		end_scope(";");
+ 
+@@ -2104,20 +2111,57 @@
+ 		}
+ 		else if (msl_options.input_primitive_type == Options::PrimitiveTopology::Triangles)
+ 		{
+-			statement("int startingIndex = positionInGrid.x;");
+-			statement("if (drawInfo->topoStrip) startingIndex *= 3;");
++			statement("int startingIndex = positionInGrid.x * 3;");
+ 			statement("int vertexCount = 3;");
+ 		}
+ 		else if (msl_options.input_primitive_type == Options::PrimitiveTopology::Lines)
+ 		{
+-			statement("int startingIndex = positionInGrid.x;");
+-			statement("if (drawInfo->topoStrip) startingIndex *= 2;");
++			statement("int startingIndex = positionInGrid.x * 2;");
+ 			statement("int vertexCount = 2;");
+ 		}
+ 		else if (msl_options.input_primitive_type == Options::PrimitiveTopology::LineStrip)
+ 		{
+ 			statement("int startingIndex = positionInGrid.x;");
+ 			statement("int vertexCount = 2;");
++		}
++		else if (msl_options.input_primitive_type == Options::PrimitiveTopology::LinesAdjacency)
++		{
++			statement("int startingIndex = positionInGrid.x * 4;");
++			statement("int vertexCount = 4;");
++		}
++		else if (msl_options.input_primitive_type == Options::PrimitiveTopology::LineStripAdjacency)
++		{
++			statement("int startingIndex = positionInGrid.x;");
++			statement("int vertexCount = 4;");
++		}
++		else if (msl_options.input_primitive_type == Options::PrimitiveTopology::TrianglesAdjacency)
++		{
++			statement("int startingIndex = positionInGrid.x * 6;");
++			statement("int vertexCount = 6;");
++		}
++		else if (msl_options.input_primitive_type == Options::PrimitiveTopology::TriangleStripAdjacency)
++		{
++			statement("int startingIndex = positionInGrid.x * 2;");
++			statement("int vertexCount = 6;");
++			statement("uint inputIndices[6];");
++			statement("uint primitive = positionInGrid.x;");
++			statement("uint primitiveCount = (drawInfo->vertexCount - 4) / 2;");
++			statement("if (primitive == 0)");
++			begin_scope();
++			statement("inputIndices[0] = 0; inputIndices[1] = 1; inputIndices[2] = 2;");
++			statement("inputIndices[3] = primitiveCount == 1 ? 5 : 6;");
++			statement("inputIndices[4] = 4; inputIndices[5] = 3;");
++			end_scope();
++			statement("else");
++			begin_scope();
++			statement("uint nextAdjacent = primitive + 1 == primitiveCount ? 2 * primitive + 5 : 2 * primitive + 6;");
++			statement("inputIndices[0] = 2 * primitive + ((primitive & 1) ? 2 : 0);");
++			statement("inputIndices[1] = 2 * primitive - 2;");
++			statement("inputIndices[2] = 2 * primitive + ((primitive & 1) ? 0 : 2);");
++			statement("inputIndices[3] = (primitive & 1) ? 2 * primitive + 3 : nextAdjacent;");
++			statement("inputIndices[4] = 2 * primitive + 4;");
++			statement("inputIndices[5] = (primitive & 1) ? nextAdjacent : 2 * primitive + 3;");
++			end_scope();
+ 		}
+ 		else if (msl_options.input_primitive_type == Options::PrimitiveTopology::Points)
+ 		{
+@@ -2134,30 +2178,34 @@
+ 		statement("for (int i = 0; i < vertexCount; ++i)");
+ 		begin_scope();
+ 		statement("uint vertexIndex;");
++		if (msl_options.input_primitive_type == Options::PrimitiveTopology::TriangleStripAdjacency)
++			statement("uint inputIndex = inputIndices[i];");
++		else
++			statement("uint inputIndex = startingIndex + i;");
+ 
+ 		statement("if (drawInfo->indexed)");
+ 		begin_scope();
+ 
+ 		statement(R"END(
+ 		if (drawInfo->indexSize == 1) {
+-			vertexIndex = ((constant uchar *)drawInfo->indexBuffer)[startingIndex + i];
++			vertexIndex = ((constant uchar *)drawInfo->indexBuffer)[inputIndex];
+ 			if (vertexIndex == 0xff) {
+ 				return;
+ 			}
+ 		} else if (drawInfo->indexSize == 2) {
+-			vertexIndex = ((constant ushort *)drawInfo->indexBuffer)[startingIndex + i];
++			vertexIndex = ((constant ushort *)drawInfo->indexBuffer)[inputIndex];
+ 			if (vertexIndex == 0xffff) {
+ 				return;
+ 			}
+ 		} else {
+-			vertexIndex = ((constant uint *)drawInfo->indexBuffer)[startingIndex + i];
++			vertexIndex = ((constant uint *)drawInfo->indexBuffer)[inputIndex];
+ 			if (vertexIndex == 0xffffffff) {
+ 				return;
+ 			}
+ 		})END");
+ 
+ 		end_scope();
+-		statement("else vertexIndex = startingIndex + i;");
++		statement("else vertexIndex = inputIndex;");
+ 
+ 		if (stage_in_var_id)
+ 		{
+@@ -2398,6 +2446,9 @@
+ 			if (is_hidden_variable(var, true))
+ 				return;
+ 
++			// Scalar builtins are function arguments, not per-vertex payload arrays.
++			if (is_builtin_variable(var) && get_variable_data_type(var).basetype != SPIRType::Struct)
++				return;
+ 			statement("if (i < sizeof(", name, ") / sizeof(", name, "[0]))");
+ 			statement("\t", name, "[i] = out.", name, ";");
+ 		});
+@@ -2425,6 +2476,14 @@
+ 
+ 		for (auto &resource : resources)
+ 			statement(", ", resource.name);
++		ir.for_each_typed_id<SPIRVariable>([&](uint32_t id, SPIRVariable &var) {
++			if (var.storage != StorageClassInput || !is_builtin_variable(var) ||
++			    !interface_variable_exists_in_entry_point(id))
++				return;
++			auto builtin = BuiltIn(get_decoration(id, DecorationBuiltIn));
++			if (active_input_builtins.get(builtin) && builtin == BuiltInPrimitiveId)
++				statement(", payload.primitiveIndex");
++		});
+ 
+ 		statement(");");
+ 		end_scope();
+diff --git a/External/SPIRV-Cross/spirv_msl.hpp b/External/SPIRV-Cross/spirv_msl.hpp
+--- a/External/SPIRV-Cross/spirv_msl.hpp
++++ b/External/SPIRV-Cross/spirv_msl.hpp
+@@ -551,7 +551,8 @@
+ 
+ 		enum class PrimitiveTopology
+ 		{
+-			Triangles, TriangleStrip, Lines, LineStrip, Points
++			Triangles, TriangleStrip, Lines, LineStrip, Points,
++			LinesAdjacency, LineStripAdjacency, TrianglesAdjacency, TriangleStripAdjacency
+ 		} input_primitive_type;
+ 
+ 		// If set, manual fixups of gradient vectors for cube texture lookups will be performed.
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -1780,6 +1780,21 @@
+ 
+ #if MVK_XCODE_14
+ 
++static CompilerMSL::Options::PrimitiveTopology meshInputTopology(VkPrimitiveTopology topology) {
++	using Topology = CompilerMSL::Options::PrimitiveTopology;
++	switch (topology) {
++		case VK_PRIMITIVE_TOPOLOGY_LINE_LIST: return Topology::Lines;
++		case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP: return Topology::LineStrip;
++		case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY: return Topology::LinesAdjacency;
++		case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY: return Topology::LineStripAdjacency;
++		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY: return Topology::TrianglesAdjacency;
++		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY: return Topology::TriangleStripAdjacency;
++		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP: return Topology::TriangleStrip;
++		case VK_PRIMITIVE_TOPOLOGY_POINT_LIST: return Topology::Points;
++		default: return Topology::Triangles;
++	}
++}
++
+ bool MVKGraphicsPipeline::addVertexShaderToPipeline(MTLMeshRenderPipelineDescriptor* plDesc,
+                                                     const VkGraphicsPipelineCreateInfo* pCreateInfo,
+                                                     SPIRVToMSLConversionConfiguration& shaderConfig,
+@@ -1800,15 +1815,7 @@
+ 	shaderConfig.options.mslOptions.robust_buffer_access2 = shouldEnableRobustBufferAccess2(this, pCreateInfo, pVertexSS);
+ 	shaderConfig.options.mslOptions.robust_image_access2 = shouldEnableRobustImageAccess2(this, pCreateInfo, pVertexSS);
+ 
+-	auto mtlPrimitiveType = mvkMTLPrimitiveTypeFromVkPrimitiveTopology(_vkPrimitiveTopology);
+-	if (mtlPrimitiveType == MTLPrimitiveTypeTriangleStrip)
+-		shaderConfig.options.mslOptions.input_primitive_type = CompilerMSL::Options::PrimitiveTopology::TriangleStrip;
+-	else if (mtlPrimitiveType == MTLPrimitiveTypeTriangle)
+-		shaderConfig.options.mslOptions.input_primitive_type = CompilerMSL::Options::PrimitiveTopology::Triangles;
+-	else if (mtlPrimitiveType == MTLPrimitiveTypePoint)
+-		shaderConfig.options.mslOptions.input_primitive_type = CompilerMSL::Options::PrimitiveTopology::Points;
+-	else
+-		reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "Unsupported topology: %lu", mtlPrimitiveType);
++	shaderConfig.options.mslOptions.input_primitive_type = meshInputTopology(_vkPrimitiveTopology);
+ 
+ 	addVertexInputToShaderConversionConfig(shaderConfig, pCreateInfo);
+ 
+@@ -1845,15 +1852,7 @@
+ 	shaderConfig.options.mslOptions.robust_buffer_access2 = shouldEnableRobustBufferAccess2(this, pCreateInfo, pGeometrySS);
+ 	shaderConfig.options.mslOptions.robust_image_access2 = shouldEnableRobustImageAccess2(this, pCreateInfo, pGeometrySS);
+ 
+-	auto mtlPrimitiveType = mvkMTLPrimitiveTypeFromVkPrimitiveTopology(_vkPrimitiveTopology);
+-	if (mtlPrimitiveType == MTLPrimitiveTypeTriangleStrip)
+-		shaderConfig.options.mslOptions.input_primitive_type = CompilerMSL::Options::PrimitiveTopology::TriangleStrip;
+-	else if (mtlPrimitiveType == MTLPrimitiveTypeTriangle)
+-		shaderConfig.options.mslOptions.input_primitive_type = CompilerMSL::Options::PrimitiveTopology::Triangles;
+-	else if (mtlPrimitiveType == MTLPrimitiveTypePoint)
+-		shaderConfig.options.mslOptions.input_primitive_type = CompilerMSL::Options::PrimitiveTopology::Points;
+-	else
+-		reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "Unsupported topology: %lu", mtlPrimitiveType);
++	shaderConfig.options.mslOptions.input_primitive_type = meshInputTopology(_vkPrimitiveTopology);
+ 
+ 	addPrevStageOutputToShaderConversionConfig(shaderConfig, vertexOutputs);
+ 	// The vertex conversion used geometry inputs as its requested outputs. The
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+@@ -165,7 +165,23 @@
+ 	int32_t indexSize;
+ 	uint64_t indexBuffer;
+ 	uint8_t topoStrip;
++	uint32_t vertexCount;
+ };
++
++static NSUInteger meshPrimitiveCount(VkPrimitiveTopology topology, NSUInteger count) {
++	switch (topology) {
++		case VK_PRIMITIVE_TOPOLOGY_POINT_LIST: return count;
++		case VK_PRIMITIVE_TOPOLOGY_LINE_LIST: return count / 2;
++		case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP: return count > 1 ? count - 1 : 0;
++		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: return count / 3;
++		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP: return count > 2 ? count - 2 : 0;
++		case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY: return count / 4;
++		case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY: return count > 3 ? count - 3 : 0;
++		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY: return count / 6;
++		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY: return count > 5 ? (count - 4) / 2 : 0;
++		default: return count / 3;
++	}
++}
+ 
+ #pragma mark -
+ #pragma mark MVKCmdDraw
+@@ -397,25 +413,9 @@
+ 														 usage:MTLResourceUsageRead stages:MTLRenderStageMesh];
+ 					}
+ 
++					drawInfo.vertexCount = _vertexCount;
+ 					[cmdEncoder->_mtlRenderEncoder setObjectBytes: &drawInfo length: sizeof(drawInfo) atIndex: pipeline->getDrawInfoBufferIndex()];
+-
+-					auto primitiveType = cmdEncoder->getMtlGraphics().getPrimitiveType();
+-					int threadCount = 0;
+-					if (primitiveType == MTLPrimitiveTypePoint) {
+-						threadCount = _vertexCount;
+-					} else if (primitiveType == MTLPrimitiveTypeLine) {
+-						threadCount = _vertexCount / 2;
+-					} else if (primitiveType == MTLPrimitiveTypeLineStrip) {
+-						threadCount = _vertexCount - 1;
+-						drawInfo.topoStrip = true;
+-					} else if (primitiveType == MTLPrimitiveTypeTriangle) {
+-						threadCount = _vertexCount / 3;
+-					} else if (primitiveType == MTLPrimitiveTypeTriangleStrip) {
+-						threadCount = _vertexCount - 2;
+-						drawInfo.topoStrip = true;
+-					} else {
+-						reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "Unsupported primitive type: %lu", primitiveType);
+-					}
++					auto threadCount = meshPrimitiveCount(cmdEncoder->getVkGraphics().getPrimitiveTopology(), _vertexCount);
+ 
+ 					if (_firstVertex) reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "First vertex not supported yet.");
+ 					if (_firstInstance) reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "First instance not supported yet.");
+@@ -712,25 +712,9 @@
+ 					drawInfo.indexBuffer = ibb.mtlBuffer.gpuAddress + idxBuffOffset;
+ 
+ 					[cmdEncoder->_mtlRenderEncoder useResource: ibb.mtlBuffer usage: MTLResourceUsageRead stages: MTLRenderStageObject];
++					drawInfo.vertexCount = _indexCount;
+ 					[cmdEncoder->_mtlRenderEncoder setObjectBytes: &drawInfo length: sizeof(drawInfo) atIndex: pipeline->getDrawInfoBufferIndex()];
+-
+-					auto primitiveType = cmdEncoder->getMtlGraphics().getPrimitiveType();
+-					int threadCount = 0;
+-					if (primitiveType == MTLPrimitiveTypePoint) {
+-						threadCount = _indexCount;
+-					} else if (primitiveType == MTLPrimitiveTypeLine) {
+-						threadCount = _indexCount / 2;
+-					} else if (primitiveType == MTLPrimitiveTypeLineStrip) {
+-						drawInfo.topoStrip = true;
+-						threadCount = _indexCount - 1;
+-					} else if (primitiveType == MTLPrimitiveTypeTriangle) {
+-						threadCount = _indexCount / 3;
+-					} else if (primitiveType == MTLPrimitiveTypeTriangleStrip) {
+-						drawInfo.topoStrip = true;
+-						threadCount = _indexCount - 2;
+-					} else {
+-						reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "Unsupported primitive type %lu.", primitiveType);
+-					}
++					auto threadCount = meshPrimitiveCount(cmdEncoder->getVkGraphics().getPrimitiveTopology(), _indexCount);
+ 
+ 					if (_vertexOffset) reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "Vertex offset not supported yet.");
+ 					if (_firstInstance) reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "First instance not supported yet.");
+@@ -1497,4 +1481,3 @@
+         }
+     }
+ }
+-
+

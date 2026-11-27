@@ -1,0 +1,273 @@
+#!/bin/sh
+# Build the isolated native guest Zink/OpenGL qualification runtime.
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd -P)
+mesa_source="$project_dir/build/upstream/mesa-venus-guest-26.2.3"
+mesa_revision=31e9a6b2e95e30d84bf3177d1f497d063e59b6b2
+vertex_patch="$project_dir/patches/mesa/0005-zink-update-pipeline-on-vertex-elements-change.patch"
+vertex_patch_sha256=9276c9bfb9c2cce9966ab7495903ea03fce5fa872e31a819b6778328d9080ea7
+builder_image='registry.gitlab.steamos.cloud/proton/steamrt4/sdk/arm64-llvm@sha256:99db33ac7a587feb12e91150787b5e7ca5380d5506ae019574b44d3c7b611f7a'
+worktree="$project_dir/build/build/mesa-zink-source"
+build_dir="$project_dir/build/build/mesa-zink-guest"
+runtime_dir="$project_dir/build/runtime/zink-guest"
+mesa_version=26.2.3
+mesa_variant=${LIMEN_ZINK_MESA_VARIANT:-baseline}
+case "$mesa_variant" in
+    baseline) ;;
+    mesa-26.2-stable)
+        . "$project_dir/config/guest-mesa-stable.env"
+        mesa_revision=$guest_mesa_stable_revision
+        mesa_version=$guest_mesa_stable_version
+        mesa_source="$project_dir/build/upstream/mesa-guest-stable-20261009"
+        ;;
+    *) echo 'unsupported LIMEN_ZINK_MESA_VARIANT' >&2; exit 2 ;;
+esac
+desktop=${LIMEN_ZINK_DESKTOP:-0}
+desktop_shadow=${LIMEN_ZINK_DESKTOP_SHADOW:-0}
+case "$desktop_shadow:$desktop" in
+    0:*) ;;
+    1:1) ;;
+    *) echo 'LIMEN_ZINK_DESKTOP_SHADOW requires LIMEN_ZINK_DESKTOP=1 and accepts only 0 or 1' >&2; exit 2 ;;
+esac
+case "$desktop" in
+    0) platforms=x11; egl=disabled; gbm=disabled; gles2=disabled ;;
+    1)
+        # labwc renders through GBM; XWayland glamor uses the X11 platform.
+        platforms=x11,wayland; egl=enabled; gbm=enabled; gles2=enabled
+        worktree="$project_dir/build/build/mesa-zink-desktop-source"
+        build_dir="$project_dir/build/build/mesa-zink-desktop-guest"
+        runtime_dir="$project_dir/build/runtime/zink-desktop-guest"
+        ;;
+    *) echo 'LIMEN_ZINK_DESKTOP must be 0 or 1' >&2; exit 2 ;;
+esac
+if test "$mesa_variant" = mesa-26.2-stable; then
+    worktree="$project_dir/build/build/mesa-zink-stable-$desktop-source"
+    build_dir="$project_dir/build/build/mesa-zink-stable-$desktop-guest"
+    runtime_dir="$project_dir/build/runtime/zink-stable-$desktop-guest"
+fi
+experimental_root=${LIMEN_ZINK_EXPERIMENTAL_BUILD_ROOT:-}
+post_patch=${LIMEN_ZINK_POST_PATCH:-}
+if test -n "$experimental_root"; then
+    experimental_root=$(python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve())' "$experimental_root")
+    case "$experimental_root" in
+        "$project_dir/build/results/"*) ;;
+        *) echo 'experimental Zink build must be under owned build/results' >&2; exit 2 ;;
+    esac
+    test ! -e "$experimental_root" || { echo 'experimental Zink build root must be fresh' >&2; exit 2; }
+    worktree="$experimental_root/source"
+    build_dir="$experimental_root/build"
+    runtime_dir="$experimental_root/runtime"
+elif test -n "$post_patch"; then
+    echo 'a diagnostic Zink patch requires a fresh experimental build root' >&2
+    exit 2
+fi
+root="$runtime_dir/root"
+
+test -d "$mesa_source/.git" || {
+    printf '%s\n' "missing existing pinned Mesa/Venus source: $mesa_source" >&2
+    exit 1
+}
+test "$(git -C "$mesa_source" rev-parse HEAD)" = "$mesa_revision" || {
+    printf '%s\n' "Mesa/Venus source is not at expected revision $mesa_revision" >&2
+    exit 1
+}
+test -z "$(git -C "$mesa_source" status --short)" || {
+    printf '%s\n' 'Mesa/Venus source is dirty; refusing to build a source identity from it' >&2
+    exit 1
+}
+
+if git -C "$mesa_source" worktree list --porcelain | grep -Fqx "worktree $worktree"; then
+    git -C "$mesa_source" worktree remove --force "$worktree"
+fi
+rm -rf "$worktree" "$build_dir" "$runtime_dir"
+mkdir -p "$build_dir" "$runtime_dir"
+git -C "$mesa_source" worktree add --detach "$worktree" "$mesa_revision" >/dev/null
+cleanup() {
+    git -C "$mesa_source" worktree remove --force "$worktree" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT HUP INT TERM
+
+printf '%s  %s\n' "$vertex_patch_sha256" "$vertex_patch" | shasum -a 256 -c -
+git -C "$worktree" apply --check "$vertex_patch"
+git -C "$worktree" apply "$vertex_patch"
+tc_map_patch="$project_dir/patches/mesa/0014-tc-failed-buffer-map.patch"
+tc_map_patch_sha256=48e7681308057d102ecc9a98485323d4ef394027b3471780934192c505a86d12
+printf '%s  %s\n' "$tc_map_patch_sha256" "$tc_map_patch" | shasum -a 256 -c -
+git -C "$worktree" apply --check "$tc_map_patch"
+git -C "$worktree" apply "$tc_map_patch"
+sync_patch="$project_dir/patches/mesa/0009-upstream-zink-ordered-read-sync.patch"
+sync_patch_sha256=b5f7cf609ad296273e4c5b50086b12faf0d9282071861dc047623a333bb9c903
+if test "$mesa_variant" = baseline; then
+    printf '%s  %s\n' "$sync_patch_sha256" "$sync_patch" | shasum -a 256 -c -
+    git -C "$worktree" apply --check "$sync_patch"
+    git -C "$worktree" apply "$sync_patch"
+else
+    sync_patch_sha256=upstream-in-pin
+fi
+post_patch_sha256=none
+if test -n "$post_patch"; then
+    post_patch_sha256=$(shasum -a 256 "$post_patch" | awk '{print $1}')
+    git -C "$worktree" apply --check "$post_patch"
+    git -C "$worktree" apply "$post_patch"
+fi
+
+desktop_patch="$project_dir/patches/mesa/0004-zink-venus-desktop-scanout-layout.patch"
+if test "$desktop" = 1; then
+    printf '%s  %s\n' dd314732d911a1bfb5da8cf4cedf19c03aa3e58f24e77045d2ee6b76e27e1f71 "$desktop_patch" | shasum -a 256 -c -
+    git -C "$worktree" apply --check "$desktop_patch"
+    git -C "$worktree" apply "$desktop_patch"
+    if test "$desktop_shadow" = 1; then
+        shadow_patch="$project_dir/patches/mesa/0006-zink-venus-desktop-linear-export.patch"
+        shadow_patch_sha256=03c540d01724e9c920c479984cd92bec70ca5b099ad135e88f90f9126a4827f2
+        printf '%s  %s\n' "$shadow_patch_sha256" "$shadow_patch" | shasum -a 256 -c -
+        git -C "$worktree" apply --check "$shadow_patch"
+        git -C "$worktree" apply "$shadow_patch"
+    fi
+    # The Steam SDK has Wayland 1.23.1 but omits its header-only backend
+    # interface. Restore that exact upstream header and pkg-config interface;
+    # no substitute Wayland library is linked or installed in the guest.
+    mkdir -p "$build_dir/wayland-egl/include" "$build_dir/wayland-egl/pkgconfig"
+    curl -fL --retry 2 \
+        https://gitlab.freedesktop.org/wayland/wayland/-/raw/1.23.1/egl/wayland-egl-backend.h \
+        -o "$build_dir/wayland-egl/include/wayland-egl-backend.h"
+    printf '%s  %s\n' 67c2d417bed6020ce80ddc1c0e76eaf8f1f0e13b2103e9549188034324104824 \
+        "$build_dir/wayland-egl/include/wayland-egl-backend.h" | shasum -a 256 -c -
+    cat > "$build_dir/wayland-egl/pkgconfig/wayland-egl-backend.pc" <<'EOF'
+Name: wayland-egl-backend
+Description: Backend wayland-egl interface
+Version: 3
+Cflags: -I/build/wayland-egl/include
+EOF
+fi
+
+docker run --rm --read-only --platform linux/arm64 --entrypoint sh \
+    --tmpfs /tmp:rw,size=512m \
+    -e CCACHE_DISABLE=1 -e CC=/usr/bin/gcc -e CXX=/usr/bin/g++ \
+    -e XDG_CACHE_HOME=/tmp/cache \
+    -e PKG_CONFIG_PATH=/build/wayland-egl/pkgconfig \
+    -e ZINK_PLATFORMS="$platforms" -e ZINK_EGL="$egl" \
+    -e ZINK_GBM="$gbm" -e ZINK_GLES2="$gles2" \
+    -v "$worktree:/src" -v "$build_dir:/build" \
+    --env CFLAGS="-ffile-prefix-map=/src=/usr/src/zink -ffile-prefix-map=/build=/usr/src/zink-build" --env CXXFLAGS="-ffile-prefix-map=/src=/usr/src/zink -ffile-prefix-map=/build=/usr/src/zink-build" \
+    "$builder_image" -ec '
+        meson setup /build /src \
+                -Dc_args="$CFLAGS" -Dcpp_args="$CXXFLAGS" \
+            --buildtype=release \
+            --prefix=/opt/limen/zink \
+            -Dgallium-drivers=zink \
+            -Dvulkan-drivers= \
+            -Dplatforms="$ZINK_PLATFORMS" \
+            -Dglx=dri \
+            -Degl="$ZINK_EGL" \
+            -Dgbm="$ZINK_GBM" \
+            -Dllvm=disabled \
+            -Dshared-glapi=enabled \
+            -Dopengl=true \
+            -Dgles1=disabled \
+            -Dgles2="$ZINK_GLES2" \
+            -Dvideo-codecs= \
+            -Dbuild-tests=false \
+            -Db_lto=false \
+            -Dtools=zink \
+            -Dglvnd=disabled
+        ninja -C /build -j 2 src/gallium/drivers/zink/libzink.a
+        meson compile -C /build -j 2
+    '
+
+install -d "$root/opt/limen/zink/bin" \
+    "$root/opt/limen/zink/lib/aarch64-linux-gnu/dri" \
+    "$root/opt/limen/zink/share"
+install -m 0755 "$build_dir/src/glx/libGL.so.1.2.0" \
+    "$root/opt/limen/zink/lib/aarch64-linux-gnu/libGL.so.1"
+if test "$desktop" = 1; then
+    install -m 0755 "$build_dir/src/egl/libEGL.so.1.0.0" "$root/opt/limen/zink/lib/aarch64-linux-gnu/libEGL.so.1"
+    install -m 0755 "$build_dir/src/gbm/libgbm.so.1.0.0" "$root/opt/limen/zink/lib/aarch64-linux-gnu/libgbm.so.1"
+    install -m 0755 "$build_dir/src/mesa/glapi/es2api/libGLESv2.so.2.0.0" "$root/opt/limen/zink/lib/aarch64-linux-gnu/libGLESv2.so.2"
+    install -d "$root/opt/limen/zink/lib/aarch64-linux-gnu/gbm"
+    install -m 0755 "$build_dir/src/gbm/backends/dri/dri_gbm.so" "$root/opt/limen/zink/lib/aarch64-linux-gnu/gbm/dri_gbm.so"
+fi
+install -m 0755 "$build_dir/src/gallium/targets/dri/libgallium-$mesa_version.so" \
+    "$root/opt/limen/zink/lib/aarch64-linux-gnu/libgallium-$mesa_version.so"
+python3 - "$root/opt/limen/zink/lib/aarch64-linux-gnu/libgallium-$mesa_version.so" <<'PY'
+import pathlib, sys
+if b'LIMEN_TC_FAILED_BUFFER_MAP' not in pathlib.Path(sys.argv[1]).read_bytes():
+    raise SystemExit('failed-map diagnostic was compiled out of the guest library')
+PY
+install -m 0755 "$build_dir/src/gallium/targets/dril/libdril_dri.so" \
+    "$root/opt/limen/zink/lib/aarch64-linux-gnu/dri/libdril_dri.so"
+ln -s libdril_dri.so \
+    "$root/opt/limen/zink/lib/aarch64-linux-gnu/dri/zink_dri.so"
+# Mesa reads its per-application workarounds (driconf) from
+# <prefix>/share/drirc.d. Without this file none apply here, e.g. Unigine
+# Heaven's allow_glsl_extension_directive_midshader, and its GLSL fails.
+install -d "$root/opt/limen/zink/share/drirc.d"
+install -m 0644 "$worktree/src/util/00-mesa-defaults.conf" \
+    "$root/opt/limen/zink/share/drirc.d/00-mesa-defaults.conf"
+install -m 0755 \
+    "$build_dir/src/gallium/drivers/zink/check_requirements/zink_check_requirements" \
+    "$root/opt/limen/zink/bin/zink_check_requirements"
+install -m 0644 "$worktree/src/gallium/drivers/zink/VP_ZINK_requirements.json" \
+    "$root/opt/limen/zink/share/VP_ZINK_requirements.json"
+
+{
+    printf 'mesa_revision=%s\n' "$mesa_revision"
+    printf 'mesa_version=%s\n' "$mesa_version"
+    printf 'vertex_pipeline_patch_sha256=%s\n' "$vertex_patch_sha256"
+    printf 'tc_failed_map_patch_sha256=%s\n' "$tc_map_patch_sha256"
+    printf 'ordered_read_sync_patch_sha256=%s\n' "$sync_patch_sha256"
+    printf 'experimental_post_patch_sha256=%s\n' "$post_patch_sha256"
+    if test "$desktop" = 1; then
+        printf 'desktop_patch_sha256=%s\n' "$(shasum -a 256 "$desktop_patch" | cut -d ' ' -f 1)"
+        printf 'wayland_protocols_revision=%s\n' "$(sed -n 's/^directory = //p' "$worktree/subprojects/wayland-protocols.wrap")"
+        printf 'wayland_protocols_sha256=%s\n' "$(sed -n 's/^source_hash = //p' "$worktree/subprojects/wayland-protocols.wrap")"
+        printf 'wayland_egl_backend_source_version=1.23.1\nwayland_egl_backend_sha256=67c2d417bed6020ce80ddc1c0e76eaf8f1f0e13b2103e9549188034324104824\n'
+    fi
+    printf 'vulkan_profiles_revision=%s\n' \
+        "$(sed -n 's/^directory = Vulkan-Profiles-//p' "$worktree/subprojects/Vulkan-Profiles.wrap")"
+    printf 'builder_image=%s\n' "$builder_image"
+    docker run --rm --read-only --platform linux/arm64 --entrypoint sh "$builder_image" -ec '
+        printf "gcc=%s\n" "$(/usr/bin/gcc --version | sed -n '1p')"
+        printf "gxx=%s\n" "$(/usr/bin/g++ --version | sed -n '1p')"
+        printf "binutils=%s\n" "$(ld --version | sed -n "1s/.* //p")"
+        printf "meson=%s\n" "$(meson --version)"
+        printf "ninja=%s\n" "$(ninja --version)"
+        printf "bison=%s\n" "$(bison --version | sed -n "1s/.* //p")"
+        printf "flex=%s\n" "$(flex --version | sed -n "1s/.* //p")"
+        printf "vulkan_headers=%s\n" "$(pkg-config --modversion vulkan)"
+    '
+    cat <<EOF
+meson_buildtype=release
+meson_gallium_drivers=zink
+meson_vulkan_drivers=
+meson_platforms=$platforms
+meson_glx=dri
+meson_egl=$egl
+meson_gbm=$gbm
+meson_llvm=disabled
+meson_shared_glapi=enabled
+meson_opengl=true
+meson_gles1=disabled
+meson_gles2=$gles2
+meson_video_codecs=
+meson_build_tests=false
+meson_b_lto=false
+meson_tools=zink
+meson_glvnd=disabled
+EOF
+} > "$runtime_dir/build.lock"
+printf 'desktop_shadow=%s\n' "$desktop_shadow" >> "$runtime_dir/build.lock"
+if test "$desktop_shadow" = 1; then
+    printf 'desktop_shadow_patch_sha256=%s\n' "$shadow_patch_sha256" >> "$runtime_dir/build.lock"
+fi
+
+(
+    cd "$root"
+    find opt/limen/zink -type f -print0 | LC_ALL=C sort -z \
+        | xargs -0 shasum -a 256
+    # Record the loader alias explicitly. `find -type f` deliberately omits
+    # symlinks, while sha256 verification follows this one and therefore also
+    # proves that the expected pinned entry point exists.
+    shasum -a 256 opt/limen/zink/lib/aarch64-linux-gnu/dri/zink_dri.so
+) > "$runtime_dir/artifacts.sha256"
+shasum -a 256 "$runtime_dir/build.lock" "$runtime_dir/artifacts.sha256"

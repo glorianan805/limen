@@ -1,0 +1,38 @@
+#!/bin/sh
+# Native Linux read-only build tooling from the same e2fsprogs source pin.
+set -eu
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+test "$(uname -s)" = Linux
+exec python3 - "$project_dir" <<'PY'
+import hashlib, os, pathlib, subprocess, sys, tarfile, tomllib, urllib.request
+root = pathlib.Path(sys.argv[1])
+pin = tomllib.loads((root / "config/ext4-tools-host.lock.toml").read_text())
+source = root / "build/build/e2fsprogs-linux-source"
+build = root / "build/build/e2fsprogs-linux"
+output = root / "build/runtime/ext4-tools"
+archive = root / "build/upstream/e2fsprogs-linux.tar.xz"
+archive.parent.mkdir(parents=True, exist_ok=True)
+if not archive.exists():
+    with urllib.request.urlopen(pin["upstream"]["archive_url"], timeout=120) as response:
+        archive.write_bytes(response.read())
+if hashlib.sha256(archive.read_bytes()).hexdigest() != pin["upstream"]["archive_sha256"]:
+    raise SystemExit("e2fsprogs source checksum mismatch")
+source.mkdir(parents=True, exist_ok=True)
+with tarfile.open(archive) as payload:
+    # Strip the versioned top directory after data-filter validation.
+    payload.extractall(source, filter="data")
+source = next(source.glob("e2fsprogs-*"))
+build.mkdir(parents=True, exist_ok=True)
+env = dict(os.environ, CFLAGS="-O2 -g0 -ffile-prefix-map=" + str(root) + "=/build/limen")
+subprocess.run([str(source / "configure"), *pin["build"]["configure_args"]], cwd=build, env=env, check=True)
+subprocess.run(["make", "-j" + os.environ.get("LIMEN_BUILD_JOBS", "2")], cwd=build, env=env, check=True)
+import shutil
+for name, relative in {"debugfs": "debugfs/debugfs", "mke2fs": "misc/mke2fs",
+                       "dumpe2fs": "misc/dumpe2fs", "e2fsck": "e2fsck/e2fsck"}.items():
+    target = output / "sbin" / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(build / relative, target)
+(output / "dev-bin").mkdir(exist_ok=True)
+shutil.copy2(output / "sbin/debugfs", output / "dev-bin/debugfs")
+(output / "source-pin.json").write_text(__import__("json").dumps(pin["upstream"], sort_keys=True) + "\n")
+PY

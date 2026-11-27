@@ -1,0 +1,55 @@
+Fix legacy DXVK fixed-function MSL compilation without enabling candidate 0025.
+
+Upstream checked 2026-10-17:
+https://github.com/utmapp/SPIRV-Cross/pull/1 remains open, no review comments,
+head 4455a139604512c291713c4fd61527a44e7212a7 (2026-08-25).
+The first hunk backports its struct-zero expression (Type{} rather than Type(0)).
+UTM geometry-shaders remains at our pin 939b40b33a44443c404c4078823c406e3c94866f.
+https://github.com/KhronosGroup/SPIRV-Cross/pull/2691 fixes a different captured
+clip-distance declaration; it does not fix the undeclared BufferSize here.
+
+The second hunk is local: Block decorations also occur on stage IO blocks.
+Only Uniform/StorageBuffer variables have descriptor buffer sizes. Looking at
+the decorated data type without checking variable storage class accidentally
+instruments gl_ClipDistance stores as buffer accesses, emitting a nonexistent
+BufferSize. Keep stage IO out of descriptor robustness tracking.
+No descriptor-array robustness redesign or feature advertisement changes.
+Assisted-by: LLM
+
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -10336,12 +10336,14 @@
+ 			if (expr)
+ 			{
+ 				auto &loaded_type = get<SPIRType>(result_type);
+-				// Generate a proper zero expression using type constructor
+-				// to_zero_initialized_expression returns {} which doesn't work in ternary
+-				string zero_expr = join(type_to_glsl(loaded_type), "(0)");
++				// MSL structs do not have a scalar constructor. Use typed aggregate
++				// initialization so the expression remains valid in a ternary.
++				string zero_expr = loaded_type.basetype == SPIRType::Struct ? join(type_to_glsl(loaded_type), "{}") :
++				                                                              join(type_to_glsl(loaded_type), "(0)");
+ 
+ 				// Wrap the expression with a select: (in_bounds) ? loaded_value : zero
+-				expr->expression = join("(", info.bounds_check_condition, " ? ", expr->expression, " : ", zero_expr, ")");
++				expr->expression =
++				    join("(", info.bounds_check_condition, " ? ", expr->expression, " : ", zero_expr, ")");
+ 			}
+ 			// Remove from map to avoid double-processing
+ 			robust_access_chains.erase(it);
+@@ -20589,12 +20591,9 @@
+ 			auto *var = self.maybe_get_backing_variable(ptr);
+ 			if (var)
+ 			{
+-				auto &var_type = self.get_variable_data_type(*var);
+-				auto storage = var_type.storage;
+-				bool is_buffer = storage == StorageClassUniform ||
+-				                 storage == StorageClassStorageBuffer ||
+-				                 self.has_decoration(var_type.self, DecorationBlock) ||
+-				                 self.has_decoration(var_type.self, DecorationBufferBlock);
++				// Block also decorates stage IO, which has no descriptor size.
++				bool is_buffer = var->storage == StorageClassUniform ||
++				                 var->storage == StorageClassStorageBuffer;
+ 				if (is_buffer)
+ 				{
+ 					self.buffers_requiring_robust_access.insert(var->self);

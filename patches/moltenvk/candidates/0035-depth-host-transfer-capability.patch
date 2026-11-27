@@ -1,0 +1,34 @@
+From: Limen local patches
+Subject: [LOCAL EXPERIMENT] Do not advertise host image copy for depth formats
+Base: UTM MoltenVK ef1c5461774f5fbd224ddcfd91fd2c0ea23f0384
+Upstream-checked: 2026-10-10; Khronos main 67b2682699d7903606b97a0392061d85d27d49e6
+still requires private memory for depth formats and removes private memory
+for HOST_TRANSFER. PR 2825 does not change depth restrictions. No merged
+fix found in current depth/stencil or host-image-copy searches.
+https://github.com/KhronosGroup/MoltenVK/pull/2825
+
+The generic Read capability advertises HOST_IMAGE_TRANSFER for depth formats,
+but MVKImage::getMemoryRequirements returns zero memoryTypeBits for them.
+Stop advertising that unsupported operation. Image-format queries then reject
+HOST_TRANSFER, allowing Zink's existing non-host-transfer candidate to work.
+D24-to-D32 fallback and Metal storage restrictions are unchanged.
+
+Assisted-by: LLM
+---
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPixelFormats.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPixelFormats.mm
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPixelFormats.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPixelFormats.mm
+@@ -1574,6 +1574,13 @@ void MVKPixelFormats::setFormatProperties(MVKVkFormatDesc& vkDesc, const MVKMTLDevice
+ 	enableFormatFeatures(ColorAtt, Tex, mtlPixFmtCaps, vkProps.optimalTilingFeatures);
+ 	enableFormatFeatures(DSAtt, Tex, mtlPixFmtCaps, vkProps.optimalTilingFeatures);
+ 	enableFormatFeatures(Blend, Tex, mtlPixFmtCaps, vkProps.optimalTilingFeatures);
++
++	// Depth/stencil textures require private storage (MVKImage memory requirements),
++	// whereas host image copy requires non-private storage. No memory type can
++	// satisfy both. Do not inherit HOST_IMAGE_TRANSFER from the generic Read cap.
++	if (mvkIsAnyFlagEnabled(vkProps.optimalTilingFeatures, VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT)) {
++		mvkDisableFlags(vkProps.optimalTilingFeatures, VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT);
++	}
+ 
+ 	if (isDepthFormat(vkDesc.mtlPixelFormat) && mvkIsAnyFlagEnabled(vkProps.optimalTilingFeatures, VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT)) {
+ 		vkProps.optimalTilingFeatures |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT;

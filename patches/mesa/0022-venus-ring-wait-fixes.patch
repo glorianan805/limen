@@ -1,0 +1,403 @@
+From: Yiwei Zhang <zzyiwei@chromium.org>
+Subject: [PATCH] venus: backport selected fixes from Mesa !45503
+
+Upstream: https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45503
+Reviewed head: 9b4f7a6ae8ae51b5f80b872c0b3cbb31168a045e
+Reviewed state: open, acknowledged; not merged
+Guest base: Mesa 26.2.4, 7b5c29eef7a7508d368153b5cc187ac9f73e5f7b
+Local integration: preserve 0013/0017/0018 synchronous host-error handling.
+
+
+
+Selected upstream commits (original author: Yiwei Zhang <zzyiwei@chromium.org>):
+  7f693f1e16a602323525eb6dd8b0c470dfde7f97 venus: fix pWaitDstStageMask when dropping imported semaphores
+    Authored: 2026-10-21T23:56:23.000-07:00
+  e18a2d962e488d257eebfa29a563f9671b3264e6 venus/sim_syncobj: convert absolute timeout back to relative
+    Authored: 2026-10-21T16:58:21.000-07:00
+  ac11ded9a1205d1c6f78ae459aa596d9dd9e9468 venus: avoid deadlock in cs upload for guest vram
+    Authored: 2026-10-21T15:36:03.000-07:00
+  e5c6664ee9f945693ee002d36723d42b1cde2c68 venus: ignore VkImportMemoryFdInfoKHR if handleType is 0
+    Authored: 2026-10-21T20:41:31.000-07:00
+  06c42a039c44dc657f73266f8c4ce65dc36a8a8c venus: fix planar format host copy size calc
+    Authored: 2026-10-21T16:51:05.000-07:00
+  ae86b2437227d00bb845c204dea7928a541c241b venus: consider buffer usage 2 when fixing external buffer pNext
+    Authored: 2026-10-21T16:22:03.000-07:00
+  f24df5354623ad705942fb229a20a8f6df402116 venus: only call vn_wsi_sync_wait with valid sync fd
+    Authored: 2026-10-21T22:03:08.000-07:00
+  c3123acee8ae03e45b6111c684d2a865596799ea venus: amend missed cleanups upon vn_queue_init failure
+    Authored: 2026-10-21T22:26:25.000-07:00
+  6736bed1fb48d1a1fc1edf60e57da551c44607a8 venus: populate device mask properly in vn_queue_submit_2_to_1
+    Authored: 2026-10-21T19:00:10.000-07:00
+  0401c9844473cd9c05b6f3fcb30a0840639109eb venus: skip copying structs to be ignored for async present
+    Authored: 2026-10-21T19:07:10.000-07:00
+  0ca4ea8eaf35928c704b7a8f2d3c5ee0d6b4f524 venus: avoid casting vulkan handles
+    Authored: 2026-10-21T16:33:52.000-07:00
+  9b4f7a6ae8ae51b5f80b872c0b3cbb31168a045e venus: be conservative about maxImageDimension2D for wsi purpose
+    Authored: 2026-10-22T13:24:20.000-07:00
+
+Assisted-by: LLM
+---
+diff --git a/src/virtio/vulkan/vn_buffer.c b/src/virtio/vulkan/vn_buffer.c
+index ff9a5a94bb22373142358d4657cc6179c09c9b13..b784b3f08f2d27049503bc47e058c73ceb522b9f 100644
+--- a/src/virtio/vulkan/vn_buffer.c
++++ b/src/virtio/vulkan/vn_buffer.c
+@@ -331,6 +331,7 @@ struct vn_buffer_create_info {
+    VkExternalMemoryBufferCreateInfo external;
+    VkBufferOpaqueCaptureAddressCreateInfo capture;
+    VkBufferDeviceAddressCreateInfoEXT address;
++   VkBufferUsageFlags2CreateInfo usage2;
+ };
+ 
+ static const VkBufferCreateInfo *
+@@ -358,6 +359,10 @@ vn_buffer_fix_create_info(
+          memcpy(&local_info->address, src, sizeof(local_info->address));
+          next = &local_info->address;
+          break;
++      case VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO:
++         memcpy(&local_info->usage2, src, sizeof(local_info->usage2));
++         next = &local_info->usage2;
++         break;
+       default:
+          break;
+       }
+diff --git a/src/virtio/vulkan/vn_device.c b/src/virtio/vulkan/vn_device.c
+index 3f9f43eb3970d5a1207f0feeb0d0b88a4e15752c..f0ff324c789e6afc4eb90d1ba20e8cb678a73948 100644
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -82,6 +82,8 @@ vn_queue_init(struct vn_device *dev,
+ 
+    const int ring_idx = vn_instance_acquire_ring_idx(dev->instance);
+    if (ring_idx < 0) {
++      vn_cached_storage_fini(&queue->storage);
++      vn_queue_base_fini(&queue->base);
+       vn_log(dev->instance, "failed binding VkQueue to renderer timeline");
+       return VK_ERROR_INITIALIZATION_FAILED;
+    }
+@@ -135,8 +137,10 @@ vn_device_init_queues(struct vn_device *dev,
+          if (result != VK_SUCCESS) {
+             for (uint32_t k = 0; k < count; k++)
+                vn_queue_fini(&queues[k]);
+-            vk_free(alloc, queues);
+ 
++            /* ring_idx release is deferred until vkDestroyDevice is emitted */
++            dev->queues = queues;
++            dev->queue_count = count;
+             return result;
+          }
+ 
+@@ -150,6 +154,21 @@ vn_device_init_queues(struct vn_device *dev,
+    return VK_SUCCESS;
+ }
+ 
++static void
++vn_device_fini_queues_deferred(struct vn_device *dev,
++                               const VkAllocationCallbacks *alloc)
++{
++   /* We must emit vkDestroyDevice before releasing bound ring_idx. Otherwise,
++    * another thread might reuse their ring_idx while they are still bound to
++    * the queues in the renderer.
++    */
++   for (uint32_t i = 0; i < dev->queue_count; i++) {
++      if (!dev->queues[i].emulated)
++         vn_instance_release_ring_idx(dev->instance, dev->queues[i].ring_idx);
++   }
++   vk_free(alloc, dev->queues);
++}
++
+ static bool
+ vn_device_queue_family_init(struct vn_device *dev,
+                             const VkDeviceCreateInfo *create_info)
+@@ -615,6 +634,8 @@ out_destroy_device:
+          vn_ring_wait_seqno(dev->primary_ring, ring_submit.ring_seqno);
+    }
+ 
++   vn_device_fini_queues_deferred(dev, alloc);
++
+    return result;
+ }
+ 
+@@ -697,16 +718,7 @@ vn_DestroyDevice(VkDevice device, const VkAllocationCallbacks *pAllocator)
+ 
+    vn_async_vkDestroyDevice(dev->primary_ring, device, NULL);
+ 
+-   /* We must emit vkDestroyDevice before releasing bound ring_idx. Otherwise,
+-    * another thread might reuse their ring_idx while they are still bound to
+-    * the queues in the renderer.
+-    */
+-   for (uint32_t i = 0; i < dev->queue_count; i++) {
+-      if (!dev->queues[i].emulated)
+-         vn_instance_release_ring_idx(dev->instance, dev->queues[i].ring_idx);
+-   }
+-
+-   vk_free(alloc, dev->queues);
++   vn_device_fini_queues_deferred(dev, alloc);
+ 
+    vn_device_base_fini(&dev->base);
+    vk_free(alloc, dev);
+diff --git a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_device_memory.c
+index ff5b88943ad098e9e332191f8e042a3e7a6a5d13..bab4d59c4b9f035b4269bcf0e66414b5768cbfc6 100644
+--- a/src/virtio/vulkan/vn_device_memory.c
++++ b/src/virtio/vulkan/vn_device_memory.c
+@@ -371,6 +371,8 @@ vn_AllocateMemory(VkDevice device,
+ 
+    const VkImportMemoryFdInfoKHR *import_fd_info =
+       vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
++   if (import_fd_info && !import_fd_info->handleType)
++      import_fd_info = NULL;
+ 
+    VkResult result;
+    if (mem->base.vk.ahardware_buffer) {
+diff --git a/src/virtio/vulkan/vn_host_copy.c b/src/virtio/vulkan/vn_host_copy.c
+index 7a294a34c992108f89710b40691e2d314494652b..d83b72a1c83212a08abad01ac24725c4efc58386 100644
+--- a/src/virtio/vulkan/vn_host_copy.c
++++ b/src/virtio/vulkan/vn_host_copy.c
+@@ -116,7 +116,8 @@ vn_get_copy_size(VkImage img_handle,
+ {
+    VK_FROM_HANDLE(vk_image, img_vk, img_handle);
+ 
+-   VkFormat format = img_vk->format;
++   VkFormat format = vk_format_get_plane_aspect_format(
++      img_vk->format, subres_layers->aspectMask);
+ 
+    /* Per spec: Table 30. Depth/Stencil Aspect Copy Table */
+    const bool copy_depth =
+diff --git a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
+index 0c6313af43630fd04718fa6c10ecb87c1fd06bff..1d6c93347dd915ef192b1c7a0b112b20cc825269 100644
+--- a/src/virtio/vulkan/vn_image.c
++++ b/src/virtio/vulkan/vn_image.c
+@@ -593,9 +593,10 @@ vn_CreateImage(VkDevice device,
+ #ifdef VK_USE_PLATFORM_ANDROID_KHR
+       result = vn_image_create_deferred(dev, pCreateInfo, alloc, &img);
+ #else
++      VkImage img_handle = VK_NULL_HANDLE;
+       result = wsi_common_create_swapchain_image(
+-         &dev->physical_device->wsi_device, pCreateInfo,
+-         (VkImage *)&img);
++         &dev->physical_device->wsi_device, pCreateInfo, &img_handle);
++      img = vn_image_from_handle(img_handle);
+ #endif
+    } else {
+       struct vn_image_create_info local_info;
+diff --git a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physical_device.c
+index faebfe72c31111337f71068fe9eb05152d8ec548..90a39a983e293653f6526066d91f5ba8952cf1ba 100644
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -574,6 +574,9 @@ vn_physical_device_sanitize_properties(struct vn_physical_device *physical_dev)
+    props->conformanceVersion.subminor = 0;
+    props->conformanceVersion.patch = 0;
+ 
++   /* report the minimum required, since wsi looks at this prop */
++   props->maxImageDimension2D = MIN2(props->maxImageDimension2D, 8192);
++
+    vn_physical_device_init_uuids(physical_dev);
+ }
+ 
+diff --git a/src/virtio/vulkan/vn_queue.c b/src/virtio/vulkan/vn_queue.c
+index d5f020787d1e67bc58baffa6e9712ae734c28899..1506cfe97547c49b440eea6eb6d2bd7384a6b986 100644
+--- a/src/virtio/vulkan/vn_queue.c
++++ b/src/virtio/vulkan/vn_queue.c
+@@ -68,6 +68,7 @@ struct vn_queue_submission {
+    uint32_t wait_index_count;
+    uint32_t wait_val_count;
+    uint32_t wait_sem_count;
++   uint32_t wait_stage_count;
+    uint32_t sync_count;
+    uint32_t sig_index_count;
+    uint32_t sig_val_count;
+@@ -94,6 +95,8 @@ struct vn_queue_submission {
+     *  - fix timeline wait values in the pNext chain
+     * wait_sems
+     *  - fix semaphore handles or infos for dropped wait semaphores
++    * wait_stages
++    *  - fix stage mask in VkSubmitInfo for dropped wait semaphores
+     * syncs
+     *  - renderer syncs to signal
+     * sync_vals
+@@ -126,6 +129,7 @@ struct vn_queue_submission {
+          VkSemaphoreSubmitInfo *wait_sem_infos;
+       };
+       uint64_t *wait_vals;
++      VkPipelineStageFlags *wait_stages;
+       struct vn_renderer_sync **syncs;
+       uint64_t *sync_vals;
+       uint32_t *sig_indices;
+@@ -553,6 +557,8 @@ vn_queue_submission_count_semaphore(struct vn_queue_submission *submit)
+    if (fix.wait_sync_fd) {
+       submit->wait_sem_count = wait_count;
+       submit->wait_val_count = fix.wait_timeline ? wait_count : 0;
++      if (submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO)
++         submit->wait_stage_count = wait_count;
+    }
+ 
+    if (fix.sig_sync_fd) {
+@@ -669,6 +675,7 @@ vn_queue_submission_alloc_storage(struct vn_queue_submission *submit)
+       size_t wait_indices;
+       size_t wait_vals;
+       size_t wait_sems;
++      size_t wait_stages;
+       size_t syncs;
+       size_t sync_vals;
+       size_t sig_indices;
+@@ -676,6 +683,7 @@ vn_queue_submission_alloc_storage(struct vn_queue_submission *submit)
+       size_t sig_sems;
+    } size = { 0 };
+ 
++   /* clang-format off */
+    total += size.batch = submit->fix.batch ? vn_get_batch_size(submit) : 0;
+    total += size.pnext = submit->fix.pnext ? sizeof(*submit->temp.pnext) : 0;
+    total += size.cmds = submit->cmd_count * vn_get_cmd_size(submit);
+@@ -683,11 +691,13 @@ vn_queue_submission_alloc_storage(struct vn_queue_submission *submit)
+    total += size.wait_indices = submit->wait_index_count * sizeof(uint32_t);
+    total += size.wait_vals = submit->wait_val_count * sizeof(uint64_t);
+    total += size.wait_sems = submit->wait_sem_count * vn_get_sem_size(submit);
++   total += size.wait_stages = submit->wait_stage_count * sizeof(VkPipelineStageFlags);
+    total += size.syncs = submit->sync_count * sizeof(void *);
+    total += size.sync_vals = submit->sync_count * sizeof(uint64_t);
+    total += size.sig_indices = submit->sig_index_count * sizeof(uint32_t);
+    total += size.sig_vals = submit->sig_val_count * sizeof(uint64_t);
+    total += size.sig_sems = submit->sig_sem_count * vn_get_sem_size(submit);
++   /* clang-format on */
+ 
+    struct vn_queue *queue = vn_queue_from_handle(submit->queue_handle);
+    uint8_t *storage = vn_cached_storage_get(&queue->storage, total);
+@@ -701,7 +711,8 @@ vn_queue_submission_alloc_storage(struct vn_queue_submission *submit)
+    submit->temp.wait_indices = (void *)(storage += size.dev_masks);
+    submit->temp.wait_vals = (void *)(storage += size.wait_indices);
+    submit->temp.wait_sems = (void *)(storage += size.wait_vals);
+-   submit->temp.syncs = (void *)(storage += size.wait_sems);
++   submit->temp.wait_stages = (void *)(storage += size.wait_sems);
++   submit->temp.syncs = (void *)(storage += size.wait_stages);
+    submit->temp.sync_vals = (void *)(storage += size.syncs);
+    submit->temp.sig_indices = (void *)(storage += size.sync_vals);
+    submit->temp.sig_vals = (void *)(storage += size.sig_indices);
+@@ -951,6 +962,8 @@ vn_queue_submission_init_wait_semaphores(struct vn_queue_submission *submit)
+          submit->temp.wait_sem_infos[j++] =
+             submit->submit2_batch->pWaitSemaphoreInfos[i];
+       } else if (submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO) {
++         submit->temp.wait_stages[j] =
++            submit->submit_batch->pWaitDstStageMask[i];
+          submit->temp.wait_sem_handles[j++] =
+             submit->submit_batch->pWaitSemaphores[i];
+       } else {
+@@ -965,6 +978,7 @@ vn_queue_submission_init_wait_semaphores(struct vn_queue_submission *submit)
+          submit->temp.wait_sem_infos;
+       submit->temp.submit2_batch->waitSemaphoreInfoCount = j;
+    } else if (submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO) {
++      submit->temp.submit_batch->pWaitDstStageMask = submit->temp.wait_stages;
+       submit->temp.submit_batch->pWaitSemaphores =
+          submit->temp.wait_sem_handles;
+       submit->temp.submit_batch->waitSemaphoreCount = j;
+@@ -1349,7 +1363,9 @@ vn_queue_submit_2_to_1(struct vn_device *dev,
+          _wait_dev_indices[i] = submit->pWaitSemaphoreInfos[i].deviceIndex;
+       }
+       for (uint32_t i = 0; i < submit->commandBufferInfoCount; i++) {
+-         _cmd_dev_indices[i] = submit->pCommandBufferInfos[i].deviceMask;
++         _cmd_dev_indices[i] = submit->pCommandBufferInfos[i].deviceMask
++                                  ? submit->pCommandBufferInfos[i].deviceMask
++                                  : dev->device_mask;
+       }
+       for (uint32_t i = 0; i < submit->signalSemaphoreInfoCount; i++) {
+          _signal_dev_indices[i] = submit->pSignalSemaphoreInfos[i].deviceIndex;
+diff --git a/src/virtio/vulkan/vn_renderer_sim_syncobj.c b/src/virtio/vulkan/vn_renderer_sim_syncobj.c
+index aba2082e259915518d43cc4ddcd7a22c99dd8e97..39e56acae094fa47b70167af13d401642cfa079d 100644
+--- a/src/virtio/vulkan/vn_renderer_sim_syncobj.c
++++ b/src/virtio/vulkan/vn_renderer_sim_syncobj.c
+@@ -189,7 +189,11 @@ sim_syncobj_wait(struct util_sync_provider *p,
+ {
+    struct sim_sync_provider *sim = (struct sim_sync_provider *)p;
+ 
+-   const int poll_timeout = vn_timeout_to_poll_timeout(timeout_nsec);
++   const int64_t now = os_time_get_nano();
++   const uint64_t rel_timeout = timeout_nsec == INT64_MAX ? UINT64_MAX
++                                : timeout_nsec > now      ? timeout_nsec - now
++                                                          : 0;
++   const int poll_timeout = vn_timeout_to_poll_timeout(rel_timeout);
+    const bool wait_all = !!(flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL);
+ 
+    /* TODO poll all fds at the same time */
+diff --git a/src/virtio/vulkan/vn_ring.c b/src/virtio/vulkan/vn_ring.c
+index 2d75f051ed7bd5328957917c063bd5f38cb2c71b..0903011cc4348895b06b68de026428607bfca5b6 100644
+--- a/src/virtio/vulkan/vn_ring.c
++++ b/src/virtio/vulkan/vn_ring.c
+@@ -599,6 +599,9 @@ vn_ring_submission_can_direct(const struct vn_ring *ring,
+    return vn_cs_encoder_get_len(cs) <= ring->direct_size;
+ }
+ 
++static void
++vn_ring_roundtrip_locked(struct vn_ring *ring);
++
+ static struct vn_cs_encoder *
+ vn_ring_cs_upload_locked(struct vn_ring *ring, const struct vn_cs_encoder *cs)
+ {
+@@ -619,7 +622,7 @@ vn_ring_cs_upload_locked(struct vn_ring *ring, const struct vn_cs_encoder *cs)
+    vn_cs_encoder_commit(upload);
+ 
+    if (vn_cs_encoder_needs_roundtrip(upload))
+-      vn_ring_roundtrip(ring);
++      vn_ring_roundtrip_locked(ring);
+ 
+    return upload;
+ }
+@@ -664,6 +667,21 @@ vn_ring_submit_locked(struct vn_ring *ring,
+    return VK_SUCCESS;
+ }
+ 
++static void
++vn_ring_roundtrip_locked(struct vn_ring *ring)
++{
++   uint64_t roundtrip_seqno;
++   if (vn_ring_submit_roundtrip(ring, &roundtrip_seqno) != VK_SUCCESS)
++      return;
++
++   uint32_t local_data[8];
++   struct vn_cs_encoder local_enc =
++      VN_CS_ENCODER_INITIALIZER_LOCAL(local_data, sizeof(local_data));
++   vn_encode_vkWaitVirtqueueSeqnoMESA(&local_enc, 0, roundtrip_seqno);
++   vn_cs_encoder_commit(&local_enc);
++   vn_ring_submit_locked(ring, &local_enc, NULL, NULL);
++}
++
+ VkResult
+ vn_ring_submit_command_simple(struct vn_ring *ring,
+                               const struct vn_cs_encoder *cs)
+diff --git a/src/virtio/vulkan/vn_sync.c b/src/virtio/vulkan/vn_sync.c
+index cadcd51c8c4a333c724b48f1f115d55eafe7b1d9..06764e78a00cc4a1d6b677c31f7ce14202ac7804 100644
+--- a/src/virtio/vulkan/vn_sync.c
++++ b/src/virtio/vulkan/vn_sync.c
+@@ -850,7 +850,8 @@ vn_GetSemaphoreFdKHR(VkDevice device,
+                                            sync_file);
+       vn_renderer_sync_reset(dev->renderer, payload->sync);
+ 
+-      vn_wsi_sync_wait(dev, fd);
++      if (fd >= 0)
++         vn_wsi_sync_wait(dev, fd);
+    } else {
+       assert(payload->type == VN_SYNC_TYPE_IMPORTED_SYNC_FD);
+ 
+diff --git a/src/virtio/vulkan/vn_wsi.c b/src/virtio/vulkan/vn_wsi.c
+index 2339297f19942303547ba0c094886f88f37f970a..c75f1cd48efd2f6cf46e6d88c44dc3d45c322167 100644
+--- a/src/virtio/vulkan/vn_wsi.c
++++ b/src/virtio/vulkan/vn_wsi.c
+@@ -521,9 +521,13 @@ vn_wsi_clone_present_info(struct vn_device *dev, const VkPresentInfoKHR *pi)
+          break;
+       case VK_STRUCTURE_TYPE_PRESENT_ID_KHR:
+          id = (void *)pnext;
++         if (!id->pPresentIds)
++            id = NULL;
+          break;
+       case VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR:
+          id2 = (void *)pnext;
++         if (!id2->pPresentIds)
++            id2 = NULL;
+          break;
+       case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR:
+          spfi = (void *)pnext;
+@@ -533,6 +537,8 @@ vn_wsi_clone_present_info(struct vn_device *dev, const VkPresentInfoKHR *pi)
+          break;
+       case VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT:
+          pti = (void *)pnext;
++         if (!pti->pTimingInfos)
++            pti = NULL;
+          break;
+       default:
+          break;

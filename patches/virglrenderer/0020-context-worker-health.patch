@@ -1,0 +1,75 @@
+From: Limen local integration
+Subject: [PATCH] proxy: expose per-context worker health without poisoning siblings
+
+Upstream checked 2026-10-06: virglrenderer main 123e0bc30504c7e745fc008debce30ab0d9a2955.
+MR !1049 is closed; its discussion redirects worker failure handling to
+Mesa 26b3e02936825516cd60b416946819aef2332da3. That guest-side direction
+does not expose a host health query for Limen's live session contract.
+
+A dead worker leaves the render server alive. Query each context's existing
+non-consuming socket health check so the host can report a typed failure;
+sibling contexts and replacement creation remain available. Missing contexts
+are dead; in-process contexts without a callback keep their existing lifetime.
+
+Upstream: https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1049
+Local integration API; no upstream submission.
+Assisted-by: LLM
+
+--- a/src/virgl_context.h
++++ b/src/virgl_context.h
+@@ -85,6 +85,8 @@
+    bool supports_fence_sharing;
+ 
+    void (*destroy)(struct virgl_context *ctx);
++   /* Optional, non-consuming health query for process-backed contexts. */
++   bool (*is_alive)(struct virgl_context *ctx);
+ 
+    void (*attach_resource)(struct virgl_context *ctx,
+                            struct virgl_resource *res);
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -663,10 +663,18 @@
+    free(ctx);
+ }
+ 
++static bool
++proxy_context_is_alive(struct virgl_context *base)
++{
++   struct proxy_context *ctx = (struct proxy_context *)base;
++   return proxy_socket_is_connected(&ctx->socket);
++}
++
+ static void
+ proxy_context_init_base(struct proxy_context *ctx)
+ {
+    ctx->base.destroy = proxy_context_destroy;
++   ctx->base.is_alive = proxy_context_is_alive;
+    ctx->base.attach_resource = proxy_context_attach_resource;
+    ctx->base.detach_resource = proxy_context_detach_resource;
+    ctx->base.transfer_3d = proxy_context_transfer_3d;
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -1051,6 +1051,12 @@
+       drm_renderer_reset();
+ }
+ 
++bool virgl_renderer_is_context_alive(uint32_t ctx_id)
++{
++   struct virgl_context *ctx = virgl_context_lookup(ctx_id);
++   return ctx && (!ctx->is_alive || ctx->is_alive(ctx));
++}
++
+ bool virgl_renderer_is_render_server_alive(void)
+ {
+    if (!state.proxy_initialized)
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -417,6 +417,8 @@
+  * Individual process-worker failures are isolated to their guest context and
+  * must be reported through that context's normal command/socket path. */
+ VIRGL_EXPORT bool virgl_renderer_is_render_server_alive(void);
++/* Missing/destroyed contexts return false. This does not affect siblings. */
++VIRGL_EXPORT bool virgl_renderer_is_context_alive(uint32_t ctx_id);
+ 
+ VIRGL_EXPORT int virgl_renderer_execute(void *execute_args, uint32_t execute_size);
+ 

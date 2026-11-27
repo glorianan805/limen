@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "pickers": {
+    "input": {"indices": [1], "reason": "Limen’s desktop needs this to use your keyboard and mouse."}
+  }
+}

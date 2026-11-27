@@ -1,0 +1,57 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+source_file="$project_dir/tools/tests/kosmickrisp_placement_sparse_metal.m"
+result_dir=${LIMEN_KOSMICKRISP_SPARSE_METAL_RESULTS_DIR:-"$project_dir/build/results/kosmickrisp-sparse-metal4"}
+binary="$result_dir/kosmickrisp-placement-sparse-metal"
+build_log="$result_dir/build.log"
+run_log="$result_dir/run.log"
+identity="$result_dir/identity.txt"
+
+test "$(uname -m)" = arm64 || {
+    printf '%s\n' 'placement-sparse Metal smoke requires ARM64' >&2
+    exit 1
+}
+test -f "$source_file" || {
+    printf '%s\n' "missing source: $source_file" >&2
+    exit 1
+}
+
+mkdir -p "$result_dir"
+clang=$(/usr/bin/xcrun --sdk macosx --find clang)
+sdk=$(/usr/bin/xcrun --sdk macosx --show-sdk-path)
+
+{
+    printf 'command=%s\n' "$clang -isysroot $sdk -fobjc-arc -Wall -Wextra -Werror -arch arm64 -mmacosx-version-min=26.4 -framework Foundation -framework Metal $source_file -o $binary"
+    "$clang" -isysroot "$sdk" -fobjc-arc -Wall -Wextra -Werror -arch arm64 \
+        -mmacosx-version-min=26.4 \
+        -framework Foundation -framework Metal \
+        "$source_file" -o "$binary"
+} >"$build_log" 2>&1
+
+test "$(lipo -archs "$binary")" = arm64 || {
+    printf '%s\n' 'placement-sparse Metal smoke is not ARM64-only' >&2
+    exit 1
+}
+
+{
+    printf 'date_utc=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+    printf 'host_arch=%s\n' "$(uname -m)"
+    printf 'host_os=%s\n' "$(sw_vers -productVersion)"
+    printf 'sdk=%s\n' "$sdk"
+    printf 'sdk_version=%s\n' "$(/usr/bin/xcrun --sdk macosx --show-sdk-version)"
+    printf 'clang=%s\n' "$("$clang" --version | head -n 1)"
+    printf 'source_sha256=%s\n' "$(shasum -a 256 "$source_file" | awk '{print $1}')"
+    printf 'binary_sha256=%s\n' "$(shasum -a 256 "$binary" | awk '{print $1}')"
+    printf 'binary_arch=%s\n' "$(lipo -archs "$binary")"
+} >"$identity"
+
+"$binary" >"$run_log" 2>&1
+cat "$run_log"
+
+grep -Fq 'supports_placement_sparse=yes' "$run_log"
+grep -Fq 'placement_sparse_buffer tested=3 passed=3 failed=0' "$run_log"
+grep -Fq 'placement_sparse_texture2d tested=3 passed=3 failed=0' "$run_log"
+
+printf '%s\n' "KosmicKrisp placement-sparse Metal host smoke passed: $result_dir"

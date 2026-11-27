@@ -1,0 +1,76 @@
+#!/usr/bin/python3
+"""Small, truthful desktop status controls for the virtual guest devices."""
+from __future__ import annotations
+
+from pathlib import Path
+import subprocess
+import sys
+
+
+def run(*args: str) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(args, text=True, capture_output=True, check=False, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return subprocess.CompletedProcess(args, 124, "", "command timed out")
+
+
+def network() -> None:
+    link = Path("/sys/class/net/eth0/operstate")
+    connected = link.exists() and link.read_text().strip() == "up"
+    routed = run("/usr/bin/ip", "route", "show", "default").stdout.strip()
+    if connected and routed:
+        print("/usr/share/icons/Papirus/24x24/panel/network-wired-activated.svg")
+        print("Ethernet")
+        print("Connected to the internet", file=sys.stderr)
+    else:
+        print("/usr/share/icons/Papirus/24x24/panel/network-wired-offline.svg")
+        print("Offline")
+        print("No network connection", file=sys.stderr)
+
+
+def mixer() -> subprocess.CompletedProcess[str]:
+    return run("/usr/local/bin/limen-volume", "get")
+
+
+def volume() -> None:
+    state = mixer()
+    if state.returncode == 0 and state.stdout.strip().isdigit():
+        level = int(state.stdout.strip())
+        name = ("audio-volume-muted" if level == 0 else "audio-volume-low" if level < 35
+                else "audio-volume-medium" if level < 70 else "audio-volume-high")
+        print(f"/usr/share/icons/Papirus/24x24/panel/{name}-panel.svg")
+        print(f"{level}%")
+        print("Volume · Scroll to adjust", file=sys.stderr)
+    else:
+        print("/usr/share/icons/Papirus/24x24/panel/audio-volume-muted-panel.svg")
+        print("Audio off")
+        print("Sound unavailable", file=sys.stderr)
+
+
+def change_volume(change: str) -> None:
+    if mixer().returncode == 0:
+        run("/usr/local/bin/limen-volume", change)
+
+
+def controls() -> None:
+    state = run("/usr/local/bin/limen-volume", "panel")
+    print("/usr/share/icons/Papirus/24x24/apps/preferences-system.svg")
+    print((state.stdout.strip() or "No Sound") if state.returncode == 0 else "No Sound")
+
+
+def main() -> None:
+    actions = {
+        "network": network,
+        "volume": volume,
+        "volume-up": lambda: change_volume("up"),
+        "volume-down": lambda: change_volume("down"),
+        "volume-mute": lambda: change_volume("mute"),
+        "controls": controls,
+    }
+    if len(sys.argv) != 2 or sys.argv[1] not in actions:
+        raise SystemExit("usage: limen-status " + "|".join(actions))
+    actions[sys.argv[1]]()
+
+
+if __name__ == "__main__":
+    main()

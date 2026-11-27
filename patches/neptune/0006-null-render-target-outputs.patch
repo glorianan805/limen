@@ -1,0 +1,86 @@
+Subject: [PATCH] neptune: return NULL for empty OMGetRenderTargets slots
+
+Paired guest/host wire extension: synchronous OMGetRenderTargets reply adds
+a uint32_t output-presence mask (8 RTV slots and one DSV). The caller opts in with command flag bit 30; old clients keep
+their original reply size. The reply tag NUL1 detects an old host and
+clears outputs with an explicit diagnostic. Deploy both components together. Non-NULL
+outputs retain registered proxy IDs; no NULL RTV alias permits invalid clears.
+Upstream checked 2026-10-05: guest 694ea5e21c9b9461c59301727bca889a5e17e972,
+host neptune 111a6d89a466f35dad9ed5fd05623aa9edc1db6d still return
+allocated proxy IDs without NULL feedback. No upstream submission.
+https://github.com/osy/virtio-win-mesa/tree/694ea5e21c9b9461c59301727bca889a5e17e972/src/virtio/neptune
+https://github.com/utmapp/virglrenderer/tree/111a6d89a466f35dad9ed5fd05623aa9edc1db6d/src/neptune
+
+Assisted-by: LLM
+--- a/src/virtio/neptune/neptune-protocol/npt_protocol_guest_id3d11devicecontext.h
++++ b/src/virtio/neptune/neptune-protocol/npt_protocol_guest_id3d11devicecontext.h
+@@ -10851,18 +10851,21 @@
+ /* skip NumViews (input only) */
+ /* skip ppRenderTargetViews (guest-allocated id, registered host-side; not in reply) */
+ /* skip ppDepthStencilView (guest-allocated id, registered host-side; not in reply) */
++    cmd_size += sizeof(uint32_t); /* actual host output presence */
+     return cmd_size;
+ }
+ 
+ static inline void
+ npt_decode_ID3D11DeviceContext_OMGetRenderTargets_reply(struct npt_cs_decoder *dec,
++                                                        UINT NumViews,
+                                                         ID3D11RenderTargetView ** ppRenderTargetViews,
+                                                         ID3D11DepthStencilView ** ppDepthStencilView)
+ {
+     struct npt_reply_header _reply;
+     npt_cs_decoder_read(dec, sizeof(_reply), &_reply, sizeof(_reply));
+     if (unlikely(_reply.cmd_type != NPT_CMD_TYPE(255, NPT_IFACE_ID_ID3D11DeviceContext,
+-                                                  NPT_METHOD_ID3D11DeviceContext_OMGetRenderTargets))) {
++                                                  NPT_METHOD_ID3D11DeviceContext_OMGetRenderTargets) ||
++                 _reply.cmd_return != 0x4e554c31)) {
+         /* Host didn't write a reply (decoder fatal, encoder acquire
+          * failed, or the reply shmem wasn't populated before the ring
+          * head advanced past this command).  Zero reply_type means the
+@@ -10874,10 +10877,18 @@
+                 (unsigned)_reply.cmd_type,
+                 (unsigned)NPT_CMD_TYPE(255, NPT_IFACE_ID_ID3D11DeviceContext,
+                                        NPT_METHOD_ID3D11DeviceContext_OMGetRenderTargets));
++        for (UINT i = 0; ppRenderTargetViews && i < NumViews; i++) ppRenderTargetViews[i] = NULL;
++        if (ppDepthStencilView) *ppDepthStencilView = NULL;
++        npt_log("OMGetRenderTargets requires nullable-output host protocol (NUL1)");
+         return;
+     }
+ /* skip ppRenderTargetViews (guest-allocated id, wrapper built on client thunk; not in reply) */
+ /* skip ppDepthStencilView (guest-allocated id, wrapper built on client thunk; not in reply) */
++    uint32_t present = 0;
++    npt_decode_uint32_t(dec, &present);
++    for (UINT i = 0; ppRenderTargetViews && i < NumViews; i++)
++        if (i >= 8 || !(present & (1u << i))) ppRenderTargetViews[i] = NULL;
++    if (ppDepthStencilView && !(present & (1u << 8))) *ppDepthStencilView = NULL;
+ }
+ 
+ static inline void
+@@ -10929,11 +10940,14 @@
+                                                 ID3D11DepthStencilView ** ppDepthStencilView)
+ {
+     struct npt_ring_submit_command submit;
+-    npt_submit_ID3D11DeviceContext_OMGetRenderTargets(ring, NPT_CMD_FLAG_REPLY, object_id, NumViews, ppRenderTargetViews, ppDepthStencilView, &submit);
++    npt_submit_ID3D11DeviceContext_OMGetRenderTargets(ring, NPT_CMD_FLAG_REPLY | (1u << 30), object_id, NumViews, ppRenderTargetViews, ppDepthStencilView, &submit);
+     struct npt_cs_decoder *dec = npt_ring_get_command_reply(ring, &submit);
+     if (dec) {
+-        npt_decode_ID3D11DeviceContext_OMGetRenderTargets_reply(dec, ppRenderTargetViews, ppDepthStencilView);
++        npt_decode_ID3D11DeviceContext_OMGetRenderTargets_reply(dec, NumViews, ppRenderTargetViews, ppDepthStencilView);
+         npt_ring_free_command_reply(ring, &submit);
++    } else {
++        for (UINT i = 0; ppRenderTargetViews && i < NumViews; i++) ppRenderTargetViews[i] = NULL;
++        if (ppDepthStencilView) *ppDepthStencilView = NULL;
+     }
+ }
+ 
+--- a/src/virtio/neptune/neptune-protocol/npt_protocol_client_id3d11devicecontext.c
++++ b/src/virtio/neptune/neptune-protocol/npt_protocol_client_id3d11devicecontext.c
+@@ -877,7 +877,7 @@
+     ID3D11DepthStencilView **_orig_ppDepthStencilView = ppDepthStencilView;
+     if (ppDepthStencilView)
+         ppDepthStencilView = (ID3D11DepthStencilView **)&_raw_ppDepthStencilView;
+-    npt_async_ID3D11DeviceContext_OMGetRenderTargets(npt_com_self_ring(self),npt_com_self_id(self),NumViews,ppRenderTargetViews,ppDepthStencilView);
++    npt_call_ID3D11DeviceContext_OMGetRenderTargets(npt_com_self_ring(self),npt_com_self_id(self),NumViews,ppRenderTargetViews,ppDepthStencilView);
+     if (_orig_ppDepthStencilView) {
+         if (_raw_ppDepthStencilView)
+             *_orig_ppDepthStencilView = (ID3D11DepthStencilView *)npt_com_get_or_wrap(

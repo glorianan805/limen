@@ -1,0 +1,4 @@
+# Official hosted public-preview label, added after actionlint 1.7.12's registry.
+# https://docs.github.com/en/actions/reference/runners/github-hosted-runners
+self-hosted-runner:
+  labels: [xcode-27]

@@ -1,0 +1,36 @@
+From: Limen contributors
+Subject: [PATCH] kk: defer render-encoder restart after a splitting barrier
+
+A splitting barrier must finish the current encoder and store its attachments,
+but it does not itself issue render work. Restart lazily through the existing
+need_to_start_render_pass path, as compute transitions and dynamic render-pass
+changes already do. This avoids empty replacement encoders for consecutive
+barriers and for a barrier followed by compute work or EndRendering.
+
+Keep the initial BeginRendering eager: attachment load clears are work even
+when there is no draw. Keep forced attachment stores and the existing
+end-encoder ALL-to-ALL barrier unchanged. This does not remove a required
+dependency or coalesce encoders containing draws.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_cmd_buffer.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -522,7 +522,12 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+           kk_barrier_requires_encoder_split(cmd, pDependencyInfo)) {
+          kk_apply_attachment_store_ops(cmd, true);
+          cs_end(cmd);
+-         cs_start_render(cmd);
++         /* The barrier does not issue render work. Reuse the lazy restart path
++          * used by compute transitions so another barrier, compute operation,
++          * or EndRendering does not create an empty replacement encoder.
++          */
++         kk_cmd_buffer_dirty_all_gfx(cmd);
++         cmd->state.gfx.need_to_start_render_pass = true;
+       } else
+          mtl_barrier_after_encoder_stages(cmd->metal.render, MTL_STAGE_VERTEX,
+                                           MTL_STAGE_FRAGMENT);

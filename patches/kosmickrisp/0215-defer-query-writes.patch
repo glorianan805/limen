@@ -1,0 +1,147 @@
+Subject: [PATCH 0215] kk: write query results once per compute encoder, not after every pass
+
+What: a query that ends inside a render pass queues its availability flag (and
+pipeline-statistics counters) because Metal cannot run the write inside the
+render encoder. The driver flushed that queue as soon as the render encoder
+ended: a compute encoder with one dispatch after every pass that contains a
+query. With the switch on the queue is kept and flushed
+
+- before the next command that needs a compute encoder for any other reason
+  (vkCmdCopyQueryPoolResults, vkCmdResetQueryPool, copies, dispatches, the
+  driver's own compute), so everything recorded later still sees the writes;
+- at the end of the command buffer otherwise.
+
+Order among the queued writes is unchanged, and they still run before any
+later command that can read or overwrite the query pool. A guard keeps the
+flush from re-entering itself through the compute encoder it opens.
+
+Why: Direct3D titles that test visibility per object put a query in most
+passes. Unigine Heaven (Direct3D 11 through DXVK) issues about 50 render
+passes per frame, most with one draw and one query; the driver followed each
+with a compute encoder (52 per frame). MoltenVK does no GPU work for this.
+
+Switch: LIMEN_KK_DEFER_QUERY_WRITES=1. Default OFF; only the literal 1 enables
+it. Apply after 0214.
+
+Classification: runtime only. No shader output, AIR, cache key or ABI change.
+
+Measured 2026-11-25 on the M5 Max, switch on against off, same binary:
+Heaven Direct3D 11, uncapped at 1280x720: 6.71-6.93 to 6.02-6.07 GPU megacycles
+per frame (MoltenVK 5.00-5.06), 181-195 to 212-225 fps (MoltenVK 236-240),
+compute encoders per frame 52 to 7. tools/tests/kk_query_order.c passes 8 of 8
+with the switch off and on and on MoltenVK; the control in
+candidates/defer-query-writes-end-only.patch fails 2. tools/tests/gfxsuite
+validation 58 of 58 and tools/tests/kk_vertex_sync.c 25 of 25 with the switch
+on.
+
+Upstream checked 2026-11-25 UTC through the GitLab API: main
+ 125a0af80123; local pin f5cb8ee032adabef599ae892ec4e42d796b84da9. Upstream
+ still flushes the queue after every render encoder (one dispatch per write).
+ !38957 (merged 2025-12) last reworked when query writes run; !46472 (open)
+ merges timestamp resolves at the end of the command buffer and does not cover
+ availability writes. No open kk: merge request defers them.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/38957
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46472
+Local review only. No upstream submission or comment was made. The human
+submitter must review the code and write any published prose personally.
+
+Generated-by: LLM
+---
+diff --color -u -r a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -235,6 +235,21 @@
+    kk_vertex_release_stats[2]++;
+ }
+ 
++static void flush_post_render_writes(struct kk_cmd_buffer *cmd);
++
++static bool
++kk_defer_post_render_writes(void)
++{
++   static int mode = -1;
++   int m = __atomic_load_n(&mode, __ATOMIC_RELAXED);
++   if (m < 0) {
++      const char *v = getenv("LIMEN_KK_DEFER_QUERY_WRITES");
++      m = v && !strcmp(v, "1");
++      __atomic_store_n(&mode, m, __ATOMIC_RELAXED);
++   }
++   return m;
++}
++
+ /* Ends Metal command buffer recording and returns allocator to pool for reuse */
+ static void
+ end_recording(struct kk_cmd_buffer *cmd)
+@@ -243,6 +258,11 @@
+       return;
+ 
+    cs_end(cmd);
++   if (kk_defer_post_render_writes() &&
++       (cmd->post_render_writes.size || cmd->post_render_adds.size)) {
++      flush_post_render_writes(cmd);
++      cs_end(cmd);
++   }
+    kk_es_add(KK_ES_CMD_BUFFERS);
+    if (cmd->es_passes == 0)
+       kk_es_add(KK_ES_CB_NO_PASS);
+@@ -581,6 +601,9 @@
+       cmd->es_restart = KK_ES_RESTART_COMPUTE;
+    }
+ 
++   if (!cmd->flushing_post_render_writes && kk_defer_post_render_writes() &&
++       (cmd->post_render_writes.size || cmd->post_render_adds.size))
++      flush_post_render_writes(cmd);
+    kk_es_site(site, interrupted, cmd->metal.compute == NULL);
+    if (!interrupted)
+       cmd->es_between |= KK_ES_BETWEEN_COMPUTE;
+@@ -670,6 +693,9 @@
+ flush_post_render_writes(struct kk_cmd_buffer *cmd)
+ {
+    assert(cmd->metal.render == NULL);
++   if (cmd->flushing_post_render_writes)
++      return;
++   cmd->flushing_post_render_writes = true;
+ 
+    unsigned count = util_dynarray_num_elements(&cmd->post_render_adds,
+                                                struct libkk_imm_write);
+@@ -683,8 +709,10 @@
+ 
+    count = util_dynarray_num_elements(&cmd->post_render_writes,
+                                       struct libkk_imm_write);
+-   if (!count)
++   if (!count) {
++      cmd->flushing_post_render_writes = false;
+       return;
++   }
+ 
+    struct kk_ptr writes = kk_pool_upload(cmd, cmd->post_render_writes.data,
+                                          cmd->post_render_writes.size, 8);
+@@ -693,6 +721,7 @@
+       libkk_write_u32_sequence(cmd, kk_grid_1d(1), true, writes.gpu, count);
+ 
+    util_dynarray_clear(&cmd->post_render_writes);
++   cmd->flushing_post_render_writes = false;
+ }
+ 
+ void
+@@ -711,7 +740,8 @@
+ 
+       /* The stage map is only valid for the current render encoder */
+       util_dynarray_clear(&cmd->ts_stage_map);
+-      flush_post_render_writes(cmd);
++      if (!kk_defer_post_render_writes())
++         flush_post_render_writes(cmd);
+    }
+ 
+    if (cmd->metal.compute) {
+diff --color -u -r a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -315,6 +315,7 @@
+    struct util_dynarray post_render_writes;
+    /* Direct-draw statistics, landed before query availability writes. */
+    struct util_dynarray post_render_adds;
++   bool flushing_post_render_writes;
+ 
+    void *drawable;
+    mtl_argument_table *argument_table;

@@ -1,0 +1,27 @@
+From: Limen contributors
+Subject: [PATCH] kk: batch up to 64 tessellated draws by default
+
+RE4's forest foliage issues about 400 tessellated draws per frame. With
+batches of 8, every batch still ended the render pass for its tessellation
+compute: about 9,100 compute interruptions and 17,200 render passes per 5 s.
+Batches of 64 cut that to about 1,700 and 10,600. Measured at the same
+spot, 1280x720, Limen in front: 30-34 fps with 8, 37-38 fps with 64.
+The poly heap high-water mark rose from 15 MB to 30 MB of the 512 MB that
+batching already reserves. LIMEN_KK_TESS_BATCH still overrides the
+default; the private GPU-capture build keeps its own default of 1 (0177).
+Runtime only, no shader codegen change.
+
+Assisted-by: LLM
+---
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1319,7 +1319,7 @@ kk_tess_batch(void)
+    static int value = -1;
+    if (value < 0) {
+       const char *env = getenv("LIMEN_KK_TESS_BATCH");
+-      int parsed = env ? atoi(env) : 8;
++      int parsed = env ? atoi(env) : 64;
+       value = CLAMP(parsed, 1, 64);
+    }
+    return value;

@@ -1,0 +1,83 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+runtime_dir=${LIMEN_KOSMICKRISP_RUNTIME_DIR:-"$project_dir/build/runtime/kosmickrisp"}
+loader_dir="$project_dir/build/runtime/kosmickrisp/loader"
+result_dir=${LIMEN_KOSMICKRISP_REUSE_RESULTS_DIR:-"$project_dir/build/results/kosmickrisp-large-bo-reuse"}
+manifest="$runtime_dir/icd.d/kosmickrisp_mesa_icd.aarch64.json"
+mkdir -p "$result_dir"
+test "$(uname -m)" = arm64
+(cd "$runtime_dir" && shasum -a 256 -c artifacts.sha256)
+glslang=${GLSLANG_VALIDATOR:-/opt/homebrew/bin/glslangValidator}
+test -x "$glslang" || {
+    printf '%s\n' "missing glslangValidator: $glslang" >&2
+    exit 1
+}
+"$glslang" --version >"$result_dir/shader-compiler-version.txt"
+shasum -a 256 "$glslang" >"$result_dir/shader-compiler.sha256"
+for shader in vert frag multi.geom; do
+    case "$shader" in
+        multi.geom) source_name=kosmickrisp_geometry_shader_multi.geom ;;
+        *) source_name="kosmickrisp_geometry_shader.$shader" ;;
+    esac
+    "$glslang" -V --target-env vulkan1.1 \
+        "$project_dir/tools/tests/$source_name" \
+        -o "$result_dir/$shader.spv" >"$result_dir/$shader-compile.log" 2>&1
+done
+xcrun clang -std=c11 -Wall -Wextra -Werror -arch arm64 \
+    -I"$loader_dir" -L"$loader_dir/lib" -lvulkan \
+    "$project_dir/tools/tests/kosmickrisp_geometry_shader.c" \
+    -o "$result_dir/geometry-reuse"
+test "$(lipo -archs "$result_dir/geometry-reuse")" = arm64
+
+for mode in 0 1; do
+    /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin \
+        KK_LARGE_BO_CACHE="$mode" KK_LARGE_BO_CACHE_STATS=1 \
+        LIMEN_GEOMETRY_REUSE_ROUNDS=32 \
+        DYLD_LIBRARY_PATH="$loader_dir/lib:$runtime_dir/lib" \
+        DYLD_PRINT_LIBRARIES=1 VK_DRIVER_FILES="$manifest" \
+        MESA_SHADER_CACHE_DIR="$result_dir/shader-cache" \
+        MTL_DEBUG_LAYER=0 MTL_SHADER_VALIDATION=0 \
+        "$result_dir/geometry-reuse" "$result_dir/vert.spv" \
+        "$result_dir/multi.geom.spv" "$result_dir/frag.spv" triangles 3 1 \
+        >"$result_dir/cache-$mode.log" 2>&1
+    grep -Fq KOSMICKRISP_GEOMETRY_SHADER_RENDER_OK "$result_dir/cache-$mode.log"
+    grep -Fq "$runtime_dir/lib/libvulkan_kosmickrisp.dylib" "$result_dir/cache-$mode.log"
+    grep -Fq "$runtime_dir/lib/libSPIRV-Tools.dylib" "$result_dir/cache-$mode.log"
+    grep -Fq "$loader_dir/lib/libvulkan.1.dylib" "$result_dir/cache-$mode.log"
+done
+
+python3 - "$result_dir" <<'PY'
+from pathlib import Path
+import json
+import re
+import sys
+
+root = Path(sys.argv[1])
+summary = {}
+hashes = []
+for mode in (0, 1):
+    text = (root / f'cache-{mode}.log').read_text()
+    if re.search(r'dyld\[.*(?:MoltenVK|/opt/homebrew/.*libSPIRV)', text):
+        raise SystemExit('unexpected fallback or build-machine dependency')
+    images = re.findall(r'reuse_round=\d+ instances=\d+ image_hash=([0-9a-f]{16})', text)
+    if len(images) != 32 or len(set(images)) != 1:
+        raise SystemExit(f'cache {mode}: all 32 iterations must match')
+    hashes.append(images[0])
+    rows = re.findall(r'enabled=\d hits=(\d+) misses=(\d+) discards=(\d+) peak_bytes=(\d+)', text)
+    summary[str(mode)] = {
+        'hits': sum(int(row[0]) for row in rows),
+        'misses': sum(int(row[1]) for row in rows),
+        'discards': sum(int(row[2]) for row in rows),
+        'peak_bytes_per_pool': max((int(row[3]) for row in rows), default=0),
+        'image_hash': images[0],
+        'rounds': len(images),
+    }
+if len(set(hashes)) != 1 or not summary['1']['hits'] or not summary['0']['misses']:
+    raise SystemExit('both image equality and actual large BO reuse are required')
+if summary['0']['hits']:
+    raise SystemExit('disabled cache unexpectedly reused large BOs')
+(root / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+print('KOSMICKRISP_LARGE_BO_GPU_REUSE_OK', summary)
+PY

@@ -1,0 +1,250 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      alpha-tag:
+        description: Existing vMAJOR.MINOR.PATCH-alpha.N tag at the selected commit
+        type: string
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ inputs.alpha-tag || github.ref_name }}
+  cancel-in-progress: false
+env:
+  RELEASE_TAG: ${{ inputs.alpha-tag || github.ref_name }}
+  LIMEN_RUNTIME_MANIFEST_PUBLIC_KEY: ${{ vars.LIMEN_RUNTIME_MANIFEST_PUBLIC_KEY }}
+  LIMEN_RUNTIME_MANIFEST_KEY_ID: ${{ vars.LIMEN_RUNTIME_MANIFEST_KEY_ID }}
+  LIMEN_RELEASE_INPUTS_URL: ${{ vars.LIMEN_RELEASE_INPUTS_URL }}
+  LIMEN_RELEASE_INPUTS_SHA256: ${{ vars.LIMEN_RELEASE_INPUTS_SHA256 }}
+  LIMEN_UPDATE_PUBLIC_KEY: ${{ vars.LIMEN_UPDATE_PUBLIC_KEY }}
+  LIMEN_UPDATE_KEY_ID: ${{ vars.LIMEN_UPDATE_KEY_ID }}
+  LIMEN_CODESIGN_IDENTITY: ${{ vars.LIMEN_CODESIGN_IDENTITY }}
+  CARGO_TARGET_DIR: ${{ github.workspace }}/build/cargo-target
+  LIMEN_BUILD_JOBS: '2'
+jobs:
+  plan:
+    environment: release
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    outputs:
+      channel: ${{ steps.plan.outputs.channel }}
+      input-hash: ${{ steps.plan.outputs.input-hash }}
+      reuse-tag: ${{ steps.plan.outputs.reuse-tag }}
+      runtime-changed: ${{ steps.plan.outputs.runtime-changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Validate tag, public tree, sources and previous runtime
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SECRETS_READY: >-
+            ${{ secrets.LIMEN_RUNTIME_MANIFEST_SIGNING_KEY != '' &&
+            secrets.LIMEN_UPDATE_SIGNING_KEY != '' && secrets.LIMEN_DEVELOPER_ID_P12 != '' &&
+            secrets.LIMEN_DEVELOPER_ID_PASSWORD != '' && secrets.LIMEN_NOTARY_KEY_P8 != '' &&
+            secrets.LIMEN_NOTARY_KEY_ID != '' && secrets.LIMEN_NOTARY_ISSUER_ID != '' &&
+            secrets.LIMEN_MSC_SDK_URL != '' }}
+        run: |
+          if test "$RELEASE_SECRETS_READY" != true; then
+            echo 'Configure all required release environment secrets; see docs/RELEASING.md.' >&2
+            exit 1
+          fi
+          printf '%s\n' "$LIMEN_RUNTIME_MANIFEST_PUBLIC_KEY" > "$RUNNER_TEMP/runtime-public-key"
+          export LIMEN_RUNTIME_MANIFEST_PUBLIC_KEY_PATH="$RUNNER_TEMP/runtime-public-key"
+          python3 tools/github_release.py plan "$RUNNER_TEMP/plan.json" --tag "$RELEASE_TAG"
+          python3 - <<'PY'
+          import json, os
+          from tools.github_build import runtime_inputs
+          plan = json.load(open(os.environ["RUNNER_TEMP"] + "/plan.json"))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              for name, value in {
+                  "channel": plan["channel"], "reuse-tag": plan["reuse_tag"],
+                  "runtime-changed": str(plan["runtime_changed"]).lower(),
+                  "input-hash": runtime_inputs()["sha256"],
+              }.items():
+                  output.write(f"{name}={value}\n")
+          PY
+  runtime:
+    needs: plan
+    if: needs.plan.outputs.runtime-changed == 'true'
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/runtime-build.yml
+    with:
+      input-hash: ${{ needs.plan.outputs.input-hash }}
+      release-tag: ${{ inputs.alpha-tag || github.ref_name }}
+  reuse:
+    needs: plan
+    if: needs.plan.outputs.runtime-changed == 'false'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Verify production signature, hashes and previous attestation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REUSE_TAG: ${{ needs.plan.outputs.reuse-tag }}
+        run: |
+          printf '%s\n' "$LIMEN_RUNTIME_MANIFEST_PUBLIC_KEY" > "$RUNNER_TEMP/runtime-public-key"
+          export LIMEN_RUNTIME_MANIFEST_PUBLIC_KEY_PATH="$RUNNER_TEMP/runtime-public-key"
+          python3 tools/github_release.py reuse build/github/runtime --tag "$REUSE_TAG"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: runtime
+          path: build/github/runtime/
+          compression-level: 0
+          retention-days: 2
+          if-no-files-found: error
+  app:
+    needs: [plan, runtime, reuse]
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' &&
+      (needs.runtime.result == 'success' || needs.reuse.result == 'success') }}
+    environment: release
+    # CGL and the accepted host recipes require SDK 27.0. This ARM64 image
+    # is a GitHub public preview; fail the SDK check rather than drift pins.
+    runs-on: xcode-27
+    timeout-minutes: 350
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      EXPECTED_RUNTIME_INPUT_HASH: ${{ needs.plan.outputs.input-hash }}
+      LIMEN_CODESIGN_IDENTITY: ${{ vars.LIMEN_CODESIGN_IDENTITY }}
+      LIMEN_RELEASE_BUILD: '1'
+      LIMEN_BUNDLE_CGL: '1'
+      LIMEN_EMBED_RUNTIME_PACKAGE: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Prepare native host build tools
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          python3 tools/github_build.py check-inputs
+          test "$(uname -m)" = arm64
+          test "$(xcrun --show-sdk-version)" = 27.0
+          df -h .
+          brew install bash cmake meson ninja pkgconf bison flex python@3.14 libslirp zstd glslang spirv-tools
+          python3 tools/github_macos.py toolchains
+          echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/opt/flex/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: runtime
+          path: build/github/runtime
+      - name: Fetch and verify the private Apple SDK
+        env:
+          LIMEN_MSC_SDK_URL: ${{ secrets.LIMEN_MSC_SDK_URL }}
+          LIMEN_MSC_SDK_SHA256: ${{ vars.LIMEN_MSC_SDK_SHA256 }}
+        run: python3 tools/github_macos.py sdk
+      - name: Build host libraries
+        run: |
+          scripts/build-ext4-tools-host
+          scripts/build-venus-host
+          scripts/build-dxmt-host
+          scripts/build-virgl-cgl-host
+          scripts/build-kosmickrisp-host
+      - name: Import Developer ID into a temporary keychain
+        env:
+          LIMEN_DEVELOPER_ID_P12: ${{ secrets.LIMEN_DEVELOPER_ID_P12 }}
+          LIMEN_DEVELOPER_ID_PASSWORD: ${{ secrets.LIMEN_DEVELOPER_ID_PASSWORD }}
+          LIMEN_NOTARY_KEY_P8: ${{ secrets.LIMEN_NOTARY_KEY_P8 }}
+        run: python3 tools/github_macos.py keychain
+      - name: Build and sign the thin app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s\n' "$LIMEN_RUNTIME_MANIFEST_PUBLIC_KEY" > "$RUNNER_TEMP/runtime-public-key"
+          export LIMEN_RUNTIME_MANIFEST_PUBLIC_KEY_PATH="$RUNNER_TEMP/runtime-public-key"
+          export LIMEN_RUNTIME_REQUIREMENT="$GITHUB_WORKSPACE/build/github/runtime/runtime-requirement.json"
+          mkdir -p build/runtime-package
+          ln build/github/runtime/runtime.tar.zst "build/runtime-package/LimenRuntime-$(cat config/runtime-version).tar.zst"
+          export LIMEN_UPDATE_CONFIG="$RUNNER_TEMP/app-updates.json"
+          python3 - <<'PY'
+          import json, os
+          from tools.github_build import tag_info
+          json.dump({
+              "repository": os.environ["GITHUB_REPOSITORY"],
+              "public_key": os.environ["LIMEN_UPDATE_PUBLIC_KEY"],
+              "key_id": os.environ["LIMEN_UPDATE_KEY_ID"],
+              "current_version": tag_info(os.environ["RELEASE_TAG"])["version"],
+          }, open(os.environ["LIMEN_UPDATE_CONFIG"], "w"))
+          PY
+          scripts/build-macos-app "$GITHUB_WORKSPACE/build/github/Limen.app"
+      - name: Notarize and staple app, then build and notarize DMG
+        env:
+          LIMEN_NOTARY_KEY_ID: ${{ secrets.LIMEN_NOTARY_KEY_ID }}
+          LIMEN_NOTARY_ISSUER_ID: ${{ secrets.LIMEN_NOTARY_ISSUER_ID }}
+        run: |
+          scripts/notarize-macos "$GITHUB_WORKSPACE/build/github/Limen.app" \
+            --key "$RUNNER_TEMP/limen-notary.p8" --key-id "$LIMEN_NOTARY_KEY_ID" \
+            --issuer "$LIMEN_NOTARY_ISSUER_ID" --evidence "$RUNNER_TEMP/app-notarization"
+          scripts/build-dmg "$GITHUB_WORKSPACE/build/github/Limen.app" "$GITHUB_WORKSPACE/build/github/Limen.dmg"
+          scripts/notarize-macos "$GITHUB_WORKSPACE/build/github/Limen.dmg" \
+            --key "$RUNNER_TEMP/limen-notary.p8" --key-id "$LIMEN_NOTARY_KEY_ID" \
+            --issuer "$LIMEN_NOTARY_ISSUER_ID" --evidence "$RUNNER_TEMP/dmg-notarization"
+      - name: Prepare sources, notices, signed channel feed and checksums
+        env:
+          LIMEN_UPDATE_SIGNING_KEY: ${{ secrets.LIMEN_UPDATE_SIGNING_KEY }}
+        run: |
+          python3 tools/github_release.py assets build/github/release \
+            --runtime build/github/runtime --app build/github/Limen.app
+          cp build/github/Limen.dmg build/github/release/Limen.dmg
+          python3 tools/github_build.py source --path "$GITHUB_WORKSPACE/build/github/release/limen-source.tar.gz"
+          python3 tools/github_release.py feed build/github/release --tag "$RELEASE_TAG"
+          python3 tools/github_release.py checksums build/github/release
+          python3 tools/github_release.py verify-assets build/github/release --runtime build/github/runtime
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: build/github/release/Limen.dmg
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-assets
+          path: build/github/release/
+          compression-level: 0
+          retention-days: 2
+          if-no-files-found: error
+      - name: Remove temporary signing credentials
+        if: always()
+        run: python3 tools/github_macos.py cleanup
+  draft:
+    needs: [plan, app]
+    environment: release
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      CHANNEL: ${{ needs.plan.outputs.channel }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-assets
+          path: release
+      - name: Create a new draft at the existing tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd release
+          sha256sum --check SHA256SUMS
+          flags=()
+          if test "$CHANNEL" != stable; then flags+=(--prerelease); fi
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)" = "$GITHUB_SHA"
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --draft "${flags[@]}" --title "Limen $RELEASE_TAG" \
+            --notes 'Review local acceptance, signatures, notices and corresponding sources before publishing.' ./*

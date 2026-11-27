@@ -1,0 +1,95 @@
+Tracks-upstream: none (Limen ADR 0006 phase 2: host Vulkan driver per context;
+no upstream MR selects the driver per context, checked 2026-10-12)
+
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -692,7 +692,22 @@
+    if (!ctx)
+       return NULL;
+ 
+-   bool ret = vkr_library_load(&ctx->vulkan_library);
++   /* Limen guests name a context "limen-lane=<lane>:<process>" to choose
++    * this context's host Vulkan driver (one worker process per context). */
++   static const char lane_prefix[] = "limen-lane=";
++   char lane[32] = "";
++   const size_t prefix_len = sizeof(lane_prefix) - 1;
++   if (debug_len > prefix_len && !memcmp(debug_name, lane_prefix, prefix_len)) {
++      size_t i = 0;
++      while (prefix_len + i < debug_len && i + 1 < sizeof(lane) &&
++             debug_name[prefix_len + i] != ':' && debug_name[prefix_len + i])
++         {
++            lane[i] = debug_name[prefix_len + i];
++            i++;
++         }
++      lane[i] = '\0';
++   }
++   bool ret = vkr_library_load_lane(&ctx->vulkan_library, lane[0] ? lane : NULL);
+    if (!ret) {
+       free(ctx);
+       return NULL;
+--- a/src/venus/vkr_library.c
++++ b/src/venus/vkr_library.c
+@@ -7,6 +7,7 @@
+ 
+ #include <dlfcn.h>
+ #include <stdlib.h>
++#include <string.h>
+ 
+ #include "vkr_library.h"
+ 
+@@ -40,10 +41,30 @@
+ bool
+ vkr_library_load(struct vulkan_library *lib)
+ {
++   return vkr_library_load_lane(lib, NULL);
++}
++
++bool
++vkr_library_load_lane(struct vulkan_library *lib, const char *lane)
++{
+    if (lib->handle)
+       return true;
+ 
+    const char *override = getenv("VIRGL_VULKAN_LIBRARY");
++   if (lane) {
++      /* A context that names its host driver lane must get that driver; a
++       * missing lane is an error, never the session default. */
++      char name[64] = "VIRGL_VULKAN_LIBRARY_";
++      size_t at = strlen(name);
++      for (const char *c = lane; *c && at + 1 < sizeof(name); c++)
++         name[at++] = (*c >= 'a' && *c <= 'z') ? (char)(*c - 'a' + 'A') : *c;
++      name[at] = '\0';
++      override = getenv(name);
++      if (!override) {
++         vkr_log("context requested Vulkan lane %s but %s is not set", lane, name);
++         return false;
++      }
++   }
+    if (override) {
+       if (override[0] != '/') {
+          vkr_log("VIRGL_VULKAN_LIBRARY must be an absolute path");
+--- a/src/venus/vkr_library.h
++++ b/src/venus/vkr_library.h
+@@ -23,6 +23,9 @@
+ bool
+ vkr_library_load(struct vulkan_library *lib);
+ 
++bool
++vkr_library_load_lane(struct vulkan_library *lib, const char *lane);
++
+ void
+ vkr_library_unload(struct vulkan_library *lib);
+ 
+@@ -34,6 +37,12 @@
+    lib->handle = NULL;
+    lib->GetInstanceProcAddr = vkGetInstanceProcAddr;
+    return true;
++}
++
++static inline bool
++vkr_library_load_lane(struct vulkan_library *lib, const char *lane)
++{
++   return !lane && vkr_library_load(lib);
+ }
+ 
+ static inline void

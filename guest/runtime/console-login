@@ -1,0 +1,14 @@
+#!/bin/sh
+# The host's 0700 directory and 0600 socket authenticate the local developer.
+# Never accept a username, command or login option supplied as an argument.
+set -eu
+test "$(id -u)" = 0 || exit 1
+printf '\r\nLimen developer console (local Mac access)\r\n'
+while :; do
+    printf 'login: '
+    IFS= read -r name || exit 0
+    if test "$name" = limen; then
+        exec /bin/login -f limen
+    fi
+    printf 'Only the limen account is available.\r\n'
+done

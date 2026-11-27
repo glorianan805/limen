@@ -1,0 +1,226 @@
+#!/usr/bin/python3
+"""Apply the virtio output's preferred mode after a coalesced RandR event.
+
+The host/device owns the requested mode. This helper asks Xorg to adopt it and
+resizes the default dock and status bar after confirmation. It never creates
+modelines or moves application windows.
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import selectors
+import signal
+import subprocess
+import time
+
+SETTLE_SECONDS = 0.12
+MODE = re.compile(r"^(\d+)x(\d+)$")
+DOCK_SCHEMA = "net.launchpad.plank.dock.settings:/net/launchpad/plank/docks/dock1/"
+
+
+def dock_icon_size(mode: str, scale: int) -> int:
+    """Keep the default dock proportional to the visible desktop."""
+    if scale not in (1, 2):
+        raise ValueError(f"Invalid desktop scale: {scale}")
+    match = MODE.fullmatch(mode)
+    if match is None:
+        raise ValueError(f"Invalid display mode: {mode}")
+    width, height = (int(value) // scale for value in match.groups())
+    available = min(width // 20, height // 12)
+    return max(24, min(48, available // 4 * 4))
+
+
+def update_dock_size(mode: str) -> None:
+    """Follow confirmed geometry unless the player changed Plank's icon size."""
+    config = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "limen"
+    if not (config / "dock-defaults-v1").exists():
+        return
+    state_path = config / "dock-auto-icon-size"
+    try:
+        previous = state_path.read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        previous = "auto:48"
+    if previous == "manual":
+        return
+    try:
+        last_size = int(previous.removeprefix("auto:"))
+        current = int(subprocess.run(
+            ["gsettings", "get", DOCK_SCHEMA, "icon-size"],
+            capture_output=True, text=True, timeout=2, check=True,
+        ).stdout.strip())
+        if current != last_size:
+            state_path.write_text("manual\n", encoding="ascii")
+            print(f"LIMEN_DOCK_SIZE_MANUAL:{current}", flush=True)
+            return
+        scale = int(os.environ.get("LIMEN_DESKTOP_SCALE", "1"))
+        wanted = dock_icon_size(mode, scale)
+        if wanted != current:
+            subprocess.run(["gsettings", "set", DOCK_SCHEMA, "icon-size", str(wanted)],
+                           capture_output=True, text=True, timeout=2, check=True)
+            print(f"LIMEN_DOCK_SIZE:{mode}:{current}->{wanted}", flush=True)
+        if previous != f"auto:{wanted}":
+            state_path.write_text(f"auto:{wanted}\n", encoding="ascii")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"LIMEN_DOCK_SIZE_FAILED:{error}", flush=True)
+
+
+def update_status_panel(mode: str) -> None:
+    """Reload the guest bar when confirmed geometry crosses compact sizing."""
+    try:
+        result = subprocess.run(
+            ["/usr/local/bin/limen-desktop-setup", "--status-panel-mode", mode],
+            capture_output=True, text=True, timeout=3, check=True,
+        )
+        if result.stdout.strip() != "UPDATED":
+            return
+        print(f"LIMEN_STATUS_PANEL_UPDATED:{mode}", flush=True)
+        cache = Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "limen"
+        pid_path = cache / "status-panel.pid"
+        if pid_path.exists():
+            pid = int(pid_path.read_text(encoding="ascii").strip())
+            process = Path(f"/proc/{pid}")
+            if (process / "comm").read_text(encoding="ascii").strip() == "tint2" and process.stat().st_uid == os.getuid():
+                os.kill(pid, signal.SIGUSR1)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"LIMEN_STATUS_PANEL_FAILED:{error}", flush=True)
+
+
+def update_desktop_appearance(mode: str) -> None:
+    update_dock_size(mode)
+    update_status_panel(mode)
+
+
+def selected_output(query: str) -> tuple[str, str, str] | None:
+    """Return (output, actual connected geometry, preferred mode) from cached state."""
+    outputs = []
+    record = None
+    for line in query.splitlines():
+        if line and not line[0].isspace():
+            record = None
+            fields = line.split()
+            if len(fields) >= 2 and fields[1] == "connected":
+                geometry = re.search(r"\b(\d+x\d+)[+-]\d+[+-]\d+\b", line)
+                record = [fields[0], geometry[1] if geometry else "", "", "primary" in fields]
+                outputs.append(record)
+        elif record is not None and "+" in line:
+            fields = line.split()
+            if fields and MODE.fullmatch(fields[0]) and not record[2]:
+                record[2] = fields[0]
+    if not outputs:
+        return None
+    chosen = next((item for item in outputs if item[3]), outputs[0])
+    return tuple(chosen[:3])
+
+
+def current_state() -> tuple[str, str, str] | None:
+    # --query probes hardware and can generate another RandR notification.
+    # --current consumes Xorg's already updated event state without that loop.
+    result = subprocess.run(["xrandr", "--current"], text=True, capture_output=True,
+                            timeout=3, check=True)
+    return selected_timings(result.stdout)
+
+
+def selected_timings(query: str) -> tuple[str, str, str] | None:
+    selected = selected_output(query)
+    if selected is None:
+        return None
+    output, current, preferred = selected
+    active = False
+    for line in query.splitlines():
+        if line and not line[0].isspace():
+            active = line.split()[0] == output
+        elif active:
+            fields = line.split()
+            if not fields or not MODE.fullmatch(fields[0]):
+                continue
+            for token in fields[1:]:
+                rate = token.rstrip('*+')
+                if not re.fullmatch(r'\d+(?:\.\d+)?', rate):
+                    continue
+                if '*' in token and fields[0] == current.split('@')[0]:
+                    current = f'{fields[0]}@{float(rate):.3f}'
+                if '+' in token and fields[0] == preferred.split('@')[0]:
+                    preferred = f'{fields[0]}@{float(rate):.3f}'
+    return output, current, preferred
+
+
+def reconcile() -> bool:
+    for attempt in range(3):
+        try:
+            before = current_state()
+            if before is None or not before[2]:
+                return True
+            output, previous, preferred = before
+            if previous == preferred:
+                update_desktop_appearance(preferred.split('@')[0])
+                return True
+            size, _, rate = preferred.partition('@')
+            command = ["xrandr", "--output", output, "--mode", size]
+            if rate:
+                command += ['--rate', rate]
+            result = subprocess.run(command,
+                                    capture_output=True, text=True, timeout=3, check=False)
+            after = current_state()
+            if result.returncode == 0 and after == (output, preferred, preferred):
+                update_desktop_appearance(preferred.split('@')[0])
+                print(f"LIMEN_DISPLAY_MODE_CONFIRMED:{output}:{previous or 'unset'}->{preferred}",
+                      flush=True)
+                return True
+            detail = result.stderr.strip().replace("\n", " ")[:300]
+            print(f"LIMEN_DISPLAY_MODE_RETRY:{attempt + 1}:{preferred}:{detail}", flush=True)
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"LIMEN_DISPLAY_MODE_RETRY:{attempt + 1}:{error}", flush=True)
+        time.sleep(SETTLE_SECONDS)
+    print("LIMEN_DISPLAY_MODE_FAILED:preferred mode not adopted after bounded retries", flush=True)
+    return False
+
+
+def watch() -> None:
+    # Subscribe before the first reconciliation so startup cannot lose an event.
+    events = subprocess.Popen(["stdbuf", "-oL", "xev", "-root", "-event", "randr", "-1"],
+                              stdout=subprocess.PIPE, bufsize=0)
+    assert events.stdout is not None
+    stopping = False
+
+    def stop(_signal, _frame):
+        nonlocal stopping
+        stopping = True
+        events.terminate()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
+    selector = selectors.DefaultSelector()
+    selector.register(events.stdout, selectors.EVENT_READ)
+    due = time.monotonic() + SETTLE_SECONDS
+    try:
+        while not stopping:
+            timeout = None if due is None else max(0.0, due - time.monotonic())
+            ready = selector.select(timeout)
+            if ready:
+                chunk = os.read(events.stdout.fileno(), 65536)
+                if not chunk:
+                    if not stopping:
+                        raise RuntimeError("RandR event subscription exited")
+                    break
+                # One RandR event prints several lines. Coalesce the entire burst,
+                # rather than starting a hardware query for every printed line.
+                due = time.monotonic() + SETTLE_SECONDS
+            elif due is not None:
+                reconcile()
+                due = None
+    finally:
+        selector.close()
+        events.stdout.close()
+        if events.poll() is None:
+            events.terminate()
+        try:
+            events.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            events.kill()
+            events.wait()
+
+
+if __name__ == "__main__":
+    watch()

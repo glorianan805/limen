@@ -1,0 +1,21 @@
+[package]
+name = "limen-host-tools"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+# Platform-neutral contract for the host helper processes the app starts: their
+# environment, and bounded parsing of offline filesystem tool output. Keeping
+# it out of limen-app lets it build and be tested on Linux, and lets a future
+# sandboxed parser helper link it without the app's UI dependencies.
+
+[dependencies]
+anyhow.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

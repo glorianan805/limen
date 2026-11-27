@@ -1,0 +1,64 @@
+Tracks-upstream: https://github.com/KhronosGroup/MoltenVK/pull/2834
+Upstream-head: 2c8ec932c183f00ddc8324a295de6d4b1b93d980
+Upstream-merge: 0566aa3b8cb4c47c4cf272347c6b11d410d1c41d
+Checked: 2026-10-01 UTC; merged. Local backport to UTM ef1c5461774.
+Purpose: permit pointer-compatible non-lazy device-local memory on Apple GPUs.
+Generated-by: LLM
+
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+index 537826278..26928c14c 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -4087,7 +4087,14 @@ static uint32_t mvkGetEntryProperty(io_registry_entry_t entry, CFStringRef prope
+ 		switch (handleType) {
+ 			case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
+ 			case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT:
+-				pMemHostPtrProps->memoryTypeBits = _physicalDevice->getHostVisibleMemoryTypes();
++				// Imported host memory is wrapped in a shared MTLBuffer, so any memory type
++				// except lazily allocated ones can use it. A private type then becomes shared,
++				// which non-Apple GPUs do not support for textures, so exclude it there.
++				pMemHostPtrProps->memoryTypeBits = _physicalDevice->getAllMemoryTypes();
++				mvkDisableFlags(pMemHostPtrProps->memoryTypeBits, _physicalDevice->getLazilyAllocatedMemoryTypes());
++				if ( !_physicalDevice->getMTLDeviceCapabilities().isAppleGPU ) {
++					mvkDisableFlags(pMemHostPtrProps->memoryTypeBits, _physicalDevice->getPrivateMemoryTypes());
++				}
+ 				break;
+ 			default:
+ 				pMemHostPtrProps->memoryTypeBits = 0;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDeviceMemory.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDeviceMemory.mm
+index faf524a30..00b182b88 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDeviceMemory.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDeviceMemory.mm
+@@ -328,18 +328,20 @@
+ 			}
+ 			case VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT: {
+ 				auto* pMemHostPtrInfo = (VkImportMemoryHostPointerInfoEXT*)next;
+-				if (mvkIsAnyFlagEnabled(_vkMemPropFlags, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+-					switch (pMemHostPtrInfo->handleType) {
+-						case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
+-						case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT:
+-							_pHostMemory = pMemHostPtrInfo->pHostPointer;
+-							_isHostMemImported = true;
+-							break;
+-						default:
+-							break;
+-					}
+-				} else {
+-					setConfigurationResult(reportError(VK_ERROR_INVALID_EXTERNAL_HANDLE_KHR, "vkAllocateMemory(): Imported memory must be host-visible."));
++				switch (pMemHostPtrInfo->handleType) {
++					case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
++					case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT:
++						_pHostMemory = pMemHostPtrInfo->pHostPointer;
++						_isHostMemImported = true;
++						// Host memory can only be wrapped in a shared MTLBuffer. As with an imported
++						// MTLBuffer, that overrides the storage mode of a non-host-visible memory type.
++						if ( !mvkIsAnyFlagEnabled(_vkMemPropFlags, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ) {
++							_mtlStorageMode = MTLStorageModeShared;
++							_mtlCPUCacheMode = MTLCPUCacheModeDefaultCache;
++						}
++						break;
++					default:
++						break;
+ 				}
+ 				break;
+ 			}

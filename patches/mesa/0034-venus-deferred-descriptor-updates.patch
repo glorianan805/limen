@@ -1,0 +1,307 @@
+Limen performance change: batch asynchronous descriptor updates on the
+primary ring instead of taking the ring mutex for each call.
+Base: Mesa 26.2 stable 7b5c29eef7a7508d368153b5cc187ac9f73e5f7b plus Venus
+patches 0011-0033.
+Upstream checked 2026-11-12: no Venus MR batches vkUpdateDescriptorSets or
+splits the primary-ring lock. Upstream's direction for D3D12-style descriptor
+traffic is VK_EXT_descriptor_heap (!39762, default since !40085), which needs
+the host driver to expose it; KosmicKrisp does not. !26179 moved pipeline
+creation to per-thread rings; descriptor updates stay on the primary ring.
+
+Shadow of the Tomb Raider (DX12, vkd3d-proton) records command lists on eight
+job threads. Each D3D12 descriptor copy becomes one vkUpdateDescriptorSets,
+and each one took the primary ring mutex to write the ring, retire submits
+and sometimes send a NotifyRing through virtio-gpu. The job threads and the
+submission thread spent about a quarter of their time asleep on that mutex,
+with ~25,000 voluntary context switches per second each, while the host ring
+thread was idle half the time.
+
+Updates are now encoded on the caller's stack and appended to a batch of up
+to 32 KiB (a quarter of the ring) under an adaptive lock that covers only the
+memcpy. A full batch is written straight into the ring. Every
+other submission to the primary ring flushes the batch first while holding
+the ring mutex, so the renderer sees the same total order as before: any call
+that returned before another ring command started is decoded before it.
+Copies, overwrites from other threads and destruction of referenced objects
+keep their order. VN_PERF=no_deferred_descriptors restores the old path.
+
+Assisted-by: LLM
+
+diff --git a/src/virtio/vulkan/vn_common.c b/src/virtio/vulkan/vn_common.c
+index fe9c375..b6e77b7 100644
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -57,6 +57,7 @@ static const struct debug_control vn_perf_options[] = {
+    { "no_async_image_format", VN_PERF_NO_ASYNC_IMAGE_FORMAT },
+    { "no_async_present", VN_PERF_NO_ASYNC_PRESENT },
+    { "no_timeline_sync", VN_PERF_NO_TIMELINE_SYNC },
++   { "no_deferred_descriptors", VN_PERF_NO_DEFERRED_DESCRIPTORS },
+    { NULL, 0 },
+    /* clang-format on */
+ };
+diff --git a/src/virtio/vulkan/vn_common.h b/src/virtio/vulkan/vn_common.h
+index 86235f6..b60978e 100644
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -147,6 +147,7 @@ enum vn_perf {
+    VN_PERF_NO_ASYNC_IMAGE_FORMAT = 1ull << 13,
+    VN_PERF_NO_ASYNC_PRESENT = 1ull << 14,
+    VN_PERF_NO_TIMELINE_SYNC = 1ull << 15,
++   VN_PERF_NO_DEFERRED_DESCRIPTORS = 1ull << 16,
+ };
+ 
+ typedef uint64_t vn_object_id;
+diff --git a/src/virtio/vulkan/vn_descriptor_set.c b/src/virtio/vulkan/vn_descriptor_set.c
+index 266aa04..5d27ddb 100644
+--- a/src/virtio/vulkan/vn_descriptor_set.c
++++ b/src/virtio/vulkan/vn_descriptor_set.c
+@@ -862,6 +862,33 @@ vn_descriptor_set_get_writes(uint32_t write_count,
+    return local->writes;
+ }
+ 
++/* Limen: encode the update on the caller's stack and append it to the primary
++ * ring's deferred batch. Falls back to the normal ring submission when the
++ * batch is disabled or the command is large.
++ */
++static void
++vn_update_descriptor_sets_deferred(struct vn_device *dev,
++                                   VkDevice device,
++                                   uint32_t write_count,
++                                   const VkWriteDescriptorSet *writes,
++                                   uint32_t copy_count,
++                                   const VkCopyDescriptorSet *copies)
++{
++   uint32_t local[512];
++   const size_t size = vn_sizeof_vkUpdateDescriptorSets(
++      device, write_count, writes, copy_count, copies);
++   if (size <= sizeof(local)) {
++      struct vn_cs_encoder enc = VN_CS_ENCODER_INITIALIZER_LOCAL(local, size);
++      vn_encode_vkUpdateDescriptorSets(&enc, 0, device, write_count, writes,
++                                       copy_count, copies);
++      if (vn_cs_encoder_get_len(&enc) == size &&
++          vn_ring_submit_deferred(dev->primary_ring, local, size))
++         return;
++   }
++   vn_async_vkUpdateDescriptorSets(dev->primary_ring, device, write_count,
++                                   writes, copy_count, copies);
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ vn_UpdateDescriptorSets(VkDevice device,
+                         uint32_t descriptorWriteCount,
+@@ -882,9 +909,9 @@ vn_UpdateDescriptorSets(VkDevice device,
+    pDescriptorWrites = vn_descriptor_set_get_writes(
+       descriptorWriteCount, pDescriptorWrites, VK_NULL_HANDLE, &local);
+ 
+-   vn_async_vkUpdateDescriptorSets(dev->primary_ring, device,
+-                                   descriptorWriteCount, pDescriptorWrites,
+-                                   descriptorCopyCount, pDescriptorCopies);
++   vn_update_descriptor_sets_deferred(dev, device, descriptorWriteCount,
++                                      pDescriptorWrites, descriptorCopyCount,
++                                      pDescriptorCopies);
+ 
+    STACK_ARRAY_FINISH(writes);
+    STACK_ARRAY_FINISH(img_infos);
+@@ -1144,8 +1171,8 @@ vn_UpdateDescriptorSetWithTemplate(
+    vn_descriptor_set_fill_update_with_template(templ, descriptorSet, pData,
+                                                &update);
+ 
+-   vn_async_vkUpdateDescriptorSets(
+-      dev->primary_ring, device, update.write_count, update.writes, 0, NULL);
++   vn_update_descriptor_sets_deferred(dev, device, update.write_count,
++                                      update.writes, 0, NULL);
+ 
+    STACK_ARRAY_FINISH(writes);
+    STACK_ARRAY_FINISH(img_infos);
+diff --git a/src/virtio/vulkan/vn_instance.c b/src/virtio/vulkan/vn_instance.c
+index 24c6b43..a5379f7 100644
+--- a/src/virtio/vulkan/vn_instance.c
++++ b/src/virtio/vulkan/vn_instance.c
+@@ -146,6 +146,8 @@ vn_instance_init_ring(struct vn_instance *instance)
+    if (!instance->ring.ring)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+ 
++   vn_ring_enable_deferred(instance->ring.ring);
++
+    simple_mtx_init(&instance->ring.tls_rings_mutex, mtx_plain);
+    list_inithead(&instance->ring.tls_rings);
+ 
+diff --git a/src/virtio/vulkan/vn_ring.c b/src/virtio/vulkan/vn_ring.c
+index 8b5101f..0eed6b0 100644
+--- a/src/virtio/vulkan/vn_ring.c
++++ b/src/virtio/vulkan/vn_ring.c
+@@ -8,6 +8,7 @@
+ #include "vn_pipeline_dependency.h"
+ 
+ #if !DETECT_OS_WINDOWS
++#include <pthread.h>
+ #include <sys/resource.h>
+ #endif
+ 
+@@ -69,6 +70,22 @@ struct vn_ring {
+ 
+    int64_t last_notify;
+    int64_t next_notify;
++
++   /* Limen: asynchronous descriptor updates appended here instead of taking
++    * the ring mutex for each call. Every other submission to this ring
++    * flushes the batch first while holding the ring mutex, so the renderer
++    * sees exactly the order in which the calls returned.
++    *
++    * defer_mutex protects defer_data and defer_size; it is adaptive because
++    * it covers only a memcpy. defer_spare is owned by whoever holds the ring
++    * mutex.
++    */
++   bool defer_enabled;
++   pthread_mutex_t defer_mutex;
++   uint8_t *defer_data;
++   uint8_t *defer_spare;
++   uint32_t defer_size;
++   uint32_t defer_capacity;
+ };
+ 
+ struct vn_ring_submit {
+@@ -433,6 +450,12 @@ vn_ring_destroy(struct vn_ring *ring)
+    vn_cs_encoder_fini(&ring->upload);
+    vn_renderer_shmem_unref(ring->instance->renderer, ring->shmem);
+ 
++   if (ring->defer_enabled) {
++      pthread_mutex_destroy(&ring->defer_mutex);
++      free(ring->defer_data);
++      free(ring->defer_spare);
++   }
++
+    mtx_destroy(&ring->mutex);
+ 
+    vk_free(alloc, ring);
+@@ -650,12 +673,14 @@ vn_ring_cs_upload_locked(struct vn_ring *ring, const struct vn_cs_encoder *cs)
+ }
+ 
+ static VkResult
+-vn_ring_submit_locked(struct vn_ring *ring,
+-                      const struct vn_cs_encoder *cs,
+-                      struct vn_renderer_shmem *extra_shmem,
+-                      uint32_t *ring_seqno)
++vn_ring_submit_locked_raw(struct vn_ring *ring,
++                          const struct vn_cs_encoder *cs,
++                          struct vn_renderer_shmem *extra_shmem,
++                          uint32_t *ring_seqno,
++                          bool force_direct)
+ {
+-   const bool direct = vn_ring_submission_can_direct(ring, cs);
++   const bool direct =
++      force_direct || vn_ring_submission_can_direct(ring, cs);
+    if (!direct && cs->storage_type == VN_CS_ENCODER_STORAGE_POINTER) {
+       cs = vn_ring_cs_upload_locked(ring, cs);
+       if (!cs)
+@@ -689,6 +714,93 @@ vn_ring_submit_locked(struct vn_ring *ring,
+    return VK_SUCCESS;
+ }
+ 
++/* Move the deferred batch onto the ring. The caller holds ring->mutex, which
++ * keeps flushes ordered: a second flusher cannot submit a later batch first.
++ */
++static void
++vn_ring_flush_deferred_locked(struct vn_ring *ring)
++{
++   if (!ring->defer_enabled || !p_atomic_read(&ring->defer_size))
++      return;
++
++   pthread_mutex_lock(&ring->defer_mutex);
++   uint8_t *data = ring->defer_data;
++   const uint32_t size = ring->defer_size;
++   ring->defer_data = ring->defer_spare;
++   p_atomic_set(&ring->defer_size, 0);
++   pthread_mutex_unlock(&ring->defer_mutex);
++   ring->defer_spare = data;
++
++   if (!size)
++      return;
++
++   struct vn_cs_encoder enc = VN_CS_ENCODER_INITIALIZER_LOCAL(data, size);
++   enc.cur = data + size;
++   vn_cs_encoder_commit(&enc);
++   /* The batch is at most a quarter of the ring: write it in place rather
++    * than staging it through the upload shmem.
++    */
++   vn_ring_submit_locked_raw(ring, &enc, NULL, NULL, true);
++}
++
++static VkResult
++vn_ring_submit_locked(struct vn_ring *ring,
++                      const struct vn_cs_encoder *cs,
++                      struct vn_renderer_shmem *extra_shmem,
++                      uint32_t *ring_seqno)
++{
++   vn_ring_flush_deferred_locked(ring);
++   return vn_ring_submit_locked_raw(ring, cs, extra_shmem, ring_seqno, false);
++}
++
++void
++vn_ring_enable_deferred(struct vn_ring *ring)
++{
++   if (VN_PERF(NO_DEFERRED_DESCRIPTORS) || ring->defer_enabled)
++      return;
++
++   ring->defer_capacity = MIN2(ring->buffer_size / 4, 32 * 1024);
++   ring->defer_data = malloc(ring->defer_capacity);
++   ring->defer_spare = malloc(ring->defer_capacity);
++   if (!ring->defer_data || !ring->defer_spare || !ring->defer_capacity) {
++      free(ring->defer_data);
++      free(ring->defer_spare);
++      ring->defer_data = ring->defer_spare = NULL;
++      return;
++   }
++   pthread_mutexattr_t attr;
++   pthread_mutexattr_init(&attr);
++#ifdef PTHREAD_MUTEX_ADAPTIVE_NP
++   pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_ADAPTIVE_NP);
++#endif
++   pthread_mutex_init(&ring->defer_mutex, &attr);
++   pthread_mutexattr_destroy(&attr);
++   ring->defer_enabled = true;
++}
++
++bool
++vn_ring_submit_deferred(struct vn_ring *ring, const void *cmd, uint32_t size)
++{
++   if (!ring->defer_enabled || size > ring->defer_capacity / 2)
++      return false;
++
++   for (;;) {
++      pthread_mutex_lock(&ring->defer_mutex);
++      const uint32_t used = ring->defer_size;
++      if (used + size <= ring->defer_capacity) {
++         memcpy(ring->defer_data + used, cmd, size);
++         p_atomic_set(&ring->defer_size, used + size);
++         pthread_mutex_unlock(&ring->defer_mutex);
++         return true;
++      }
++      pthread_mutex_unlock(&ring->defer_mutex);
++
++      mtx_lock(&ring->mutex);
++      vn_ring_flush_deferred_locked(ring);
++      mtx_unlock(&ring->mutex);
++   }
++}
++
+ static void
+ vn_ring_roundtrip_locked(struct vn_ring *ring)
+ {
+diff --git a/src/virtio/vulkan/vn_ring.h b/src/virtio/vulkan/vn_ring.h
+index e07b2a7..0a3a408 100644
+--- a/src/virtio/vulkan/vn_ring.h
++++ b/src/virtio/vulkan/vn_ring.h
+@@ -129,6 +129,12 @@ VkResult
+ vn_ring_submit_command_simple(struct vn_ring *ring,
+                               const struct vn_cs_encoder *cs);
+ 
++void
++vn_ring_enable_deferred(struct vn_ring *ring);
++
++bool
++vn_ring_submit_deferred(struct vn_ring *ring, const void *cmd, uint32_t size);
++
+ VkResult
+ vn_ring_submit_roundtrip(struct vn_ring *ring, uint64_t *roundtrip_seqno);
+ 

@@ -1,0 +1,1592 @@
+#!/usr/bin/python3 -I
+"""Shared Proton log and non-interactive Windows crash policy.
+
+No game file-size limit is imposed. A boot-owned tmpfs bounds minidump writes;
+only debugger processes get RLIMIT_FSIZE and a deadline.
+"""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import resource
+import runpy
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import atexit
+import signal
+import re
+import stat
+import uuid
+import errno
+
+SHARE = Path('/mnt/mac/Shared/LimenLogs')
+CONTROL = Path('/mnt/mac/Shared/LimenControl')
+# Steam Runtime shares the player's home; arbitrary /run directories needn't
+# survive its namespace setup. The boot owner mounts the bounded tmpfs here.
+SCRATCH = Path('/home/limen') / '.cache' / 'limen' / 'windows-crashes'
+LOG_BYTES = 16 * 1024 * 1024
+DUMP_BYTES = 64 * 1024 * 1024
+RECORDS = 4
+ROUTE_BYTES = 64 * 1024
+ROUTE_NOTICE_KEYS = ('LIMEN_STEAM_ROUTE_NOTICE_ID', 'LIMEN_STEAM_ROUTE_NOTICE_APPID',
+                     'LIMEN_STEAM_ROUTE_NOTICE_PROGRAM')
+ROUTE_NOTICE_RECORDS = 16
+ROUTE_NOTICE_TTL_NS = 300 * 1_000_000_000
+ROUTE_REJECTIONS = ('LIMEN_GRAPHICS_PROFILE_REJECTED:', 'LIMEN_GRAPHICS_ROUTE_REJECTED:',
+                    'LIMEN_GAME_PROFILE_REJECTED:', 'LIMEN_DXMT_PREFIX_REJECTED:',
+                    'LIMEN_PROCESS_ROUTE_REJECTED:', 'LIMEN_STEAM_POLICY_REJECTED:')
+ROUTE_ADJUSTMENTS = ('LIMEN_GRAPHICS_ROUTE_ADJUSTED:', 'LIMEN_GRAPHICS_ROUTE_CONSTRAINT:')
+# Route changes require host consent; only rejected launches need an error notice.
+# A rejection (the game can't start) is always shown.
+ROUTE_NOTICE_STATE = Path.home() / '.local/state/limen/graphics-notices.json'
+ROUTE_NOTICE_STATE_RECORDS = 256
+
+RETRIES = Path.home() / '.local/state/limen/crash-retries'
+
+
+def remember_crash_retry(identity, program, arguments, env, root=RETRIES):
+    """Private guest recipe; the host can request only this once-used nonce."""
+    root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    now = time.time_ns()
+    for old in root.glob('*.json'):
+        if old.is_file() and not old.is_symlink() and now - old.stat().st_mtime_ns > 86400 * 10**9:
+            old.unlink()
+    for old in sorted(root.glob('*.json'), key=lambda p: p.lstat().st_mtime_ns)[:-63]:
+        if old.is_file() and not old.is_symlink():
+            old.unlink()
+    selected = {key: env[key] for key in (
+        'SteamAppId', 'STEAM_COMPAT_DATA_PATH', 'STEAM_COMPAT_CLIENT_INSTALL_PATH',
+        'PROTON_LOG', 'PROTON_LOG_DIR', 'LIMEN_CRASH_DIAGNOSTICS') if key in env}
+    # 480 is Proton's standalone window-class placeholder, not this game's
+    # Steam identity. Reusing it would turn the retry into title steam-480.
+    if selected.get('SteamAppId') == '480':
+        selected.pop('SteamAppId')
+    if env.get('LIMEN_DIAGNOSTICS_LOG_FALLBACK') == '1':
+        selected.pop('PROTON_LOG_DIR', None)  # This launch's temp sink expires.
+    command = [str(Path(program).resolve()), *arguments]
+    if sum(map(len, command)) > 32768 or len(command) > 128:
+        raise ValueError('oversized retry command')
+    path = root / (identity + '.json')
+    path.write_text(json.dumps(dict(created_ns=now, command=command, env=selected)))
+    path.chmod(0o600)
+
+
+def retry_crash(request=Path('/mnt/mac/Shared/LimenSettings/crash-retry.json'), root=RETRIES, launch=subprocess.Popen):
+    """Acknowledge before spawning. Repeated host polls cannot relaunch twice."""
+    try:
+        with request.open('rb') as stream:
+            raw = stream.read(1025)
+        if len(raw) > 1024:
+            return False
+        value = json.loads(raw)
+        identity = value.get('id', '')
+        if not isinstance(identity, str) or not re.fullmatch('[0-9a-f]{32}', identity):
+            return False
+        path = root / (identity + '.json')
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, 'rb') as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return False
+            raw = stream.read(65537)
+        if len(raw) > 65536:
+            return False
+        recipe = json.loads(raw)
+        if not 0 <= time.time_ns() - recipe['created_ns'] <= 86400 * 10**9:
+            return False
+        command = recipe['command']
+        if not isinstance(command, list) or not command or not all(isinstance(v, str) for v in command):
+            return False
+        path.unlink()  # Single desktop collector owns requests.
+        environment = dict(os.environ, **recipe['env'])
+        launch(['/usr/local/bin/proton-run', *command], env=environment,
+               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+               start_new_session=True)
+        print(f'LIMEN_CRASH_RETRY_STARTED:{identity}', flush=True)
+        return True
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
+def diagnostics_room(share=SHARE, incoming=0, limit=240 * 1024 * 1024):
+    """Prune oldest completed copies, leaving quota headroom; never originals.
+
+    No launch decision depends on this. If deletion fails or logs consume the
+    remaining quota, callers skip copying dumps and let the game launch/exit.
+    """
+    try:
+        if share.is_symlink():
+            return False
+        if not share.exists():
+            return True
+        def size(path):
+            if path.is_symlink():
+                return 0
+            return sum(size(p) for p in path.iterdir()) if path.is_dir() else path.stat().st_size
+        total = size(share)
+        records = []
+        for folder, prefix in (('cores', 'core-'), ('windows-crashes', 'crash-')):
+            directory = share / folder
+            if not directory.is_dir() or directory.is_symlink():
+                continue
+            for record in directory.iterdir():
+                if (record.name.startswith(prefix) and record.is_dir() and not record.is_symlink()
+                        and ((record / 'metadata.json').is_file() or (record / 'status.txt').is_file()
+                             or time.time_ns() - record.stat().st_mtime_ns > 300 * 10**9)):
+                    records.append((record.stat().st_mtime_ns, str(record), record))
+        for _, _, record in sorted(records):
+            if total + incoming <= limit:
+                break
+            count = size(record)
+            shutil.rmtree(record)
+            total -= count
+        return total + incoming <= limit
+    except OSError as error:
+        print(f'LIMEN_DIAGNOSTICS_COPY_SKIPPED:{type(error).__name__}', file=sys.stderr)
+        return False
+
+
+def route_notification_environment(verb, program, env):
+    """Give only a real, interactive Steam game launch a new notice identity."""
+    appid = env.get('STEAM_COMPAT_APP_ID') or env.get('SteamAppId', '')
+    name = str(program).replace('\\', '/').rsplit('/', 1)[-1]
+    lower = name.lower()
+    if (verb not in ('run', 'waitforexitandrun') or
+            not re.fullmatch(r'[1-9][0-9]{0,9}', appid) or int(appid) > 0xffffffff or
+            any(env.get(key) not in (None, '', appid) for key in ('SteamAppId', 'STEAM_COMPAT_APP_ID')) or
+            not (env.get('DISPLAY') or env.get('WAYLAND_DISPLAY')) or
+            env.get('LIMEN_STEAM_DRIVER_PROBE') == '1' or
+            not lower.endswith('.exe') or
+            lower in ('steam.exe', 'wineboot.exe', 'winedbg.exe', 'services.exe',
+                      'explorer.exe', 'rundll32.exe', 'msiexec.exe', 'iscriptevaluator.exe') or
+            lower.startswith('d3ddriverquery') or 'setup' in lower or 'install' in lower):
+        return {}
+    name = ''.join(char if char.isprintable() else ' ' for char in name)[:120]
+    return dict(zip(ROUTE_NOTICE_KEYS, (uuid.uuid4().hex, appid, name)))
+
+
+def _route_notice_records(share):
+    """Read only the bounded, versioned queue; its contents are untrusted."""
+    try:
+        descriptor = os.open(share / 'route-notifications.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return []
+    with os.fdopen(descriptor, 'rb') as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError('route notification queue is not a regular file')
+        raw = stream.read(ROUTE_BYTES + 1)
+    if len(raw) > ROUTE_BYTES:
+        raise ValueError('route notification queue exceeds 64 KiB')
+    value = json.loads(raw)
+    if (not isinstance(value, dict) or set(value) != {'version', 'notices'} or
+            type(value['version']) is not int or value['version'] != 1 or
+            not isinstance(value['notices'], list) or len(value['notices']) > ROUTE_NOTICE_RECORDS):
+        raise ValueError('invalid route notification queue')
+    for item in value['notices']:
+        if (not isinstance(item, dict) or
+                set(item) != {'id', 'created_ns', 'appid', 'program', 'kind', 'message'} or
+                not isinstance(item['id'], str) or not re.fullmatch('[0-9a-f]{32}', item['id']) or
+                type(item['created_ns']) is not int or not 0 < item['created_ns'] < 2**63 or
+                not isinstance(item['appid'], str) or
+                not re.fullmatch(r'[1-9][0-9]{0,9}', item['appid']) or int(item['appid']) > 0xffffffff or
+                item['kind'] not in ('info', 'error') or
+                not isinstance(item['program'], str) or not 1 <= len(item['program']) <= 120 or
+                not all(char.isprintable() for char in item['program']) or
+                not isinstance(item['message'], str) or not 1 <= len(item['message']) <= 2048 or
+                any(ord(char) < 32 and char != '\n' for char in item['message'])):
+            raise ValueError('invalid route notification record')
+    return value['notices']
+
+
+def publish_route_notification(env=None, share=CONTROL, *, rejected=False, message=None):
+    """Best-effort UI delivery through the share, independent of Steam stdout."""
+    env = os.environ if env is None else env
+    identity, appid, program = (env.get(key, '') for key in ROUTE_NOTICE_KEYS)
+    if (not re.fullmatch('[0-9a-f]{32}', identity) or
+            not re.fullmatch(r'[1-9][0-9]{0,9}', appid) or
+            int(appid) > 0xffffffff or not 1 <= len(program) <= 120 or
+            not all(char.isprintable() for char in program) or
+            not (env.get('DISPLAY') or env.get('WAYLAND_DISPLAY')) or
+            env.get('LIMEN_STEAM_DRIVER_PROBE') == '1'):
+        return False
+    lines = env.get('LIMEN_GRAPHICS_ROUTE_NOTICES', '')[-ROUTE_BYTES:].splitlines()
+    if message:
+        lines.insert(0, message)
+    prefixes = ROUTE_REJECTIONS if rejected else ROUTE_ADJUSTMENTS
+    details = list(dict.fromkeys(line for line in lines if line.startswith(prefixes)))
+    if not details:
+        return False
+    text = '\n'.join(details)[:2048]
+    text = ''.join(char if char.isprintable() or char == '\n' else ' ' for char in text)
+    now = time.time_ns()
+    item = dict(id=identity, created_ns=now, appid=appid, program=program,
+                kind='error' if rejected else 'info', message=text)
+    try:
+        if share in (SHARE, CONTROL) and not os.path.ismount(share.parent):
+            return False
+        share.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(share / '.route-notifications.lock',
+                             os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        with os.fdopen(descriptor, 'r+b') as lock:
+            if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
+                raise ValueError('route notification lock is not a regular file')
+            # A notification must never stall a route decision on another writer.
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            records = [record for record in _route_notice_records(share)
+                       if 0 <= now - record['created_ns'] <= ROUTE_NOTICE_TTL_NS]
+            if any((record['id'], record['kind']) == (identity, item['kind']) for record in records):
+                return True
+            records = (records + [item])[-ROUTE_NOTICE_RECORDS:]
+            raw = json.dumps(dict(version=1, notices=records)).encode()
+            while len(raw) > ROUTE_BYTES:
+                records.pop(0)
+                raw = json.dumps(dict(version=1, notices=records)).encode()
+            descriptor, temporary = tempfile.mkstemp(prefix='.route-notifications-', dir=share)
+            try:
+                with os.fdopen(descriptor, 'wb') as output:
+                    output.write(raw)
+                os.replace(temporary, share / 'route-notifications.json')
+            finally:
+                Path(temporary).unlink(missing_ok=True)
+        return True
+    except Exception as error:
+        print(f'LIMEN_ROUTE_NOTIFICATION_UNAVAILABLE:{error}', file=sys.stderr, flush=True)
+        return False
+
+
+class RouteNotificationMonitor:
+    """The native Steam observer owns dialogs outside the Steam Runtime /usr."""
+    def __init__(self, share=CONTROL, *, env=None, since_ns=None, notify=None, state=None):
+        self.share = share
+        self.env = os.environ if env is None else env
+        self.since_ns = time.time_ns() if since_ns is None else since_ns
+        self.seen = {}
+        self.dialog = None
+        self.notify = notify or self.show
+        # Fixture shares never touch the real per-user state.
+        self.state = state if state is not None else (ROUTE_NOTICE_STATE if share in (SHARE, CONTROL) else None)
+
+    @staticmethod
+    def _shown_key(item):
+        return hashlib.sha256(f"{item['appid']}\0{item['message']}".encode()).hexdigest()
+
+    def _shown(self):
+        if self.state is None:
+            return []
+        try:
+            value = json.loads(Path(self.state).read_text())
+            keys = value.get('shown', []) if isinstance(value, dict) else []
+            return [key for key in keys if isinstance(key, str) and re.fullmatch('[0-9a-f]{64}', key)]
+        except (OSError, ValueError):
+            return []
+
+    def _remember(self, key):
+        if self.state is None:
+            return
+        state = Path(self.state)
+        try:
+            keys = [known for known in self._shown() if known != key] + [key]
+            state.parent.mkdir(parents=True, exist_ok=True)
+            descriptor, temporary = tempfile.mkstemp(prefix='.graphics-notices-', dir=state.parent)
+            try:
+                with os.fdopen(descriptor, 'w') as output:
+                    json.dump(dict(version=1, shown=keys[-ROUTE_NOTICE_STATE_RECORDS:]), output)
+                os.replace(temporary, state)
+            finally:
+                Path(temporary).unlink(missing_ok=True)
+        except OSError as error:
+            print(f'LIMEN_ROUTE_NOTIFICATION_STATE_UNAVAILABLE:{error}', file=sys.stderr, flush=True)
+
+    @staticmethod
+    def show(item):
+        rejected = item['kind'] == 'error'
+        if not rejected:
+            return None  # Route decisions now ask on the Mac before switching.
+        # The raw LIMEN_* route records stay in the queue and the game logs;
+        # the dialog says what happened in plain words.
+        title = 'Graphics Setting Unavailable'
+        message = (f"{item['program']} couldn’t use the graphics setting you chose. "
+                   "Choose Help → Report a Problem… in Limen for help.")
+        return subprocess.Popen(['/usr/local/bin/limen-quick-settings',
+                          '--error' if rejected else '--info', title, message],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+
+    def poll(self):
+        # Keep at most one live GTK child. Later decisions remain in the bounded
+        # shared queue; never wait for acknowledgement in Steam's supervision loop.
+        if self.dialog is not None:
+            if self.dialog.poll() is None:
+                return 0
+            self.dialog = None
+        if not (self.env.get('DISPLAY') or self.env.get('WAYLAND_DISPLAY')):
+            return 0
+        if self.share in (SHARE, CONTROL) and not os.path.ismount(self.share.parent):
+            return 0
+        try:
+            records = _route_notice_records(self.share)
+        except (OSError, ValueError, TypeError):
+            return 0
+        now = time.time_ns()
+        self.seen = {key: created for key, created in self.seen.items()
+                     if now - created <= ROUTE_NOTICE_TTL_NS}
+        shown = 0
+        for item in records:
+            key = (item['id'], item['kind'])
+            if (key in self.seen or item['created_ns'] < self.since_ns or
+                    not 0 <= now - item['created_ns'] <= ROUTE_NOTICE_TTL_NS):
+                continue
+            self.seen[key] = item['created_ns']
+            while len(self.seen) > 128:
+                self.seen.pop(next(iter(self.seen)))
+            shown_key = self._shown_key(item) if item['kind'] == 'info' else None
+            if shown_key is not None and shown_key in self._shown():
+                print(f"LIMEN_ROUTE_NOTIFICATION_ALREADY_SHOWN:appid={item['appid']}",
+                      file=sys.stderr, flush=True)
+                continue
+            try:
+                self.dialog = self.notify(item)
+                shown += 1
+                if shown_key is not None:
+                    self._remember(shown_key)
+                if self.dialog is not None:
+                    break
+            except Exception as error:
+                # A failed dialog cannot change Steam/game status or retry forever.
+                print(f'LIMEN_ROUTE_NOTIFICATION_UNAVAILABLE:{error}', file=sys.stderr, flush=True)
+        return shown
+
+
+def route_notice(message, env=None, share=CONTROL, *, emit=True, remember=True):
+    """Expose routing decisions even before Proton opens (or declines) a log.
+
+    The shared file is available through the app's game logs with Minimal
+    logging too. Keep the most recent 64 KiB across concurrent title launches.
+    Early messages also travel to Proton's eventual log in the environment.
+    """
+    env = os.environ if env is None else env
+    message = message.replace('\n', ' ').replace('\r', ' ')[:8192]
+    if emit:
+        print(message, file=sys.stderr, flush=True)
+    if remember:
+        env['LIMEN_GRAPHICS_ROUTE_NOTICES'] = (env.get('LIMEN_GRAPHICS_ROUTE_NOTICES', '') + message + '\n')[-ROUTE_BYTES:]
+    if message.startswith(ROUTE_REJECTIONS):
+        publish_route_notification(env, share, rejected=True, message=message)
+        record_rejected_launch(env, share)
+    try:
+        if share in (SHARE, CONTROL) and not os.path.ismount(share.parent):
+            # Never leave guest-only logs behind an unmounted Mac share.
+            return
+        share.mkdir(parents=True, exist_ok=True)
+        with (share / 'graphics-routes.log').open('a+b') as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            stream.seek(0)
+            previous = stream.read(ROUTE_BYTES)
+            appid = env.get('STEAM_COMPAT_APP_ID', env.get('SteamAppId', 'desktop'))
+            appid = appid if appid.isascii() and appid.isdecimal() else 'desktop'
+            record = f'{time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())} appid={appid} {message}\n'.encode()
+            payload = previous + record
+            if len(payload) > ROUTE_BYTES:
+                payload = payload[-ROUTE_BYTES:].split(b'\n', 1)[-1]
+            stream.seek(0)
+            stream.truncate()
+            stream.write(payload)
+            stream.flush()
+    except OSError as error:
+        print(f'LIMEN_ROUTE_LOG_FAILED:{error}', file=sys.stderr, flush=True)
+
+
+def claim_diagnostics_retry(env, request=Path('/mnt/mac/Shared/LimenSettings/diagnostics-next-launch.json'),
+                            claims=None, now=time.time, program=None):
+    """One explicit, expiring per-game request; no Steam/prefix config edits."""
+    if env.get('LIMEN_STEAM_DRIVER_PROBE') == '1':
+        return False
+    if program is not None:
+        name = str(program).replace('\\', '/').rsplit('/', 1)[-1].lower()
+        if (not name.endswith('.exe') or name.startswith(('steam.', 'wineboot', 'iscriptevaluator', 'msiexec'))
+                or 'setup' in name or 'install' in name):
+            return False
+    try:
+        descriptor = os.open(request, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, 'rb') as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return False
+            raw = stream.read(1025)
+        if len(raw) > 1024:
+            return False
+        value = json.loads(raw)
+        appid = env.get('SteamAppId', env.get('STEAM_COMPAT_APP_ID', ''))
+        if (not isinstance(value, dict) or set(value) != {'version', 'app_id', 'created', 'nonce'}
+                or type(value['version']) is not int or value['version'] != 1
+                or type(value['app_id']) is not int or value['app_id'] in (0, 480)
+                or str(value['app_id']) != appid
+                or type(value['created']) is not int or not 0 <= now() - value['created'] <= 300
+                or not isinstance(value['nonce'], str)
+                or not re.fullmatch(r'[.a-zA-Z0-9_-]{1,96}', value['nonce'])):
+            return False
+        claims = Path.home() / '.cache' / 'limen' / 'diagnostic-retries' if claims is None else claims
+        claims.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # A single marker per title bounds retained files. Serialize competing
+        # launches before claiming the same nonce; never wait on another launch.
+        descriptor = os.open(claims / appid, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        with os.fdopen(descriptor, 'r+') as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return False
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if stream.read(128) == value['nonce']:
+                return False
+            stream.seek(0)
+            stream.truncate()
+            stream.write(value['nonce'])
+        env['LIMEN_CRASH_DIAGNOSTICS'] = '1'
+        env['PROTON_LOG'] = '-fex'
+        return True
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
+def record_rejected_launch(env, share=CONTROL):
+    """Route rejection precedes Wine, so give it its own final local record."""
+    identity = env.get('LIMEN_STEAM_ROUTE_NOTICE_ID', '')
+    program = env.get('LIMEN_STEAM_ROUTE_NOTICE_PROGRAM', '')
+    if not re.fullmatch('[0-9a-f]{32}', identity) or not program:
+        return
+    local = dict(env)
+    game = GameSessionRecord(local, program, share, session_id=identity)
+    if game.path is not None:
+        game.record['launch_failure'] = True
+        game.finish(2, {})
+
+
+def minimal_log_environment(env):
+    """Minimal logs keep errors only; translators must not log per call.
+
+    PROTON_LOG=-fex (needed for the bounded crash sink) switches Proton into
+    log mode, which defaults VKD3D_DEBUG=warn, VKD3D_SHADER_DEBUG=fixme and
+    DXVK_NVAPI_LOG_LEVEL=info. vkd3d-proton then writes a warning from the
+    game's render threads for calls such as IASetPrimitiveTopology(UNDEFINED):
+    about 2,000 lines per second in Shadow of the Tomb Raider (2026-11-13).
+    Route setup has already added +loaddll to WINEDEBUG, so a plain default
+    of fixme-all never applied either. Values the caller set stay.
+    """
+    env.setdefault('VKD3D_DEBUG', 'err')
+    env.setdefault('VKD3D_SHADER_DEBUG', 'err')
+    env.setdefault('DXVK_LOG_LEVEL', 'warn')
+    env.setdefault('DXVK_NVAPI_LOG_LEVEL', 'none')
+    channels = env.get('WINEDEBUG', '')
+    if 'fixme' not in channels and 'all' not in channels:
+        env['WINEDEBUG'] = channels + ',fixme-all' if channels else 'fixme-all'
+    return env
+
+
+def environment(env, share=SHARE):
+    diagnostic = env.get('LIMEN_CRASH_DIAGNOSTICS', '0') == '1'
+    result = {}
+    if diagnostic:
+        result['PROTON_LOG'] = env.get('PROTON_LOG') or '-fex'
+        if result['PROTON_LOG'] == '0':
+            result['PROTON_LOG'] = '-fex'
+    if diagnostic or env.get('PROTON_LOG', '0') not in ('', '0'):
+        # A caller's explicit directory remains useful for isolated fixtures.
+        # With Minimal logs, an explicit PROTON_LOG still reaches the Mac.
+        result['PROTON_LOG_DIR'] = env.get('PROTON_LOG_DIR') or str(share / 'proton')
+    # Proton enables FEX's per-fault messages for PROTON_LOG=1/+fex/+all and
+    # writes that choice into the prefix only while logging, so an older
+    # verbose run leaves a prefix logging every handled fault. Unless this
+    # launch asks for FEX logs, silence them; the environment wins over JSON.
+    requested = result.get('PROTON_LOG', env.get('PROTON_LOG', '0'))
+    if requested in ('', '0') or '-fex' in requested:
+        result['FEX_SILENTLOG'] = '1'
+        quiet_fex_config(env)
+    mode = 'b' if diagnostic else 'd'
+    overrides = []
+    for entry in env.get('WINEDLLOVERRIDES', '').split(';'):
+        names, sep, value = entry.partition('=')
+        names = [name for name in names.split(',') if name.lower() not in ('winedbg', 'winedbg.exe')]
+        if sep and names:
+            overrides.append(','.join(names) + '=' + value)
+    result['WINEDLLOVERRIDES'] = ';'.join(overrides + ['winedbg.exe=' + mode])
+    return result
+
+
+
+MSC_CAPTURE_SETTINGS = Path('/mnt/mac/Shared/LimenSettings/msc-capture')
+MSC_CAPTURE_LAYERS = {
+    'VkLayer_LIMEN_msc_device_capture.json': (
+        'VK_LAYER_LIMEN_msc_device_capture', 'liblimen_msc_device_capture.so'),
+    'VkLayer_LIMEN_private_fossilize.json': (
+        'VK_LAYER_VALVE_steam_fossilize_1', 'libVkLayer_steam_fossilize.so'),
+}
+
+
+def _capture_directory(path, *, create=False):
+    """Reject redirected diagnostic paths before reading or creating children."""
+    import stat
+    path = Path(path)
+    if not path.is_absolute() or '..' in path.parts:
+        raise ValueError('capture path is not absolute and confined')
+    current = Path(path.anchor)
+    for part in path.parts[1:]:
+        current /= part
+        if create:
+            try:
+                current.mkdir()
+            except FileExistsError:
+                pass
+        mode = current.lstat().st_mode
+        if not stat.S_ISDIR(mode):
+            raise ValueError('capture directory is missing, symlinked or not a directory')
+    return path
+
+
+def _capture_file(path, limit):
+    import stat
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+        raise ValueError('capture artifact is not a private regular file')
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as stream:
+        opened = os.fstat(stream.fileno())
+        if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+            raise ValueError('capture artifact changed while opening')
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError('capture artifact exceeds its size limit')
+    return data
+
+
+def configure_msc_capture(env, settings=MSC_CAPTURE_SETTINGS, share=SHARE):
+    """Apply an explicit private capture after Steam and Proton set game env.
+
+    No opt-in means no filesystem access or environment changes. The fixed
+    read-only settings share supplies data, never executable launcher text.
+    This runs at the actual game boundary, not in the parent Steam process.
+    """
+    import hashlib
+    import re
+
+    session = env.get('LIMEN_MSC_CAPTURE_SESSION')
+    if not session or env.get('LIMEN_STEAM_DRIVER_PROBE') == '1':
+        return None
+    if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,95}', session):
+        raise ValueError('invalid capture session')
+    appid = env.get('STEAM_COMPAT_APP_ID', env.get('SteamAppId', ''))
+    if not re.fullmatch(r'[1-9][0-9]{0,9}', appid) or int(appid) > 0xffffffff:
+        return None  # Native discovery helpers and non-store shortcuts.
+    for key in ('STEAM_COMPAT_APP_ID', 'SteamAppId'):
+        if env.get(key) not in (None, '', appid):
+            raise ValueError('capture app IDs disagree')
+
+    settings, share = Path(settings), Path(share)
+    _capture_directory(settings)
+    _capture_directory(share)
+    if (settings == MSC_CAPTURE_SETTINGS or share == SHARE) and not os.path.ismount(SHARE.parent):
+        raise ValueError('capture requires the mounted private Mac shares')
+    config = json.loads(_capture_file(settings / 'game-capture.json', 64 * 1024))
+    if (not isinstance(config, dict) or config.get('schema_version') != 1
+            or config.get('session') != session):
+        raise ValueError('capture configuration/session mismatch')
+    appids = config.get('app_ids')
+    if (not isinstance(appids, list) or not appids or len(appids) > 32
+            or any(not isinstance(value, str)
+                   or not re.fullmatch(r'[1-9][0-9]{0,9}', value)
+                   or int(value) > 0xffffffff for value in appids)
+            or len(appids) != len(set(appids))):
+        raise ValueError('invalid capture app IDs')
+    if appid not in appids:
+        return None
+
+    expected = {name for manifest, (_, library) in MSC_CAPTURE_LAYERS.items()
+                for name in (manifest, library)}
+    artifacts = config.get('artifacts')
+    if not isinstance(artifacts, dict) or set(artifacts) != expected:
+        raise ValueError('capture requires the exact two private layers')
+    for name in sorted(expected):
+        wanted = artifacts[name]
+        if not isinstance(wanted, str) or not re.fullmatch(r'[0-9a-f]{64}', wanted):
+            raise ValueError('invalid capture artifact hash')
+        data = _capture_file(settings / name, 64 * 1024 * 1024)
+        if hashlib.sha256(data).hexdigest() != wanted:
+            raise ValueError('capture artifact hash mismatch: ' + name)
+        if name.endswith('.so'):
+            if (data[:6] != b'\x7fELF\x02\x01'
+                    or int.from_bytes(data[18:20], 'little') != 183):
+                raise ValueError('capture library must be native AArch64 ELF')
+        else:
+            manifest = json.loads(data)
+            layer = manifest.get('layer', {}) if isinstance(manifest, dict) else {}
+            layer_name, library = MSC_CAPTURE_LAYERS[name]
+            if (layer.get('name') != layer_name
+                    or layer.get('type') != 'GLOBAL'
+                    or layer.get('library_path') != './' + library):
+                raise ValueError('capture manifest redirects its layer')
+
+    # Each actual launch receives fresh output paths, even after a reboot
+    # reuses a PID or Steam runs the launcher more than once.
+    parent = _capture_directory(share / 'msc-capture' / session / appid, create=True)
+    output = Path(tempfile.mkdtemp(prefix='launch-', dir=parent))
+    for name in ('device', 'fossilize'):
+        (output / name).mkdir()
+    prefix = str(output / 'fossilize/pipelines')
+    updates = {
+        'VK_ADD_LAYER_PATH': str(settings),
+        'VK_LOADER_LAYERS_ENABLE': ','.join(value[0] for value in MSC_CAPTURE_LAYERS.values()),
+        # The explicit enable above overrides this wildcard only for the
+        # selected private layer. Other Steam Fossilize copies stay disabled.
+        'VK_LOADER_LAYERS_DISABLE': 'VK_LAYER_VALVE_steam_fossilize_*',
+        'VK_LOADER_LAYERS_ALLOW': '',
+        'VK_LOADER_DEBUG': 'error,warn,layer,driver',
+        'DISABLE_VK_LAYER_VALVE_steam_fossilize_1': '1',
+        'LIMEN_MSC_DEVICE_CAPTURE_DIR': str(output / 'device'),
+        'STEAM_FOSSILIZE_DUMP_PATH': prefix,
+        'FOSSILIZE_DUMP_PATH': prefix,
+    }
+    result = dict(env)
+    # A private recording must not omit objects present only in Steam's
+    # historical read-only corpus, or leave optional sidecar paths outside it.
+    removed = (
+        'STEAM_FOSSILIZE_DUMP_PATH_READ_ONLY', 'FOSSILIZE_DUMP_PATH_READ_ONLY',
+        'STEAM_FOSSILIZE_IDENTIFIER_DUMP_PATH', 'FOSSILIZE_IDENTIFIER_DUMP_PATH',
+        'STEAM_FOSSILIZE_PIPELINE_USE_DUMP_PATH', 'FOSSILIZE_PIPELINE_USE_DUMP_PATH',
+        'VK_INSTANCE_LAYERS', 'VK_LAYER_PATH',
+    )
+    for key in removed:
+        result.pop(key, None)
+    result.update(updates)
+    receipt = dict(schema_version=1, status='configured-before-game-exec',
+                   session=session, app_id=appid, output=str(output),
+                   artifact_sha256=artifacts, selected_environment=updates,
+                   removed_variables=[key for key in removed if key in env],
+                   actual_game_or_loader_capture_verified=False)
+    with (output / 'route.json').open('x') as stream:
+        json.dump(receipt, stream, indent=2)
+        stream.write('\n')
+    env.clear()
+    env.update(result)
+    print('LIMEN_MSC_GAME_CAPTURE:' + json.dumps(
+        dict(session=session, app_id=appid, output=str(output)),
+        sort_keys=True), file=sys.stderr, flush=True)
+    return output
+
+
+def quiet_fex_config(env):
+    """Reset a stale per-prefix FEX log choice; never fail a launch for it."""
+    data = env.get('STEAM_COMPAT_DATA_PATH')
+    if not data:
+        return
+    path = Path(data) / 'proton-fex-config.json'
+    try:
+        config = json.loads(path.read_text())
+        if config.get('Config', {}).get('SilentLog') in (None, '1'):
+            return
+        config['Config']['SilentLog'] = '1'
+        temporary = path.with_name(path.name + '.limen')
+        temporary.write_text(json.dumps(config, indent=2) + '\n')
+        os.replace(temporary, path)
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+
+
+class CappedLog:
+    """Drain all child output through a pipe; retain at most limit bytes."""
+    def __init__(self, path, limit=LOG_BYTES):
+        self.path = Path(path)
+        self.tail = b''
+        self.total_bytes = 0
+        if self.path.is_relative_to(SHARE) and not os.path.ismount(SHARE.parent):
+            raise ValueError('Mac game-log share is unavailable')
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_bytes(b'')
+        self.output = self.path.open('ab')
+        read_fd, write_fd = os.pipe()
+        self.stream = os.fdopen(write_fd, 'w', buffering=1)
+        self.worker = threading.Thread(target=self.drain, args=(read_fd, limit), daemon=True)
+        self.worker.start()
+
+    def drain(self, fd, limit):
+        try:
+            while True:
+                block = os.read(fd, 65536)
+                if not block:
+                    break
+                self.tail = (self.tail + block)[-16384:]
+                self.total_bytes += len(block)
+                fcntl.flock(self.output, fcntl.LOCK_EX)
+                try:
+                    remaining = max(0, limit - os.fstat(self.output.fileno()).st_size)
+                    marker = f'\nLIMEN_PROTON_LOG_CAPPED:limit_bytes={limit}\n'.encode()
+                    if len(block) > remaining and remaining >= len(marker):
+                        self.output.write(block[:remaining - len(marker)] + marker)
+                    else:
+                        self.output.write(block[:remaining])
+                    self.output.flush()
+                finally:
+                    # A failed sink still drains its pipe below. Release its
+                    # file lock first, or another launch logging to this path
+                    # fills its pipe and can strand Wine inside the loader.
+                    fcntl.flock(self.output, fcntl.LOCK_UN)
+        except OSError as error:
+            print(f'LIMEN_GAME_LOG_FAILED:{error}', file=sys.stderr, flush=True)
+            # Keep draining if the host share fails, so Wine cannot deadlock.
+            try:
+                while block := os.read(fd, 65536):
+                    self.tail = (self.tail + block)[-16384:]
+                    self.total_bytes += len(block)
+            except OSError:
+                pass
+        finally:
+            os.close(fd)
+            try:
+                self.output.close()
+            except OSError:
+                pass  # Closing may retry a buffered write to the failed share.
+
+    def close(self):
+        self.stream.close()
+        self.worker.join(timeout=2)
+        temporary = getattr(self, 'temporary_directory', None)
+        if temporary is not None:
+            temporary.cleanup()
+
+
+
+def frame_timeline_paths(directory, session_id):
+    """One launch has twelve fixed producer slots, including two-digit slots."""
+    return [path for slot in range(12)
+            if (path := directory / f'{session_id}.ft{slot}.bin').exists()]
+
+
+class GameSessionRecord:
+    """Launch-scoped lifecycle and child-process observations.
+
+    These records travel through Limen's existing log share, even when Steam
+    redirects stdout. They contain no argv, environment, prefix path or account
+    data. Collection failure never changes the game exit status.
+    """
+    def __init__(self, env, program, share=CONTROL, clock=time.monotonic, wall=time.time, session_id=None):
+        import uuid
+        self.path = None
+        # This prefix is launch-scoped; inherited probe/desktop values must not
+        # attribute unrelated processes to a previous game session.
+        env.pop('LIMEN_VN_TELEMETRY_PREFIX', None)
+        env.pop('LIMEN_NPT_TELEMETRY_PREFIX', None)
+        self.clock = clock
+        self.started = clock()
+        self.record = {}
+        self.log_start = None
+        self.monitor_stop = threading.Event()
+        self.monitor = None
+        self.game_pids = {}
+        self.game_gone_at = None
+        self.observed_route_lines = set()
+        self.launcher_lifecycle = None
+        self.game_exit_status = None
+        self.crash_published = False
+        self.output_log = None
+        self.output_start = 0
+        self.program = program
+        self.arguments = sys.argv[3:] if len(sys.argv) > 2 and sys.argv[2] == program else []
+        name = str(program).replace('\\', '/').rsplit('/', 1)[-1][:256]
+        if (env.get('LIMEN_STEAM_DRIVER_PROBE') == '1' or not name.lower().endswith('.exe')
+                or name.lower().startswith(('steam.', 'wineboot', 'iscriptevaluator', 'msiexec'))
+                or 'setup' in name.lower() or 'install' in name.lower()):
+            return
+        if share in (SHARE, CONTROL) and not os.path.ismount(share.parent):
+            return
+        try:
+            directory = share / 'sessions'
+            timeline_directory = SHARE / 'sessions' if share == CONTROL else directory
+            directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+            if directory.is_symlink():
+                return
+            # Preserve active records; trim only old completed local handoffs.
+            complete = []
+            for old in directory.glob('*.json'):
+                if old.is_symlink() or old.stat().st_size > 16384:
+                    continue
+                try:
+                    saved = json.loads(old.read_text())
+                    if saved.get('status') is not None or saved.get('game_exited'):
+                        complete.append(old)
+                except (OSError, ValueError):
+                    continue
+            for old in sorted(complete, key=lambda p: p.stat().st_mtime)[:-127]:
+                # Keep lifecycle and matching producer snapshots together.
+                if len(old.stem) == 32 and all(c in '0123456789abcdef' for c in old.stem):
+                    for snapshot in directory.glob(old.stem + '.*.present.json'):
+                        if snapshot.is_file() and not snapshot.is_symlink():
+                            snapshot.unlink()
+                    old.with_suffix('.routes.log').unlink(missing_ok=True)
+                    for timeline in frame_timeline_paths(timeline_directory, old.stem):
+                        if timeline.is_file() and not timeline.is_symlink():
+                            timeline.unlink()
+                old.unlink()
+            appid = env.get('SteamAppId', env.get('STEAM_COMPAT_APP_ID', ''))
+            appid = int(appid) if appid.isascii() and appid.isdecimal() else None
+            if appid == 480 or appid is not None and not 0 < appid <= 0xffffffff:
+                appid = None
+            session_id = session_id or uuid.uuid4().hex
+            self.path = directory / (session_id + '.json')
+            self.route_log = directory / (session_id + '.routes.log')
+            self.previous_route_log = env.get('LIMEN_D3D_ROUTE_LOG')
+            if env.get('LIMEN_FRAME_TIMELINE') == '1':
+                try:
+                    timeline_directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+                    if timeline_directory.is_symlink():
+                        raise OSError('timeline directory is a symlink')
+                    traced = [old for old in complete
+                              if len(old.stem) == 32 and all(c in '0123456789abcdef' for c in old.stem)
+                              and frame_timeline_paths(timeline_directory, old.stem)
+                              and json.loads(old.read_text()).get('status') is not None]
+                    for old in sorted(traced, key=lambda p: p.stat().st_mtime)[:-2]:
+                        for trace in frame_timeline_paths(timeline_directory, old.stem):
+                            if trace.is_file() and not trace.is_symlink():
+                                trace.unlink()
+                    env['LIMEN_FRAME_TIMELINE_SESSION'] = session_id
+                    env['LIMEN_FRAME_TIMELINE_DIR'] = str(timeline_directory)
+                except (OSError, ValueError) as error:
+                    print(f'LIMEN_FRAME_TIMELINE_FAILED:{type(error).__name__}', file=sys.stderr, flush=True)
+            # Children inherit a launch-specific log, so simultaneous titles
+            # cannot claim one another's loader decisions.
+            env['LIMEN_D3D_ROUTE_LOG'] = 'Z:' + str(self.route_log).replace('/', '\\')
+            def flag(key):
+                value = env.get(key)
+                return {'0': False, '1': True}.get(value)
+            self.record = dict(
+                schema_version=1, session_id=session_id,
+                started_unix_seconds=int(wall()),
+                started_monotonic_ns=int(self.started * 1_000_000_000), duration_ms=0,
+                steam_app_id=appid, executable_name=name, process_role='game',
+                title_id=env.get('LIMEN_ROUTE_TITLE_ID') or (
+                    'steam-' + str(appid) if appid else 'exe-' + hashlib.sha256(
+                        os.fsencode(str(Path(program).resolve()))).hexdigest()),
+                requested_route=env.get('LIMEN_GRAPHICS_PROFILE', '')[:96],
+                lean=flag('LIMEN_KK_MSC_LEAN'),
+                graphics_pipeline_library=flag('DXVK_ENABLE_GRAPHICS_PIPELINE_LIBRARY'),
+                background_shader_mode=env.get('LIMEN_BACKGROUND_SHADER_MODE'),
+                compute_at_load=flag('LIMEN_COMPUTE_AT_LOAD'),
+                frame_timeline=flag('LIMEN_FRAME_TIMELINE'),
+                faster_shader_preparation=flag('LIMEN_FASTER_SHADER_PREPARATION'),
+                cold_draws=(dict(mode=env['LIMEN_COLD_DRAW_MODE'],
+                    wait_ms=int(env.get('LIMEN_COLD_DRAW_WAIT_MS', '10')),
+                    repeated_targets_only=env.get('LIMEN_COLD_DRAW_MIN_FRAMES') == '2',
+                    skip_occlusion=env.get('LIMEN_COLD_DRAW_SKIP_OCCLUSION') == '1')
+                    if env.get('LIMEN_COLD_DRAW_MODE') in ('off', 'skip-until-ready', 'bounded') else None),
+                status=None, windows_exception=None,
+                process_routes=[],
+            )
+            self.write()
+            if appid and env.get('PROTON_LOG_DIR'):
+                log = Path(env['PROTON_LOG_DIR']) / f'steam-{appid}.log'
+                try:
+                    meta = log.stat(follow_symlinks=False)
+                    if stat.S_ISREG(meta.st_mode):
+                        self.log_start = (meta.st_dev, meta.st_ino, meta.st_size)
+                except OSError:
+                    pass
+            # Mesa 0024 and Neptune 0012 publish separately named, bounded
+            # cumulative snapshots for the selected process/device or WSI.
+            # Steam/standalone Wine descendants inherit this fresh association.
+            # No desktop compositor or Steam parent receives this variable.
+            env['LIMEN_VN_TELEMETRY_PREFIX'] = str(directory / session_id)
+            env['LIMEN_NPT_TELEMETRY_PREFIX'] = str(directory / session_id)
+        except (OSError, ValueError) as error:
+            self.path = None
+            print(f'LIMEN_SESSION_RECORD_FAILED:{type(error).__name__}', file=sys.stderr, flush=True)
+
+    def write(self):
+        if self.path is None:
+            return
+        descriptor, temporary = tempfile.mkstemp(prefix='.session-', dir=self.path.parent)
+        try:
+            with os.fdopen(descriptor, 'w') as stream:
+                json.dump(self.record, stream, separators=(',', ':'))
+                stream.write('\n')
+            os.replace(temporary, self.path)
+        finally:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+
+    def finish(self, status, env):
+        if self.path is None:
+            return
+        self.stop_monitor()
+        try:
+            self.refresh(env)
+        except Exception as error:
+            print(f'LIMEN_SESSION_RECORD_FAILED:{type(error).__name__}', file=sys.stderr, flush=True)
+        if self.launcher_lifecycle is not None:
+            self.launcher_lifecycle.stop()
+        if self.previous_route_log is None:
+            env.pop('LIMEN_D3D_ROUTE_LOG', None)
+        else:
+            env['LIMEN_D3D_ROUTE_LOG'] = self.previous_route_log
+        # A late launcher exit must never reopen/replace the game's result.
+        if self.record.get('game_exited'):
+            self.publish_crash(env)
+            return
+        self.record['duration_ms'] = max(0, int((self.clock() - self.started) * 1000))
+        self.record['status'] = (self.game_exit_status if self.game_exit_status is not None else
+                                 status if isinstance(status, int) else -1)
+        if self.game_exit_status is not None:
+            self.record['game_exited'] = True
+        self.record['process_routes'] = self.process_routes(env)
+        # Exception evidence is optional. Never search arbitrary guest files.
+        appid = self.record['steam_app_id']
+        log_dir = env.get('PROTON_LOG_DIR')
+        if appid and log_dir:
+            log = Path(log_dir) / f'steam-{appid}.log'
+            try:
+                if log.is_file() and not log.is_symlink():
+                    import re
+                    with log.open('rb') as stream:
+                        meta = os.fstat(stream.fileno())
+                        start = 0
+                        if self.log_start and (meta.st_dev, meta.st_ino) == self.log_start[:2] and meta.st_size >= self.log_start[2]:
+                            start = self.log_start[2]
+                        stream.seek(max(start, meta.st_size - 65536))
+                        tail = stream.read(65536).decode('utf-8', 'replace')
+                    # Wine's terminal illegal-instruction message has no
+                    # numeric code (BioShock Demo). First-chance SEH traces
+                    # also contain code=...; those aren't evidence of a crash.
+                    matches = list(re.finditer(
+                        r'\bUnhandled (?:exception(?:\s+code)?[: =]+(?:0x)?(?P<code>c[0-9a-f]{7})\b'
+                        r'|(?P<illegal>illegal instruction) at address (?:0x)?[0-9a-f]+ '
+                        r'\(thread [0-9a-f]+\), starting debugger)',
+                        tail, re.IGNORECASE))
+                    if matches:
+                        self.record['windows_exception'] = (matches[-1].group('code') or 'c000001d').lower()
+            except OSError:
+                pass
+        try:
+            self.write()
+        except OSError as error:
+            print(f'LIMEN_SESSION_RECORD_FAILED:{type(error).__name__}', file=sys.stderr, flush=True)
+
+        self.publish_crash(env)
+
+    def publish_crash(self, env):
+        """One event per launch, only after fatal status or terminal exception.
+
+        A nonzero application return code alone isn't proof of a crash. Nor is
+        a handled first-chance exception, route rejection, or our exit watchdog.
+        The event carries bounded log text so a full diagnostics share cannot
+        prevent delivery. The host resolves the player-facing Library name.
+        """
+        if self.crash_published or self.path is None or self.record.get('launch_failure'):
+            return
+        status = self.record.get('status')
+        tail = ''
+        appid = self.record.get('steam_app_id') or env.get('SteamAppId', '480')
+        folder = env.get('PROTON_LOG_DIR')
+        if folder:
+            try:
+                path = Path(folder) / f'steam-{appid}.log'
+                descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(descriptor, 'rb') as stream:
+                    meta = os.fstat(stream.fileno())
+                    if stat.S_ISREG(meta.st_mode):
+                        start = 0
+                        if self.log_start and (meta.st_dev, meta.st_ino) == self.log_start[:2]:
+                            start = self.log_start[2] if meta.st_size >= self.log_start[2] else 0
+                        stream.seek(max(start, meta.st_size - 16384))
+                        tail = stream.read(16384).decode('utf-8', 'replace')
+            except OSError:
+                pass
+        if self.output_log is not None:
+            count = min(16384, max(0, self.output_log.total_bytes - self.output_start))
+            if count:
+                tail = self.output_log.tail[-count:].decode('utf-8', 'replace')
+        exception = self.record.get('windows_exception') or bool(re.search(
+            r'\bUnhandled (?:exception\b|page fault\b|illegal instruction at address)',
+            tail, re.I))
+        fatal = isinstance(status, int) and (0xc0000000 <= (status & 0xffffffff) <= 0xcfffffff
+                    or status in (-4, -6, -7, -8, -11, 132, 134, 135, 136, 139))
+        if not (exception or fatal):
+            return
+        title_id = self.record.get('title_id')
+        if not title_id:
+            title_id = ('steam-' + str(self.record['steam_app_id']) if self.record['steam_app_id']
+                        else 'exe-' + hashlib.sha256(os.fsencode(str(Path(env.get('LIMEN_CRASH_PROGRAM', '')).resolve()))).hexdigest())
+        event = dict(version=1, id=self.path.stem, title_id=title_id,
+                     created_ns=time.time_ns(), log=f'Exit status: {status}\n' + tail)
+        try:
+            if title_id.startswith('exe-'):
+                try:
+                    remember_crash_retry(self.path.stem, self.program, self.arguments, env)
+                except (OSError, ValueError) as error:
+                    print(f'LIMEN_CRASH_RETRY_UNAVAILABLE:{type(error).__name__}', file=sys.stderr)
+            directory = self.path.parent.parent / 'crashes'
+            directory.mkdir(exist_ok=True)
+            for old in sorted(directory.glob('*.json'), key=lambda p: p.lstat().st_mtime_ns)[:-63]:
+                if old.is_file() and not old.is_symlink():
+                    old.unlink()
+            descriptor, temporary = tempfile.mkstemp(prefix='.crash-', dir=directory)
+            try:
+                with os.fdopen(descriptor, 'w') as stream:
+                    json.dump(event, stream)
+                os.replace(temporary, directory / (self.path.stem + '.json'))
+                self.crash_published = True
+            finally:
+                Path(temporary).unlink(missing_ok=True)
+        except OSError as error:
+            print(f'LIMEN_CRASH_NOTICE_FAILED:{type(error).__name__}', file=sys.stderr)
+
+    def start_monitor(self, env):
+        if self.path is None:
+            return
+        # Copy before launching: later prefix/launcher setup must not change
+        # this launch's route or process association.
+        env = dict(env)
+        def observe():
+            while not self.monitor_stop.wait(1):
+                try:
+                    self.refresh(env)
+                    if self.record.get('game_exited'):
+                        if self.launcher_lifecycle is not None:
+                            self.launcher_lifecycle.stop()
+                        return
+                except Exception as error:
+                    print(f'LIMEN_SESSION_RECORD_FAILED:{type(error).__name__}', file=sys.stderr, flush=True)
+        try:
+            lifecycle = runpy.run_path(str(Path(__file__).with_name('limen-launcher-lifecycle')))
+            self.launcher_lifecycle = lifecycle['LauncherLifecycle'](env)
+        except Exception as error:
+            print(f'LIMEN_LAUNCHER_WATCH_FAILED:{type(error).__name__}', file=sys.stderr, flush=True)
+        try:
+            self.monitor = threading.Thread(target=observe, name='limen-game-history', daemon=True)
+            self.monitor.start()
+        except (OSError, RuntimeError) as error:
+            self.monitor = None
+            if self.launcher_lifecycle is not None:
+                self.launcher_lifecycle.stop()
+            print(f'LIMEN_SESSION_RECORD_FAILED:{type(error).__name__}', file=sys.stderr, flush=True)
+
+    def stop_monitor(self):
+        self.monitor_stop.set()
+        if self.monitor is not None:
+            self.monitor.join()
+            self.monitor = None
+
+    @staticmethod
+    def game_image(name):
+        name = name.lower()
+        return (name.endswith('.exe') and 'launcher' not in name and name not in (
+            'explorer.exe', 'services.exe', 'winedevice.exe', 'wineboot.exe',
+            'steam.exe', 'steamwebhelper.exe', 'gameoverlayui.exe',
+            'socialclubhelper.exe', 'rockstarservice.exe', 'rockstarerrorhandler.exe',
+            'crashreporter.exe', 'crashpad_handler.exe', 'eadesktop.exe',
+            'eabackgroundservice.exe', 'eacefsubprocess.exe', 'ubisoftconnect.exe',
+            'upc.exe', 'uplaywebcore.exe', 'epicwebhelper.exe'))
+
+    @staticmethod
+    def process_alive(pid, sampled_ns, proc=Path('/proc')):
+        """PID reuse and zombies aren't the process that published a snapshot."""
+        try:
+            fields = (proc / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()
+            started_ns = int(fields[19]) * 1_000_000_000 // os.sysconf('SC_CLK_TCK')
+            return fields[0] != 'Z' and started_ns <= sampled_ns
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError, IndexError):
+            return None  # inaccessible isn't dead
+
+    def refresh(self, env, proc=Path('/proc')):
+        """Publish child routes now; reconcile abrupt exits off the present path.
+
+        Device destruction isn't process exit. Conversely, Wine termination
+        can skip vkDestroyDevice entirely. Only /proc death closes a stream.
+        The launch-owned lifecycle broker retains the actual game exit code
+        and closes known publisher helpers after the game's exit.
+        """
+        if self.path is None:
+            return
+        if self.record.get('game_exited'):
+            # A full diagnostic share can reject the first final handoff.
+            # Retry it before retiring the observer and its retained handles.
+            self.write()
+            return
+        routes = self.process_routes(env)
+        changed = routes != self.record.get('process_routes', [])
+        self.record['process_routes'] = routes
+        alive = set()
+        unknown = False
+        for index, path in enumerate(self.path.parent.glob(self.path.stem + '.*.present.json')):
+            if index >= 256:
+                break
+            try:
+                descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(descriptor, 'rb') as stream:
+                    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                        continue
+                    raw = stream.read(65537)
+                if len(raw) > 65536:
+                    continue
+                snapshot = json.loads(raw)
+                pid = snapshot['pid']
+                if (snapshot['session_id'] != self.path.stem or type(pid) is not int or pid <= 0
+                        or path.name not in (f'{self.path.stem}.{pid}.{snapshot["device"]}.present.json',
+                                            f'{self.path.stem}.{pid}.npt.{snapshot["device"]}.present.json')):
+                    continue
+                running = self.process_alive(pid, snapshot['sample_monotonic_ns'], proc)
+                if running is False and not snapshot['completed']:
+                    # No producer can write after process death. Preserve all
+                    # counters and its last sampling time; only advance sequence.
+                    snapshot['completed'] = True
+                    snapshot['sequence'] += 1
+                    descriptor, temporary = tempfile.mkstemp(prefix='.present-', dir=path.parent)
+                    try:
+                        with os.fdopen(descriptor, 'w') as stream:
+                            json.dump(snapshot, stream, separators=(',', ':'))
+                        os.replace(temporary, path)
+                    finally:
+                        Path(temporary).unlink(missing_ok=True)
+                name = snapshot['app_name']
+                if snapshot['present_calls'] > 0 and self.game_image(name):
+                    self.game_pids[pid] = snapshot['sample_monotonic_ns']
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        # Missing/malformed handoffs are not proof of process death either.
+        for pid, sampled_ns in self.game_pids.items():
+            running = self.process_alive(pid, sampled_ns, proc)
+            if running is not False:
+                alive.add(pid)
+                unknown |= running is None
+        if (alive and self.launcher_lifecycle is not None
+                and not self.launcher_lifecycle.attempted):
+            # Never let the observer become Wine's first client: that would
+            # bootstrap services with its deliberately stripped graphics env.
+            # Open the broker only after the real game has presented alive.
+            self.launcher_lifecycle.start()
+        lifecycle = (self.launcher_lifecycle.tick(self.clock(), self.game_pids, proc)
+                     if self.launcher_lifecycle is not None else {})
+        if lifecycle.get('launcher_helpers_closed'):
+            self.record['launcher_helpers_closed'] = lifecycle['launcher_helpers_closed']
+            changed = True
+        if self.game_pids and not alive and not unknown:
+            self.game_exit_status = lifecycle.get('status')
+            now = self.clock()
+            if self.game_gone_at is None:
+                self.game_gone_at = now
+            # Allow a short renderer-process handoff, never a heartbeat timeout.
+            if now - self.game_gone_at >= 3 and not lifecycle.get('helpers_pending'):
+                self.record['game_exited'] = True
+                if lifecycle.get('status') is not None:
+                    self.record['status'] = lifecycle['status']
+                self.record['duration_ms'] = max(0, int((self.game_gone_at - self.started) * 1000))
+                changed = True
+                self.publish_crash(env)
+        else:
+            self.game_gone_at = None
+        if changed:
+            self.write()
+
+    def process_routes(self, env):
+        """Loader choices, not proof of mapped drivers or rendered APIs."""
+        try:
+            descriptor = os.open(self.route_log, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(descriptor, 'rb') as stream:
+                meta = os.fstat(stream.fileno())
+                if not stat.S_ISREG(meta.st_mode):
+                    return []
+                stream.seek(max(0, meta.st_size - 65536))
+                lines = stream.read(65536).decode('utf-8', 'replace').splitlines()
+        except OSError:
+            return []
+        result = {}
+        route_lines = set()
+        observed_apis = set()
+        process_apis = []
+        for line in lines:
+            if not line.startswith('LIMEN_PROCESS_ROUTE:'):
+                continue
+            route_lines.add(line)
+            if line not in self.observed_route_lines:
+                route_notice(line, env, self.path.parent.parent, emit=False, remember=False)
+            match = re.fullmatch(r'LIMEN_PROCESS_ROUTE:pid=[0-9a-f]+:image=L"(.+)":apis=([a-z0-9,]*):route=L"(.+)":device=L"([a-z]*)":reason=L"([a-z0-9-]+)"', line)
+            if not match:
+                continue
+            image, apis, path, device, reason = match.groups()
+            name = image.replace('\\\\', '/').rsplit('/', 1)[-1]
+            family = next((value for value in ('dxvk', 'dxmt', 'wined3d')
+                           if '\\\\' + value + '\\\\' in path), None)
+            if (not family or not 1 <= len(name) <= 120 or
+                    not re.fullmatch(r'[\w .()+-]+\.exe', name, re.I) or
+                    device not in ('', 'kosmickrisp', 'moltenvk', 'lavapipe') or
+                    reason not in ('d3d11-selection', 'd3d10-selection', 'd3d12-dxgi-rule',
+                                   'mixed-apis-d3d11-route-lacks-d3d10',
+                                   'mixed-apis-d3d11-route-supports-d3d10',
+                                   'no-static-api-d3d11-default')):
+                continue
+            observed_apis.update(api for api in apis.split(',') if api in ('d3d8', 'd3d9', 'd3d10', 'd3d11', 'd3d12'))
+            group = sorted(api for api in apis.split(',') if api in ('d3d8', 'd3d9', 'd3d10', 'd3d11', 'd3d12'))
+            if group and group not in process_apis:
+                process_apis.append(group)
+            # D3D8/9 have independent standalone DLLs. A shared-family decision
+            # isn't evidence that those APIs loaded that D3D11 implementation.
+            if not any(api in apis.split(',') for api in ('d3d10', 'd3d11', 'd3d12')):
+                # The shared DXGI family in the marker is unrelated to the
+                # standalone D3D8/9 DLL. Use that API's installed selection.
+                api = next((api for api in ('d3d9', 'd3d8') if api in apis.split(',')), None)
+                if api is None:
+                    continue
+                profile = env.get('LIMEN_API_' + api.upper() + '_PROFILE', '')
+                family = next((f for f in ('dxvk', 'wined3d') if profile.startswith(f + '-')), None)
+                if family is None:
+                    continue
+                reason = 'standalone-' + api
+            result[name] = dict(program=name, family=family, device=device, reason=reason)
+        # Only the bounded tail is retained; unchanged polls never replay it.
+        self.observed_route_lines = route_lines
+        title_id = env.get('LIMEN_ROUTE_TITLE_ID', '')
+        if observed_apis and re.fullmatch(r'(?:steam-[1-9][0-9]{0,9}|exe-[0-9a-f]{64})', title_id):
+            path = self.path.parent.parent / 'titles' / (title_id + '.json')
+            try:
+                if path.stat().st_size <= 16384:
+                    title = json.loads(path.read_text())
+                    combined = sorted(set(title['apis']) | observed_apis)
+                    groups = list(title.get('process_apis', []))
+                    for group in process_apis:
+                        if group not in groups:
+                            groups.append(group)
+                    groups = groups[-16:]
+                    if title['apis'] != combined or title.get('process_apis') != groups:
+                        title['apis'] = combined
+                        title['process_apis'] = groups
+                        temporary = path.with_name('.' + uuid.uuid4().hex)
+                        temporary.write_text(json.dumps(title))
+                        temporary.replace(path)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                print(f'LIMEN_TITLE_OBSERVATION_FAILED:{error}', file=sys.stderr)
+        return list(result.values())[-16:]
+
+
+def skip_shader_capture(env, error):
+    """Recording is optional, including broken manifests and full/offline stores."""
+    for key in list(env):
+        if key.startswith('LIMEN_FOSSILIZE_CAPTURE_') or key in (
+                'LIMEN_SHADER_CAPTURE_APPLICATION', 'LIMEN_MSC_CAPTURE_SESSION',
+                'LIMEN_MSC_DEVICE_CAPTURE_DIR', 'FOSSILIZE_DUMP_PATH',
+                'STEAM_FOSSILIZE_DUMP_PATH'):
+            env.pop(key, None)
+    # Steam's own layer records into the current directory (the game folder)
+    # once its dump path is gone; see limen-shader-cache disable_steam_recorder.
+    env.pop('ENABLE_VK_LAYER_VALVE_steam_fossilize_1', None)
+    env['DISABLE_VK_LAYER_VALVE_steam_fossilize_1'] = '1'
+    for key, separator in (('VK_INSTANCE_LAYERS', ':'), ('VK_LOADER_LAYERS_ENABLE', ',')):
+        if key in env:
+            env[key] = separator.join(name for name in env[key].split(separator)
+                if name not in ('VK_LAYER_fossilize', 'VK_LAYER_LIMEN_msc_device_capture'))
+    reason = str(error).replace('\n', ' ').replace('\r', ' ')[:512]
+    print('LIMEN_SHADER_CAPTURE_SKIPPED:reason=' + reason, file=sys.stderr, flush=True)
+
+
+def begin_optional_device_capture(env, program):
+    original = dict(env)
+    try:
+        policy = runpy.run_path(str(Path(__file__).with_name('limen-shader-cache')))
+        capture = policy['begin_device_capture'](env, program)
+        return policy, capture
+    except Exception as error:
+        env.clear()
+        env.update(original)
+        skip_shader_capture(env, error)
+        return None, None
+
+
+def install_session_records(session_type):
+    """Wrap Limen's Proton adapter seam, never patch Valve/FEX/DXMT code."""
+    original = getattr(session_type, 'run_proc', None)
+    if original is None or getattr(original, '_limen_session_records', False):
+        return
+    def run_proc(session, args, local_env=None):
+        env = session.env if local_env is None else local_env
+        record_env = env
+        program = sys.argv[2] if len(sys.argv) > 2 else ''
+        record = GameSessionRecord(env, program) if program and program in args else None
+        if record is not None:
+            record.output_log = getattr(session, '_limen_log', None)
+            record.output_start = record.output_log.total_bytes if record.output_log is not None else 0
+        capture = capture_policy = None
+        status = -1
+        try:
+            if record and hasattr(record, 'start_monitor'):
+                record.start_monitor(env)
+            if record and env.get('LIMEN_SHADER_CAPTURE_APPLICATION'):
+                # Direct desktop launches use Valve's runinprefix path, not
+                # the Steam adapter. Capture only the actual app call, after
+                # prefix helpers; don't mutate later helper environments.
+                # Steam's adapter already consumes this opt-in.
+                env = dict(env)
+                capture_policy, capture = begin_optional_device_capture(env, program)
+                local_env = env
+            status = original(session, args, local_env)
+            return status
+        finally:
+            if capture is not None:
+                try:
+                    capture_policy['finish_device_capture'](capture, status)
+                except Exception as error:
+                    skip_shader_capture(env, error)
+            if record:
+                record.finish(status, env)
+                for selected in (env, record_env):
+                    selected.pop('LIMEN_VN_TELEMETRY_PREFIX', None)
+                    selected.pop('LIMEN_NPT_TELEMETRY_PREFIX', None)
+    run_proc._limen_session_records = True
+    session_type.run_proc = run_proc
+
+
+def install_logging(session_type):
+    """Replace Valve's file sink, preserving its setup_logging API/header."""
+    install_session_records(session_type)
+    logs = []
+    def close_logs():
+        for log in logs:
+            if not log.stream.closed:
+                log.close()
+    atexit.register(close_logs)
+    def setup(session, *, append_forever):
+        appid = os.environ.get('SteamGameId', os.environ.get('SteamAppId', '480'))
+        if not appid.isdecimal():
+            raise ValueError('invalid Proton log app id')
+        name = 'steam-proton.log' if append_forever else f'steam-{appid}.log'
+        folder = session.env.get('PROTON_LOG_DIR') or str(SHARE / 'proton')
+        diagnostics_room()
+        try:
+            log = CappedLog(Path(folder) / name,
+                           limit=65536 if session.env.get('LIMEN_MINIMAL_CRASH_LOG') == '1' else LOG_BYTES)
+        except OSError as error:
+            if error.errno not in (errno.ENOSPC, errno.EDQUOT, errno.EROFS, errno.EACCES):
+                raise
+            # Diagnostics are optional. A pipe sink still drains Wine output.
+            temporary = tempfile.TemporaryDirectory(prefix='limen-log-')
+            fallback = Path(temporary.name) / name
+            log = CappedLog(fallback, limit=65536)
+            log.temporary_directory = temporary
+            session.env['PROTON_LOG_DIR'] = temporary.name
+            session.env['LIMEN_DIAGNOSTICS_LOG_FALLBACK'] = '1'
+            print(f'LIMEN_GAME_LOG_SKIPPED:{type(error).__name__}', file=sys.stderr)
+        logs.append(log)
+        session._limen_log = log
+        session.log_file = log.stream
+        notices = session.env.get('LIMEN_GRAPHICS_ROUTE_NOTICES', '')
+        if notices:
+            session.log_file.write(notices[-ROUTE_BYTES:])
+            session.log_file.flush()
+        return True
+    session_type.setup_logging = setup
+    return logs
+
+
+def configure_prefix(wine, env, output=None, scratch=SCRATCH):
+    if env.get('LIMEN_CRASH_DIAGNOSTICS', '0') != '1':
+        return
+    # The boot-owned 64 MiB tmpfs makes the dump bound independent of a
+    # process-polling race and never limits saves or other game file writes.
+    capacity = os.statvfs(scratch)
+    if not os.path.ismount(scratch) or capacity.f_blocks * capacity.f_frsize > DUMP_BYTES:
+        raise ValueError('bounded Windows crash tmpfs is unavailable')
+    prefix = Path(env['STEAM_COMPAT_DATA_PATH'])
+    # Steam's Proton Session supplies these, but the standalone prefix setup
+    # runs before that Session exists. Use this title's prefix and the bundled
+    # native server rather than Wine's default ~/.wine or a PATH lookup.
+    env = dict(env)
+    env.setdefault('WINEPREFIX', str(prefix / 'pfx'))
+    env.setdefault('WINESERVER', str(Path(wine).with_name('wineserver')))
+    previous = prefix / 'limen-crash-workdir'
+    if previous.is_file():
+        old = Path(previous.read_text())
+        if old.parent == scratch and old.name.startswith('crash-') and not old.is_symlink():
+            shutil.rmtree(old, ignore_errors=True)
+    record = Path(tempfile.mkdtemp(prefix='crash-', dir=scratch))
+    previous.write_text(str(record))
+    commands = record / 'commands.txt'
+    dump = 'Z:' + str(record / 'game.mdmp').replace('/', '\\')
+    commands.write_text('info reg\nbt\ndisas\ninfo share\ninfo threads\n'
+                        f'minidump "{dump}"\nkill\nquit\n')
+    # AeDebug must launch a real Wine process: a Unix script has no Wine
+    # process handle and cannot inherit the exception event.
+    debugger = 'winedbg --file "Z:' + str(commands).replace('/', '\\') + '" %ld %ld'
+    keys = [
+        ('HKCU\\Software\\Wine\\WineDbg', 'ShowCrashDialog', 'REG_DWORD', '0'),
+        ('HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug', 'Auto', 'REG_DWORD', '1'),
+        ('HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug', 'Debugger', 'REG_SZ', debugger),
+    ]
+    for arch in ('32', '64'):
+        for key, name, kind, value in keys:
+            subprocess.run([wine, 'reg.exe', 'add', key, '/v', name, '/t', kind, '/d', value,
+                            '/f', '/reg:' + arch], env=env, stdin=subprocess.DEVNULL,
+                           stdout=output, stderr=output, timeout=15, check=True)
+
+
+class CrashWatch:
+    """Time-limit only this prefix's debugger; publish its bounded tmpfs dump."""
+    def __init__(self, env, proc=Path('/proc'), root=SHARE / 'windows-crashes'):
+        self.env = dict(env)
+        self.proc, self.root = proc, root
+        self.started = {}
+        self.stop = threading.Event()
+        self.worker = threading.Thread(target=self.watch, daemon=True)
+        self.worker.start()
+
+    def poll(self, now):
+        active = set()
+        prefix = os.fsencode('WINEPREFIX=' + str(Path(self.env['STEAM_COMPAT_DATA_PATH']) / 'pfx'))
+        for process in self.proc.iterdir():
+            if not process.name.isdecimal():
+                continue
+            try:
+                if (process / 'comm').read_text().strip().lower() not in ('winedbg', 'winedbg.exe'):
+                    continue
+                with (process / 'environ').open('rb') as source:
+                    if prefix not in source.read(128 * 1024).split(b'\0'):
+                        continue
+                pid = int(process.name)
+                active.add(pid)
+                self.started.setdefault(pid, now)
+                # Defense in depth; the tmpfs already bounds an early write.
+                try:
+                    resource.prlimit(pid, resource.RLIMIT_FSIZE, (DUMP_BYTES, DUMP_BYTES))
+                except OSError:
+                    pass  # A pre-existing stricter limit mustn't disable the deadline.
+                if now - self.started[pid] > 30:
+                    print('LIMEN_WINDOWS_CRASH:debugger-timeout:stopping-faulted-prefix', flush=True)
+                    self.started[pid] = now
+                    try:
+                        subprocess.run(['/opt/limen/proton/files/bin-arm64/wineserver', '-k'],
+                                       env=dict(self.env, WINEPREFIX=str(Path(self.env['STEAM_COMPAT_DATA_PATH']) / 'pfx')),
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, timeout=10, check=False)
+                    except subprocess.TimeoutExpired:
+                        # Recheck identity after the wait before using a native
+                        # signal; never target a PID reused by another prefix.
+                        with (process / 'environ').open('rb') as source:
+                            owned = prefix in source.read(128 * 1024).split(b'\0')
+                        if owned and (process / 'comm').read_text().strip().lower() in ('winedbg', 'winedbg.exe'):
+                            os.kill(pid, signal.SIGKILL)
+            except (OSError, ValueError):
+                continue
+        return active
+
+    def watch(self):
+        try:
+            while not self.stop.wait(0.1):
+                self.poll(time.monotonic())
+        except Exception as error:
+            print(f'LIMEN_WINDOWS_CRASH_FAILED:{error}', file=sys.stderr, flush=True)
+
+    def close(self):
+        self.stop.set()
+        self.worker.join(timeout=2)
+        # Proton may return while its crash debugger is still finishing.
+        deadline = time.monotonic() + 32
+        while self.poll(time.monotonic()) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        plan = Path(self.env['STEAM_COMPAT_DATA_PATH']) / 'limen-crash-workdir'
+        if not plan.is_file():
+            return
+        source = Path(plan.read_text())
+        if source.parent != SCRATCH or source.is_symlink():
+            raise ValueError('invalid Windows crash workdir')
+        dump = source / 'game.mdmp'
+        if not dump.is_file():
+            shutil.rmtree(source, ignore_errors=True)
+            return
+        if not diagnostics_room(self.root.parent, incoming=DUMP_BYTES + 1024 * 1024):
+            shutil.rmtree(source, ignore_errors=True)
+            return
+        self.root.mkdir(parents=True, mode=0o700, exist_ok=True)
+        with (self.root / '.collector.lock').open('w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            records = sorted(p for p in self.root.glob('crash-*') if p.is_dir() and not p.is_symlink())
+            for old in records[:max(0, len(records) - RECORDS + 1)]:
+                shutil.rmtree(old)
+            destination = Path(tempfile.mkdtemp(prefix=f'crash-{time.time_ns()}-', dir=self.root))
+            with dump.open('rb') as incoming, (destination / 'game.mdmp').open('xb') as outgoing:
+                # Even malformed files in the guest cannot overrun the share.
+                remaining = DUMP_BYTES
+                while remaining:
+                    block = incoming.read(min(65536, remaining))
+                    if not block:
+                        break
+                    outgoing.write(block)
+                    remaining -= len(block)
+            (destination / 'status.txt').write_text(
+                'bounded dump; inspect debugger output in the Proton log for dump completion\n')
+        shutil.rmtree(source)
+        print(f'LIMEN_WINDOWS_CRASH:saved={destination.name}', flush=True)
+
+
+# Section names only Borland/Embarcadero linkers (Delphi, C++Builder) emit.
+BORLAND_SECTIONS = {b'.itext', b'CODE'}
+
+
+def x87_precision(path):
+    """'full' for a 32-bit Delphi/C++Builder program, otherwise 'reduced'.
+
+    Proton runs FEX's x87 with 64-bit doubles. Their runtime's Move copies
+    memory 8 bytes at a time with fild/fistp, which a double rounds: Inno
+    Setup installers (GOG's too) failed with corrupted paths (FEX #5827,
+    2026-11-15). 64-bit builds copy with SSE and are unaffected.
+    """
+    try:
+        with open(path, 'rb') as stream:
+            head = stream.read(4096)
+    except OSError:
+        return 'reduced'
+    if len(head) < 0x40 or head[:2] != b'MZ':
+        return 'reduced'
+    pe = int.from_bytes(head[0x3c:0x40], 'little')
+    if pe + 24 > len(head) or head[pe:pe + 4] != b'PE\0\0':
+        return 'reduced'
+    if int.from_bytes(head[pe + 4:pe + 6], 'little') != 0x14c:
+        return 'reduced'
+    count = int.from_bytes(head[pe + 6:pe + 8], 'little')
+    table = pe + 24 + int.from_bytes(head[pe + 20:pe + 22], 'little')
+    names = {head[table + 40 * index:table + 40 * index + 8].rstrip(b'\0')
+             for index in range(count) if table + 40 * index + 8 <= len(head)}
+    return 'full' if names & BORLAND_SECTIONS else 'reduced'
+
+
+def main():
+    if sys.argv[1] == 'x87-precision':
+        print(x87_precision(sys.argv[2]))
+    elif sys.argv[1] == 'serve-retries':
+        while True:
+            retry_crash()
+            time.sleep(1)
+    elif sys.argv[1] in ('route-notice', 'publish-route'):
+        route_notice(sys.argv[2], emit=sys.argv[1] == 'route-notice', remember=False)
+    elif sys.argv[1] == 'environment':
+        for key, value in environment(os.environ).items():
+            print('export ' + key + '=' + shlex.quote(value))
+    elif sys.argv[1] == 'prefix':
+        configure_prefix(sys.argv[2], dict(os.environ))
+    elif sys.argv[1] == 'proton':
+        path = sys.argv[2]
+        # Load Valve's class definitions without invoking its main entry point.
+        sys.path.insert(0, str(Path(path).parent))
+        sys.argv = [path, *sys.argv[3:]]
+        source = Path(path).read_text()
+        marker = 'if __name__ == "__main__":'
+        if source.count(marker) != 1:
+            raise ValueError('unsupported Proton launcher entry point')
+        source = source.replace(marker, '_limen_install_logging(Session)\n' + marker)
+        watch = CrashWatch(os.environ) if os.environ.get('LIMEN_CRASH_DIAGNOSTICS') == '1' and sys.argv[1] in ('run', 'waitforexitandrun', 'runinprefix') else None
+        try:
+            exec(compile(source, path, 'exec'), dict(__name__='__main__', __file__=path,
+                                                   _limen_install_logging=install_logging))
+        finally:
+            if watch:
+                watch.close()
+
+
+if __name__ == '__main__':
+    main()

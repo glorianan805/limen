@@ -1,0 +1,173 @@
+#!/bin/sh
+# Compile synthetic or caller-supplied geometry SPIR-V through the built
+# converter and MoltenVK. `--draw` additionally checks three distinct XFB
+# records; it is a native point-geometry diagnostic, not a complete XFB
+# qualification.
+# --four-buffers adds separate-output fixtures; --probe-unadvertised bypasses
+# the capability gate for implementation research only. --pause-resume and
+# --append-draw also work as legal single-buffer regressions.
+#
+# Usage: check-moltenvk-geometry [GEOMETRY_SPIRV] [--draw] [--triangles] [--separate-inputs] [--counter] [--separate-counters] [--capacity] [--indirect-byte-count] [--builtin-input] [--geometry-only]
+set -eu
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$project_dir"
+output_dir=${LIMEN_MOLTENVK_GEOMETRY_OUTPUT_DIR:-"$project_dir/build/results/geometry-regression"}
+source_dir=${LIMEN_MOLTENVK_SOURCE_DIR:-"$project_dir/build/upstream/moltenvk-utm"}
+runtime_dir=${LIMEN_MOLTENVK_RUNTIME_DIR:-"$project_dir/build/runtime/moltenvk"}
+geometry=
+draw=false
+triangles=false
+separate_inputs=false
+geometry_only=false
+builtin_input=false
+counter=false
+separate_counters=false
+capacity=false
+indirect_byte_count=false
+four_buffers=false
+pause_resume=false
+probe_unadvertised=false
+counter_slot_one=false
+append_draw=false
+for argument in "$@"; do
+    case "$argument" in
+        --draw)
+            draw=true
+            ;;
+        --four-buffers)
+            four_buffers=true
+            draw=true
+            ;;
+        --pause-resume)
+            pause_resume=true
+            ;;
+        --probe-unadvertised)
+            probe_unadvertised=true
+            ;;
+        --counter-slot-one)
+            counter_slot_one=true
+            ;;
+        --append-draw)
+            append_draw=true
+            ;;
+        --triangles)
+            triangles=true
+            ;;
+        --separate-inputs)
+            separate_inputs=true
+            ;;
+        --geometry-only)
+            geometry_only=true
+            ;;
+        --counter)
+            counter=true
+            ;;
+        --separate-counters)
+            counter=true
+            separate_counters=true
+            ;;
+        --capacity)
+            draw=true
+            counter=true
+            capacity=true
+            ;;
+        --indirect-byte-count)
+            draw=true
+            counter=true
+            indirect_byte_count=true
+            ;;
+        --builtin-input)
+            builtin_input=true
+            triangles=true
+            ;;
+        -*)
+            printf '%s\n' "unknown option: $argument" >&2
+            exit 2
+            ;;
+        *)
+            if test -n "$geometry"; then
+                printf '%s\n' 'usage: check-moltenvk-geometry [GEOMETRY_SPIRV] [--draw] [--triangles] [--separate-inputs] [--counter] [--separate-counters] [--capacity] [--indirect-byte-count] [--builtin-input] [--geometry-only]' >&2
+                exit 2
+            fi
+            geometry=$argument
+            ;;
+    esac
+done
+mkdir -p "$output_dir"
+glslangValidator -V tools/tests/geometry_xfb.vert -o "$output_dir/vertex.spv"
+glslangValidator -V tools/tests/xfb_indirect_count.vert -o "$output_dir/indirect-count.spv"
+if test "$four_buffers" = true; then
+    if test "$triangles" = true; then
+        glslangValidator -V -DTEST_TRIANGLES=1 tools/tests/geometry_xfb_four.geom -o "$output_dir/geometry.spv"
+    else
+        glslangValidator -V tools/tests/geometry_xfb_four.geom -o "$output_dir/geometry.spv"
+    fi
+elif test "$builtin_input" = true; then
+    glslangValidator -V tools/tests/geometry_xfb_builtin.geom -o "$output_dir/geometry.spv"
+elif test "$triangles" = true; then
+    glslangValidator -V tools/tests/geometry_xfb_triangle.geom -o "$output_dir/geometry.spv"
+else
+    glslangValidator -V tools/tests/geometry_xfb.geom -o "$output_dir/geometry.spv"
+fi
+: "${geometry:=$output_dir/geometry.spv}"
+test -f "$geometry" || {
+    printf '%s\n' "geometry SPIR-V does not exist: $geometry" >&2
+    exit 2
+}
+xcrun clang++ -std=c++17 -DSPIRV_CROSS_NAMESPACE_OVERRIDE=MVK_spirv_cross \
+    -I"$source_dir/External/SPIRV-Cross" tools/tests/geometry_msl.cpp \
+    "$source_dir/External/build/Release/SPIRVCross.xcframework/macos-arm64/libSPIRVCross.a" \
+    -o "$output_dir/geometry-msl"
+if test "$triangles" = true; then
+    "$output_dir/geometry-msl" "$geometry" "$output_dir/generated.metal" --triangles
+else
+    "$output_dir/geometry-msl" "$geometry" "$output_dir/generated.metal"
+fi
+xcrun -sdk macosx metal -c "$output_dir/generated.metal" -o "$output_dir/generated.air"
+xcrun clang -std=c11 -Wall -Wextra -Werror \
+    -I"$source_dir/External/Vulkan-Headers/include" tools/tests/geometry_xfb.c \
+    -L"$runtime_dir" -lMoltenVK \
+    -Wl,-rpath,"$runtime_dir" -o "$output_dir/geometry-xfb"
+if test "$draw" = true; then
+    extra_arguments=
+    if test "$four_buffers" = true; then
+        extra_arguments="$extra_arguments --four-buffers"
+    fi
+    if test "$pause_resume" = true; then
+        extra_arguments="$extra_arguments --pause-resume"
+    fi
+    if test "$probe_unadvertised" = true; then
+        extra_arguments="$extra_arguments --probe-unadvertised"
+    fi
+    if test "$counter_slot_one" = true; then
+        extra_arguments="$extra_arguments --counter-slot-one"
+    fi
+    if test "$append_draw" = true; then
+        extra_arguments="$extra_arguments --append-draw"
+    fi
+    if test "$separate_inputs" = true; then
+        extra_arguments="$extra_arguments --separate-inputs"
+    fi
+    if test "$geometry_only" = true; then
+        extra_arguments="$extra_arguments --geometry-only"
+    fi
+    if test "$counter" = true; then
+        extra_arguments="$extra_arguments --counter"
+    fi
+    if test "$separate_counters" = true; then
+        extra_arguments="$extra_arguments --separate-counters"
+    fi
+    if test "$capacity" = true; then
+        extra_arguments="$extra_arguments --capacity"
+    fi
+    if test "$indirect_byte_count" = true; then
+        extra_arguments="$extra_arguments --indirect-byte-count"
+    fi
+    if test "$triangles" = true; then
+        "$output_dir/geometry-xfb" "$output_dir/vertex.spv" "$geometry" "$output_dir/indirect-count.spv" --draw --triangles $extra_arguments
+    else
+        "$output_dir/geometry-xfb" "$output_dir/vertex.spv" "$geometry" "$output_dir/indirect-count.spv" --draw $extra_arguments
+    fi
+else
+    "$output_dir/geometry-xfb" "$output_dir/vertex.spv" "$geometry" "$output_dir/indirect-count.spv"
+fi

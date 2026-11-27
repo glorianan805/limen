@@ -1,0 +1,10 @@
+#!/bin/sh
+# Start Limen's dock. sfwbar finds its pinned-app entries through
+# XDG_DATA_DIRS; GTK_THEME gives its menus and popups the dark theme. Both are
+# inherited by apps the dock launches, so every launch command strips
+# GTK_THEME (env -u) and the pin entries are NoDisplay.
+set -eu
+dock=/opt/limen/sfwbar
+export XDG_DATA_DIRS="$dock/limen:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+export GTK_THEME=Adwaita:dark
+exec "$dock/bin/sfwbar" -f "$dock/limen/limen-dock.config" "$@"

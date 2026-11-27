@@ -1,0 +1,71 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+version=6.18.52
+archive="$project_dir/build/upstream/linux-$version.tar.xz"
+output_dir="$project_dir/build/boot/linux-$version-4k"
+expected=2b69564f7d4fea0c859b1959ba33709ee6e9139bd100e30a853b57159a8221b8
+builder=limen-linux-kernel-builder:bookworm-arm64
+volume=limen-linux-$version-build
+stamp="$output_dir/build-input.sha256"
+
+mkdir -p "$project_dir/build/upstream" "$output_dir"
+if test ! -f "$archive"; then
+    curl --fail --location --silent --show-error \
+        "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$version.tar.xz" \
+        --output "$archive"
+fi
+actual=$(shasum -a 256 "$archive" | awk '{print $1}')
+test "$actual" = "$expected" || {
+    printf '%s\n' "Linux archive checksum mismatch: $actual" >&2
+    exit 1
+}
+
+input_hash=$(
+    { shasum -a 256 \
+        "$archive" \
+        "$project_dir/tools/linux-kernel-builder/Dockerfile" \
+        "$project_dir/tools/linux-kernel-builder/debian.sources" \
+        "$project_dir/tools/linux-kernel-builder/build.sh" \
+        "$project_dir/tools/linux-kernel-builder/limen-fixed-tso-prctl.patch" \
+        "$project_dir/tools/linux-kernel-builder/limen-scanout-release.patch" \
+        "$project_dir/tools/linux-kernel-builder/limen-arm64-idle-poll.patch" \
+        "$project_dir/tools/linux-kernel-builder/virtio-gpu-vblank-timer.patch" \
+        "$project_dir/tools/linux-kernel-builder/virtio-gpu-vblank-status.patch" \
+        "$project_dir/tools/linux-kernel-builder/virtio-gpu-host-visible-16k.patch"; \
+      printf '%s\n' 'page-size=4k'; } \
+        | shasum -a 256 | awk '{print $1}'
+)
+if test -f "$output_dir/Image" \
+    && test -f "$output_dir/config" \
+    && test -f "$stamp" \
+    && test "$(cat "$stamp")" = "$input_hash"; then
+    printf '%s\n' "using cached $output_dir/Image"
+    exit 0
+fi
+command -v docker >/dev/null 2>&1 || {
+    printf '%s\n' 'Docker is required to build the reproducible 4K kernel' >&2
+    exit 1
+}
+
+docker build \
+    --platform linux/arm64 \
+    --file "$project_dir/tools/linux-kernel-builder/Dockerfile" \
+    --tag "$builder" \
+    "$project_dir/tools/linux-kernel-builder"
+docker volume create "$volume" >/dev/null
+docker run --rm \
+    --platform linux/arm64 \
+    --env "LIMEN_HOST_UID=$(id -u)" \
+    --env "LIMEN_HOST_GID=$(id -g)" \
+    --env "LIMEN_BUILD_JOBS=${LIMEN_BUILD_JOBS:-8}" \
+    --volume "$project_dir:/workspace" \
+    --volume "$volume:/build" \
+    "$builder" "$version" 4k
+
+temporary_stamp=$(mktemp "$output_dir/build-input.XXXXXX")
+printf '%s\n' "$input_hash" >"$temporary_stamp"
+mv "$temporary_stamp" "$stamp"
+
+printf '%s\n' "built $output_dir/Image"

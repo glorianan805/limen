@@ -1,0 +1,35 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+
+command -v brew >/dev/null 2>&1 || {
+    printf '%s\n' 'Homebrew is required: https://brew.sh' >&2
+    exit 1
+}
+command -v rustup >/dev/null 2>&1 || {
+    printf '%s\n' 'rustup is required: https://rustup.rs' >&2
+    exit 1
+}
+
+brew bundle install --file "$project_dir/Brewfile"
+xcrun -sdk macosx -find metal >/dev/null 2>&1 || {
+    printf '%s\n' 'Apple Metal Toolchain is missing.' >&2
+    printf '%s\n' 'Install it once with: xcodebuild -downloadComponent MetalToolchain' >&2
+    exit 1
+}
+rustup toolchain install 1.98.1 --profile minimal
+rustup target add --toolchain 1.98.1 aarch64-unknown-linux-musl
+rustup component add --toolchain 1.98.1 clippy rustfmt
+
+if ! docker info >/dev/null 2>&1; then
+    colima start --arch aarch64 --vm-type vz --cpu 8 --memory 8 --disk 30
+fi
+
+docker_arch=$(docker info --format '{{.Architecture}}')
+test "$docker_arch" = aarch64 || {
+    printf '%s\n' "Docker server architecture is $docker_arch; expected aarch64" >&2
+    exit 1
+}
+
+printf '%s\n' 'Limen host dependencies are ready'

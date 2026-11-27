@@ -1,0 +1,14 @@
+#!/bin/sh
+# A window-manager exit is a shutdown only after an explicit user request.
+set -eu
+runtime_dir=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+test -d "$runtime_dir"
+# Keep the compositor and D-Bus alive until Steam has had a chance to flush.
+# On timeout PID 1 still performs its bounded account shutdown.
+timeout --kill-after=1s 20s /usr/local/bin/limen-steam-observer --shutdown-session "$(id -un)" || \
+    echo LIMEN_DESKTOP_STOP_STEAM_UNCLEAN >&2
+touch "$runtime_dir/limen-desktop.shutdown"
+if test "${XDG_SESSION_TYPE:-}" = wayland; then
+    exec labwc -e
+fi
+exec openbox --exit

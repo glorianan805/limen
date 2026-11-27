@@ -1,0 +1,34 @@
+From: Limen contributors
+Subject: [PATCH] win32u: Follow external physical mode changes when unscaled
+
+When Xwayland exposes only one physical mode, add_modes preserves the
+virtual mode across output changes. A desktop resize then turns a formerly
+unscaled Wine desktop into an unintended fullscreen-hack scaling ratio.
+Follow the new physical mode only if the previous virtual size matched
+the previous physical size. Keep deliberately scaled virtual modes intact.
+
+Upstream checked 2026-10-19: Valve wine c53678ab22a8 retains this logic;
+Wine !12378 concerns status propagation, not mode selection.
+https://gitlab.winehq.org/wine/wine/-/merge_requests/12378
+
+Assisted-by: LLM
+---
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -2359,6 +2359,14 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEVMODEW
+     {
+         if (!read_source_mode( source->key, ENUM_CURRENT_SETTINGS, &virtual ) || is_detached_mode( &virtual ))
+             virtual = physical;
+-
++        else if (read_source_mode( source->key, WINE_ENUM_PHYSICAL_SETTINGS, &dummy ) &&
++                 virtual.dmPelsWidth == dummy.dmPelsWidth &&
++                 virtual.dmPelsHeight == dummy.dmPelsHeight &&
++                 (physical.dmPelsWidth != dummy.dmPelsWidth ||
++                  physical.dmPelsHeight != dummy.dmPelsHeight))
++        {
++            virtual = physical;
++        }
++
+         if ((virtual_modes = get_virtual_modes( current, &physical, host_modes, host_modes_count, &virtual_count )))
+         {

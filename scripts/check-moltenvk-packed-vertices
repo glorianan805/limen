@@ -1,0 +1,43 @@
+#!/bin/sh
+# Native offscreen correctness; no timing or host interaction.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$root"
+out=${1:?supply a fresh result directory}
+runtime=${LIMEN_MOLTENVK_RUNTIME_DIR:?supply the candidate runtime directory}
+mkdir -p "$out"
+test ! -e "$out/probe"
+xcrun clang -std=c11 -Wall -Wextra -Werror \
+  -Ibuild/upstream/moltenvk-utm/External/Vulkan-Headers/include \
+  tools/tests/moltenvk_texture_view_residency.c -L"$runtime" -lMoltenVK \
+  -Wl,-rpath,"$runtime" -o "$out/probe"
+glslangValidator -V tools/tests/moltenvk_format_check.frag -o "$out/fragment.spv"
+glslangValidator -V tools/tests/moltenvk_geometry_raster.geom -o "$out/geometry.spv"
+python3 - "$out" "$runtime" <<'PY'
+import json,os,pathlib,subprocess,sys
+out,runtime=(pathlib.Path(s).resolve() for s in sys.argv[1:])
+(out/'icd.json').write_text(json.dumps({'file_format_version':'1.0.0',
+ 'ICD':{'library_path':str(runtime/'libMoltenVK.dylib'),'api_version':'1.4.0'}}))
+results=[]
+for bgr,base in ((1,58),(0,64)):
+ for mode in range(4):
+  fmt=base+mode
+  for components,array,gs in [(4,0,0),(4,0,1),(3,0,0),(2,0,0),(1,0,0),(4,1,0)]:
+   name=f'{fmt}-v{components}-a{array}-gs{gs}'
+   subprocess.run(['glslangValidator','-V',f'-DTEST_BGR={bgr}',
+    f'-DTEST_NORMALIZED={int(mode<2)}',f'-DTEST_SIGNED={mode%2}',
+    f'-DTEST_COMPONENTS={components}',f'-DTEST_ARRAY={array}',
+    'tools/tests/moltenvk_packed_vertex.vert','-o',str(out/f'{name}.spv')],check=True)
+   env=dict(os.environ,TEST_PACKED_FORMAT=str(fmt),TEST_PACKED_GS=str(gs),
+    VK_DRIVER_FILES=str(out/'icd.json'),DYLD_LIBRARY_PATH=str(runtime),DYLD_PRINT_LIBRARIES='1')
+   with (out/(name+'.stdout')).open('w') as log,(out/(name+'.dyld')).open('w') as trace:
+    v=subprocess.run([str(out/'probe'),str(out/f'{name}.spv'),str(out/'fragment.spv'),
+     '--packed-vertex',str(out/'geometry.spv')],env=env,stdout=log,stderr=trace,timeout=120)
+   loaded=[s for s in (out/(name+'.dyld')).read_text().splitlines()
+    if s.startswith('dyld[') and 'libMoltenVK.dylib' in s]
+   assert loaded and all(str(runtime/'libMoltenVK.dylib') in s for s in loaded),loaded
+   results.append({'format':fmt,'components':components,'array':bool(array),'geometry':bool(gs),'exit':v.returncode})
+   print(name,'PASS' if v.returncode==0 else 'FAIL',flush=True)
+(out/'results.json').write_text(json.dumps(results,indent=2)+'\n')
+raise SystemExit(int(any(v['exit'] for v in results)))
+PY

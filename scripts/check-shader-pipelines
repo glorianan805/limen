@@ -1,0 +1,30 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+driver=${1:-"$root/build/runtime/kosmickrisp"}
+expect_rejection=${2:-1}
+out=${3:-"$root/build/results/shaders-20261015/native"}
+mkdir -p "$out"
+loader="$root/build/runtime/kosmickrisp/loader"
+for stage in control.vert subgroup.vert work.comp; do
+    glslangValidator -V --target-env vulkan1.3 "$root/tools/tests/pipeline_$stage" -o "$out/$stage.spv"
+done
+cc -std=c11 -Wall -Wextra -Werror -I"$root/build/upstream/vulkan-headers/include" \
+    "$root/tools/tests/shader_pipelines.c" -L"$loader/lib" -lvulkan \
+    -Wl,-rpath,"$loader/lib" -pthread -o "$out/shader-pipelines"
+export VK_DRIVER_FILES="$driver/icd.d/kosmickrisp_mesa_icd.aarch64.json"
+unset VK_ICD_FILENAMES
+export DYLD_LIBRARY_PATH="$loader/lib:$driver/lib"
+DYLD_PRINT_LIBRARIES=1 "$out/shader-pipelines" "$out/control.vert.spv" "$out/subgroup.vert.spv" \
+    "$out/work.comp.spv" "${LIMEN_SHADER_PROBE_THREADS:-2}" "${LIMEN_SHADER_PROBE_PIPELINES:-2}" "$expect_rejection" \
+    > "$out/probe.log" 2> "$out/dyld.log"
+python3 - "$out/dyld.log" "$driver/lib" "$loader/lib" <<'PY'
+from pathlib import Path
+import sys
+text = Path(sys.argv[1]).read_text()
+for directory, library in [(sys.argv[2], 'libvulkan_kosmickrisp'), (sys.argv[2], 'libSPIRV-Tools'), (sys.argv[3], 'libvulkan.1')]:
+    lines = [line for line in text.splitlines() if library in line and 'dyld[' in line]
+    if not lines or any(str(Path(directory).resolve()) not in line for line in lines):
+        raise SystemExit('unpinned or missing loaded library: ' + library)
+PY
+cat "$out/probe.log"

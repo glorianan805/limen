@@ -1,0 +1,18 @@
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -993,12 +993,6 @@
+             }
+             if (instr->type == nir_instr_type_tex) {
+                nir_tex_instr *tex = nir_instr_as_tex(instr);
+-               bool buffer = tex->sampler_dim == GLSL_SAMPLER_DIM_BUF;
+-               if (!buffer && features->minLod &&
+-                   (!nir_tex_instr_is_query(tex) || tex->op == nir_texop_lod)) {
+-                  *reason = "runtime image view minLOD requires MSL";
+-                  return false;
+-               }
+                if (nir_tex_instr_need_sampler(tex) && !msc_sampler_is_native(info, tex)) {
+                   if (features->customBorderColors) {
+                      *reason = "runtime custom border sampler may require MSL";

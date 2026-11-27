@@ -1,0 +1,16 @@
+#version 450
+// Samples for msc_software_reduction.c. Results 0-8 use bilinear footprints
+// inside a 4x4 texture; result 9 reaches three border texels.
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform sampler2D tex;
+layout(set = 0, binding = 1) buffer Results { vec4 value[16]; } results;
+
+void main()
+{
+   for (int y = 0; y < 3; y++)
+      for (int x = 0; x < 3; x++)
+         results.value[y * 3 + x] =
+            textureLod(tex, (vec2(x, y) + vec2(1.25)) / 4.0, 0.0);
+   results.value[9] = textureLod(tex, vec2(0.05), 0.0);
+   results.value[10] = vec4(12345.0);
+}

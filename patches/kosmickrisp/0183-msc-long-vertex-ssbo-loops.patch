@@ -1,0 +1,256 @@
+From: Limen local review <local@limen>
+Subject: kk: keep long vertex SSBO loops off the MSC watchdog path
+
+Local only; human review/submission required.
+Upstream checked 2026-11-10: Mesa a9b55f4a7794, !45954, !45798,
+!44565 and #14209. This is in Limen's MSC path, absent upstream.
+Generated-by: LLM
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -1742,6 +1742,38 @@
+ }
+ 
+ static bool
++msc_long_vertex_ssbo_loop(nir_shader *nir)
++{
++   if (nir->info.stage != MESA_SHADER_VERTEX)
++      return false;
++   nir_foreach_function_impl(impl, nir) {
++      nir_metadata_require(impl, nir_metadata_loop_analysis, nir_var_mem_ssbo, false);
++      nir_foreach_block(block, impl) {
++         bool writes_ssbo = false;
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (intr->intrinsic == nir_intrinsic_store_ssbo ||
++                (intr->intrinsic == nir_intrinsic_store_deref &&
++                 nir_deref_mode_is(nir_src_as_deref(intr->src[0]), nir_var_mem_ssbo)))
++               writes_ssbo = true;
++         }
++         if (!writes_ssbo)
++            continue;
++         for (nir_cf_node *node = block->cf_node.parent; node; node = node->parent) {
++            if (node->type != nir_cf_node_loop)
++               continue;
++            const nir_loop_info *info = nir_cf_node_as_loop(node)->info;
++            if (info && info->exact_trip_count_known && info->max_trip_count > 8192)
++               return true;
++         }
++      }
++   }
++   return false;
++}
++
++static bool
+ msc_lower_ssbo_bounds(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+ {
+    unsigned index_src, offset_src, bytes;
+@@ -1948,72 +1980,12 @@
+ }
+ 
+ static bool
+-msc_compile_stage_uncached(struct kk_device *dev, struct vk_shader_compile_info *info,
+-                const struct vk_graphics_pipeline_state *state,
+-                const VkAllocationCallbacks *alloc,
+-                struct vk_shader **out, const char **reason,
+-                const uint8_t key[32], uint32_t *rejection, bool skip_cached_dxil)
+-{
+-   *reason = msc_load_reason;
+-   if (!dev->msc) return false;
+-   if (!msc_worker_result && !kk_msc_preflight_resources(dev, info, reason)) return false;
+-   if (!msc_worker_result && !kk_msc_preflight_sample_shading(dev, info, state, reason)) return false;
+-   *reason = "reserved descriptor space collision";
+-   if (info->set_layout_count > 30) return false;
+-   uint32_t dynamic_count = 0;
+-   uint8_t dynamic_base[30] = {0};
+-   for (uint32_t s = 0; s < info->set_layout_count; s++) {
+-      dynamic_base[s] = dynamic_count;
+-      if (!info->set_layouts[s]) continue;
+-      struct kk_descriptor_set_layout *set = vk_to_kk_descriptor_set_layout(info->set_layouts[s]);
+-      if (set->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR) {
+-         *reason = "push descriptor layout exceeds snapshot capacity";
+-         if (set->descriptor_count > KK_MAX_PUSH_DESCRIPTORS) return false;
+-      }
+-      dynamic_count += set->vk.dynamic_descriptor_count;
+-   }
+-   *reason = "dynamic descriptor count or reserved table collision";
+-   if (dynamic_count > KK_MAX_DYNAMIC_BUFFERS || (dynamic_count && info->set_layout_count > 29)) return false;
+-   nir_shader *nir = nir_shader_clone(NULL, info->nir);
+-   if (!nir) { *reason = "NIR clone allocation"; return false; }
+-   bool ok = false, from_cached_dxil = false;
+-   IRCompiler *compiler = NULL;
+-   IRObject *input = NULL, *converted = NULL;
+-   IRMetalLibBinary *binary = NULL;
+-   IRShaderReflection *reflection = NULL;
+-   IRRootSignature *root = NULL;
+-   struct blob dxil;
+-   blob_init(&dxil);
+-   struct kk_msc_shader abi = {.dynamic_count = dynamic_count};
+-   nir_shader_compiler_options opts;
+-   dxil_get_nir_compiler_options(&opts, SHADER_MODEL_6_6, 16 | 32 | 64, 16 | 32 | 64);
+-   nir->options = &opts;
++msc_prepare_source(nir_shader *nir, struct vk_shader_compile_info *info,
++                   const struct vk_graphics_pipeline_state *state,
++                   const char **reason)
++{
+    NIR_PASS(_, nir, nir_shader_instructions_pass, msc_lower_unused_sparse_status,
+             nir_metadata_all, NULL);
+-   KKMSCCache *cache = dev->msc->cache;
+-   uint8_t dxil_key[32];
+-   if (key) {
+-      msc_cache_kind_key(key, KK_MSC_CACHE_DXIL, dxil_key);
+-      struct kk_msc_cache_record record;
+-      if (!skip_cached_dxil && msc_cache_read(cache, dxil_key, info->stage, &record) &&
+-          record.kind == KK_MSC_CACHE_DXIL) {
+-         blob_write_bytes(&dxil, record.payload, record.payload_size);
+-         if (dxil.out_of_memory) goto done;
+-         msc_cache_log("dxil", "hit", dxil_key);
+-         from_cached_dxil = true;
+-         goto dxil_ready;
+-      }
+-   }
+-   struct dxil_spirv_runtime_conf conf = {0};
+-   conf.runtime_data_cbv.register_space = 31;
+-   conf.push_constant_cbv.register_space = 30;
+-   conf.first_vertex_and_base_instance_mode = state ? DXIL_SPIRV_SYSVAL_TYPE_NATIVE : DXIL_SPIRV_SYSVAL_TYPE_ZERO;
+-   conf.workgroup_id_mode = DXIL_SPIRV_SYSVAL_TYPE_RUNTIME_DATA;
+-   conf.lower_view_index = true;
+-   conf.force_sample_rate_shading = info->stage == MESA_SHADER_FRAGMENT &&
+-      state && state->ms && state->ms->sample_shading_enable;
+-   conf.shader_model_max = SHADER_MODEL_6_6;
+-   struct dxil_spirv_metadata metadata = {0};
+    /* vk_spirv_to_nir() already merged gl_CullDistance into the compact
+     * CLIP_DIST0/1 array and recorded both sizes. dxil_spirv_nir_prep()
+     * gathers the sizes again from that merged variable, which would count
+@@ -2045,7 +2017,7 @@
+          fprintf(stderr, "LIMEN_KK_MSC unsupported_builtin stage=%u location=%d\n",
+                  info->stage, VARYING_SLOT_CULL_DIST0);
+          *reason = "graphics builtin varying ABI unsupported";
+-         goto done;
++         return false;
+       }
+       nir_foreach_variable_with_modes(var, nir, modes) {
+          const bool vs_clip = vs_clip_only &&
+@@ -2059,12 +2031,109 @@
+             fprintf(stderr, "LIMEN_KK_MSC unsupported_builtin stage=%u location=%d\n",
+                     info->stage, var->data.location);
+             *reason = "graphics builtin varying ABI unsupported";
+-            goto done;
++            return false;
+          }
+       }
+    }
+    dxil_spirv_nir_prep(nir);
+-   if (!msc_lower_buffer_pointer_shapes(nir, reason)) goto done;
++   if (!msc_lower_buffer_pointer_shapes(nir, reason)) return false;
++   return true;
++}
++
++static bool
++msc_preflight_loop_policy(struct vk_shader_compile_info *info,
++                          const struct vk_graphics_pipeline_state *state,
++                          const char **reason)
++{
++   if (info->stage != MESA_SHADER_VERTEX) return true;
++   nir_shader *nir = nir_shader_clone(NULL, info->nir);
++   if (!nir) { *reason = "NIR clone allocation"; return false; }
++   nir_shader_compiler_options opts;
++   dxil_get_nir_compiler_options(&opts, SHADER_MODEL_6_6, 16 | 32 | 64, 16 | 32 | 64);
++   nir->options = &opts;
++   bool ok = msc_prepare_source(nir, info, state, reason);
++   if (ok && msc_long_vertex_ssbo_loop(nir)) {
++      *reason = "long vertex SSBO loop requires MSL";
++      ok = false;
++   }
++   ralloc_free(nir);
++   return ok;
++}
++
++static bool
++msc_compile_stage_uncached(struct kk_device *dev, struct vk_shader_compile_info *info,
++                const struct vk_graphics_pipeline_state *state,
++                const VkAllocationCallbacks *alloc,
++                struct vk_shader **out, const char **reason,
++                const uint8_t key[32], uint32_t *rejection, bool skip_cached_dxil)
++{
++   *reason = msc_load_reason;
++   if (!dev->msc) return false;
++   if (!msc_worker_result && !kk_msc_preflight_resources(dev, info, reason)) return false;
++   if (!msc_worker_result && !kk_msc_preflight_sample_shading(dev, info, state, reason)) return false;
++   *reason = "reserved descriptor space collision";
++   if (info->set_layout_count > 30) return false;
++   uint32_t dynamic_count = 0;
++   uint8_t dynamic_base[30] = {0};
++   for (uint32_t s = 0; s < info->set_layout_count; s++) {
++      dynamic_base[s] = dynamic_count;
++      if (!info->set_layouts[s]) continue;
++      struct kk_descriptor_set_layout *set = vk_to_kk_descriptor_set_layout(info->set_layouts[s]);
++      if (set->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR) {
++         *reason = "push descriptor layout exceeds snapshot capacity";
++         if (set->descriptor_count > KK_MAX_PUSH_DESCRIPTORS) return false;
++      }
++      dynamic_count += set->vk.dynamic_descriptor_count;
++   }
++   *reason = "dynamic descriptor count or reserved table collision";
++   if (dynamic_count > KK_MAX_DYNAMIC_BUFFERS || (dynamic_count && info->set_layout_count > 29)) return false;
++   nir_shader *nir = nir_shader_clone(NULL, info->nir);
++   if (!nir) { *reason = "NIR clone allocation"; return false; }
++   bool ok = false, from_cached_dxil = false;
++   IRCompiler *compiler = NULL;
++   IRObject *input = NULL, *converted = NULL;
++   IRMetalLibBinary *binary = NULL;
++   IRShaderReflection *reflection = NULL;
++   IRRootSignature *root = NULL;
++   struct blob dxil;
++   blob_init(&dxil);
++   struct kk_msc_shader abi = {.dynamic_count = dynamic_count};
++   nir_shader_compiler_options opts;
++   dxil_get_nir_compiler_options(&opts, SHADER_MODEL_6_6, 16 | 32 | 64, 16 | 32 | 64);
++   nir->options = &opts;
++   KKMSCCache *cache = dev->msc->cache;
++   uint8_t dxil_key[32];
++   if (key) {
++      msc_cache_kind_key(key, KK_MSC_CACHE_DXIL, dxil_key);
++      struct kk_msc_cache_record record;
++      if (!skip_cached_dxil && msc_cache_read(cache, dxil_key, info->stage, &record) &&
++          record.kind == KK_MSC_CACHE_DXIL) {
++         blob_write_bytes(&dxil, record.payload, record.payload_size);
++         if (dxil.out_of_memory) goto done;
++         msc_cache_log("dxil", "hit", dxil_key);
++         from_cached_dxil = true;
++         goto dxil_ready;
++      }
++   }
++   struct dxil_spirv_runtime_conf conf = {0};
++   conf.runtime_data_cbv.register_space = 31;
++   conf.push_constant_cbv.register_space = 30;
++   conf.first_vertex_and_base_instance_mode = state ? DXIL_SPIRV_SYSVAL_TYPE_NATIVE : DXIL_SPIRV_SYSVAL_TYPE_ZERO;
++   conf.workgroup_id_mode = DXIL_SPIRV_SYSVAL_TYPE_RUNTIME_DATA;
++   conf.lower_view_index = true;
++   conf.force_sample_rate_shading = info->stage == MESA_SHADER_FRAGMENT &&
++      state && state->ms && state->ms->sample_shading_enable;
++   conf.shader_model_max = SHADER_MODEL_6_6;
++   struct dxil_spirv_metadata metadata = {0};
++   const bool vs_clip_only = info->stage == MESA_SHADER_VERTEX &&
++      nir->info.clip_distance_array_size > 0 &&
++      nir->info.clip_distance_array_size <= 8 &&
++      nir->info.cull_distance_array_size == 0;
++   if (!msc_prepare_source(nir, info, state, reason)) goto done;
++   if (msc_long_vertex_ssbo_loop(nir)) {
++      *reason = "long vertex SSBO loop requires MSL";
++      goto done;
++   }
+    msc_lower_vertex_inputs(nir);
+    if (dev->vk.enabled_features.depthClipControl)
+       msc_lower_depth_clip_control(nir);
+@@ -2416,6 +2485,7 @@
+       }
+       if (!kk_msc_preflight_resources(dev, info, reason)) return false;
+       if (!kk_msc_preflight_sample_shading(dev, info, state, reason)) return false;
++      if (!msc_preflight_loop_policy(info, state, reason)) return false;
+       KKMSCCache *cache = dev->msc->cache;
+       uint8_t key[32];
+       bool keyed = msc_cache_key(cache, info, state, emulation, key);

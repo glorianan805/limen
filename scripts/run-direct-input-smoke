@@ -1,0 +1,66 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+kernel_dir="$project_dir/build/boot/linux-6.18.52-4k"
+boot_dir="$project_dir/build/boot/alpine-3.24.2"
+seed_disk="$project_dir/build/guest/runtime-dev.ext4"
+binary="$project_dir/target/debug/limen-vmm"
+entitlements="$project_dir/config/limen-vmm.entitlements"
+log=$(mktemp /tmp/limen-input-smoke.XXXXXX.log)
+result_dir=$(mktemp -d "$project_dir/build/results/input-smoke.XXXXXX")
+disk="$result_dir/runtime.ext4"
+cleanup() {
+    status=$?
+    if test "$status" -eq 0; then
+        rm -f "$log"
+        rm -rf "$result_dir"
+    else
+        if test -f "$log"; then
+            mv "$log" "$result_dir/run.log"
+        fi
+        printf '%s\n' "input smoke failed; preserving disposable disk: $result_dir" >&2
+    fi
+    exit "$status"
+}
+trap cleanup EXIT HUP INT TERM
+
+"$project_dir/scripts/build-linux-4k"
+"$project_dir/scripts/build-bootstrap-guest" >/dev/null
+"$project_dir/scripts/build-runtime-guest"
+cargo build --manifest-path "$project_dir/Cargo.toml" -p limen-vmm
+codesign --force --sign - --entitlements "$entitlements" "$binary"
+test -f "$seed_disk" || {
+    printf '%s\n' "runtime development seed is missing: $seed_disk" >&2
+    exit 1
+}
+seed_sha256=$(shasum -a 256 "$seed_disk" | awk '{print $1}')
+cp -c "$seed_disk" "$disk"
+
+command_line='console=ttyAMA0 earlycon=pl011,mmio32,0x0b000000 root=/dev/vda rootfstype=ext4 rw init=/sbin/limen-runtime-init limen.device_smoke=1'
+"$binary" hvf-boot \
+    --kernel "$kernel_dir/Image" \
+    --initrd "$boot_dir/initramfs-limen" \
+    --disk "$disk" \
+    --input \
+    --network \
+    --audio \
+    --cpus 2 --memory-mib 1024 \
+    --command-line "$command_line" \
+    --success-marker LIMEN_RUNTIME_COMPLETE \
+    --wait-for-poweroff \
+    2>&1 | tee "$log"
+
+grep -q '^LIMEN_INPUT_OK' "$log"
+grep -q '^LIMEN_NETWORK_OK' "$log"
+grep -q '^LIMEN_AUDIO_OK' "$log"
+grep -q '^LIMEN_AUDIO_SINK_OK bytes=24576 ' "$log"
+grep -q '^LIMEN_DEVICE_SMOKE_OK' "$log"
+grep -q '^LIMEN_RUNTIME_ROOT_READONLY' "$log"
+grep -q '^LIMEN_RUNTIME_COMPLETE' "$log"
+python3 "$project_dir/tools/ext4_image.py" "$disk" --log "$result_dir/fsck.log"
+test "$seed_sha256" = "$(shasum -a 256 "$seed_disk" | awk '{print $1}')" || {
+    printf '%s\n' 'input smoke unexpectedly modified its development seed' >&2
+    exit 1
+}
+printf '%s\n' 'virtio-input, virtio-net, and virtio-snd smoke passed'

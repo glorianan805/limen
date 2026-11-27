@@ -1,0 +1,22 @@
+#!/bin/sh
+# Deterministic MoltenVK post-use residency-retirement reproducer.
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+source_dir=${LIMEN_MOLTENVK_SOURCE_DIR:-"$project_dir/build/upstream/moltenvk-utm"}
+runtime_dir=${LIMEN_MOLTENVK_RUNTIME_DIR:-"$project_dir/build/runtime/moltenvk"}
+output_dir=${LIMEN_MOLTENVK_RESIDENCY_INFLIGHT_OUTPUT:-"$project_dir/build/results/moltenvk-residency-retirement-inflight"}
+
+mkdir -p "$output_dir"
+xcrun clang -fno-objc-arc -fblocks -Wall -Wextra -Werror \
+    -I"$source_dir/External/Vulkan-Headers/include" \
+    "$project_dir/tools/tests/moltenvk_residency_retirement_inflight.m" \
+    -L"$runtime_dir" -lMoltenVK -Wl,-rpath,"$runtime_dir" \
+    -framework Foundation -framework Metal \
+    -o "$output_dir/moltenvk-residency-retirement-inflight"
+
+MTL_DEBUG_LAYER=${MTL_DEBUG_LAYER:-1} \
+MTL_SHADER_VALIDATION=${MTL_SHADER_VALIDATION:-1} \
+MVK_CONFIG_DEBUG=${MVK_CONFIG_DEBUG:-1} \
+MVK_CONFIG_USE_MTLHEAP=${MVK_CONFIG_USE_MTLHEAP:-0} \
+    exec "$output_dir/moltenvk-residency-retirement-inflight"

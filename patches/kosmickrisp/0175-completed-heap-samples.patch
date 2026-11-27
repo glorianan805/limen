@@ -1,0 +1,184 @@
+From: Limen contributors
+Subject: [PATCH] kk: read heap epoch snapshots after GPU completion
+
+Private diagnostic; samples before reset into a dedicated BO retained by
+the completion callback. The maximum is cumulative for the process.
+Assisted-by: LLM
+---
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index c534fad..296a062 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -49,6 +49,10 @@ kk_cmd_release_resources(struct kk_cmd_buffer *cmd)
+ 
+    kk_cmd_release_dynamic_ds_state(cmd);
+    kk_msc_release_cmd(cmd);
++   if (cmd->es_heap_samples)
++      kk_destroy_bo(dev, cmd->es_heap_samples);
++   cmd->es_heap_samples = NULL;
++   cmd->es_heap_sample_count = 0;
+    kk_descriptor_state_fini(cmd, &cmd->state.gfx.descriptors);
+    kk_descriptor_state_fini(cmd, &cmd->state.cs.descriptors);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index 3c80ffc..10342ea 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -309,6 +309,8 @@ struct kk_cmd_buffer {
+    uint32_t es_passes;
+    uint8_t es_between;
+    uint64_t es_per_draw_addr;
++   struct kk_bo *es_heap_samples;
++   uint32_t es_heap_sample_count;
+ 
+    struct {
+       struct kk_graphics_state gfx;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 3f85334..a2a4ba6 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1358,13 +1358,24 @@ kk_heap(struct kk_cmd_buffer *cmd)
+    /* We need to free all allocations after each command buffer execution */
+    if (!cmd->uses_heap) {
+       uint64_t addr = dev->heap->gpu;
+-      kk_es_max(KK_ES_HEAP_PEAK_KB,
+-                ((volatile struct poly_heap *)dev->heap->cpu)->bottom / 1024);
+ 
+       /* Zeroing the allocated index frees everything. Force compute encoder
+        * since this path is only taken by tessellation, GS and unroll, which
+        * already force a compute encoder break */
+       mtl_compute_encoder *encoder = cs_get_compute(cmd);
++      if (kk_es_enabled()) {
++         if (!cmd->es_heap_samples)
++            kk_alloc_bo(dev, &cmd->vk.base, 65536, 0, &cmd->es_heap_samples);
++         if (cmd->es_heap_samples && cmd->es_heap_sample_count < 65536 / 4) {
++            mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_ALL, MTL_STAGE_BLIT);
++            mtl_copy_from_buffer_to_buffer(encoder, dev->heap->map,
++               offsetof(struct poly_heap, bottom), cmd->es_heap_samples->map,
++               cmd->es_heap_sample_count++ * 4, 4);
++            mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_BLIT, MTL_STAGE_ALL);
++         } else {
++            kk_es_add(KK_ES_HEAP_SAMPLES_DROPPED);
++         }
++      }
+       kk_cmd_write(cmd, (struct libkk_imm_write){
+                            addr + offsetof(struct poly_heap, bottom), 0});
+ 
+@@ -2085,6 +2096,7 @@ static bool
+ kk_predicate_draws(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+ {
+    assert(data->predicate_count);
++   kk_es_add(KK_ES_PREDICATE_CALLS);
+ 
+    if (unlikely(!kk_convert_to_indirect_draw(cmd, data)))
+       return false;
+@@ -2112,15 +2124,18 @@ kk_predicate_draws(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+       uint64_t addr = data->predicate_addr[i];
+       switch (data->predicate_op[i]) {
+       case KK_PREDICATE_GT_DRAW_ID:
++         kk_es_add(KK_ES_PREDICATE_COUNT_KERNELS);
+          libkk_predicate_indirect_gt_draw_id(cmd, grid, true, patched.gpu,
+                                              in_addr, addr, out_stride_el,
+                                              in_stride_el);
+          break;
+       case KK_PREDICATE_EQ_ZERO:
++         kk_es_add(KK_ES_PREDICATE_CONDITIONAL_KERNELS);
+          libkk_predicate_indirect_eq_zero(cmd, grid, true, patched.gpu, in_addr,
+                                           addr, out_stride_el, in_stride_el);
+          break;
+       case KK_PREDICATE_NEQ_ZERO:
++         kk_es_add(KK_ES_PREDICATE_CONDITIONAL_KERNELS);
+          libkk_predicate_indirect_neq_zero(cmd, grid, true, patched.gpu,
+                                            in_addr, addr, out_stride_el,
+                                            in_stride_el);
+diff --git a/src/kosmickrisp/vulkan/kk_encoder_stats.h b/src/kosmickrisp/vulkan/kk_encoder_stats.h
+index 956336a..e81e54c 100644
+--- a/src/kosmickrisp/vulkan/kk_encoder_stats.h
++++ b/src/kosmickrisp/vulkan/kk_encoder_stats.h
+@@ -56,6 +56,11 @@ enum kk_es {
+    KK_ES_TESS_BATCHES,
+    KK_ES_TESS_BATCHED_DRAWS,
+    KK_ES_HEAP_PEAK_KB,
++   KK_ES_HEAP_SAMPLES,
++   KK_ES_HEAP_SAMPLES_DROPPED,
++   KK_ES_PREDICATE_CALLS,
++   KK_ES_PREDICATE_COUNT_KERNELS,
++   KK_ES_PREDICATE_CONDITIONAL_KERNELS,
+    KK_ES_COUNT
+ };
+ 
+@@ -168,7 +173,8 @@ kk_es_maybe_print(void)
+       "draw_tess", "draw_gs", "unroll_fan", "unroll_promote", "unroll_robust",
+       "unroll_restart", "unroll_flatshade", "unroll_adjacency",
+       "robust_indirect_skipped", "tess_batches", "tess_batched_draws",
+-      "heap_peak_kb",
++      "heap_peak_kb", "heap_samples", "heap_samples_dropped",
++      "predicate_calls", "predicate_count_kernels", "predicate_conditional_kernels",
+    };
+    if (!kk_es_enabled())
+       return;
+@@ -189,7 +195,6 @@ kk_es_maybe_print(void)
+       if (i == KK_ES_HEAP_PEAK_KB) {
+          size += snprintf(line + size, sizeof(line) - size, ",\"%s\":%llu", names[i],
+                           (unsigned long long)value);
+-         atomic_store_explicit(&kk_es.counts[i], 0, memory_order_relaxed);
+          continue;
+       }
+       size += snprintf(line + size, sizeof(line) - size, ",\"%s\":%llu", names[i],
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index a9c91ed..4025dab 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -26,6 +26,31 @@ struct kk_commit_data {
+    struct kk_cmd_buffer *cmd;
+ };
+ 
++struct kk_heap_feedback {
++   struct kk_device *dev;
++   struct kk_bo *samples;
++   uint32_t count;
++   mtl_feedback_handler_callback callback;
++   void *user_data;
++};
++
++static void
++heap_feedback(struct mtl_feedback_data *data)
++{
++   struct kk_heap_feedback *feedback = data->user_data;
++   if (data->error == MTL_COMMAND_QUEUE_ERROR_NONE) {
++      uint32_t *samples = feedback->samples->cpu;
++      for (uint32_t i = 0; i < feedback->count; i++) {
++         kk_es_max(KK_ES_HEAP_PEAK_KB, (samples[i] + 1023ull) / 1024);
++         kk_es_add(KK_ES_HEAP_SAMPLES);
++      }
++   }
++   kk_destroy_bo(feedback->dev, feedback->samples);
++   data->user_data = feedback->user_data;
++   feedback->callback(data);
++   free(feedback);
++}
++
+ static void
+ kk_queue_wait_for_commits(struct kk_queue *queue)
+ {
+@@ -100,6 +125,20 @@ kk_queue_commit(struct kk_queue *queue, struct kk_cmd_buffer *cmd,
+    assert(kk_cmd_buffer_has_work(cmd));
+ 
+    mtl_commit_options *options = mtl_new_commit_options();
++   if (cmd->es_heap_samples) {
++      struct kk_heap_feedback *feedback = malloc(sizeof(*feedback));
++      if (feedback) {
++         *feedback = (struct kk_heap_feedback){
++            .dev = kk_queue_device(queue), .samples = cmd->es_heap_samples,
++            .count = cmd->es_heap_sample_count,
++            .callback = callback, .user_data = user_data,
++         };
++         cmd->es_heap_samples = NULL;
++         cmd->es_heap_sample_count = 0;
++         callback = heap_feedback;
++         user_data = feedback;
++      }
++   }
+    mtl_commit_options_add_feedback_handler(options, callback, user_data);
+ 
+    mtl_command_queue_commit(queue->mtl_handle, &cmd->metal.cmd_buf, 1u,

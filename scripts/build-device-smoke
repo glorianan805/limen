@@ -1,0 +1,28 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+builder=limen-fex-builder:debian-trixie-arm64
+output_dir="$project_dir/build/runtime/device-smoke"
+
+docker build --platform linux/arm64 \
+    --tag "$builder" \
+    --file "$project_dir/tools/fex-builder.Dockerfile" \
+    "$project_dir/tools"
+mkdir -p "$output_dir"
+docker run --rm --platform linux/arm64 \
+    --env "LIMEN_HOST_UID=$(id -u)" \
+    --env "LIMEN_HOST_GID=$(id -g)" \
+    --volume "$project_dir:/workspace" \
+    --entrypoint /bin/sh \
+    "$builder" -c '
+        set -eu
+        clang -std=c11 -O2 -Wall -Wextra -Werror \
+            /workspace/guest/device-smoke/input-smoke.c \
+            -o /workspace/build/runtime/device-smoke/input-smoke
+        chown "$LIMEN_HOST_UID:$LIMEN_HOST_GID" \
+            /workspace/build/runtime/device-smoke/input-smoke
+    '
+
+file "$output_dir/input-smoke"
+shasum -a 256 "$output_dir/input-smoke"

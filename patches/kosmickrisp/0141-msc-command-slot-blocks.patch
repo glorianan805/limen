@@ -1,0 +1,209 @@
+Limen local fix: give command buffers MSC slot blocks and read diagnostic
+switches once.
+Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 plus builder patches through 0139.
+Upstream checked 2026-10-23: MSC binding code is Limen-only.
+
+Dynamic-buffer tables, push-descriptor tables and vertex metadata allocated slots
+from the device VMA heap per change and freed them all at command-buffer reset,
+under the MSC mutex. A D3D9 workload (GTA IV) spent 20% of the Venus ring thread
+in util_vma_heap_alloc/free and 5% in getenv() from per-draw debug switches.
+Command buffers now take 1,024-slot blocks and bump-allocate; the switches use
+DEBUG_GET_ONCE_BOOL_OPTION. GTA IV ring-space sleep fell from 0.94 to 0.06 s per
+2 s. CTS sample (dynamic offsets, push descriptors, vertex input, UBO; 1,043
+cases): identical to the previous driver, 0 failures.
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -49,6 +49,48 @@
+ #define MSC_SAMPLER_LOD_OFFSET (MSC_MIN_LOD_OFFSET + MSC_SLOTS * sizeof(uint64_t))
+ struct msc_sampler_lod { float min, max; uint32_t aniso_reduction, base; };
+ struct msc_allocation { uint32_t base, count; };
++
++#include "util/u_debug.h"
++
++DEBUG_GET_ONCE_BOOL_OPTION(msc_vertex_log, "LIMEN_KK_MSC_VERTEX_LOG", false)
++DEBUG_GET_ONCE_BOOL_OPTION(msc_address_log, "LIMEN_KK_MSC_ADDRESS_LOG", false)
++
++/* Per-draw tables (dynamic buffers, push descriptors, vertex metadata) take
++ * slots from blocks owned by the command buffer. Allocating each table from
++ * the device heap, then freeing all of them at reset, fragmented the heap and
++ * put a locked first-fit search on every draw of D3D9-style workloads.
++ */
++#define MSC_CMD_SLOT_BLOCK 1024u
++
++static uint32_t
++msc_cmd_slots(struct kk_cmd_buffer *cmd, uint32_t count, uint32_t alignment)
++{
++   uint32_t base = align(cmd->msc_slot_cursor, alignment);
++   if (cmd->msc_slot_cursor && count <= cmd->msc_slot_end - MIN2(base, cmd->msc_slot_end)) {
++      cmd->msc_slot_cursor = base + count;
++      return base;
++   }
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   const uint32_t block = MAX2(count, MSC_CMD_SLOT_BLOCK);
++   simple_mtx_lock(&dev->msc->lock);
++   base = util_vma_heap_alloc(&dev->msc->slots, block, alignment);
++   simple_mtx_unlock(&dev->msc->lock);
++   if (!base)
++      return 0;
++   struct msc_allocation *allocation =
++      util_dynarray_grow(&cmd->msc_allocations, struct msc_allocation, 1);
++   if (!allocation) {
++      simple_mtx_lock(&dev->msc->lock);
++      util_vma_heap_free(&dev->msc->slots, base, block);
++      simple_mtx_unlock(&dev->msc->lock);
++      return 0;
++   }
++   *allocation = (struct msc_allocation){base, block};
++   cmd->msc_slot_cursor = base + count;
++   cmd->msc_slot_end = base + block;
++   return base;
++}
++
+ #include "kk_msc_vertex.h"
+ #include "kk_msc_address_runtime.h"
+ #include "kk_msc_address_nir.h"
+@@ -804,6 +846,7 @@
+       util_vma_heap_free(&dev->msc->slots, a->base, a->count);
+    simple_mtx_unlock(&dev->msc->lock);
+    util_dynarray_clear(&cmd->msc_allocations);
++   cmd->msc_slot_cursor = cmd->msc_slot_end = 0;
+ }
+ 
+ static uint64_t
+@@ -815,19 +858,11 @@
+    if (!count) return dev->msc->null_table->gpu;
+    if (!desc->msc_dynamic_dirty && desc->msc_dynamic_table && desc->msc_dynamic_count == count)
+       return desc->msc_dynamic_table;
+-   simple_mtx_lock(&dev->msc->lock);
+-   uint32_t base = util_vma_heap_alloc(&dev->msc->slots, count, 1);
+-   simple_mtx_unlock(&dev->msc->lock);
++   uint32_t base = msc_cmd_slots(cmd, count, 1);
+    if (!base) { vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY); return 0; }
+    struct kk_ptr table = kk_pool_alloc(cmd, (count + 1) * 8, 8);
+-   if (!table.gpu) {
+-      simple_mtx_lock(&dev->msc->lock);
+-      util_vma_heap_free(&dev->msc->slots, base, count);
+-      simple_mtx_unlock(&dev->msc->lock);
++   if (!table.gpu)
+       return 0;
+-   }
+-   struct msc_allocation a = {base, count};
+-   util_dynarray_append(&cmd->msc_allocations, a);
+    memset(table.cpu, 0, (count + 1) * 8);
+    struct kk_msc_entry *heap = dev->msc->heap->cpu;
+    for (unsigned i = 0; i < count; i++) {
+@@ -851,22 +886,14 @@
+       struct kk_push_descriptor_set *push = desc->push[s];
+       uint32_t count = push->msc_count;
+       if (!count) { push->msc_table = dev->msc->null_table->gpu; continue; }
+-      simple_mtx_lock(&dev->msc->lock);
+-      uint32_t base = util_vma_heap_alloc(&dev->msc->slots, count, 1);
+-      simple_mtx_unlock(&dev->msc->lock);
++      uint32_t base = msc_cmd_slots(cmd, count, 1);
+       if (!base) {
+          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+          return false;
+       }
+       struct kk_ptr table = kk_pool_alloc(cmd, (count + 1) * 8, 8);
+-      if (!table.gpu) {
+-         simple_mtx_lock(&dev->msc->lock);
+-         util_vma_heap_free(&dev->msc->slots, base, count);
+-         simple_mtx_unlock(&dev->msc->lock);
++      if (!table.gpu)
+          return false;
+-      }
+-      struct msc_allocation allocation = {base, count};
+-      util_dynarray_append(&cmd->msc_allocations, allocation);
+       struct kk_msc_entry *heap = dev->msc->heap->cpu;
+       struct kk_msc_entry *samplers = (void *)((char *)heap + MSC_SAMPLER_OFFSET);
+       memcpy(heap + base, push->msc_resources, count * sizeof(*heap));
+--- a/src/kosmickrisp/vulkan/kk_msc_vertex.h
++++ b/src/kosmickrisp/vulkan/kk_msc_vertex.h
+@@ -139,7 +139,7 @@
+    if (!layout_changed &&
+        !memcmp(snapshot->ranges, cmd->state.gfx.vb.addr_range, sizeof(snapshot->ranges))) {
+       *metadata_index = snapshot->metadata_index;
+-      if (debug_get_bool_option("LIMEN_KK_MSC_VERTEX_LOG", false))
++      if (debug_get_option_msc_vertex_log())
+          fprintf(stderr, "LIMEN_KK_MSC_VERTEX metadata=reuse\n");
+       return true;
+    }
+@@ -224,23 +224,11 @@
+          return false;
+    }
+ 
+-   simple_mtx_lock(&dev->msc->lock);
+-   uint32_t base = util_vma_heap_alloc(&dev->msc->slots, count, 2);
+-   simple_mtx_unlock(&dev->msc->lock);
++   uint32_t base = msc_cmd_slots(cmd, count, 2);
+    if (!base) {
+       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+-      return false;
+-   }
+-   struct msc_allocation *allocation = util_dynarray_grow(
+-      &cmd->msc_allocations, struct msc_allocation, 1);
+-   if (!allocation) {
+-      simple_mtx_lock(&dev->msc->lock);
+-      util_vma_heap_free(&dev->msc->slots, base, count);
+-      simple_mtx_unlock(&dev->msc->lock);
+-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+       return false;
+    }
+-   *allocation = (struct msc_allocation){base, count};
+    struct kk_msc_entry *heap = dev->msc->heap->cpu;
+    struct msc_vertex_draw *draw =
+       (void *)((char *)&heap[base] + MSC_VERTEX_DRAW_OFFSET);
+@@ -288,7 +276,7 @@
+    snapshot->used_bindings = used_bindings;
+    snapshot->layout_index = layout_index;
+    snapshot->metadata_index = *metadata_index = base;
+-   if (debug_get_bool_option("LIMEN_KK_MSC_VERTEX_LOG", false)) {
++   if (debug_get_option_msc_vertex_log()) {
+       if (layout_changed)
+          fprintf(stderr, "LIMEN_KK_MSC_VERTEX metadata=upload entries=%u bytes=%zu\n",
+                  count, sizeof(data));
+--- a/src/kosmickrisp/vulkan/kk_msc_address_runtime.h
++++ b/src/kosmickrisp/vulkan/kk_msc_address_runtime.h
+@@ -146,7 +146,7 @@
+    snapshot->references = 1; /* Device's current-generation reference. */
+    snapshot->generation = dev->msc->address_generation;
+    *out = snapshot;
+-   if (debug_get_bool_option("LIMEN_KK_MSC_ADDRESS_LOG", false))
++   if (debug_get_option_msc_address_log())
+       fprintf(stderr, "LIMEN_KK_MSC_ADDRESS snapshot=new generation=%llu entries=%llu bytes=%llu\n",
+          (unsigned long long)snapshot->generation, (unsigned long long)count,
+          (unsigned long long)bytes);
+--- a/src/kosmickrisp/vulkan/kk_msc_address_nir.h
++++ b/src/kosmickrisp/vulkan/kk_msc_address_nir.h
+@@ -182,7 +182,7 @@
+    unsigned lookup_count = 0;
+    progress |= nir_shader_intrinsics_pass(nir, msc_lower_global_address,
+       nir_metadata_none, &lookup_count);
+-   if (debug_get_bool_option("LIMEN_KK_MSC_ADDRESS_LOG", false))
++   if (debug_get_option_msc_address_log())
+       fprintf(stderr, "LIMEN_KK_MSC_ADDRESS stage=%s lookups=%u\n",
+          _mesa_shader_stage_to_string(nir->info.stage), lookup_count);
+    if (!lookup_count) return progress;
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -318,6 +318,8 @@
+    /* Owned large BOs */
+    struct util_dynarray large_bos;
+    struct util_dynarray msc_allocations;
++   /* Bump range inside the newest msc_allocations block. */
++   uint32_t msc_slot_cursor, msc_slot_end;
+    struct util_dynarray msc_address_roots;
+    struct msc_address_snapshot *msc_address_snapshot;
+    void *msc_vertex_snapshot;
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -160,6 +160,7 @@
+ 
+    cmd->large_bos = UTIL_DYNARRAY_INIT;
+    cmd->msc_allocations = UTIL_DYNARRAY_INIT;
++   cmd->msc_slot_cursor = cmd->msc_slot_end = 0;
+    cmd->msc_address_roots = UTIL_DYNARRAY_INIT;
+    cmd->transient_allocations = UTIL_DYNARRAY_INIT;
+ 

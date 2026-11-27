@@ -1,0 +1,30 @@
+Reject a null pipeline at the Venus command boundary before the native call.
+Upstream checked 2026-10-16: main 07a5bc398dfffdc36ad20a3476348753aa10a322;
+current vkr_command_buffer.c still forwards it. !568/!890/!1045 discussions
+reviewed; no replacement found in current pipeline/object MR searches.
+Nonzero failed/unknown IDs already fail decoder validation (local 0025).
+Synchronous creation returns a literal zero ID, which lookup allows for nullable
+Vulkan arguments; vkCmdBindPipeline has no such allowance. Mark this context
+fatal instead of passing NULL to vk_common_CmdBindPipeline. Local only.
+
+--- a/src/venus/vkr_command_buffer.c
++++ b/src/venus/vkr_command_buffer.c
+@@ -142,9 +142,17 @@
+ }
+ 
+ static void
+-vkr_dispatch_vkCmdBindPipeline(UNUSED struct vn_dispatch_context *dispatch,
++vkr_dispatch_vkCmdBindPipeline(struct vn_dispatch_context *dispatch,
+                                struct vn_command_vkCmdBindPipeline *args)
+ {
++   if (args->pipeline == VK_NULL_HANDLE) {
++      struct vkr_context *ctx = dispatch->data;
++      vkr_log("LIMEN_VKR_INVALID_PIPELINE:context=%u command=vkCmdBindPipeline pipeline=NULL",
++              ctx->ctx_id);
++      vkr_cs_decoder_set_fatal((struct vkr_cs_decoder *)dispatch->decoder);
++      return;
++   }
++
+    VKR_CMD_CALL(CmdBindPipeline, args, args->pipelineBindPoint, args->pipeline);
+ }
+ 

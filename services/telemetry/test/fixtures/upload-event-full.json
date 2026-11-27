@@ -1,0 +1,111 @@
+{
+  "schema_version": 1,
+  "event_id": "4f9c2a7d1e8b4c6a9d0e3f2b1a5c7d8e",
+  "steam_app_id": 570,
+  "duration_seconds": 1834,
+  "outcome": "clean-exit",
+  "outcomes": [
+    "clean-exit"
+  ],
+  "app_version": "0.9.0-rc87",
+  "runtime_version": "5",
+  "requested_route": "venus-kosmickrisp",
+  "actual_route": "venus-kosmickrisp",
+  "lean": false,
+  "graphics_pipeline_library": false,
+  "compiler": {
+    "msc": 1204,
+    "msl": 33,
+    "meta_msl": 12,
+    "failed": 0,
+    "worker_fallback": 0,
+    "transform_feedback_fallback": 0,
+    "unsupported_fallback": 2,
+    "other_fallback": 0,
+    "first_use_waits": {
+      "ready": {
+        "count": 40,
+        "total_ns": 120000000,
+        "max_ns": 9000000,
+        "over_50_ms": 0,
+        "over_100_ms": 0
+      }
+    },
+    "first_uses_ready": 3800
+  },
+  "compiler_policy": {
+    "compiler": "msc",
+    "workers": 0,
+    "lean": false,
+    "maximize_compilation": true,
+    "pipeline_futures": {
+      "enabled": true,
+      "threads": 0,
+      "promote": true,
+      "dedupe": true,
+      "guest_creation": "tracked"
+    },
+    "metal_tasks": {
+      "asynchronous": false,
+      "inflight": 0
+    },
+    "warm_workers": true,
+    "prune_emulation": true,
+    "observed_emulation": false,
+    "compile_qos": true,
+    "query_audit": false,
+    "background_shader_mode": "off",
+    "compute_at_load": true,
+    "faster_shader_preparation": true,
+    "cold_draws": {
+      "mode": "skip-until-ready",
+      "wait_ms": 10,
+      "repeated_targets_only": false,
+      "skip_occlusion": false
+    }
+  },
+  "windows_exception": "c0000005",
+  "performance": {
+    "game_frame_times": {
+      "samples": 99000,
+      "total_us": 1834000000,
+      "p50_us": 11111,
+      "p95_us": 16666,
+      "p99_us": 25000,
+      "maximum_us": 180000,
+      "one_percent_low_fps": 41.5,
+      "point_one_percent_low_fps": 12.25,
+      "hitch_count": 14
+    },
+    "frame_time_source": "venus-queue-present-call",
+    "present_call_durations": {
+      "samples": 99000,
+      "total_us": 99000000,
+      "p50_us": 900,
+      "p95_us": 1500,
+      "p99_us": 2400,
+      "maximum_us": 30000,
+      "one_percent_low_fps": 0.0,
+      "point_one_percent_low_fps": 0.0,
+      "hitch_count": 0
+    },
+    "present_calls": 99001,
+    "present_successes": 99001,
+    "present_errors": 0,
+    "present_to_display": null,
+    "frames_presented": null,
+    "frames_shown": null,
+    "time_to_first_frame_ms": 8400,
+    "pipeline_creations": 1251,
+    "compile_conversion": null,
+    "compile_metal_build": null,
+    "pipeline_cache_hits": 900,
+    "pipeline_cache_misses": 351,
+    "msl_fallbacks": 2
+  },
+  "mac_class": {"chip":"M5 Max","memory_gb":64,"macos_major":26},
+  "health": {"vm_start_ms":8400,"limen_failed":null,"vm_failed":false,"force_stopped":false,"memory_pressure_events":0,"out_of_memory_events":0,"shader_wait_us":1200000},
+  "conditions": {"resolution":"up-to1080p","refresh":"up-to60","window":"fullscreen","power":"plugged-in","low_power_mode":false,"thermal_pressure":false},
+  "route_mismatch": false,
+  "setting_changes": {"graphics":1,"compilation":2,"display":0}
+}

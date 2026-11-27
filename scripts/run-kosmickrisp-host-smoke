@@ -1,0 +1,51 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+runtime_dir=${LIMEN_KOSMICKRISP_RUNTIME_DIR:-"$project_dir/build/runtime/kosmickrisp"}
+loader_dir=${LIMEN_KOSMICKRISP_LOADER_DIR:-"$project_dir/build/runtime/kosmickrisp/loader"}
+manifest="$runtime_dir/icd.d/kosmickrisp_mesa_icd.aarch64.json"
+driver="$runtime_dir/lib/libvulkan_kosmickrisp.dylib"
+spirv_tools="$runtime_dir/lib/libSPIRV-Tools.dylib"
+binary="$runtime_dir/bin/kosmickrisp-host-smoke"
+result_dir=${LIMEN_KOSMICKRISP_HOST_RESULTS_DIR:-"$project_dir/build/results/kosmickrisp-host-smoke"}
+mkdir -p "$runtime_dir/bin" "$result_dir"
+
+test "$(uname -m)" = arm64 || { printf '%s\n' 'KosmicKrisp host smoke requires ARM64' >&2; exit 1; }
+test -f "$loader_dir/lib/libvulkan.1.dylib" || { printf '%s\n' 'missing app-local Vulkan loader; run scripts/build-vulkan-loader-host' >&2; exit 1; }
+test -f "$manifest" || { printf '%s\n' 'missing KosmicKrisp ICD; run scripts/build-kosmickrisp-host' >&2; exit 1; }
+test -f "$driver" || { printf '%s\n' 'missing app-local KosmicKrisp driver; run scripts/build-kosmickrisp-host' >&2; exit 1; }
+test -f "$spirv_tools" || { printf '%s\n' 'missing app-local SPIR-V Tools dependency; run scripts/build-kosmickrisp-host' >&2; exit 1; }
+case "$(cat "$manifest")" in *MoltenVK*|*moltenvk*) printf '%s\n' 'KosmicKrisp manifest names MoltenVK; refusing fallback' >&2; exit 1;; esac
+(cd "$runtime_dir" && shasum -a 256 -c artifacts.sha256)
+clang=$(/usr/bin/xcrun --sdk macosx --find clang)
+sdk=$(/usr/bin/xcrun --sdk macosx --show-sdk-path)
+
+"$clang" -isysroot "$sdk" -std=c11 -Wall -Wextra -Werror -arch arm64 \
+    -I"$loader_dir" -L"$loader_dir/lib" \
+    -Wl,-rpath,@loader_path/../loader/lib -lvulkan \
+    "$project_dir/tools/kosmickrisp_host_smoke.c" -o "$binary"
+test "$(lipo -archs "$binary")" = arm64 || { printf '%s\n' 'host smoke is not ARM64-only' >&2; exit 1; }
+
+log="$result_dir/host.log"
+: > "$log"
+set +e
+/usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin \
+    DYLD_LIBRARY_PATH="$loader_dir/lib:$runtime_dir/lib" \
+    DYLD_PRINT_LIBRARIES=1 \
+    VK_LOADER_DEBUG=error,warn,driver \
+    VK_DRIVER_FILES="$manifest" \
+    "$binary" > "$log" 2>&1
+status=$?
+set -e
+cat "$log"
+test "$status" = 0 || exit "$status"
+grep -Fq "$loader_dir/lib/libvulkan.1.dylib" "$log" || { printf '%s\n' 'host smoke did not load the app-local Vulkan loader' >&2; exit 1; }
+grep -Fq "$driver" "$log" || { printf '%s\n' 'host smoke did not load the app-local KosmicKrisp ICD' >&2; exit 1; }
+grep -Fq "$spirv_tools" "$log" || { printf '%s\n' 'host smoke did not load app-local SPIR-V Tools' >&2; exit 1; }
+if grep -Ei 'MoltenVK|kosmickrisp-stage|/opt/homebrew/.*/libSPIRV-Tools' "$log" >/dev/null; then
+    printf '%s\n' 'host smoke loaded a fallback or build-machine dependency' >&2
+    exit 1
+fi
+grep -Fq KOSMICKRISP_DEVICE_CREATE_OK "$log" || exit 1
+grep -Fq KOSMICKRISP_HOST_SMOKE_OK "$log" || exit 1

@@ -1,0 +1,85 @@
+Subject: [PATCH] local opt-in frame timeline instrumentation
+
+Checked upstream 2026-10-29: Mesa 77452b9092cc; virgl e0a1caf3b147.
+Ring offsets join transport without changing the wire ABI. No synchronization
+policy changes. One isolated synchronous clock probe per second when enabled.
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/bridge/mtl_command_queue.m
++++ b/src/kosmickrisp/bridge/mtl_command_queue.m
+@@ -4,6 +4,8 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#define LFT_STREAM "metal"
++#include "limen_frame_timeline.h"
+ #include "mtl_command_queue.h"
+ 
+ #include <Metal/MTLDevice.h>
+@@ -105,6 +107,16 @@
+       id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
+       id<MTL4CommandBuffer> *cmds = (id<MTL4CommandBuffer> *)command_buffers;
+       MTL4CommitOptions *opt = (MTL4CommitOptions *)options;
++      static uint64_t next_token;
++      if(lft_enabled()) {
++         uint64_t token=__atomic_add_fetch(&next_token,1,__ATOMIC_RELAXED);
++         lft_emit(LFT_METAL_SUBMIT,0,token,(uintptr_t)queue,count,0,0,0);
++         [opt addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
++            lft_emit(LFT_METAL_COMPLETE,0,token,(uintptr_t)queue,
++               (uint64_t)(feedback.GPUStartTime*1e9),
++               (uint64_t)(feedback.GPUEndTime*1e9),feedback.error ? 1 : 0,0);
++         }];
++      }
+       [q commit:cmds count:count options:opt];
+    }
+ }
+@@ -128,3 +140,11 @@
+       [q signalDrawable:d];
+    }
+ }
++
++/* Common Vulkan runtime hooks share this producer; enqueue and driver work
++ * can run on different threads. The submit allocation stays alive between
++ * enqueue and the end event, so its pointer is an exact lifetime identity. */
++void limen_frame_timeline_queue(uint64_t event,void *queue,void *submit);
++void limen_frame_timeline_queue(uint64_t event,void *queue,void *submit) {
++   lft_emit(event,0,0,(uintptr_t)submit,(uintptr_t)queue,0,0,0);
++}
+--- a/src/vulkan/runtime/vk_queue.c
++++ b/src/vulkan/runtime/vk_queue.c
+@@ -21,6 +21,11 @@
+  * IN THE SOFTWARE.
+  */
+ 
++#include <stdint.h>
++extern void limen_frame_timeline_queue(uint64_t,void *,void *) __attribute__((weak_import));
++static inline void limen_lft_queue(uint64_t event,void *queue,void *submit) {
++   if(limen_frame_timeline_queue) limen_frame_timeline_queue(event,queue,submit);
++}
+ #include "vk_queue.h"
+ 
+ #include "util/perf/cpu_trace.h"
+@@ -644,11 +649,15 @@
+       struct vk_queue *real_queue = queue->real_queue;
+ 
+       simple_mtx_lock(&real_queue->lock);
++      limen_lft_queue(23,queue,submit);
+       result = real_queue->driver_submit(real_queue, submit);
++      limen_lft_queue(24,queue,submit);
+       simple_mtx_unlock(&real_queue->lock);
+    } else {
+       vk_queue_lock(queue);
++      limen_lft_queue(23,queue,submit);
+       result = queue->driver_submit(queue, submit);
++      limen_lft_queue(24,queue,submit);
+       vk_queue_unlock(queue);
+    }
+ 
+@@ -1053,6 +1062,7 @@
+ vk_queue_submit(struct vk_queue *queue,
+                 struct vk_queue_submit *submit)
+ {
++   limen_lft_queue(22,queue,submit);
+    struct vk_device *device = queue->base.device;
+    VkResult result;
+ 

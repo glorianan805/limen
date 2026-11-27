@@ -1,0 +1,32 @@
+#!/bin/sh
+# Native correctness: actual linear attachment blending and subpass texture reads.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+runtime=${LIMEN_KOSMICKRISP_RUNTIME_DIR:-"$root/build/runtime/kosmickrisp-linear-fixed-20261009"}
+results=${LIMEN_LINEAR_INPUT_RESULTS_DIR:-"$root/build/results/kosmickrisp-linear-input"}
+loader="$root/build/runtime/kosmickrisp/loader"
+mkdir -p "$results"
+(cd "$runtime" && shasum -a 256 -c artifacts.sha256) > "$results/artifact-check.log"
+for shader in vert frag write.frag; do
+    case "$shader" in write.frag) source=kosmickrisp_linear_input_write.frag ;; *) source="kosmickrisp_linear_input.$shader" ;; esac
+    /opt/homebrew/bin/glslangValidator -V --target-env vulkan1.1 "$root/tools/tests/$source" \
+        -o "$results/$shader.spv" > "$results/$shader-build.log" 2>&1
+done
+xcrun clang -std=c11 -Wall -Wextra -Werror -arch arm64 \
+    -I"$loader" -L"$loader/lib" -lvulkan "$root/tools/tests/kosmickrisp_linear_input.c" \
+    -o "$results/linear-input"
+test "$(lipo -archs "$results/linear-input")" = arm64
+for format in rgba bgra; do
+    for tiling in optimal linear; do
+      for view in combined input-only; do
+       for type in 2d array; do
+        /usr/bin/env DYLD_LIBRARY_PATH="$loader/lib:$runtime/lib" DYLD_PRINT_LIBRARIES=1 \
+            VK_DRIVER_FILES="$runtime/icd.d/kosmickrisp_mesa_icd.aarch64.json" \
+            MESA_SHADER_CACHE_DIR="$results/shader-cache" \
+            "$results/linear-input" "$results/vert.spv" "$results/write.frag.spv" "$results/frag.spv" \
+            "$format" "$tiling" "$view" "$type" > "$results/$format-$tiling-$view-$type.log" 2>&1
+        grep -q '^PASS: blended source' "$results/$format-$tiling-$view-$type.log"
+       done
+      done
+    done
+done

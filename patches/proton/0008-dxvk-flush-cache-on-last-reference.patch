@@ -1,0 +1,41 @@
+DXVK: destroy and drain the shader cache on its last reference.
+Checked 2026-10-16: upstream HEAD 6689ca92f0f9 and pinned a6764047e587
+both retain the inverted test introduced in singleton commit 4614431db70f.
+Read current cache commit history and PR 5694's review responses; no matching
+fix found to adopt. A zero reference count must delete/drain the writer;
+a concurrent revival must keep it alive, as the existing comment specifies.
+Without this, fewer than 128 pending shaders can remain unwritten at exit.
+Also drain a partial batch when the input queue becomes empty, so games that
+leave devices alive at process exit don't lose their last shaders. No periodic
+timer/wakeup is added (upstream 788b37e1 explicitly removed that approach).
+Native lifetime controls fail before/pass after; guest persistence required.
+Local only, for human review/submission. Assisted-by: LLM
+
+--- a/src/dxvk/dxvk_shader_cache.cpp
++++ b/src/dxvk/dxvk_shader_cache.cpp
+@@ -457,6 +457,7 @@
+       auto entry = std::move(m_writeQueue.front());
+       m_writeQueue.pop();
+ 
++      bool queueEmpty = m_writeQueue.empty();
+       lock.unlock();
+ 
+       stop = !entry;
+@@ -464,7 +465,7 @@
+ 
+       if (entry) {
+         localQueue.push_back(std::move(entry));
+-        drain = localQueue.size() == localQueue.capacity();
++        drain = queueEmpty || localQueue.size() == localQueue.capacity();
+       }
+ 
+       if (drain) {
+@@ -648,7 +648,7 @@
+     // The ref count can only be incremented from 0 to 1 inside a locked
+     // context, so this check is safe. Don't destroy the object if another
+     // thread has essentially revived it.
+-    if (m_useCount.load(std::memory_order_relaxed) || s_instance.instance != this) {
++    if (!m_useCount.load(std::memory_order_relaxed) || s_instance.instance != this) {
+       if (s_instance.instance == this)
+         s_instance.instance = nullptr;
+ 

@@ -1,0 +1,403 @@
+From: Limen local development
+Subject: [PATCH 0085] kk: adapt native buffer pointer shapes in the MSC clone
+
+Private experimental patch, not for publication. Applies after 0084.
+
+The native KK frontend uses four-component global/bounded descriptor pointers;
+Dozen explicit I/O expects a two-component descriptor/byte-offset pair. Adapt the
+MSC clone only, preserving the original NIR for whole-pipeline MSL fallback.
+Four-component carriers preserve pointer casts, phi/select values and byte
+offsets. Descriptor reindex tracks its original binding and array index, so it
+rebuilds a correctly guarded descriptor lookup rather than incrementing an
+assumed contiguous heap index. SSBO lengths still query actual descriptor sizes.
+Actual pointer comparison/arithmetic forms not yet lowered to resource tokens
+fail with a precise reason; no variable-pointer capability is blanket-rejected.
+Physical 64-bit addresses remain the separate 0084 mapping path.
+
+Upstream checked 2026-10-21: Mesa 33bec4b8899759b83ecea265f79b63c51f87478e.
+nir_convert_address_format.c is identical to the pinned source and supports only
+the native global/global-plus-offset pair, not descriptor-index conversion.
+The clone-boundary strategy follows that pass without reinterpreting GPU VAs.
+https://gitlab.freedesktop.org/mesa/mesa/-/blob/33bec4b8899759b83ecea265f79b63c51f87478e/src/compiler/nir/nir_convert_address_format.c
+
+CPU NIR regressions: 21 cases / 394 checks, including original-NIR preservation,
+UBO/SSBO dynamic byte offsets, mixed-binding descriptor reindex through phi and
+select, pointer casts, SSBO array-length values, stores and atomics. A dead
+pointer-comparison control passes after DCE while the live operation retains
+its precise exclusion; both regression directions are recorded. The original
+isolated RE4 addr_to_index assertion is fixed. A subsequent shared converter
+annotation defect is corrected separately by 0086. GPU output remains blocked
+by host-wide Metal shared-event allocation failure; no output qualification is
+claimed here.
+
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -35,6 +35,7 @@
+ #include "kk_msc_vertex.h"
+ #include "kk_msc_address_runtime.h"
+ #include "kk_msc_address_nir.h"
++#include "kk_msc_buffer_pointers.h"
+ #define MSC_API(X) \
+  X(IRCompilerCreate) X(IRCompilerDestroy) X(IRCompilerSetMinimumGPUFamily) X(IRCompilerSetCompatibilityFlags) \
+  X(IRCompilerSetEntryPointName) X(IRObjectCreateFromDXIL) X(IRObjectDestroy) \
+@@ -1060,6 +1061,7 @@
+    conf.shader_model_max = SHADER_MODEL_6_6;
+    struct dxil_spirv_metadata metadata = {0};
+    dxil_spirv_nir_prep(nir);
++   if (!msc_lower_buffer_pointer_shapes(nir, reason)) goto done;
+    msc_lower_vertex_inputs(nir);
+    msc_lower_buffer_addresses(nir);
+    if (info->stage == MESA_SHADER_COMPUTE)
+diff --git a/src/kosmickrisp/vulkan/kk_msc_buffer_pointers.h b/src/kosmickrisp/vulkan/kk_msc_buffer_pointers.h
+new file mode 100644
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_msc_buffer_pointers.h
+@@ -0,0 +1,345 @@
++/* Copyright 2026 Igalia S.L.
++ * SPDX-License-Identifier: MIT
++ * The carrier-boundary strategy adapts nir_convert_address_format.c.
++ */
++/* Assisted-by: LLM
++ *
++ * The KK frontend uses four-word global/bounded buffer pointers.  Dozen uses a
++ * two-word descriptor/offset pair.  Adapt only the MSC clone, keeping four-word
++ * carriers around pointer phi/select values instead of retyping their graph.
++ *
++ * Descriptor-index carriers are {token, origin tag, array index, byte offset};
++ * loaded pointer carriers are {handle, 0, 0, byte offset}.  The native bounds
++ * word is not a GPU address or a trusted length here: actual descriptor sizes
++ * remain authoritative in msc_lower_ssbo_bounds and the converter CBV checks.
++ * Physical 64-bit GPU addresses are handled separately by 0084.
++ */
++#ifndef KK_MSC_BUFFER_POINTERS_H
++#define KK_MSC_BUFFER_POINTERS_H
++
++#include "util/set.h"
++
++struct msc_pointer_origin {
++   nir_intrinsic_instr *intr;
++   uint32_t tag;
++};
++
++struct msc_pointer_reindex {
++   nir_intrinsic_instr *intr;
++   struct util_dynarray origins; /* nir_intrinsic_instr * */
++};
++
++static bool
++msc_buffer_descriptor(nir_intrinsic_instr *intr)
++{
++   if (intr->intrinsic != nir_intrinsic_vulkan_resource_index &&
++       intr->intrinsic != nir_intrinsic_vulkan_resource_reindex &&
++       intr->intrinsic != nir_intrinsic_load_vulkan_descriptor)
++      return false;
++   nir_descriptor_type type = nir_intrinsic_desc_type(intr);
++   return type == nir_descriptor_type_uniform_buffer ||
++          type == nir_descriptor_type_storage_buffer;
++}
++
++static nir_def *
++msc_pointer_pair(nir_builder *b, nir_def *value)
++{
++   if (value->num_components == 2)
++      return value;
++   assert(value->num_components == 4 && value->bit_size == 32);
++   return nir_vec2(b, nir_channel(b, value, 0), nir_channel(b, value, 3));
++}
++
++static nir_def *
++msc_pointer_carrier(nir_builder *b, nir_def *value, nir_def *tag, nir_def *index)
++{
++   return nir_vec4(b, nir_channel(b, value, 0), tag, index,
++                   nir_channel(b, value, 1));
++}
++
++/* Keep an original SSA value's width for non-deref consumers.  This is the same
++ * boundary strategy as nir_convert_address_format, but our carrier is a logical
++ * descriptor token, not a conversion between real global GPU addresses. */
++static void
++msc_pointer_resize(nir_builder *b, nir_def *def, bool descriptor_index,
++                   nir_def *tag, nir_def *index)
++{
++   struct util_dynarray rewrites = UTIL_DYNARRAY_INIT;
++   nir_foreach_use_safe(use, def) {
++      nir_instr *instr = nir_src_use_instr(use);
++      if (!descriptor_index) {
++         if (instr->type == nir_instr_type_deref)
++            continue;
++         if (instr->type == nir_instr_type_intrinsic) {
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            switch (intr->intrinsic) {
++            case nir_intrinsic_load_deref:
++            case nir_intrinsic_store_deref:
++            case nir_intrinsic_deref_atomic:
++            case nir_intrinsic_deref_atomic_swap:
++            case nir_intrinsic_deref_buffer_array_length:
++            case nir_intrinsic_deref_mode_is:
++               if (&intr->src[0] == use)
++                  continue;
++               break;
++            default:
++               break;
++            }
++         }
++      }
++      util_dynarray_append(&rewrites, use);
++   }
++
++   def->num_components = 2;
++   nir_instr *instr = nir_def_instr(def);
++   if (instr->type == nir_instr_type_intrinsic)
++      nir_instr_as_intrinsic(instr)->num_components = 2;
++
++   if (util_dynarray_num_elements(&rewrites, nir_src *)) {
++      b->cursor = nir_after_instr(instr);
++      nir_def *carrier = msc_pointer_carrier(b, def, tag, index);
++      util_dynarray_foreach(&rewrites, nir_src *, use)
++         nir_src_rewrite(*use, carrier);
++   }
++   util_dynarray_fini(&rewrites);
++}
++
++static bool
++msc_pointer_identity_move(nir_alu_instr *alu)
++{
++   if (alu->op != nir_op_mov || alu->def.num_components != 4)
++      return false;
++   for (unsigned i = 0; i < 4; i++)
++      if (alu->src[0].swizzle[i] != i)
++         return false;
++   return true;
++}
++
++/* Reindexing a descriptor is not pointer byte arithmetic.  Retain every possible
++ * original binding and its array index through merges, then rebuild that binding
++ * with the new array index.  Dozen's normal per-binding range guard still runs. */
++static bool
++msc_pointer_origins(nir_def *def, struct set *visited,
++                    struct util_dynarray *origins)
++{
++   if (_mesa_set_search(visited, def))
++      return true;
++   _mesa_set_add(visited, def);
++   nir_instr *instr = nir_def_instr(def);
++   if (instr->type == nir_instr_type_intrinsic) {
++      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      if (intr->intrinsic == nir_intrinsic_vulkan_resource_index &&
++          msc_buffer_descriptor(intr)) {
++         util_dynarray_append(origins, intr);
++         return true;
++      }
++      if (intr->intrinsic == nir_intrinsic_vulkan_resource_reindex)
++         return msc_pointer_origins(intr->src[0].ssa, visited, origins);
++   } else if (instr->type == nir_instr_type_phi) {
++      nir_foreach_phi_src(src, nir_instr_as_phi(instr))
++         if (!msc_pointer_origins(src->src.ssa, visited, origins))
++            return false;
++      return true;
++   } else if (instr->type == nir_instr_type_alu) {
++      nir_alu_instr *alu = nir_instr_as_alu(instr);
++      if (msc_pointer_identity_move(alu))
++         return msc_pointer_origins(alu->src[0].src.ssa, visited, origins);
++      if (alu->op == nir_op_bcsel)
++         return msc_pointer_origins(alu->src[1].src.ssa, visited, origins) &&
++                msc_pointer_origins(alu->src[2].src.ssa, visited, origins);
++   } else if (instr->type == nir_instr_type_undef) {
++      return true;
++   } else if (instr->type == nir_instr_type_load_const) {
++      nir_load_const_instr *load = nir_instr_as_load_const(instr);
++      for (unsigned i = 0; i < def->num_components; i++)
++         if (load->value[i].u32)
++            return false;
++      return true;
++   }
++   return false;
++}
++
++/* Logical buffer pointers may be cast, merged, or dereferenced.  The pinned
++ * frontend emits OpPtrEqual/OpPtrDiff as arithmetic outside derefs.  A DXIL
++ * resource handle is not an integer address, so those actual operations must
++ * receive a token-based lowering before being admitted; a capability declaration
++ * alone never excludes a shader. */
++static bool
++msc_pointer_uses_supported(nir_def *def, struct set *visited)
++{
++   if (_mesa_set_search(visited, def))
++      return true;
++   _mesa_set_add(visited, def);
++   nir_foreach_use(use, def) {
++      nir_instr *instr = nir_src_use_instr(use);
++      if (instr->type == nir_instr_type_deref)
++         continue;
++      if (instr->type == nir_instr_type_phi) {
++         if (!msc_pointer_uses_supported(&nir_instr_as_phi(instr)->def, visited))
++            return false;
++         continue;
++      }
++      if (instr->type == nir_instr_type_alu) {
++         nir_alu_instr *alu = nir_instr_as_alu(instr);
++         if ((msc_pointer_identity_move(alu) || alu->op == nir_op_bcsel) &&
++             msc_pointer_uses_supported(&alu->def, visited))
++            continue;
++         return false;
++      }
++      if (instr->type == nir_instr_type_intrinsic) {
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         if (msc_buffer_descriptor(intr))
++            continue;
++         switch (intr->intrinsic) {
++         case nir_intrinsic_load_deref:
++         case nir_intrinsic_store_deref:
++         case nir_intrinsic_deref_atomic:
++         case nir_intrinsic_deref_atomic_swap:
++         case nir_intrinsic_deref_buffer_array_length:
++         case nir_intrinsic_deref_mode_is:
++            if (&intr->src[0] == use)
++               continue;
++            break;
++         default:
++            break;
++         }
++      }
++      return false;
++   }
++   return true;
++}
++
++static bool
++msc_lower_buffer_pointer_shapes(nir_shader *nir, const char **reason)
++{
++   /* Eliminate frontend temporaries before analyzing pointer phi/select values.
++    * This mutates only the MSC clone and leaves the original fallback NIR intact. */
++   NIR_PASS(_, nir, nir_split_var_copies);
++   NIR_PASS(_, nir, nir_lower_var_copies);
++   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
++   NIR_PASS(_, nir, nir_opt_copy_prop);
++   NIR_PASS(_, nir, nir_opt_deref);
++   /* Only live pointer operations affect support; discard unused comparisons
++    * before inspecting their arithmetic users. */
++   NIR_PASS(_, nir, nir_opt_dce);
++
++   struct util_dynarray origins = UTIL_DYNARRAY_INIT;
++   struct util_dynarray reindexes = UTIL_DYNARRAY_INIT;
++   struct set *uses = _mesa_pointer_set_create(NULL);
++   bool ok = false;
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   nir_builder b = nir_builder_create(impl);
++
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         nir_def *def = NULL;
++         if (instr->type == nir_instr_type_deref) {
++            nir_deref_instr *deref = nir_instr_as_deref(instr);
++            if (nir_deref_mode_is_in_set(deref, nir_var_mem_ubo | nir_var_mem_ssbo))
++               def = &deref->def;
++         } else if (instr->type == nir_instr_type_intrinsic) {
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (!msc_buffer_descriptor(intr)) continue;
++            def = &intr->def;
++            if (intr->intrinsic == nir_intrinsic_vulkan_resource_index &&
++                def->num_components == 4) {
++               struct msc_pointer_origin origin = {
++                  intr, util_dynarray_num_elements(&origins, struct msc_pointer_origin) + 1
++               };
++               util_dynarray_append(&origins, origin);
++            } else if (intr->intrinsic == nir_intrinsic_vulkan_resource_reindex) {
++               if (def->num_components != 4 || def->bit_size != 32) {
++                  *reason = "MSC descriptor reindex shape unsupported";
++                  goto done;
++               }
++               struct msc_pointer_reindex reindex = {intr, UTIL_DYNARRAY_INIT};
++               struct set *seen = _mesa_pointer_set_create(NULL);
++               bool found = msc_pointer_origins(intr->src[0].ssa, seen, &reindex.origins);
++               _mesa_set_destroy(seen, NULL);
++               if (!found) {
++                  util_dynarray_fini(&reindex.origins);
++                  *reason = "MSC descriptor reindex origin unsupported";
++                  goto done;
++               }
++               util_dynarray_append(&reindexes, reindex);
++            }
++         }
++         if (!def || def->num_components == 2) continue;
++         if (def->num_components != 4 || def->bit_size != 32) {
++            *reason = "MSC descriptor pointer shape unsupported";
++            goto done;
++         }
++         if (!msc_pointer_uses_supported(def, uses)) {
++            *reason = "MSC descriptor pointer comparison or arithmetic unsupported";
++            goto done;
++         }
++      }
++   }
++
++   util_dynarray_foreach(&origins, struct msc_pointer_origin, origin) {
++      nir_intrinsic_instr *intr = origin->intr;
++      b.cursor = nir_before_instr(&intr->instr);
++      nir_def *tag = nir_imm_int(&b, origin->tag);
++      msc_pointer_resize(&b, &intr->def, true, tag, intr->src[0].ssa);
++   }
++
++   util_dynarray_foreach(&reindexes, struct msc_pointer_reindex, reindex) {
++      nir_intrinsic_instr *intr = reindex->intr;
++      b.cursor = nir_before_instr(&intr->instr);
++      nir_def *previous = intr->src[0].ssa;
++      nir_def *tag = nir_channel(&b, previous, 1);
++      nir_def *index = nir_iadd(&b, nir_channel(&b, previous, 2), intr->src[1].ssa);
++      nir_def *result = nir_imm_zero(&b, 4, 32);
++      util_dynarray_foreach(&reindex->origins, nir_intrinsic_instr *, original) {
++         uint32_t origin_tag = 0;
++         util_dynarray_foreach(&origins, struct msc_pointer_origin, origin)
++            if (origin->intr == *original) origin_tag = origin->tag;
++         assert(origin_tag);
++         nir_intrinsic_instr *copy =
++            nir_instr_as_intrinsic(nir_instr_clone(nir, &(*original)->instr));
++         copy->src[0] = nir_src_for_ssa(index);
++         nir_builder_instr_insert(&b, &copy->instr);
++         nir_def *origin = nir_imm_int(&b, origin_tag);
++         nir_def *carrier = msc_pointer_carrier(&b, &copy->def, origin, index);
++         result = nir_bcsel(&b, nir_ieq(&b, tag, origin), carrier, result);
++      }
++      nir_def_replace(&intr->def, result);
++   }
++
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr_safe(instr, block) {
++         if (instr->type == nir_instr_type_intrinsic) {
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (intr->intrinsic != nir_intrinsic_load_vulkan_descriptor ||
++                !msc_buffer_descriptor(intr) || intr->def.num_components != 4)
++               continue;
++            b.cursor = nir_before_instr(instr);
++            nir_src_rewrite(&intr->src[0], msc_pointer_pair(&b, intr->src[0].ssa));
++            nir_def *zero = nir_imm_int(&b, 0);
++            /* Descriptor loads are not derefs: wrap every original consumer. */
++            msc_pointer_resize(&b, &intr->def, true, zero, zero);
++         } else if (instr->type == nir_instr_type_deref) {
++            nir_deref_instr *deref = nir_instr_as_deref(instr);
++            if (!nir_deref_mode_is_in_set(deref, nir_var_mem_ubo | nir_var_mem_ssbo) ||
++                deref->def.num_components == 2)
++               continue;
++            b.cursor = nir_before_instr(instr);
++            if (deref->deref_type == nir_deref_type_cast)
++               nir_src_rewrite(&deref->parent, msc_pointer_pair(&b, deref->parent.ssa));
++            nir_def *zero = nir_imm_int(&b, 0);
++            msc_pointer_resize(&b, &deref->def, false, zero, zero);
++         }
++      }
++   }
++   nir_progress(true, impl, nir_metadata_control_flow);
++   nir_validate_shader(nir, "after MSC descriptor pointer adaptation");
++   ok = true;
++done:
++   _mesa_set_destroy(uses, NULL);
++   util_dynarray_foreach(&reindexes, struct msc_pointer_reindex, reindex)
++      util_dynarray_fini(&reindex->origins);
++   util_dynarray_fini(&reindexes);
++   util_dynarray_fini(&origins);
++   return ok;
++}
++#endif

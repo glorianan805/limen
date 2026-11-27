@@ -1,0 +1,91 @@
+#!/bin/sh
+# No VM, window, input or timing; rc55 regression plus existing recovery controls.
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+runtime=${1:?usage: check-detroit-rc55-native MOLTENVK_DIR NEW_RESULT_DIR [before|after]}
+out=${2:?choose a new result directory}
+mode=${3:-after}
+case "$mode" in before|after) ;; *) exit 2;; esac
+test ! -e "$out" || { echo 'choose a new result directory' >&2; exit 2; }
+mkdir -p "$out"
+out=$(CDPATH='' cd -- "$out" && pwd)
+runtime=$(CDPATH='' cd -- "$runtime" && pwd)
+loader=${LIMEN_VULKAN_LOADER_DIR:-"$root/build/runtime/kosmickrisp/loader"}
+headers="$root/build/upstream/vulkan-headers/include"
+cp "$runtime/build.lock" "$out/build.lock"
+shasum -a 256 "$runtime/libMoltenVK.dylib" "$runtime/compiler/libSPIRVCross.a" > "$out/components.sha256"
+{ pmset -g; pmset -g batt; sw_vers; xcodebuild -version; } > "$out/environment.txt"
+python3 - "$out/icd.json" "$runtime/libMoltenVK.dylib" <<'PY'
+import json, pathlib, sys
+pathlib.Path(sys.argv[1]).write_text(json.dumps({"file_format_version":"1.0.0",
+    "ICD":{"library_path":str(pathlib.Path(sys.argv[2]).resolve()),"api_version":"1.4.0"}}))
+PY
+for stage in control.vert subgroup.vert work.comp draw_index_store.vert color.vert color.frag; do
+    glslangValidator -V --target-env vulkan1.3 "$root/tools/tests/pipeline_$stage" -o "$out/$stage.spv"
+done
+xcrun clang -arch arm64 -std=c11 -Wall -Wextra -Werror -I"$headers" \
+    "$root/tools/tests/shader_pipelines.c" -L"$loader/lib" -lvulkan \
+    -Wl,-rpath,"$loader/lib" -pthread -o "$out/probe"
+test "$(lipo -archs "$out/probe")" = arm64
+set +e
+(
+    ulimit -c 0
+    unset VK_ICD_FILENAMES VK_ADD_DRIVER_FILES
+    export VK_DRIVER_FILES="$out/icd.json" DYLD_LIBRARY_PATH="$runtime:$loader/lib"
+    export DYLD_PRINT_LIBRARIES=1 MTL_DEBUG_LAYER=1
+    export MVK_CONFIG_SHADER_COMPRESSION_ALGORITHM=${MVK_CONFIG_SHADER_COMPRESSION_ALGORITHM:-3}
+    export LIMEN_SHADER_COLOR_VERTEX="$out/color.vert.spv" LIMEN_SHADER_COLOR_FRAGMENT="$out/color.frag.spv"
+    export LIMEN_SHADER_DRAW_INDEX_CONTROL="$out/draw_index_store.vert.spv" LIMEN_SHADER_IMAGE_CONTROL=1
+    if test "$mode" = after; then
+        export LIMEN_SHADER_BAD_SAMPLES=1 LIMEN_SHADER_ATTACHMENT_AUDIT=1 LIMEN_SHADER_CACHE_UNSIZED=1
+    fi
+    "$out/probe" "$out/control.vert.spv" "$out/subgroup.vert.spv" "$out/work.comp.spv" 2 2 -3
+) > "$out/probe.log" 2> "$out/dyld.log"
+result=$?
+set -e
+printf '%s\n' "$result" > "$out/exit-code.txt"
+python3 - "$out" "$runtime" "$loader" "$mode" "$result" <<'PY'
+from pathlib import Path
+import sys
+out, runtime, loader = map(Path, sys.argv[1:4])
+text = (out/'dyld.log').read_text()
+for name, directory in [('libMoltenVK.dylib', runtime), ('libvulkan.1.dylib', loader/'lib')]:
+    lines = [s for s in text.splitlines() if s.startswith('dyld[') and name in s]
+    assert lines and all(str(directory.resolve()) in s for s in lines), (name, lines)
+assert not any(s.startswith('dyld[') and '/opt/homebrew/' in s for s in text.splitlines())
+if sys.argv[4] == 'before':
+    assert int(sys.argv[5]) in (134, -6), sys.argv[5]
+    assert 'R32Uint' in text and 'not blendable' in text
+else:
+    assert int(sys.argv[5]) == 0, sys.argv[5]
+    log = (out/'probe.log').read_text()
+    assert log.count('SHADER_PROBE_COLOR_OK:') == 3
+    assert 'SHADER_PROBE_BAD_SAMPLES:result=-3 handle=0x0' in log
+    assert log.count('SHADER_PROBE_ATTACHMENT:') == 4
+    assert 'SHADER_PROBE_DRAW_INDEX_OK' in log and 'SHADER_PROBE_IMAGE_CONTROL_OK' in log
+    assert 'SHADER_PROBE_CACHE_UNSIZED:result=0' in log
+    assert 'SHADER_PROBE_OK:' in log
+    assert text.count('Blending is enabled for attachment with format') == 2
+print('PASS: native', sys.argv[4], 'with pinned driver/loader and Metal validation')
+PY
+# Use the exact public SPIR-V supplied with SPIRV-Cross #2637, frozen by URL/hash.
+# It is game-generated and stays in results, not our source tree.
+curl -fL 'https://gist.githubusercontent.com/squidbus/42c8a3b3d537ee9def55fb3e537bebd9/raw/12afc1f9f1fb105d12b5ab3e14bbe67345c56d84/gistfile1.txt' -o "$out/opaque.spvasm"
+printf '%s  %s\n' a63817ae6e5c6211884e85b75c4c2e2eac42f3706dc85c92a0b5bc718c62b6c6 "$out/opaque.spvasm" | shasum -a 256 -c -
+spirv-as --target-env vulkan1.1 --preserve-numeric-ids "$out/opaque.spvasm" -o "$out/opaque.spv"
+xcrun clang++ -std=c++17 -arch arm64 -Wall -Wextra -Werror \
+    -DSPIRV_CROSS_NAMESPACE_OVERRIDE=MVK_spirv_cross -I"$runtime/compiler/include" \
+    "$root/tools/tests/msl_opaque_temporaries.cpp" "$runtime/compiler/libSPIRVCross.a" -o "$out/cross"
+"$out/cross" "$out/opaque.spv" "$out/opaque.metal"
+set +e
+xcrun -sdk macosx metal -std=metal3.0 -c "$out/opaque.metal" -o "$out/opaque.air" > "$out/metal.log" 2>&1
+result=$?
+set -e
+if test "$mode" = before; then
+    test "$result" != 0
+    rg -q 'automatic variable qualified with an address space' "$out/metal.log"
+else
+    test "$result" = 0
+fi
+printf 'PASS: opaque temporary %s control (metal exit %s)\n' "$mode" "$result"
+cat "$out/probe.log"

@@ -1,0 +1,154 @@
+From: Limen local development
+Subject: [PATCH] kk: block on the submitted timeline point in pending waits
+
+The Venus queue ring repeatedly yields while the queue submission thread
+publishes a binary semaphore signal. Sleep on a monotonic condition and
+broadcast when the published point advances. Keep GPU completion separate.
+Follows local 0139. Mesa main 73ea0ee7f9c0 reviewed 2026-11-23.
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_sync.c b/src/kosmickrisp/vulkan/kk_sync.c
+index 83c1d01..044a1f0 100644
+--- a/src/kosmickrisp/vulkan/kk_sync.c
++++ b/src/kosmickrisp/vulkan/kk_sync.c
+@@ -12,21 +12,18 @@
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ 
+ #include "util/os_time.h"
+-#include "util/u_atomic.h"
+-
+-#include <sched.h>
++#include "util/timespec.h"
+ 
+ void
+ kk_sync_timeline_note_submitted(struct kk_sync_timeline *timeline,
+                                 uint64_t value)
+ {
+-   uint64_t current = p_atomic_read(&timeline->submitted);
+-   while (current < value) {
+-      const uint64_t seen = p_atomic_cmpxchg(&timeline->submitted, current, value);
+-      if (seen == current)
+-         break;
+-      current = seen;
++   mtx_lock(&timeline->submit_mutex);
++   if (timeline->submitted < value) {
++      timeline->submitted = value;
++      u_cnd_monotonic_broadcast(&timeline->submit_cond);
+    }
++   mtx_unlock(&timeline->submit_mutex);
+ }
+ 
+ static VkResult
+@@ -40,6 +37,15 @@ kk_timeline_init(struct vk_device *device, struct vk_sync *sync,
+    timeline->mtl_handle = mtl_new_shared_event(dev->mtl_handle);
+    if (!timeline->mtl_handle)
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++   if (mtx_init(&timeline->submit_mutex, mtx_plain) != thrd_success) {
++      mtl_release(timeline->mtl_handle);
++      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++   if (u_cnd_monotonic_init(&timeline->submit_cond) != thrd_success) {
++      mtx_destroy(&timeline->submit_mutex);
++      mtl_release(timeline->mtl_handle);
++      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
+    mtl_shared_event_set_signaled_value(timeline->mtl_handle, initial_value);
+    timeline->submitted = initial_value;
+ 
+@@ -61,15 +67,17 @@ kk_sync_binary_move(struct vk_device *device, struct vk_sync *dst,
+    if (!replacement)
+       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+-   /* The temporary owns the producer's event until its pending wait finishes.
+-    * The application semaphore can immediately start a new signal cycle. */
++   /* The destination is private until the move returns. Synchronize with
++    * the producer before recycling the source for its next signal cycle. */
++   mtx_lock(&tsrc->submit_mutex);
+    mtl_release(tdst->mtl_handle);
+    tdst->mtl_handle = tsrc->mtl_handle;
+-   tdst->submitted = p_atomic_read(&tsrc->submitted);
++   tdst->submitted = tsrc->submitted;
+    bdst->next_point = bsrc->next_point;
+    tsrc->mtl_handle = replacement;
+    tsrc->submitted = 0;
+    bsrc->next_point = 1;
++   mtx_unlock(&tsrc->submit_mutex);
+    return VK_SUCCESS;
+ }
+ 
+@@ -78,6 +86,8 @@ kk_timeline_finish(struct vk_device *device, struct vk_sync *sync)
+ {
+    struct kk_sync_timeline *timeline =
+       container_of(sync, struct kk_sync_timeline, base);
++   u_cnd_monotonic_destroy(&timeline->submit_cond);
++   mtx_destroy(&timeline->submit_mutex);
+    mtl_release(timeline->mtl_handle);
+ }
+ 
+@@ -117,13 +127,30 @@ kk_timeline_wait(struct vk_device *device, struct vk_sync *sync,
+     * on the submit thread, before work that depends on it is committed.
+     */
+    if (wait_flags & VK_SYNC_WAIT_PENDING) {
+-      while (p_atomic_read(&timeline->submitted) < wait_value) {
++      struct timespec deadline;
++      timespec_from_nsec(&deadline, abs_timeout_ns);
++      VkResult result = VK_SUCCESS;
++      mtx_lock(&timeline->submit_mutex);
++      while (timeline->submitted < wait_value) {
+          if (abs_timeout_ns != OS_TIMEOUT_INFINITE &&
+-             os_time_get_nano() >= abs_timeout_ns)
+-            return VK_TIMEOUT;
+-         sched_yield();
++             os_time_get_nano() >= abs_timeout_ns) {
++            result = VK_TIMEOUT;
++            break;
++         }
++         int ret;
++         if (abs_timeout_ns == OS_TIMEOUT_INFINITE)
++            ret = u_cnd_monotonic_wait(&timeline->submit_cond,
++                                       &timeline->submit_mutex);
++         else
++            ret = u_cnd_monotonic_timedwait(&timeline->submit_cond,
++                                            &timeline->submit_mutex, &deadline);
++         if (ret != thrd_success && ret != thrd_timedout) {
++            result = vk_error(device, VK_ERROR_UNKNOWN);
++            break;
++         }
+       }
+-      return VK_SUCCESS;
++      mtx_unlock(&timeline->submit_mutex);
++      return result;
+    }
+ 
+    /* abs_timeout_ns is the point in time when we should stop waiting, not the
+@@ -152,8 +179,7 @@ const struct vk_sync_type kk_sync_type = {
+    .size = sizeof(struct kk_sync_timeline),
+    .features = VK_SYNC_FEATURE_TIMELINE | VK_SYNC_FEATURE_GPU_WAIT |
+                VK_SYNC_FEATURE_CPU_WAIT | VK_SYNC_FEATURE_CPU_SIGNAL |
+-               /* WAIT_PENDING is conservatively implemented as completion.
+-                * Omitting WAIT_BEFORE_SIGNAL selects assisted submission:
++               /* Omitting WAIT_BEFORE_SIGNAL selects assisted submission:
+                 * Metal 4 queue waits time out and unblock later commands,
+                 * which is not Vulkan wait-before-signal behaviour. */
+                VK_SYNC_FEATURE_WAIT_PENDING,
+diff --git a/src/kosmickrisp/vulkan/kk_sync.h b/src/kosmickrisp/vulkan/kk_sync.h
+index 49bd7b5..eeaac55 100644
+--- a/src/kosmickrisp/vulkan/kk_sync.h
++++ b/src/kosmickrisp/vulkan/kk_sync.h
+@@ -10,12 +10,15 @@
+ #include "kosmickrisp/bridge/mtl_types.h"
+ 
+ #include "vk_sync.h"
++#include "util/cnd_monotonic.h"
+ 
+ struct kk_queue;
+ 
+ struct kk_sync_timeline {
+    struct vk_sync base;
+    mtl_shared_event *mtl_handle;
++   mtx_t submit_mutex;
++   struct u_cnd_monotonic submit_cond;
+    /* Highest value whose signal operation was submitted or CPU-signalled. */
+    uint64_t submitted;
+ };

@@ -1,0 +1,198 @@
+{
+  "schema_version": 1,
+  "components": {
+    "kosmickrisp": {
+      "sources": [
+        "build/upstream/mesa-kosmickrisp-main"
+      ],
+      "repository": "https://gitlab.freedesktop.org/mesa/mesa",
+      "prefixes": [
+        "licenses",
+        "docs/license.rst"
+      ],
+      "submodules": false
+    },
+    "venus": {
+      "sources": [
+        "build/upstream/mesa-guest-stable-20261009",
+        "build/upstream/mesa-venus-guest-26.2.3"
+      ],
+      "repository": "https://gitlab.freedesktop.org/mesa/mesa",
+      "prefixes": [
+        "licenses",
+        "docs/license.rst"
+      ],
+      "submodules": false
+    },
+    "zink": {
+      "alias": "venus"
+    },
+    "zink-desktop": {
+      "alias": "venus"
+    },
+    "neptune": {
+      "sources": [
+        "build/upstream/virtio-win-mesa"
+      ],
+      "repository": "https://gitlab.freedesktop.org/mesa/mesa",
+      "prefixes": [
+        "licenses",
+        "docs/license.rst"
+      ],
+      "submodules": false
+    },
+    "moltenvk": {
+      "sources": [
+        "build/upstream/moltenvk-utm"
+      ],
+      "repository": "https://github.com/utmapp/MoltenVK",
+      "submodules": true
+    },
+    "angle": {
+      "sources": [
+        "build/upstream/WebKit-angle"
+      ],
+      "repository": "https://github.com/utmapp/WebKit",
+      "prefixes": [
+        "Source/ThirdParty/ANGLE"
+      ],
+      "submodules": false
+    },
+    "epoxy": {
+      "sources": [
+        "build/upstream/libepoxy-utm"
+      ],
+      "repository": "https://github.com/utmapp/libepoxy",
+      "submodules": false
+    },
+    "dxmt": {
+      "sources": [
+        "build/upstream/dxmt"
+      ],
+      "repository": "https://github.com/utmapp/dxmt",
+      "submodules": true
+    },
+    "virglrenderer": {
+      "sources": [
+        "build/upstream/virglrenderer"
+      ],
+      "repository": "https://gitlab.freedesktop.org/virgl/virglrenderer",
+      "submodules": false
+    },
+    "virgl-cgl": {
+      "alias": "virglrenderer"
+    },
+    "vulkan-loader": {
+      "sources": [
+        "build/upstream/vulkan-loader"
+      ],
+      "repository": "https://github.com/KhronosGroup/Vulkan-Loader",
+      "submodules": true
+    },
+    "fossilize-prewarm": {
+      "sources": [
+        "build/upstream/fossilize"
+      ],
+      "repository": "https://github.com/ValveSoftware/Fossilize",
+      "submodules": true,
+      "excluded_submodules": {
+        "rapidjson/thirdparty/gtest": {
+          "revision": "ba96d0b1161f540656efdaed035b3c062b60e006",
+          "reason": "build_prewarm_guest.py exports the six root gitlinks and sets FOSSILIZE_TESTS=OFF. Pinned Fossilize CMakeLists.txt uses rapidjson/include directly; it never builds RapidJSON tests. The producer Ninja dependency graph has no gtest input.",
+          "checked_at": "2026-10-23",
+          "source": "https://github.com/ValveSoftware/Fossilize/blob/556da9ff7d7616704dda515756219ab1dab693ec/CMakeLists.txt"
+        }
+      }
+    },
+    "proton": {
+      "sources": [
+        "build/upstream/proton"
+      ],
+      "repository": "https://github.com/ValveSoftware/Proton",
+      "submodules": true
+    },
+    "fex-linux": {
+      "sources": [
+        "build/upstream/fex"
+      ],
+      "repository": "https://github.com/FEX-Emu/FEX",
+      "submodules": true
+    },
+    "proton-media": {
+      "sources": ["build/upstream/ffmpeg-4.4.8"],
+      "repository": "https://github.com/FFmpeg/FFmpeg",
+      "submodules": false
+    },
+    "proton-media-plugins": {
+      "sources": ["build/upstream/proton/gstreamer"],
+      "repository": "https://github.com/ValveSoftware/gstreamer",
+      "submodules": false
+    },
+    "system-media-asf": {
+      "sources": ["build/upstream/proton/gstreamer"],
+      "repository": "https://github.com/ValveSoftware/gstreamer",
+      "submodules": false
+    },
+    "proton-media-wine": {
+      "sources": ["build/upstream/proton/wine"],
+      "repository": "https://github.com/ValveSoftware/wine",
+      "submodules": false
+    },
+    "proton-fex": {
+      "sources": [
+        "build/upstream/proton/FEX"
+      ],
+      "repository": "https://github.com/FEX-Emu/FEX",
+      "submodules": true
+    },
+    "vkd3d-proton": {
+      "sources": [
+        "build/upstream/proton/vkd3d-proton",
+        "build/upstream/vkd3d-proton-3.0.1"
+      ],
+      "repository": "https://github.com/HansKristian-Work/vkd3d-proton",
+      "submodules": true
+    },
+    "wine-vkd3d": {
+      "sources": [
+        "build/upstream/proton/wine"
+      ],
+      "repository": "https://gitlab.winehq.org/wine/wine",
+      "submodules": false
+    },
+    "dxvk-compat": {
+      "sources": [
+        "build/upstream/dxvk-compat-3.1.1"
+      ],
+      "repository": "https://github.com/doitsujin/dxvk",
+      "submodules": true
+    }
+  },
+  "host_artifacts": {
+    "libvulkan_kosmickrisp.dylib": "kosmickrisp",
+    "libMoltenVK.dylib": "moltenvk",
+    "libdxmt-native.dylib": "dxmt",
+    "libepoxy.0.dylib": "epoxy",
+    "libvirglrenderer.1.dylib": "virglrenderer",
+    "libvulkan.1.dylib": "vulkan-loader",
+    "EGL": "angle",
+    "GLESv2": "angle",
+    "libEGL.dylib": "angle",
+    "libGLESv2.dylib": "angle"
+  },
+  "homebrew_artifacts": {
+    "libSPIRV-Tools.dylib": "spirv-tools",
+    "libslirp.0.dylib": "libslirp",
+    "libpcre2-8.0.dylib": "pcre2",
+    "libglib-2.0.0.dylib": "glib",
+    "libgobject-2.0.0.dylib": "glib",
+    "libgio-2.0.0.dylib": "glib",
+    "libintl.8.dylib": "gettext",
+    "liblz4.1.dylib": "lz4",
+    "liblzma.5.dylib": "xz",
+    "libzstd.1.dylib": "zstd",
+    "libffi.8.dylib": "libffi",
+    "libunistring.5.dylib": "libunistring",
+    "libjson-c.5.dylib": "json-c"
+  }
+}

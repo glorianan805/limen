@@ -1,0 +1,39 @@
+#!/bin/sh
+# Export the pinned experimental compositor without rebuilding a runtime package.
+set -eu
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd -P)
+renderers=${LIMEN_LABWC_RENDERERS:-gles2,vulkan}
+case "$renderers" in
+    gles2|vulkan|gles2,vulkan) ;;
+    *) echo 'LIMEN_LABWC_RENDERERS must be gles2, vulkan, or gles2,vulkan' >&2; exit 2 ;;
+esac
+runtime=${LIMEN_LABWC_BUILD_ROOT:-"$project_dir/build/runtime/labwc-guest"}
+if test -n "${LIMEN_LABWC_BUILD_ROOT:-}"; then
+    runtime=$(python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve())' "$runtime")
+    case "$runtime" in "$project_dir"/build/results/*) ;; *) echo 'experimental root must be under build/results' >&2; exit 2 ;; esac
+    test ! -e "$runtime" || { echo 'experimental root must be fresh' >&2; exit 2; }
+fi
+cursor_fix=${LIMEN_LABWC_CURSOR_DISABLE_FIX:-0}
+case "$cursor_fix" in 0|1) ;; *) echo 'cursor fix must be 0 or 1' >&2; exit 2 ;; esac
+image=limen-labwc-profile:0.9.8
+docker build --platform linux/arm64 --target labwc-build \
+    --build-arg "LIMEN_LABWC_RENDERERS=$renderers" --tag "$image" \
+    --build-arg "LIMEN_LABWC_CURSOR_DISABLE_FIX=$cursor_fix" \
+    --file "$project_dir/tools/runtime-arm64.Dockerfile" "$project_dir/tools"
+container=$(docker create --platform linux/arm64 "$image")
+cleanup() { docker rm "$container" >/dev/null 2>&1 || true; }
+trap cleanup EXIT HUP INT TERM
+rm -rf "$runtime"
+mkdir -p "$runtime/root"
+docker cp "$container:/out/." "$runtime/root"
+{
+    printf 'labwc_version=0.9.8\nwlroots_version=0.19.0\narchitecture=aarch64-linux-gnu\n'
+    printf 'libsfdo_version=0.1.3-1+b1\nlibsfdo_linkage=shared\nicons=enabled\n'
+    printf 'renderers=%s\n' "$renderers"
+    printf 'cursor_disable_fix=%s\n' "$cursor_fix"
+    printf 'builder_image=%s\n' "$(docker inspect --format '{{.Id}}' "$image")"
+    printf 'dockerfile_sha256=%s\n' "$(shasum -a 256 "$project_dir/tools/runtime-arm64.Dockerfile" | cut -d ' ' -f 1)"
+    cat "$runtime/root/usr/share/doc/labwc/limen-build/source.sha256"
+} > "$runtime/build.lock"
+(cd "$runtime/root" && find usr -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256) > "$runtime/artifacts.sha256"
+shasum -a 256 "$runtime/build.lock" "$runtime/artifacts.sha256"

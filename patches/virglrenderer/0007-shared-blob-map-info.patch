@@ -1,0 +1,20 @@
+Tracks-upstream: none (Limen local integration patch)
+
+diff --git a/src/neptune/npt_context.c b/src/neptune/npt_context.c
+index 90dbb6e9..ea0961e1 100644
+--- a/src/neptune/npt_context.c
++++ b/src/neptune/npt_context.c
+@@ -1102,7 +1102,13 @@ npt_context_create_resource(struct npt_context *ctx,
+       *out_blob = (struct virgl_context_blob){
+          .type = pb->fd_type,
+          .u.fd = pb->fd,
++#ifdef __APPLE__
++         /* POSIX shared-memory exports are mmap-able on macOS.  Advertise
++          * a cache mode so MAP_BLOB can query their mapping metadata. */
++         .map_info = VIRGL_RENDERER_MAP_CACHE_CACHED,
++#else
+          .map_info = 0,
++#endif
+          .export_format = pb->virgl_format,
+       };
+       free(pb);

@@ -1,0 +1,1641 @@
+#!/usr/bin/python3 -I
+"""Bounded readers for installed-app records. Reading never runs a program.
+
+Binary KeyValues layout: ValveSoftware/source-sdk-2013 KeyValues::ReadAsBinary.
+Shell links: Microsoft's MS-SHLLINK sections 2.1, 2.3 and 2.4.
+The desktop service publishes the bounded catalogue. Readers retain launcher
+handoffs as private data, never execute them. Generic Library launching stays
+disabled until the installer/prefix check establishes the live launch contract.
+"""
+from pathlib import Path, PureWindowsPath
+import hashlib
+import json
+import os
+import re
+import stat
+import struct
+import tempfile
+import threading
+import time
+from urllib.parse import quote
+
+
+MAX_RECORD_BYTES = 16 * 1024 * 1024
+MAX_FIELDS = 32768
+MAX_STRING = 65536
+MAX_SCAN_BYTES = 64 * 1024**2
+DISCOVERY_IO = threading.local()
+SOURCE_PRIORITY = {
+    'portable': 10, 'windows-installer': 20, 'start-menu': 40,
+    'epic': 70, 'gog': 70, 'ea': 70, 'battle-net': 70, 'ubisoft': 70, 'itch': 70,
+    'steam-shortcut': 80, 'added': 100,
+}
+LAUNCHER_SOURCES = {'epic', 'gog', 'ea', 'battle-net', 'ubisoft', 'itch'}
+
+
+def helper_program(program, name=''):
+    stem = Path(program).stem.casefold()
+    if stem in ('steam', 'steamclient_loader', 'services', 'winedevice', 'wineboot', 'winedbg'):
+        return True
+    if re.match(r'^(?:setup|install(?:er)?(?:[-_.0-9]|$)|unins|uninstall|vcredist|vc_redist|dxsetup|dotnet|'
+                r'ndp[0-9]|unitycrashhandler|crashreport|crashpad|werfault|'
+                r'd3ddriverquery|vulkandriverquery|gldriverquery)', stem):
+        return True
+    return bool(re.search(r'\bredistributable\b|\.net (?:framework|runtime)\b', name, re.I))
+
+
+def program_identity(program):
+    return 'exe-' + hashlib.sha256(os.fsencode(str(Path(program).resolve()))).hexdigest()
+
+
+def valid_discovery_id(identity):
+    return isinstance(identity, str) and re.fullmatch(r'discovery-[0-9a-f]{64}', identity) is not None
+
+
+def unresolved_app(name, source, identity, **metadata):
+    """Identify a source record without inventing an executable or settings ID."""
+    if source not in SOURCE_PRIORITY:
+        raise ValueError('unknown app discovery source')
+    name = ''.join(char for char in name if char.isprintable()).strip()
+    name = name.encode('utf-8')[:120].decode('utf-8', errors='ignore')
+    if not name:
+        raise ValueError('app display name is empty')
+    digest = hashlib.sha256(os.fsencode(source + '\0' + str(identity))).hexdigest()
+    return dict(metadata, name=name, source=source, discovery_id='discovery-' + digest)
+
+
+def public_unresolved_apps(records, entries=()):
+    # Reader failures without an identified app remain diagnostics, not fake
+    # apps such as "itch installed apps" or a broken manifest filename.
+    result = {}
+    linked = {identity for entry in entries for identity in entry.get('discovery_ids', [])}
+    for record in records:
+        identity = record.get('discovery_id')
+        if identity is not None and identity not in linked:
+            result[identity] = dict(discovery_id=identity, display_name=record['name'],
+                                    sources=[record['source']])
+    return sorted(result.values(), key=lambda app: (app['display_name'].casefold(), app['discovery_id']))
+
+
+def public_apps(entries):
+    result = [public_program_entry(record) for record in entries]
+    if len(result) > 1024:
+        raise ValueError('app catalogue exceeds 1024 entries')
+    return result
+
+
+def program_entry(program, name, sources, *, compat_data=None, launch_program=None):
+    """Build private metadata; a prefix or shortcut is retained, never opened."""
+    sources = sorted(set(sources))
+    if not sources or any(source not in SOURCE_PRIORITY for source in sources):
+        raise ValueError('unknown app discovery source')
+    resolved = Path(program).resolve()
+    if 'added' not in sources and (helper_program(program, name) or helper_program(resolved, name)):
+        return None
+    program = resolved
+    name = ''.join(char for char in name if char.isprintable()).strip()
+    name = name.encode('utf-8')[:120].decode('utf-8', errors='ignore')
+    if not name:
+        raise ValueError('app display name is empty')
+    return dict(title_id=program_identity(program), display_name=name,
+                installation_state='installed' if program.is_file() else 'missing',
+                sources=sources, program=str(program),
+                compat_data=str(Path(compat_data).resolve()) if compat_data else None,
+                launch_program=str(Path(launch_program).resolve()) if launch_program else str(program))
+
+
+def merge_programs(records):
+    """One executable has one settings ID even when several sources find it."""
+    result = {}
+    for count, record in enumerate(records, 1):
+        if count > MAX_FIELDS:
+            raise ValueError('too many app source records')
+        if record is None:
+            continue
+        program = Path(record['program'])
+        if not program.is_absolute() or record['title_id'] != program_identity(program):
+            raise ValueError('app identity disagrees with its executable')
+        if not record['sources'] or any(source not in SOURCE_PRIORITY for source in record['sources']):
+            raise ValueError('unknown app discovery source')
+        name = record.get('display_name')
+        if (not isinstance(name, str) or not name.strip() or len(name.encode('utf-8')) > 120
+                or not all(char.isprintable() for char in name)):
+            raise ValueError('invalid saved app name')
+        links = record.get('discovery_ids', [])
+        if not isinstance(links, list) or len(links) > 256 or not all(map(valid_discovery_id, links)):
+            raise ValueError('invalid linked install identity')
+        active = record.get('active_discovery_id')
+        if active is not None and (not valid_discovery_id(active) or active not in links
+                                   or record.get('linked_source') not in SOURCE_PRIORITY):
+            raise ValueError('invalid active install link')
+        key = record['title_id']
+        previous = result.get(key)
+        if previous is None:
+            result[key] = dict(record)
+            if len(result) > 1024:
+                raise ValueError('app catalogue exceeds 1024 entries')
+            continue
+        priority = lambda item: max(SOURCE_PRIORITY[source] for source in item['sources'])
+        winner, other = (record, previous) if priority(record) > priority(previous) else (previous, record)
+        merged = dict(winner)
+        merged['sources'] = sorted(set(previous['sources']) | set(record['sources']))
+        links = sorted(set(previous.get('discovery_ids', [])) | set(links))
+        if len(links) > 256:
+            raise ValueError('too many linked install identities')
+        if links:
+            merged['discovery_ids'] = links
+        # An explicit Add chooses the launcher, but does not discard a known
+        # installer-owned prefix when the added record has no prefix yet.
+        merged['compat_data'] = winner.get('compat_data') or other.get('compat_data')
+        for field in ('launcher', 'source_state', 'active_discovery_id', 'linked_source'):
+            if field not in merged and field in other:
+                merged[field] = other[field]
+        result[key] = merged
+    return sorted(result.values(), key=lambda entry: (entry['display_name'].casefold(), entry['title_id']))
+
+
+def public_program_entry(record):
+    """Project only the fields in the host's LibraryApp wire contract."""
+    try:
+        state = 'installed' if Path(record['program']).is_file() else 'missing'
+    except OSError:
+        state = 'unknown'
+    if state == 'installed' and record.get('source_state') in ('downloading', 'needs-update', 'unknown'):
+        state = record['source_state']
+    if state == 'installed':
+        launcher = record.get('launcher')
+        required = record.get('linked_source') in LAUNCHER_SOURCES or bool(
+            set(record['sources']) & LAUNCHER_SOURCES)
+        if required and not isinstance(launcher, dict):
+            state = 'unknown'
+        elif isinstance(launcher, dict) and launcher.get('kind') in ('gog', 'battle-net', 'itch'):
+            client = launcher.get('program')
+            try:
+                available = isinstance(client, str) and Path(client).is_file()
+            except OSError:
+                available = False
+            if not available:
+                state = 'unknown'
+    return dict(title_id=record['title_id'], display_name=record['display_name'],
+                installation_state=state,
+                sources=record['sources'])
+
+
+def refresh_source_links(entries, discovered, unresolved):
+    """Keep a manual executable choice; refresh its source-owned handoff/state."""
+    by_id = {record['discovery_id']: record for record in unresolved if record.get('discovery_id')}
+    result = []
+    for entry in entries:
+        record = dict(entry)
+        active = record.get('active_discovery_id')
+        if active:
+            reference = by_id.get(active)
+            if reference is None:
+                # The launcher may now identify this exact executable itself.
+                matches = [item for item in discovered if item['title_id'] == record['title_id']
+                           and record.get('linked_source') in item['sources']
+                           and item.get('compat_data') == record.get('compat_data')]
+                if len(matches) == 1:
+                    reference = matches[0]
+            if reference is not None:
+                record.pop('launcher', None)
+                record.pop('source_state', None)
+                for field in ('launcher', 'source_state'):
+                    if field in reference:
+                        record[field] = reference[field]
+        result.append(record)
+    return result
+
+
+def bounded_children(directory, limit=4096):
+    try:
+        entries = []
+        with os.scandir(directory) as iterator:
+            for entry in iterator:
+                if len(entries) >= limit:
+                    raise ValueError('app directory exceeds discovery limit')
+                entries.append(Path(entry.path))
+        return sorted(entries)
+    except FileNotFoundError:
+        return []
+
+
+def case_path(path):
+    """Wine paths are case-insensitive even on the guest's Linux filesystem."""
+    path = Path(path)
+    if path.exists():
+        return path.resolve()
+    current = Path(path.anchor)
+    for part in path.parts[1:]:
+        exact = current / part
+        if exact.exists():
+            current = exact
+            continue
+        matches = [entry for entry in bounded_children(current)
+                   if entry.name.casefold() == part.casefold()]
+        if len(matches) > 1:
+            raise ValueError('ambiguous case-insensitive app path')
+        current = matches[0] if matches else exact
+    return current.resolve()
+
+
+def windows_target(pfx, value, view='64'):
+    """Translate known Wine paths as data, without invoking Wine or a shell."""
+    if not isinstance(value, str) or len(value) > MAX_STRING or '\0' in value:
+        return None
+    value = re.sub(r',\s*-?[0-9]+\s*$', '', value.strip()).strip('"')
+    profile = PureWindowsPath('C:/')/'users'/'steamuser'
+    variables = {
+        'programfiles': r'C:\Program Files',
+        'programfiles(x86)': r'C:\Program Files (x86)',
+        'programw6432': r'C:\Program Files', 'systemdrive': 'C:',
+        'systemroot': r'C:\windows', 'windir': r'C:\windows',
+        'programdata': r'C:\ProgramData', 'userprofile': str(profile),
+        'appdata': str(profile/'AppData'/'Roaming'),
+        'localappdata': str(profile/'AppData'/'Local'),
+    }
+    if view == '32' and (Path(pfx)/'drive_c/Program Files (x86)').is_dir():
+        variables['programfiles'] = variables['programfiles(x86)']
+    value = re.sub(r'%([^%]+)%', lambda match: variables.get(match[1].casefold(), match[0]), value)
+    if '%' in value:
+        return None
+    path = PureWindowsPath(value)
+    if not path.is_absolute() or not re.fullmatch('[A-Za-z]:', path.drive):
+        return None
+    pfx = Path(pfx)
+    drive = pfx / 'drive_c' if path.drive.casefold() == 'c:' else pfx / 'dosdevices' / path.drive.casefold()
+    if not drive.is_dir():
+        return None
+    return case_path(drive.joinpath(*path.parts[1:]))
+
+
+def steam_directories(home):
+    """Accept external Steam libraries too; declared roots needn't be in HOME."""
+    home = Path(home)
+    roots, libraries = set(), set()
+    for candidate in [home/'.local/share/Steam', home/'.steam/steam', home/'.steam/root']:
+        if candidate.is_dir():
+            roots.add(candidate.resolve())
+    for root in roots:
+        libraries.add(root/'steamapps')
+        try:
+            text = read_record(root/'steamapps/libraryfolders.vdf', 4 * 1024**2).decode('utf-8')
+        except FileNotFoundError:
+            continue
+        for value in re.findall(r'"path"\s*"((?:\\.|[^"\\])*)"', text):
+            value = value.replace('\\"', '"').replace('\\\\', '\\')
+            directory = Path(value)
+            if not directory.is_absolute():
+                raise ValueError('Steam library path is not absolute')
+            libraries.add(directory/'steamapps')
+            if len(libraries) > 256:
+                raise ValueError('too many Steam libraries')
+    return sorted(roots), sorted(path.resolve() for path in libraries if path.is_dir())
+
+
+def prefix_directories(home, libraries):
+    home = Path(home)
+    roots = [home/'.local/share/limen/proton-prefixes']
+    roots += [library/'compatdata' for library in libraries]
+    prefixes = set()
+    for root in roots:
+        for entry in bounded_children(root):
+            pfx = entry/'pfx'
+            if pfx.is_dir() and (pfx/'drive_c').is_dir():
+                prefixes.add(pfx.resolve())
+                if len(prefixes) > 256:
+                    raise ValueError('too many Windows prefixes')
+    return sorted(prefixes)
+
+
+def uninstall_discovery_id(pfx, record):
+    identity = str(Path(pfx).resolve()) + '\0' + record['hive'] + '\0' + record['key']
+    return unresolved_app(record['DisplayName'], 'windows-installer', identity)['discovery_id']
+
+
+def prefix_uninstall_programs(pfx):
+    entries, unresolved = [], []
+    for hive, filename in [('HKLM', 'system.reg'), ('HKCU', 'user.reg')]:
+        try:
+            records = uninstall_entries(read_record(Path(pfx)/filename), hive)
+        except FileNotFoundError:
+            continue
+        for record in records:
+            name = record['DisplayName']
+            if helper_program('', name):
+                continue
+            target = windows_target(pfx, record.get('DisplayIcon', ''), record['view'])
+            if target is None or target.suffix.casefold() != '.exe' or not target.is_file():
+                icon_target = target if target and target.suffix.casefold() == '.exe' else None
+                directory = windows_target(pfx, record.get('InstallLocation', ''), record['view'])
+                candidates = [path for path in bounded_children(directory) if path.is_file()
+                              and path.suffix.casefold() == '.exe' and not helper_program(path, name)] if directory and directory.is_dir() else []
+                target = candidates[0] if len(candidates) == 1 else icon_target
+            if target is None:
+                unresolved.append(unresolved_app(name, 'windows-installer',
+                                       str(Path(pfx).resolve()) + '\0' + hive + '\0' + record['key'],
+                                       compat_data=str(Path(pfx).parent.resolve()),
+                                       reason='No unique program in the install record'))
+                continue
+            # Wine's own system utilities are not user-installed programs.
+            if target.is_relative_to((Path(pfx)/'drive_c/windows').resolve()):
+                continue
+            entry = program_entry(target, name, ['windows-installer'], compat_data=Path(pfx).parent)
+            if entry:
+                entries.append(entry)
+    return entries, unresolved
+
+
+def bounded_files(directory, suffix, limit=2048):
+    stack, visited = [(Path(directory), 0)], 0
+    while stack:
+        root, depth = stack.pop()
+        for path in bounded_children(root):
+            visited += 1
+            if visited > limit:
+                raise ValueError('app source tree exceeds discovery limit')
+            if path.is_symlink():
+                continue
+            if path.is_dir():
+                if depth >= 16:
+                    raise ValueError('app source tree is too deep')
+                stack.append((path, depth + 1))
+            elif path.suffix.casefold() == suffix:
+                yield path
+
+
+def prefix_start_menu_programs(pfx):
+    pfx = Path(pfx)
+    roots = [pfx/'drive_c/ProgramData/Microsoft/Windows/Start Menu/Programs']
+    roots += [user/'AppData/Roaming/Microsoft/Windows/Start Menu/Programs'
+              for user in bounded_children(pfx/'drive_c/users') if user.is_dir()]
+    entries, unresolved = [], []
+    for root in roots:
+        for shortcut in bounded_files(root, '.lnk'):
+            try:
+                link = shell_link(read_record(shortcut, 1024**2))
+            except (OSError, ValueError, UnicodeError):
+                unresolved.append(dict(name=shortcut.stem, source='start-menu',
+                                       reason='Shortcut file could not be read'))
+                continue
+            target = windows_target(pfx, link.get('target'))
+            if target is None and link.get('relative_path'):
+                working = windows_target(pfx, link.get('working_directory')) or shortcut.parent
+                target = case_path(working/link['relative_path'].replace('\\', '/'))
+            if target is None or target.suffix.casefold() not in ('.exe', '.msi'):
+                if not helper_program(shortcut):
+                    unresolved.append(unresolved_app(shortcut.stem, 'start-menu', shortcut.resolve(),
+                                           compat_data=str(pfx.parent.resolve()),
+                                           reason='Shortcut target could not be resolved'))
+                continue
+            entry = program_entry(target, shortcut.stem, ['start-menu'],
+                                  compat_data=pfx.parent, launch_program=shortcut)
+            if entry:
+                entries.append(entry)
+    return entries, unresolved
+
+
+def json_record(data):
+    def unique_fields(pairs):
+        if len(pairs) > MAX_FIELDS:
+            raise ValueError('too many launcher record fields')
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError('duplicate launcher record field')
+            result[key] = value
+        return result
+    if len(data) > 1024**2:
+        raise ValueError('launcher record exceeds size limit')
+    result = json.loads(data, object_pairs_hook=unique_fields)
+    if not isinstance(result, dict):
+        raise ValueError('launcher record is not an object')
+    return result
+
+
+def launcher_text(value):
+    if (not isinstance(value, str) or not value.strip() or len(value) > 256
+            or not all(char.isprintable() for char in value)):
+        raise ValueError('launcher identity is missing or invalid')
+    return value
+
+
+def installed_target(directory, relative):
+    """Resolve a declared executable, never guess among a directory's files."""
+    if not isinstance(relative, str) or len(relative) > MAX_STRING or '\0' in relative:
+        raise ValueError('invalid installed program path')
+    path = PureWindowsPath(relative)
+    if path.drive or path.root or not path.parts:
+        raise ValueError('installed program path is not relative')
+    directory = Path(directory).resolve()
+    target = case_path(directory.joinpath(*path.parts))
+    if not target.is_relative_to(directory) or target.suffix.casefold() != '.exe':
+        raise ValueError('installed program is outside its declared directory')
+    return target
+
+
+def epic_program(data, pfx):
+    """Epic's .item manifest identifies an executable and full client URI."""
+    record = json_record(data)
+    categories = record.get('AppCategories', [])
+    if not isinstance(categories, list) or not all(isinstance(value, str) for value in categories):
+        raise ValueError('invalid Epic app categories')
+    if 'addons' in categories and 'addons/launchable' not in categories:
+        return None
+    for field in ('bIsApplication', 'bIsExecutable', 'bIsIncompleteInstall'):
+        if field in record and type(record[field]) is not bool:
+            raise ValueError('invalid Epic installation state')
+    if record.get('bIsApplication') is False or record.get('bIsExecutable') is False:
+        return None
+    identifiers = [launcher_text(record.get(field)) for field in (
+        'CatalogNamespace', 'CatalogItemId', 'AppName')]
+    name = launcher_text(record.get('DisplayName'))
+    directory = windows_target(pfx, record.get('InstallLocation'))
+    if directory is None:
+        raise ValueError('Epic install directory could not be resolved')
+    target = installed_target(directory, record.get('LaunchExecutable'))
+    entry = program_entry(target, name, ['epic'], compat_data=Path(pfx).parent)
+    if entry:
+        entry['launcher'] = dict(kind='epic', product_id=identifiers[2],
+            uri='com.epicgames.launcher://apps/' + '%3A'.join(quote(value, safe='') for value in identifiers)
+                + '?action=launch&silent=true')
+        if record.get('bIsIncompleteInstall'):
+            entry['source_state'] = 'downloading'
+    return entry
+
+
+def prefix_epic_programs(pfx):
+    directory = Path(pfx)/'drive_c/ProgramData/Epic/EpicGamesLauncher/Data/Manifests'
+    entries, unresolved = [], []
+    for path in bounded_children(directory, 2048):
+        if path.suffix.casefold() != '.item':
+            continue
+        try:
+            entry = epic_program(read_record(path, 1024**2), pfx)
+            if entry:
+                entries.append(entry)
+        except (OSError, ValueError, TypeError, RuntimeError):
+            try:
+                manifest = json_record(read_record(path, 1024**2))
+                name = launcher_text(manifest.get('DisplayName'))
+                launcher_text(manifest.get('AppName'))
+                if helper_program(name, name):
+                    continue
+                unresolved.append(unresolved_app(name, 'epic', path.resolve(),
+                    compat_data=str(Path(pfx).parent.resolve()),
+                    reason='Epic install record could not identify an executable'))
+            except (OSError, ValueError, TypeError, RuntimeError):
+                unresolved.append(dict(name=path.stem[:120], source='epic',
+                                       reason='Epic install record could not identify an app'))
+    return entries, unresolved
+
+
+def prefix_gog_programs(pfx):
+    """GOG's installer registry identifies the local goggame play-task file."""
+    installed, client_records = [], []
+    for hive, filename in [('HKLM', 'system.reg'), ('HKCU', 'user.reg')]:
+        try:
+            data = read_record(Path(pfx)/filename)
+        except FileNotFoundError:
+            continue
+        installed += [record for record in uninstall_entries(data, hive)
+                      if isinstance(record.get('Publisher'), str)
+                      and record['Publisher'].casefold() == 'gog.com']
+        client_records += registry_records(data, hive,
+            r'Software\\(?:Wow6432Node\\)?GOG\.com\\GalaxyClient\\paths', ['client'])
+    clients = set()
+    for record in client_records:
+        directory = windows_target(pfx, record.get('client'), record['view'])
+        if directory:
+            client = case_path(directory/'GalaxyClient.exe')
+            if client.is_file():
+                clients.add(client)
+    entries, unresolved = [], []
+    for record in installed:
+        name = record['DisplayName']
+        match = re.fullmatch(r'([1-9][0-9]{0,19})_is1', record['key'].rsplit('\\', 1)[-1], re.I)
+        if not match or helper_program('', name):
+            continue
+        try:
+            product_id = match[1]
+            directory = windows_target(pfx, record.get('InstallLocation'), record['view'])
+            if directory is None:
+                raise ValueError('GOG install directory is unavailable')
+            info = json_record(read_record(directory/('goggame-' + product_id + '.info'), 1024**2))
+            if info.get('gameId') != product_id:
+                raise ValueError('GOG play-task identity differs from the install record')
+            tasks = info.get('playTasks')
+            if not isinstance(tasks, list) or len(tasks) > 256:
+                raise ValueError('GOG play tasks are missing or exceed the limit')
+            targets = {installed_target(directory, task.get('path')) for task in tasks
+                       if isinstance(task, dict) and task.get('isPrimary') is True
+                       and (task.get('type') == 'FileTask' or
+                            (type(task.get('type')) is int and task['type'] == 0))}
+            if len(targets) != 1:
+                raise ValueError('GOG record has no unique primary executable')
+            # An offline GOG installer need not have Galaxy installed. Its
+            # executable still belongs to its installer prefix, without a
+            # fictional Galaxy launch route.
+            sources = ['gog'] if client_records else ['windows-installer']
+            entry = program_entry(targets.pop(), name, sources, compat_data=Path(pfx).parent)
+            if entry:
+                # This GOG task resolves the same uninstall record that the
+                # generic reader may have been unable to resolve by itself.
+                entry['discovery_ids'] = [uninstall_discovery_id(pfx, record)]
+                if client_records:
+                    entry['discovery_ids'].append(unresolved_app(name, 'gog',
+                        str(Path(pfx).resolve()) + '\0' + product_id)['discovery_id'])
+                if len(clients) == 1:
+                    entry['launcher'] = dict(kind='gog', product_id=product_id,
+                        program=str(next(iter(clients))), arguments=[
+                            '/launchViaAutostart', '/gameId=' + product_id,
+                            '/command=runGame', '/path=' + record['InstallLocation']])
+                elif client_records:
+                    entry['source_state'] = 'unknown'
+                    unresolved.append(dict(name=name, source='gog',
+                        reason='GOG Galaxy could not be located in this prefix'))
+                entries.append(entry)
+        except (OSError, ValueError, TypeError, RuntimeError):
+            source = 'gog' if client_records else 'windows-installer'
+            identity = str(Path(pfx).resolve()) + '\0' + (
+                product_id if client_records else record['hive'] + '\0' + record['key'])
+            unresolved.append(unresolved_app(name, source, identity,
+                                   compat_data=str(Path(pfx).parent.resolve()),
+                                   reason='GOG install record could not identify an app'))
+    return entries, unresolved
+
+
+def prefix_ubisoft_programs(pfx):
+    installed, uninstall = [], []
+    for hive, filename in [('HKLM', 'system.reg'), ('HKCU', 'user.reg')]:
+        try:
+            data = read_record(Path(pfx)/filename)
+        except FileNotFoundError:
+            continue
+        installed += registry_records(data, hive,
+            r'Software\\(?:Wow6432Node\\)?Ubisoft\\Launcher\\Installs\\[1-9][0-9]{0,19}',
+            ['InstallDir'])
+        uninstall += uninstall_entries(data, hive)
+    entries, unresolved = [], []
+    for record in installed:
+        product_id = record['key'].rsplit('\\', 1)[-1]
+        directory = windows_target(pfx, record.get('InstallDir'), record['view'])
+        name = directory.name if directory else 'Ubisoft app ' + product_id
+        matches = [item for item in uninstall
+                   if item['key'].rsplit('\\', 1)[-1].casefold() == 'uplay install ' + product_id]
+        targets = set()
+        for item in matches:
+            name = item['DisplayName']
+            target = windows_target(pfx, item.get('DisplayIcon'), item['view'])
+            if (directory and target and target.is_relative_to(directory)
+                    and target.suffix.casefold() == '.exe' and not helper_program(target, name)):
+                targets.add(target)
+        if len(targets) != 1:
+            unresolved.append(unresolved_app(name, 'ubisoft', str(Path(pfx).resolve()) + '\0' + product_id,
+                reason='Ubisoft install record has no unique executable',
+                launcher=dict(kind='ubisoft', product_id=product_id,
+                              uri='uplay://launch/' + product_id),
+                compat_data=str(Path(pfx).parent.resolve())))
+            continue
+        entry = program_entry(targets.pop(), name, ['ubisoft'], compat_data=Path(pfx).parent)
+        if entry:
+            entry['launcher'] = dict(kind='ubisoft', product_id=product_id,
+                                     uri='uplay://launch/' + product_id)
+            entries.append(entry)
+    return entries, unresolved
+
+
+def prefix_uninstall_records(pfx):
+    records = []
+    for hive, filename in [('HKLM', 'system.reg'), ('HKCU', 'user.reg')]:
+        try:
+            records += uninstall_entries(read_record(Path(pfx)/filename), hive)
+        except FileNotFoundError:
+            pass
+    return records
+
+
+def declared_icons(pfx, directory, records):
+    targets = set()
+    for record in records:
+        target = windows_target(pfx, record.get('DisplayIcon'), record['view'])
+        if (target and target.is_relative_to(directory) and target.suffix.casefold() == '.exe'
+                and not helper_program(target, record['DisplayName'])):
+            targets.add(target)
+    return targets
+
+
+def ea_launch_uri(data):
+    from xml.etree import ElementTree
+    if len(data) > 1024**2:
+        raise ValueError('EA installer record exceeds size limit')
+    text = data.decode('utf-16' if data.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8-sig')
+    if '<!DOCTYPE' in text.upper() or '<!ENTITY' in text.upper():
+        raise ValueError('EA installer records cannot contain XML entities')
+    root = ElementTree.fromstring(text)
+    values = root.findall('./contentIDs/contentID')
+    if not 1 <= len(values) <= 64:
+        raise ValueError('EA record has no bounded content IDs')
+    ids = list(dict.fromkeys(launcher_text(value.text) for value in values))
+    uri = 'origin2://game/launch?offerIds=' + ','.join(quote(value, safe='') for value in ids)
+    if len(uri) > 4096:
+        raise ValueError('EA launcher URI exceeds size limit')
+    return uri
+
+
+def prefix_ea_programs(pfx):
+    records = prefix_uninstall_records(pfx)
+    directories = {}
+    for record in records:
+        directory = windows_target(pfx, record.get('InstallLocation'), record['view'])
+        if directory:
+            directories.setdefault(directory, []).append(record)
+    # Check the client's declared conventional library, plus registry-linked
+    # custom install locations. Do not recursively search other disks.
+    for root in [Path(pfx)/'drive_c/Program Files/EA Games',
+                 Path(pfx)/'drive_c/Program Files (x86)/EA Games']:
+        for directory in bounded_children(root, 2048):
+            if directory.is_dir():
+                directories.setdefault(directory.resolve(), [])
+    entries, unresolved = [], []
+    for directory, matches in directories.items():
+        name = matches[0]['DisplayName'] if matches else directory.name
+        try:
+            metadata = case_path(directory/'__Installer/installerdata.xml')
+            if not metadata.is_relative_to(directory.resolve()):
+                raise ValueError('EA installer record is outside its install directory')
+            data = read_record(metadata, 1024**2)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, RuntimeError):
+            unresolved.append(dict(name=name, source='ea', reason='EA installer record could not be read'))
+            continue
+        try:
+            uri = ea_launch_uri(data)
+            targets = declared_icons(pfx, directory, matches)
+            if len(targets) != 1:
+                unresolved.append(unresolved_app(name, 'ea', str(directory),
+                    reason='EA install record has no unique executable',
+                    launcher=dict(kind='ea', uri=uri), compat_data=str(Path(pfx).parent.resolve())))
+                continue
+            entry = program_entry(targets.pop(), name, ['ea'], compat_data=Path(pfx).parent)
+            if entry:
+                entry['launcher'] = dict(kind='ea', uri=uri)
+                entries.append(entry)
+        except (ValueError, TypeError, RuntimeError, SyntaxError, ImportError):
+            unresolved.append(dict(name=name, source='ea', reason='EA installer record could not identify an app'))
+    return entries, unresolved
+
+
+def protobuf_fields(data):
+    """Bounded wire reader for Battle.net's selected product.db messages."""
+    if len(data) > MAX_RECORD_BYTES:
+        raise ValueError('launcher database exceeds size limit')
+    offset = 0
+    count = 0
+    def integer():
+        nonlocal offset
+        result = 0
+        for index in range(10):
+            if offset >= len(data):
+                raise ValueError('truncated launcher integer')
+            value = data[offset]
+            offset += 1
+            if index == 9 and value > 1:
+                raise ValueError('launcher integer exceeds 64 bits')
+            result |= (value & 127) << (index * 7)
+            if not value & 128:
+                return result
+        raise ValueError('launcher integer exceeds 64 bits')
+    while offset < len(data):
+        count += 1
+        if count > MAX_FIELDS:
+            raise ValueError('too many launcher database fields')
+        tag = integer()
+        number, wire = tag >> 3, tag & 7
+        if not 0 < number < 2**29:
+            raise ValueError('invalid launcher database field')
+        if wire == 0:
+            value = integer()
+        elif wire in (1, 2, 5):
+            size = integer() if wire == 2 else (8 if wire == 1 else 4)
+            if size > len(data) - offset:
+                raise ValueError('truncated launcher database value')
+            value = data[offset:offset + size]
+            offset += size
+        else:
+            raise ValueError('unsupported launcher database wire type')
+        yield number, wire, value
+
+
+def protobuf_message(data, selected):
+    fields = {}
+    for number, wire, value in protobuf_fields(data):
+        if number not in selected:
+            continue
+        if selected[number] != wire or number in fields:
+            raise ValueError('ambiguous launcher database field')
+        fields[number] = value
+    return fields
+
+
+def battle_net_records(data):
+    result = []
+    for number, wire, value in protobuf_fields(data):
+        if number != 1:
+            continue
+        if wire != 2 or len(result) >= 2048:
+            raise ValueError('invalid or excessive Battle.net products')
+        product = protobuf_message(value, {1: 2, 2: 2, 3: 2, 4: 2})
+        code = launcher_text(product.get(2, b'').decode('utf-8'))
+        if code.casefold() in ('agent', 'bna'):
+            continue
+        settings = protobuf_message(product.get(3, b''), {1: 2})
+        state = protobuf_message(product.get(4, b''), {1: 2})
+        base = protobuf_message(state.get(1, b''), {1: 0, 2: 0})
+        if any(value not in (0, 1) for value in base.values()):
+            raise ValueError('invalid Battle.net installation state')
+        result.append(dict(uid=launcher_text(product.get(1, b'').decode('utf-8')),
+            product_code=code, install_path=settings.get(1, b'').decode('utf-8'),
+            state='installed' if base.get(1) == 1 and base.get(2) == 1 else
+                'downloading' if base.get(1) == 0 else
+                'needs-update' if base.get(1) == 1 and base.get(2) == 0 else 'unknown'))
+    return result
+
+
+# Product-code/launcher-code facts from Lutris's October 27 pinned service;
+# branch suffixes are significant (retail and Classic must not be conflated).
+BATTLE_NET_CODES = {
+    's1': 'S1', 's2': 'S2', 'wow': 'WoW', 'wow_classic': 'WoW_wow_classic',
+    'wow_classic_era': 'WoW_wow_classic_era', 'pro': 'Pro', 'w1': 'W1',
+    'w1r': 'W1R', 'w2bn': 'W2BN', 'w2r': 'W2R', 'w3': 'W3', 'gryphon': 'GRY',
+    'hsb': 'WTCG', 'hero': 'Hero', 'd3cn': 'D3CN', 'd3': 'D3', 'fenris': 'Fen',
+    'viper': 'VIPR', 'odin': 'ODIN', 'lazarus': 'LAZR', 'zeus': 'ZEUS',
+    'auks': 'AUKS', 'codhq': 'CODHQ', 'rtro': 'RTRO', 'wlby': 'WLBY',
+    'osi': 'OSI', 'fore': 'FORE', 'anbs': 'ANBS',
+}
+
+
+def prefix_battle_net_programs(pfx):
+    database = Path(pfx)/'drive_c/ProgramData/Battle.net/Agent/product.db'
+    try:
+        products = battle_net_records(read_record(database))
+    except FileNotFoundError:
+        return [], []
+    records = prefix_uninstall_records(pfx)
+    clients = set()
+    for record in records:
+        command = record.get('UninstallString')
+        if not isinstance(command, str) or not re.search(r'--?uid=(?:"battle\.net"|battle\.net)(?:\s|$)', command, re.I):
+            continue
+        directory = windows_target(pfx, record.get('InstallLocation'), record['view'])
+        if directory:
+            client = case_path(directory/'Battle.net.exe')
+            if client.is_file():
+                clients.add(client)
+    entries, unresolved = [], []
+    for product in products:
+        directory = windows_target(pfx, product['install_path'])
+        name = directory.name if directory else product['product_code']
+        code = BATTLE_NET_CODES.get(product['product_code'].casefold())
+        if not directory or code is None:
+            unresolved.append(unresolved_app(name, 'battle-net', str(Path(pfx).resolve()) + '\0' + product['uid'],
+                compat_data=str(Path(pfx).parent.resolve()),
+                reason='Battle.net product needs a matching installed app'))
+            continue
+        matches = [record for record in records
+                   if windows_target(pfx, record.get('InstallLocation'), record['view']) == directory]
+        if len(matches) == 1:
+            name = matches[0]['DisplayName']
+        targets = declared_icons(pfx, directory, matches)
+        launcher = dict(kind='battle-net', product_id=code,
+                        arguments=['--exec=launch ' + code])
+        if len(clients) == 1:
+            launcher['program'] = str(next(iter(clients)))
+        if len(targets) != 1:
+            unresolved.append(unresolved_app(name, 'battle-net', str(Path(pfx).resolve()) + '\0' + product['uid'],
+                reason='Battle.net install record has no unique executable',
+                launcher=launcher, compat_data=str(Path(pfx).parent.resolve())))
+            continue
+        entry = program_entry(targets.pop(), name, ['battle-net'], compat_data=Path(pfx).parent)
+        if entry:
+            entry['launcher'] = launcher
+            entry['source_state'] = product['state'] if len(clients) == 1 else 'unknown'
+            if len(clients) != 1:
+                unresolved.append(dict(name=name, source='battle-net',
+                    reason='Battle.net client could not be located in this prefix'))
+            entries.append(entry)
+    return entries, unresolved
+
+
+def itch_caves(database):
+    """Read only installed-app columns; never copy the credential-bearing DB."""
+    database = Path(database)
+    descriptor = os.open(database, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        import sqlite3
+    except ImportError:
+        os.close(descriptor)
+        raise
+    connection = None
+    def check_sidecars():
+        for suffix in ('-wal', '-journal'):
+            sidecar = database.with_name(database.name + suffix)
+            if sidecar.exists() and sidecar.stat().st_size:
+                raise ValueError('Close itch, then restart Limen to read its database')
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_RECORD_BYTES:
+            raise ValueError('itch database is not a bounded regular file')
+        check_sidecars()
+        remaining = getattr(DISCOVERY_IO, 'remaining', None)
+        if remaining is not None:
+            if info.st_size > remaining:
+                raise ValueError('itch database exceeds the remaining scan budget')
+            DISCOVERY_IO.remaining -= info.st_size
+        # immutable avoids even SQLite's creation of a shared-memory sidecar.
+        # Active WAL/journal files above are refused, rather than ignored.
+        connection = sqlite3.connect('file:' + quote(str(database), safe='/') +
+                                     '?mode=ro&immutable=1', uri=True, timeout=0)
+        connection.execute('PRAGMA query_only=ON')
+        connection.execute('PRAGMA trusted_schema=OFF')
+        connection.execute('PRAGMA cache_size=-2048')
+        if hasattr(connection, 'setlimit'):
+            connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1024**2)
+        steps = 0
+        def limit_steps():
+            nonlocal steps
+            steps += 1
+            return steps > 100
+        connection.set_progress_handler(limit_steps, 1000)
+        schema = connection.execute(
+            "SELECT name,type,sql FROM sqlite_master WHERE name IN ('caves','games','install_locations')").fetchall()
+        if (len(schema) != 3 or any(kind != 'table' or 'VIRTUAL TABLE' in (sql or '').upper()
+                                    for _name, kind, sql in schema)):
+            raise ValueError('unsupported itch install database schema')
+        allowed = {'caves', 'games', 'install_locations'}
+        def authorize(action, table, column, _database, _source):
+            if action == sqlite3.SQLITE_SELECT or (action == sqlite3.SQLITE_READ and table in allowed):
+                return sqlite3.SQLITE_OK
+            return sqlite3.SQLITE_DENY
+        connection.set_authorizer(authorize)
+        query = '''SELECT c.id,c.game_id,g.title,c.install_folder_name,
+                          c.custom_install_folder,l.path,c.verdict,c.morphing
+                   FROM caves c LEFT JOIN games g ON g.id=c.game_id
+                   LEFT JOIN install_locations l ON l.id=c.install_location_id LIMIT 1025'''
+        rows, retained_bytes = [], 0
+        for row in connection.execute(query):
+            retained_bytes += sum(len(value.encode('utf-8')) if isinstance(value, str)
+                                  else len(value) if isinstance(value, bytes) else 8 for value in row)
+            if len(rows) >= 1024 or retained_bytes > MAX_RECORD_BYTES:
+                raise ValueError('itch install records exceed discovery limits')
+            rows.append(row)
+        current = database.stat()
+        check_sidecars()
+        if ((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) !=
+                (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns)):
+            raise ValueError('itch database changed while being read')
+        return rows
+    except sqlite3.Error as error:
+        raise ValueError('itch install database could not be read') from error
+    finally:
+        if connection is not None:
+            connection.close()
+        os.close(descriptor)
+
+
+def itch_client(user_data):
+    root = Path(user_data)/'broth/butler'
+    version = read_record(root/'.chosen-version', 256).decode('utf-8').strip()
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', version):
+        raise ValueError('invalid itch component version')
+    folder = root/'versions'/version
+    if not folder.resolve().is_relative_to((root/'versions').resolve()):
+        raise ValueError('itch component is outside its declared directory')
+    read_record(folder/'.installed', 4096)
+    executable = folder/'butler.exe'
+    if not executable.is_file() or not executable.resolve().is_relative_to(folder.resolve()):
+        raise ValueError('itch launch component is unavailable')
+    return executable
+
+
+def prefix_itch_programs(pfx):
+    entries, unresolved = [], []
+    for user in bounded_children(Path(pfx)/'drive_c/users'):
+        if not user.is_dir():
+            continue
+        user_data = user/'AppData/Roaming/itch'
+        try:
+            rows = itch_caves(user_data/'db/butler.db')
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, ImportError):
+            unresolved.append(dict(name='itch installed apps', source='itch',
+                                   reason='Close itch, then restart Limen to read its install records'))
+            continue
+        try:
+            client = itch_client(user_data)
+        except (OSError, ValueError):
+            client = None
+        for cave_id, game_id, name, folder, custom, location, verdict, morphing in rows:
+            name = name if isinstance(name, str) and name.strip() else 'itch app'
+            try:
+                if (not isinstance(cave_id, str) or not re.fullmatch(
+                        r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', cave_id)
+                        or type(game_id) is not int or not 0 < game_id < 2**63
+                        or type(morphing) is not int or morphing not in (0, 1)):
+                    raise ValueError('invalid itch install identity')
+                directory = windows_target(pfx, custom)
+                if directory is None:
+                    base = windows_target(pfx, location)
+                    relative = PureWindowsPath(folder) if isinstance(folder, str) else None
+                    if (not base or not relative or relative.drive or relative.root
+                            or '..' in relative.parts):
+                        raise ValueError('itch install directory is unavailable')
+                    directory = case_path(base.joinpath(*relative.parts))
+                parsed = json_record(verdict.encode() if isinstance(verdict, str) else verdict)
+                candidates = parsed.get('candidates')
+                if not isinstance(candidates, list) or len(candidates) > 256:
+                    raise ValueError('itch launch targets are missing or excessive')
+                targets = {}
+                for candidate in candidates:
+                    if (not isinstance(candidate, dict) or candidate.get('flavor') != 'windows'
+                            or not isinstance(candidate.get('windowsInfo'), dict)
+                            or candidate['windowsInfo'].get('installerType')):
+                        continue
+                    target = installed_target(directory, candidate.get('path'))
+                    if not helper_program(target, name):
+                        targets[target] = candidate['path']
+                if len(targets) != 1:
+                    raise ValueError('itch record has no unique Windows executable')
+                target, relative_target = next(iter(targets.items()))
+                entry = program_entry(target, name, ['itch'], compat_data=Path(pfx).parent)
+                if entry:
+                    launcher = dict(kind='itch', cave_id=cave_id, game_id=game_id)
+                    if client:
+                        windows_data = str(PureWindowsPath('C:/', *user_data.relative_to(Path(pfx)/'drive_c').parts))
+                        launcher.update(program=str(client.resolve()), arguments=[
+                            '--dbpath', windows_data + '\\db\\butler.db', 'launch',
+                            '--cave', cave_id, '--target', relative_target,
+                            '--prereqs-dir', windows_data + '\\prereqs'])
+                    entry['launcher'] = launcher
+                    if not client:
+                        entry['source_state'] = 'unknown'
+                    elif morphing:
+                        entry['source_state'] = 'downloading'
+                    entries.append(entry)
+            except (OSError, ValueError, TypeError, RuntimeError):
+                if isinstance(cave_id, str) and re.fullmatch(
+                        r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', cave_id):
+                    unresolved.append(unresolved_app(name, 'itch', str(user_data.resolve()) + '\0' + cave_id,
+                        compat_data=str(Path(pfx).parent.resolve()),
+                        reason='itch install record could not identify an executable'))
+                else:
+                    unresolved.append(dict(name=name, source='itch',
+                                           reason='itch install record could not identify an app'))
+    return entries, unresolved
+
+
+def steam_shortcut_programs(roots):
+    entries, unresolved = [], []
+    for root in roots:
+        for account in bounded_children(root/'userdata'):
+            if not account.name.isascii() or not account.name.isdecimal():
+                continue
+            try:
+                shortcuts = steam_shortcuts(read_record(account/'config/shortcuts.vdf', 4 * 1024**2))
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, UnicodeError):
+                unresolved.append(dict(name='Steam shortcuts', source='steam-shortcut',
+                                       reason='Shortcut file could not be read'))
+                continue
+            for shortcut in shortcuts:
+                raw = shortcut['executable'].strip().strip('"')
+                program = Path(raw)
+                if not program.is_absolute():
+                    working = Path(shortcut['working_directory'].strip().strip('"'))
+                    program = working/program if working.is_absolute() else None
+                if program is None:
+                    unresolved.append(unresolved_app(shortcut['name'], 'steam-shortcut',
+                                           str(account.resolve()) + '\0' + str(shortcut['steam_game_id']),
+                                           steam_game_id=shortcut['steam_game_id'],
+                                           reason='Shortcut has no absolute program path'))
+                    continue
+                entry = program_entry(program, shortcut['name'], ['steam-shortcut'])
+                if entry:
+                    entry['steam_game_id'] = shortcut['steam_game_id']
+                    entries.append(entry)
+    return entries, unresolved
+
+
+def discover_programs(home):
+    """Read declared sources only; never search an entire disk or start Wine."""
+    previous = (getattr(DISCOVERY_IO, 'remaining', None),
+                getattr(DISCOVERY_IO, 'registry_cache', None))
+    DISCOVERY_IO.remaining = MAX_SCAN_BYTES
+    DISCOVERY_IO.registry_cache = None
+    try:
+        return _discover_programs(home)
+    finally:
+        DISCOVERY_IO.remaining, DISCOVERY_IO.registry_cache = previous
+
+
+def _discover_programs(home):
+    roots, libraries = steam_directories(home)
+    entries, unresolved = steam_shortcut_programs(roots)
+    errors = []
+    for pfx in prefix_directories(home, libraries):
+        # Every launcher reads a few fields from the same Wine hives. Keep
+        # one bounded snapshot per prefix rather than rereading all hives for
+        # every source; release it before inspecting the next prefix.
+        DISCOVERY_IO.registry_cache = {}
+        for reader in [prefix_uninstall_programs, prefix_start_menu_programs,
+                       prefix_epic_programs, prefix_gog_programs, prefix_ubisoft_programs,
+                       prefix_ea_programs, prefix_battle_net_programs, prefix_itch_programs]:
+            try:
+                found, unknown = reader(pfx)
+                entries += found
+                unresolved += unknown
+            except (OSError, ValueError, UnicodeError, TypeError, RuntimeError, ImportError) as error:
+                # One broken source must not hide other prefixes. The caller
+                # retains incomplete-discovery counts for the status report.
+                errors.append(dict(source=reader.__name__, reason=type(error).__name__))
+    return dict(entries=merge_programs(entries), unresolved=unresolved, errors=errors)
+
+
+def private_state_directory(home, kind, create=False):
+    if kind not in ('observed', 'added'):
+        raise ValueError('unknown app record kind')
+    root = Path(home)/'.local/share/limen/apps'
+    directory = root/kind
+    for path in [root, directory]:
+        if create:
+            path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return directory
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError('app records directory is not private')
+    return directory
+
+
+def save_program(home, record, kind):
+    record, = merge_programs([record])
+    payload = json.dumps(record, ensure_ascii=False, sort_keys=True) + '\n'
+    if len(payload.encode('utf-8')) > 16384:
+        raise ValueError('Saved app metadata exceeds its size limit.')
+    directory = private_state_directory(home, kind, create=True)
+    destination = directory/(record['title_id'] + '.json')
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=directory,
+                                         prefix='.', delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, destination)
+        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return record['title_id']
+
+
+def saved_programs(home):
+    records, errors = [], []
+    for kind in ['observed', 'added']:
+        try:
+            paths = bounded_children(private_state_directory(home, kind))
+        except (OSError, ValueError) as error:
+            errors.append(dict(source=kind, reason=type(error).__name__))
+            continue
+        for path in paths:
+            if path.suffix != '.json':
+                continue
+            try:
+                record = json.loads(read_record(path, 16384))
+                if not isinstance(record, dict) or path.stem != record.get('title_id'):
+                    raise ValueError('app record identity disagrees with its filename')
+                if ('added' in record.get('sources', [])) != (kind == 'added'):
+                    raise ValueError('app record source disagrees with its store')
+                records.extend(merge_programs([record]))
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                errors.append(dict(source=kind, reason=type(error).__name__))
+    return records, errors
+
+
+def saved_programs_stamp(home):
+    result = []
+    for kind in ['observed', 'added']:
+        try:
+            info = private_state_directory(home, kind).stat()
+            result.append((info.st_ino, info.st_mtime_ns, info.st_ctime_ns))
+        except (OSError, ValueError):
+            result.append(None)
+    return tuple(result)
+
+
+def observe_program(home, program, title_id, compat_data=None):
+    if title_id != program_identity(program):
+        return  # Steam store titles keep their existing inventory and identity.
+    record = program_entry(program, Path(program).stem, ['portable'], compat_data=compat_data)
+    if record:
+        save_program(home, record, 'observed')
+
+
+def program_prefix(program):
+    return next((parent.parent for parent in Path(program).resolve().parents
+                 if parent.name == 'drive_c' and parent.parent.name == 'pfx'
+                 and (parent.parent/'system.reg').is_file()), None)
+
+
+def added_program_record(program, compat_data=None):
+    path = Path(program).resolve()
+    if path.suffix.casefold() not in ('.exe', '.msi', '.lnk') or not path.is_file():
+        raise ValueError('Choose a Windows app, installer or shortcut.')
+    owner = program_prefix(path)
+    context = Path(compat_data).resolve()/'pfx' if compat_data else owner
+    if owner is not None and context is not None and owner != context:
+        raise ValueError('Choose an app from this installation’s prefix.')
+    record = program_entry(path, path.stem, ['added'],
+                           compat_data=context.parent if context else None)
+    # A shortcut within a known prefix has the same settings identity as its
+    # target. Keep the link itself for ShellExecute (arguments/working dir),
+    # and never pick an arbitrary prefix for a link outside that prefix.
+    if path.suffix.casefold() == '.lnk':
+        if context is not None:
+            link = shell_link(read_record(path, 1024**2))
+            target = windows_target(context, link.get('target'))
+            if target is None and link.get('relative_path'):
+                working = windows_target(context, link.get('working_directory')) or path.parent
+                target = case_path(working/link['relative_path'].replace('\\', '/'))
+            if target is not None and target.suffix.casefold() in ('.exe', '.msi'):
+                record = program_entry(target, path.stem, ['added'],
+                                       compat_data=context.parent, launch_program=path)
+            else:
+                record['source_state'] = 'unknown'
+        else:
+            record['source_state'] = 'unknown'
+    return record
+
+
+def save_added_program(home, record):
+    """Preserve this executable's prior source links, independently of other apps."""
+    path = private_state_directory(home, 'added')/(record['title_id'] + '.json')
+    try:
+        previous = json.loads(read_record(path, 16384))
+    except FileNotFoundError:
+        return save_program(home, record, 'added')
+    if (not isinstance(previous, dict) or previous.get('title_id') != record['title_id']
+            or not isinstance(previous.get('sources'), list) or 'added' not in previous['sources']):
+        raise ValueError('Saved app identity differs from its store.')
+    record, = merge_programs([record, previous])
+    return save_program(home, record, 'added')
+
+
+def add_program(home, program):
+    return save_added_program(home, added_program_record(program))
+
+
+def link_program(home, discovery_id, program):
+    """Bind a currently identified install to an explicitly chosen executable."""
+    if not valid_discovery_id(discovery_id):
+        raise ValueError('Invalid installed app identity.')
+    found = discover_programs(home)
+    matches = [record for record in found['unresolved'] if record.get('discovery_id') == discovery_id]
+    if not matches or any(
+            any(record.get(key) != matches[0].get(key) for key in ('source', 'compat_data', 'launcher', 'steam_game_id'))
+            for record in matches[1:]):
+        raise ValueError('This install changed. Restart Limen to update the Library, then try again.')
+    install = matches[0]
+    record = added_program_record(program, install.get('compat_data'))
+    target = Path(record['program'])
+    owner = program_prefix(target)
+    context = record.get('compat_data')
+    if owner is not None and context and owner != Path(context)/'pfx':
+        raise ValueError('Choose an app from this installation’s prefix.')
+    if target.suffix.casefold() != '.exe' or not target.is_file():
+        raise ValueError('Choose the installed Windows app, not its installer.')
+    record.update(display_name=install['name'],
+                  sources=sorted({'added', install['source']}), discovery_ids=[discovery_id],
+                  active_discovery_id=discovery_id, linked_source=install['source'])
+    for key in ('launcher', 'steam_game_id'):
+        if key in install:
+            record[key] = install[key]
+    return save_added_program(home, record)
+
+
+class Catalogue:
+    """Scan declared sources off the Wayland/control thread; own only metadata."""
+    def __init__(self, home):
+        self.home = Path(home)
+        self.lock = threading.Lock()
+        self.discovered = []
+        self.entries = []
+        self.public = []
+        self.public_unresolved = []
+        self.unresolved = []
+        self.errors = []
+        self.ready = False
+        self.changed = True
+        self.worker = None
+        self.rescan = False
+        self.last_status = None
+        self.saved_stamp = None
+
+    def refresh(self):
+        with self.lock:
+            if self.worker is not None and self.worker.is_alive():
+                self.rescan = True
+                return
+            self.worker = threading.Thread(target=self._scan, daemon=True)
+            self.worker.start()
+
+    def _scan(self):
+        while True:
+            try:
+                found = discover_programs(self.home)
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+                found = dict(entries=[], unresolved=[],
+                             errors=[dict(source='discovery', reason=type(error).__name__)])
+            try:
+                stamp = saved_programs_stamp(self.home)
+                saved, errors = saved_programs(self.home)
+                entries = merge_programs(found['entries'] + saved)
+                entries = refresh_source_links(entries, found['entries'], found['unresolved'])
+                public = public_apps(entries)
+                unresolved = public_unresolved_apps(found['unresolved'], entries)
+                if len(public) + len(unresolved) > 1024:
+                    raise ValueError('app catalogue exceeds 1024 entries')
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+                with self.lock:
+                    self.errors = [dict(source='catalogue', reason=type(error).__name__)]
+                    self.ready = True
+                    self.changed = True
+                    self.rescan = False
+                    self.worker = None
+                return
+            with self.lock:
+                self.discovered = found['entries']
+                self.entries = entries
+                self.public = public
+                self.public_unresolved = unresolved
+                self.saved_stamp = stamp
+                self.unresolved = found['unresolved']
+                self.errors = found['errors'] + errors
+                self.ready = True
+                self.changed = True
+                if not self.rescan:
+                    self.worker = None
+                    return
+                self.rescan = False
+
+    def poll(self):
+        with self.lock:
+            if (not self.ready or self.worker is not None
+                    or (self.last_status is not None and time.monotonic() - self.last_status < 2)):
+                return
+            self.last_status = time.monotonic()
+            self.worker = threading.Thread(target=self._status, args=(list(self.entries),), daemon=True)
+            self.worker.start()
+
+    def _status(self, entries):
+        try:
+            stamp = saved_programs_stamp(self.home)
+            errors = None
+            if stamp != self.saved_stamp:
+                saved, errors = saved_programs(self.home)
+                entries = merge_programs(self.discovered + saved)
+            entries = refresh_source_links(entries, self.discovered, self.unresolved)
+            public = public_apps(entries)
+            unresolved = public_unresolved_apps(self.unresolved, entries)
+            if len(public) + len(unresolved) > 1024:
+                raise ValueError('app catalogue exceeds 1024 entries')
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+            with self.lock:
+                self.errors = [item for item in self.errors if item.get('source') != 'status']
+                self.errors.append(dict(source='status', reason=type(error).__name__))
+                again = self.rescan
+                self.rescan = False
+                self.worker = None
+            if again:
+                self.refresh()
+            return
+        with self.lock:
+            self.entries = entries
+            self.saved_stamp = stamp
+            if errors is not None:
+                self.errors = [error for error in self.errors if error.get('source') not in ('observed', 'added', 'status')] + errors
+            else:
+                self.errors = [error for error in self.errors if error.get('source') != 'status']
+            if public != self.public or unresolved != self.public_unresolved:
+                self.public = public
+                self.public_unresolved = unresolved
+                self.changed = True
+            again = self.rescan
+            self.rescan = False
+            self.worker = None
+        if again:
+            self.refresh()
+
+    def snapshot(self, include=False):
+        with self.lock:
+            result = dict(ready=self.ready, unresolved=len(self.unresolved), errors=len(self.errors))
+            if include or self.changed:
+                result['apps'] = [dict(record, sources=list(record['sources'])) for record in self.public]
+                result['unresolved_apps'] = [dict(record, sources=list(record['sources']))
+                                             for record in self.public_unresolved]
+                self.changed = False
+            return result
+
+    def undelivered(self):
+        with self.lock:
+            self.changed = True
+
+    def lookup(self, title_id):
+        with self.lock:
+            found = next((dict(record, sources=list(record['sources'])) for record in self.entries
+                          if record['title_id'] == title_id), None)
+        if found is None or not Path(found['program']).is_file():
+            raise ValueError('This app is missing. Check that it’s installed, then try again.')
+        return found
+
+    def can_link(self, discovery_id):
+        with self.lock:
+            return valid_discovery_id(discovery_id) and any(
+                record['discovery_id'] == discovery_id for record in self.public_unresolved)
+
+
+def read_record(path, limit=MAX_RECORD_BYTES):
+    """Reject special files and overlarge records before allocating their body."""
+    path = Path(path)
+    cache = getattr(DISCOVERY_IO, 'registry_cache', None)
+    cache_key = (str(path), limit)
+    cached = cache.get(cache_key) if cache is not None and path.name in ('system.reg', 'user.reg') else None
+    if cached is not None:
+        return cached
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        remaining = getattr(DISCOVERY_IO, 'remaining', None)
+        if remaining is not None:
+            limit = min(limit, remaining)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise ValueError('app record is not a bounded regular file')
+        data = stream.read(limit + 1)
+        if remaining is not None:
+            DISCOVERY_IO.remaining = max(0, remaining - len(data))
+    if len(data) > limit:
+        raise ValueError('app record grew beyond its size limit')
+    if cache is not None and path.name in ('system.reg', 'user.reg'):
+        cache[cache_key] = data
+    return data
+
+
+class BinaryReader:
+    def __init__(self, data):
+        if len(data) > MAX_RECORD_BYTES:
+            raise ValueError('app record exceeds size limit')
+        self.data, self.offset = data, 0
+
+    def take(self, count):
+        if count < 0 or self.offset + count > len(self.data):
+            raise ValueError('truncated app record')
+        result = self.data[self.offset:self.offset + count]
+        self.offset += count
+        return result
+
+    def integer(self, width):
+        return int.from_bytes(self.take(width), 'little')
+
+    def string(self):
+        end = self.data.find(b'\0', self.offset, self.offset + MAX_STRING + 1)
+        if end < 0:
+            raise ValueError('unterminated app string')
+        result = self.take(end - self.offset).decode('utf-8')
+        self.take(1)
+        return result
+
+
+def binary_keyvalues(data):
+    """Read the KeyValues1 types Steam shortcuts use, without guessing types."""
+    reader = BinaryReader(data)
+    fields = 0
+
+    def block(depth):
+        nonlocal fields
+        if depth > 16:
+            raise ValueError('app record nesting exceeds limit')
+        result = {}
+        while True:
+            kind = reader.integer(1)
+            if kind == 8:
+                return result
+            fields += 1
+            if fields > MAX_FIELDS:
+                raise ValueError('app record has too many fields')
+            key = reader.string()
+            if key in result:
+                raise ValueError('duplicate app record field')
+            if kind == 0:
+                value = block(depth + 1)
+            elif kind == 1:
+                value = reader.string()
+            elif kind in (2, 4, 6):
+                value = reader.integer(4)
+            elif kind == 3:
+                value = struct.unpack('<f', reader.take(4))[0]
+            elif kind == 7:
+                value = reader.integer(8)
+            else:
+                raise ValueError('unsupported binary app record type')
+            result[key] = value
+
+    result = block(0)
+    if reader.offset != len(data):
+        raise ValueError('trailing app record bytes')
+    return result
+
+
+def steam_shortcuts(data):
+    root = binary_keyvalues(data)
+    shortcuts = root.get('shortcuts')
+    if not isinstance(shortcuts, dict):
+        raise ValueError('Steam shortcuts object is missing')
+    result = []
+    for index, value in shortcuts.items():
+        if not index.isascii() or not index.isdecimal() or not isinstance(value, dict):
+            raise ValueError('invalid Steam shortcut entry')
+        fields = {key.casefold(): field for key, field in value.items()}
+        appid = fields.get('appid')
+        name, executable = fields.get('appname'), fields.get('exe')
+        if (type(appid) is not int or not 0 < appid <= 0xffffffff
+                or not isinstance(name, str) or not name.strip()
+                or not isinstance(executable, str) or not executable.strip()):
+            raise ValueError('incomplete Steam shortcut identity')
+        # Steam owns its launch options and compatibility policy. Preserve its
+        # stored shortcut AppID instead of reconstructing it from a guessed CRC.
+        result.append(dict(name=name, executable=executable,
+                           steam_game_id=(appid << 32) | 0x02000000,
+                           working_directory=fields.get('startdir', ''),
+                           source='steam-shortcut'))
+    return result
+
+
+def wine_unquote(value):
+    if not value.startswith('"'):
+        raise ValueError('registry value is not quoted')
+    result, offset = [], 1
+    escapes = {'a': '\a', 'b': '\b', 'n': '\n', 'r': '\r', 't': '\t',
+               'v': '\v', 'f': '\f', 'e': '\x1b', '\\': '\\', '"': '"',
+               '[': '[', ']': ']'}
+    while offset < len(value):
+        char = value[offset]
+        offset += 1
+        if char == '"':
+            if value[offset:].strip():
+                raise ValueError('trailing registry string bytes')
+            return ''.join(result).encode('utf-16-le', 'surrogatepass').decode('utf-16-le')
+        if char == '\\':
+            if offset == len(value):
+                break
+            char = value[offset]
+            offset += 1
+            if char == 'x':
+                match = re.match('[0-9a-fA-F]{1,4}', value[offset:])
+                if not match:
+                    raise ValueError('invalid registry Unicode escape')
+                digits = match[0]
+                char = chr(int(digits, 16))
+                offset += len(digits)
+            elif char in '01234567':
+                digits = re.match('[0-7]{0,2}', value[offset:])[0]
+                char = chr(int(char + digits, 8))
+                offset += len(digits)
+            elif char in escapes:
+                char = escapes[char]
+            else:
+                raise ValueError('unsupported registry escape')
+        result.append(char)
+    raise ValueError('unterminated registry string')
+
+
+def registry_records(data, hive, key_pattern, names):
+    """Read only selected sections and fields of Wine's text registry files."""
+    if len(data) > MAX_RECORD_BYTES or hive not in ('HKLM', 'HKCU'):
+        raise ValueError('invalid registry source')
+    text = data.decode('utf-8-sig')
+    default_view = '32' if re.search(r'^#arch=win32\s*$', text, re.M) else '64'
+    fields = {name.casefold(): name for name in names}
+    records, current = [], None
+    for line in text.splitlines():
+        if line.startswith('['):
+            match = re.fullmatch(r'\[(.*)\](?:\s+[0-9]+)?', line)
+            current = None
+            if match:
+                key = wine_unquote('"' + match[1].replace('"', '\\"') + '"')
+                if re.fullmatch(key_pattern, key, re.I):
+                    current = dict(hive=hive, view='32' if '\\wow6432node\\' in key.casefold() else default_view, key=key)
+                    records.append(current)
+                    if len(records) > MAX_FIELDS:
+                        raise ValueError('too many installed-app entries')
+            continue
+        if current is None or not line.startswith('"'):
+            continue
+        match = re.fullmatch(r'("(?:\\.|[^"\\])*")=(.*)', line)
+        if not match:
+            continue
+        field, value = match.groups()
+        field = fields.get(wine_unquote(field).casefold())
+        if field is None:
+            continue
+        for tag in ('str:', 'str(2):'):
+            if value.startswith(tag):
+                value = value[len(tag):]
+                break
+        if value.startswith('"'):
+            current[field] = wine_unquote(value)
+        elif re.fullmatch(r'dword:[0-9a-fA-F]{8}', value):
+            current[field] = int(value[6:], 16)
+    return records
+
+
+def uninstall_entries(data, hive):
+    """Read both registry views and hives; never run an UninstallString."""
+    cache = getattr(DISCOVERY_IO, 'registry_cache', None)
+    cache_key = ('uninstall', id(data), hive)
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]  # Source readers treat these shared rows as read-only.
+    records = registry_records(data, hive,
+        r'Software\\(?:Wow6432Node\\)?Microsoft\\Windows\\CurrentVersion\\Uninstall\\[^\\]+',
+        ['DisplayName', 'InstallLocation', 'DisplayIcon', 'SystemComponent',
+         'Publisher', 'UninstallString'])
+    records = [r for r in records if isinstance(r.get('DisplayName'), str)
+               and r['DisplayName'].strip() and not r.get('SystemComponent')]
+    if cache is not None:
+        cache[cache_key] = records
+    return records
+
+
+def shell_link(data):
+    """Extract local LinkInfo and StringData; unresolved targets stay unresolved."""
+    reader = BinaryReader(data)
+    header = reader.take(76)
+    if (int.from_bytes(header[:4], 'little') != 76
+            or header[4:20] != bytes.fromhex('0114020000000000c000000000000046')):
+        raise ValueError('invalid shell-link header')
+    flags = int.from_bytes(header[20:24], 'little')
+    if flags & 1:
+        reader.take(reader.integer(2))
+    target = None
+    if flags & 2:
+        start = reader.offset
+        size = reader.integer(4)
+        if size < 28:
+            raise ValueError('invalid shell-link LinkInfo size')
+        reader.take(size - 4)
+        info = data[start:start + size]
+        header_size, info_flags = struct.unpack_from('<II', info, 4)
+        if header_size < 28 or header_size > len(info):
+            raise ValueError('invalid shell-link LinkInfo header')
+
+        def info_string(offset, wide):
+            if offset < header_size or offset >= len(info):
+                raise ValueError('shell-link string offset outside LinkInfo')
+            step = 2 if wide else 1
+            end = offset
+            while end + step <= len(info) and info[end:end + step] != b'\0' * step:
+                end += step
+                if end - offset > MAX_STRING:
+                    raise ValueError('shell-link string exceeds limit')
+            if end + step > len(info):
+                raise ValueError('unterminated shell-link string')
+            return info[offset:end].decode('utf-16-le' if wide else 'cp1252')
+
+        if info_flags & 1 and not flags & 0x100:  # ForceNoLinkInfo
+            wide = header_size >= 36
+            base_offset, suffix_offset = struct.unpack_from('<II', info, 28) if wide else (
+                struct.unpack_from('<I', info, 16)[0], struct.unpack_from('<I', info, 24)[0])
+            if wide and not base_offset:
+                wide = False
+                base_offset = struct.unpack_from('<I', info, 16)[0]
+                suffix_offset = struct.unpack_from('<I', info, 24)[0]
+            base, suffix = info_string(base_offset, wide), info_string(suffix_offset, wide)
+            target = base if not suffix or base.casefold().endswith(suffix.casefold()) else base.rstrip('\\') + '\\' + suffix.lstrip('\\')
+    result = dict(target=target)
+    for bit, name in [(4, 'name'), (8, 'relative_path'), (16, 'working_directory'),
+                      (32, 'arguments'), (64, 'icon')]:
+        if flags & bit:
+            count = reader.integer(2)
+            if count > MAX_STRING // 2:
+                raise ValueError('shell-link StringData exceeds limit')
+            result[name] = reader.take(count * (2 if flags & 128 else 1)).decode(
+                'utf-16-le' if flags & 128 else 'cp1252')
+    return result

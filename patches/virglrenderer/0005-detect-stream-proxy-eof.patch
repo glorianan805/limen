@@ -1,0 +1,29 @@
+Tracks-upstream: none (Limen local integration patch)
+
+diff --git a/src/proxy/proxy_socket.c b/src/proxy/proxy_socket.c
+--- a/src/proxy/proxy_socket.c
++++ b/src/proxy/proxy_socket.c
+@@ -93,6 +93,23 @@ proxy_socket_is_connected(const struct proxy_socket *socket)
+          return false;
+       }
+ 
++      if (poll_fd.revents & POLLIN) {
++         char byte;
++         const ssize_t received = recv(socket->fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
++         if (received == 0) {
++            proxy_log("socket disconnected");
++            return false;
++         }
++         if (received < 0) {
++            if (errno == EINTR)
++               continue;
++            if (errno != EAGAIN && errno != EWOULDBLOCK) {
++               proxy_log("failed to peek socket: %s", strerror(errno));
++               return false;
++            }
++         }
++      }
++
+       return true;
+    }
+ }

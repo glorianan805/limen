@@ -1,0 +1,101 @@
+From: Limen local patch
+Subject: [PATCH] venus: clamp memory heaps to the Mac's graphics memory budget
+
+On Apple silicon the guest's RAM and the host GPU's memory are one pool.
+KosmicKrisp reports Metal's recommendedMaxWorkingSetSize (5.33 GiB on an
+8 GB Mac) as the device heap, so DXVK, VKD3D-Proton and Zink size texture
+and streaming budgets as if that memory were free on top of the guest's own
+RAM; RE7 and Octopath pushed an 8 GB M2 Air into 3-5 GB of swap
+(2026-11-17). The host app passes the player's budget as the kernel
+argument limen.graphics_memory_mib=N; heaps above it are reduced and
+VK_EXT_memory_budget budgets stay within the reduced heap. Absent or
+malformed values leave the heaps unchanged.
+
+Upstream checked 2026-11-17: Mesa main (f5cb8ee0) and the venus/kk MR
+search have no heap-size override; Venus exposes EXT_memory_budget only
+with VN_DEBUG=mem_budget. Limen-specific (kernel argument), not proposed.
+
+Assisted-by: LLM
+Generated-by: LLM
+---
+diff --git a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physical_device.c
+index 17d1e1b..708fe32 100644
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -972,6 +972,44 @@ vn_physical_device_init_queue_family_properties(
+    return VK_SUCCESS;
+ }
+ 
++/* Limen: on a Mac, Linux RAM and graphics memory come from one pool of
++ * unified memory. The host app passes the player's graphics memory budget
++ * (Settings > Graphics memory) on the kernel command line, and every Vulkan
++ * client (DXVK, VKD3D-Proton, Zink, native games) sizes its textures and
++ * streaming from the heaps reported here. Without it they see Metal's
++ * recommended working set (5.33 GiB on an 8 GB Mac) on top of Linux's own
++ * RAM and the Mac swaps. Absent or malformed: the heaps stay unchanged.
++ */
++static uint64_t
++vn_limen_graphics_memory_limit(void)
++{
++   static const char key[] = "limen.graphics_memory_mib=";
++   char line[4096];
++   FILE *file = fopen("/proc/cmdline", "re");
++   if (!file)
++      return 0;
++   const size_t length = fread(line, 1, sizeof(line) - 1, file);
++   fclose(file);
++   line[length] = '\0';
++
++   for (const char *token = line; *token;) {
++      while (*token == ' ' || *token == '\n')
++         token++;
++      if (!strncmp(token, key, sizeof(key) - 1)) {
++         const char *digits = token + sizeof(key) - 1;
++         char *end = NULL;
++         const unsigned long long mib = strtoull(digits, &end, 10);
++         if (end == digits || (*end && *end != ' ' && *end != '\n') ||
++             mib < 256 || mib > (1ull << 20))
++            return 0;
++         return (uint64_t)mib << 20;
++      }
++      while (*token && *token != ' ' && *token != '\n')
++         token++;
++   }
++   return 0;
++}
++
+ static void
+ vn_physical_device_init_memory_properties(
+    struct vn_physical_device *physical_dev)
+@@ -1014,6 +1052,14 @@ vn_physical_device_init_memory_properties(
+       props->memoryTypes[first_coherent].propertyFlags |=
+          VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    }
++
++   const uint64_t limit = vn_limen_graphics_memory_limit();
++   if (limit) {
++      for (uint32_t i = 0; i < props->memoryHeapCount; i++) {
++         if (props->memoryHeaps[i].size > limit)
++            props->memoryHeaps[i].size = limit;
++      }
++   }
+ }
+ 
+ static void
+@@ -2128,6 +2174,16 @@ vn_GetPhysicalDeviceMemoryProperties2(
+     * version due to workarounds.
+     */
+    pMemoryProperties->memoryProperties = physical_dev->memory_properties;
++
++   /* Keep each dynamic budget within its (possibly reduced) heap size. */
++   if (memory_budget) {
++      const VkPhysicalDeviceMemoryProperties *props =
++         &physical_dev->memory_properties;
++      for (uint32_t i = 0; i < props->memoryHeapCount; i++) {
++         memory_budget->heapBudget[i] =
++            MIN2(memory_budget->heapBudget[i], props->memoryHeaps[i].size);
++      }
++   }
+ }
+ 
+ static inline void

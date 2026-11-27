@@ -1,0 +1,222 @@
+#!/bin/sh
+# Build the upstream VKD3D-Proton 3.0.1 D3D12 candidate in isolation.
+# This never replaces Proton's pinned VKD3D-Proton DLLs.
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+# shellcheck source=scripts/lib/ensure-pinned-container-image
+. "$project_dir/scripts/lib/ensure-pinned-container-image"
+
+source_dir="$project_dir/build/upstream/vkd3d-proton-3.0.1"
+build_dir="$project_dir/build/build/vkd3d-proton-3.0.1-arm64ec"
+output_dir="$project_dir/build/runtime/vkd3d-proton-3.0.1-arm64ec"
+cross_file="$project_dir/tools/vkd3d-proton-arm64ec.ini"
+llvm_readobj=/opt/homebrew/opt/llvm@15/bin/llvm-readobj
+revision=3b10bd7a7ec6a7347e616cf8bea59333afec2255
+checkpoint_patch="$project_dir/patches/proton/0013-vkd3d-time-bound-cache-flush.patch"
+checkpoint_patch_sha256=$(shasum -a 256 "$checkpoint_patch" | awk '{print $1}')
+version=3.0.1
+qualification_contract=vkd3d-proton-3.0.1-3b10bd7a
+sdk=registry.gitlab.steamos.cloud/proton/steamrt4/sdk/arm64-llvm@sha256:99db33ac7a587feb12e91150787b5e7ca5380d5506ae019574b44d3c7b611f7a
+jobs=${LIMEN_BUILD_JOBS:-2}
+overlap_patch=
+overlap_patch_sha256=none
+if test "${1:-}" = --present-diagnostic; then
+    test "$#" = 2 || { echo 'usage: build-vkd3d-proton-candidate --present-diagnostic ABSOLUTE_RESULTS_DIR' >&2; exit 2; }
+    diagnostic_root=$(python3 - "$project_dir/build/results" "$2" <<'PY'
+from pathlib import Path
+import sys
+base, output = map(Path, sys.argv[1:])
+assert output.is_absolute() and output.resolve().is_relative_to(base.resolve()) and output.resolve() != base.resolve()
+print(output.resolve())
+PY
+)
+    source_dir="$project_dir/build/upstream/proton/vkd3d-proton"
+    revision=212991fc2c266bc0d59f4c4ce8f80f7126508d71
+    version=3.0-limen-present-diagnostic
+    qualification_contract=limen-present-diagnostic-212991fc-default-off
+    build_dir="$diagnostic_root/build"
+    output_dir="$diagnostic_root/driver"
+    overlap_patch="$project_dir/patches/proton/0023-vkd3d-bounded-frame-overlap.patch"
+    overlap_patch_sha256=4c20ad5e1e28233fdacd3e233fd80697c7de8ae631a53b39bc3bc397a8d53e2f
+    test "$(shasum -a 256 "$overlap_patch" | awk '{print $1}')" = "$overlap_patch_sha256" || exit 1
+elif test "$#" != 0; then
+    echo 'usage: build-vkd3d-proton-candidate [--present-diagnostic ABSOLUTE_RESULTS_DIR]' >&2
+    exit 2
+fi
+
+case "$jobs" in
+    ''|*[!0-9]*|0)
+        printf '%s\n' 'LIMEN_BUILD_JOBS must be a positive integer' >&2
+        exit 2
+        ;;
+esac
+for command in docker git rsync shasum; do
+    command -v "$command" >/dev/null 2>&1 || {
+        printf '%s\n' "missing required command: $command" >&2
+        exit 1
+    }
+done
+test -x "$llvm_readobj" || {
+    printf '%s\n' 'Homebrew llvm@15 is required for the ARM64EC audit' >&2
+    exit 1
+}
+test -f "$cross_file" || {
+    printf '%s\n' "missing ARM64EC cross file: $cross_file" >&2
+    exit 1
+}
+ensure_pinned_container_image "$sdk"
+mkdir -p \
+    "$project_dir/build/upstream" \
+    "$project_dir/build/build" \
+    "$project_dir/build/runtime"
+
+if test ! -e "$source_dir/.git"; then
+    mkdir -p "$source_dir"
+    git -C "$source_dir" init -q
+    git -C "$source_dir" remote add origin https://github.com/HansKristian-Work/vkd3d-proton.git
+    git -C "$source_dir" fetch --depth 1 origin "$revision"
+    git -C "$source_dir" -c advice.detachedHead=false checkout --detach FETCH_HEAD
+fi
+test "$(git -C "$source_dir" rev-parse HEAD)" = "$revision" || {
+    printf '%s\n' "unexpected VKD3D-Proton revision in $source_dir; refusing to reset it" >&2
+    exit 1
+}
+git -C "$source_dir" submodule sync --recursive
+git -C "$source_dir" submodule update --init --recursive --depth 1
+if test -n "$(git -C "$source_dir" status --porcelain --untracked-files=no --ignore-submodules=none)"; then
+    printf '%s\n' "modified dependency source: $source_dir" >&2
+    git -C "$source_dir" status --short --untracked-files=no --ignore-submodules=none >&2
+    exit 1
+fi
+if ! git -C "$source_dir" submodule status --recursive | awk 'substr($0, 1, 1) != " " { exit 1 }'; then
+    printf '%s\n' 'VKD3D-Proton submodules are not at the recorded revisions' >&2
+    exit 1
+fi
+
+source_date_epoch=$(git -C "$source_dir" show -s --format=%ct "$revision")
+cross_file_sha256=$(shasum -a 256 "$cross_file" | awk '{print $1}')
+profile_sha256=$(shasum -a 256 "$source_dir/VP_D3D12_VKD3D_PROTON_profile.json" | awk '{print $1}')
+builder_sha256=$(shasum -a 256 "$0" | awk '{print $1}')
+build_inputs=$(
+    {
+        printf '%s\n' \
+            "revision=$revision" \
+            "version=$version" \
+            "sdk=$sdk" \
+            "source_date_epoch=$source_date_epoch" \
+            "cross_file_sha256=$cross_file_sha256" \
+            "profile_sha256=$profile_sha256" \
+            "builder_sha256=$builder_sha256" \
+            "checkpoint_patch_sha256=$checkpoint_patch_sha256" \
+            "overlap_patch_sha256=$overlap_patch_sha256" \
+            'meson=--buildtype plain --strip -Denable_tests=false'
+        git -C "$source_dir" submodule status --recursive
+    } | shasum -a 256 | awk '{print $1}'
+)
+input_stamp="$build_dir/.limen-inputs"
+if test ! -f "$input_stamp" || test "$(cat "$input_stamp")" != "$build_inputs"; then
+    rm -rf "$build_dir"
+fi
+
+stage_source=$(mktemp -d "$project_dir/build/build/vkd3d-proton-3.0.1-source.XXXXXX")
+stage_output=$(mktemp -d "$project_dir/build/runtime/vkd3d-proton-3.0.1-stage.XXXXXX")
+cleanup() {
+    rm -rf "$stage_source" "$stage_output"
+}
+trap cleanup EXIT HUP INT TERM
+rsync -a --exclude=.git "$source_dir/" "$stage_source/"
+# Give patch application an explicit source root independent of the enclosing
+# Limen worktree; verify the applied stack before handing it to the compiler.
+git -C "$stage_source" init -q
+git -C "$stage_source" apply --check "$checkpoint_patch"
+git -C "$stage_source" apply "$checkpoint_patch"
+git -C "$stage_source" apply --reverse --check "$checkpoint_patch"
+if test -n "$overlap_patch"; then
+    git -C "$stage_source" apply --check "$overlap_patch"
+    git -C "$stage_source" apply "$overlap_patch"
+    git -C "$stage_source" apply --reverse --check "$overlap_patch"
+fi
+mkdir -p "$build_dir"
+
+build_log="$build_dir/build.log"
+docker run --rm --platform linux/arm64 --cpus "$jobs" --memory 4g \
+    --env JOBS="$jobs" \
+    --env SOURCE_DATE_EPOCH="$source_date_epoch" \
+    --env TZ=UTC \
+    --env LC_ALL=C \
+    --volume "$stage_source:/source:ro" \
+    --volume "$build_dir:/build" \
+    --volume "$stage_output:/out" \
+    --volume "$cross_file:/cross.ini:ro" \
+    "$sdk" sh -ec '
+        if test ! -f /build/build.ninja; then
+            meson setup /build /source --cross-file /cross.ini \
+                --prefix /out \
+                --bindir lib/wine/vkd3d-proton/aarch64-windows \
+                --libdir lib/arm64ec-w64-mingw32 \
+                --buildtype plain --strip --wrap-mode=nodownload \
+                -Denable_tests=false
+        fi
+        meson compile -C /build -j "$JOBS"
+        meson install -C /build --no-rebuild
+    ' >"$build_log" 2>&1 || {
+        tail -n 100 "$build_log" >&2
+        exit 1
+    }
+printf '%s\n' "$build_inputs" > "$input_stamp"
+
+dll_dir="$stage_output/lib/wine/vkd3d-proton/aarch64-windows"
+for dll in d3d12.dll d3d12core.dll; do
+    artifact="$dll_dir/$dll"
+    test -s "$artifact" || {
+        printf '%s\n' "candidate build did not install $dll" >&2
+        exit 1
+    }
+    "$llvm_readobj" --coff-load-config "$artifact" | grep -Eq \
+        'CHPEMetadataPointer: 0x[1-9A-Fa-f][0-9A-Fa-f]*' || {
+        printf '%s\n' "candidate $dll is not an ARM64EC/CHPE image" >&2
+        exit 1
+    }
+done
+if test -n "$overlap_patch"; then
+    strings "$dll_dir/d3d12core.dll" | grep -q 'LIMEN_PRESENT_COMPLETE' || {
+        echo 'diagnostic DLL is missing present instrumentation; refusing to publish' >&2
+        exit 1
+    }
+fi
+install -m 0644 "$source_dir/LICENSE" "$stage_output/LICENSE"
+install -m 0644 "$source_dir/VP_D3D12_VKD3D_PROTON_profile.json" \
+    "$stage_output/VP_D3D12_VKD3D_PROTON_profile.json"
+{
+    printf 'vkd3d_version=%s\n' "$version"
+    printf 'vkd3d_revision=%s\n' "$revision"
+    printf 'checkpoint_patch_sha256=%s\n' "$checkpoint_patch_sha256"
+    printf 'overlap_patch_sha256=%s\n' "$overlap_patch_sha256"
+    printf 'abi=arm64ec-chpe\n'
+    printf 'status=experimental-upstream-d3d12-candidate\n'
+    printf 'qualification_contract=%s\n' "$qualification_contract"
+    printf 'sdk=%s\n' "$sdk"
+    printf 'source_date_epoch=%s\n' "$source_date_epoch"
+    printf 'build_inputs_sha256=%s\n' "$build_inputs"
+    printf 'cross_file_sha256=%s\n' "$cross_file_sha256"
+    printf 'vulkan_profile_sha256=%s\n' "$profile_sha256"
+    printf 'builder_sha256=%s\n' "$builder_sha256"
+    git -C "$source_dir" submodule status --recursive
+} > "$stage_output/build.lock"
+(
+    cd "$stage_output"
+    shasum -a 256 \
+        lib/wine/vkd3d-proton/aarch64-windows/d3d12.dll \
+        lib/wine/vkd3d-proton/aarch64-windows/d3d12core.dll \
+        > artifacts.sha256
+)
+
+rm -rf "$output_dir"
+mv "$stage_output" "$output_dir"
+stage_output=''
+file \
+    "$output_dir/lib/wine/vkd3d-proton/aarch64-windows/d3d12.dll" \
+    "$output_dir/lib/wine/vkd3d-proton/aarch64-windows/d3d12core.dll"
+cat "$output_dir/artifacts.sha256"
+printf '%s\n' "built isolated VKD3D-Proton $version ARM64EC candidate in $output_dir"

@@ -1,0 +1,52 @@
+Venus: wait for graphics/compute pipeline creation results.
+Upstream checked 2026-10-10: Mesa main bffd91947efc1932da99aca69fc540d6d4201b0c.
+!28944 and !27347 discussions reviewed. Existing synchronous handling retains
+partial successes and destroys failed guest handles. Use it also on the primary
+ring so host shader compile failure cannot become a dangling guest handle.
+Ray tracing deferred-operation policy is unchanged; not qualified here.
+Local correctness fix; pipeline-creation cost requalification remains quiet.
+2026-10-15: use per-thread rings even after device creation/command recording.
+The primary-ring async heuristic serialized those callers. Preserve the existing
+primary dependency wait and the explicit no_multi_ring diagnostic override.
+Assisted-by: LLM
+
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -458,9 +458,6 @@
+ static struct vn_ring *
+ vn_get_target_ring(struct vn_device *dev)
+ {
+-   if (vn_tls_get_async_pipeline_create())
+-      return dev->primary_ring;
+-
+    struct vn_ring *ring = vn_tls_get_ring(dev->instance);
+    if (!ring)
+       return NULL;
+@@ -1677,9 +1677,12 @@
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+    const VkAllocationCallbacks *alloc =
+       pAllocator ? pAllocator : &dev->base.vk.alloc;
+-   bool want_sync = false;
++   /* Host compilation can fail even for valid Vulkan input. Async creation
++    * would return a guest handle before knowing whether the host created it.
++    */
++   bool want_sync = true;
+    VkResult result;
+ 
+    /* silence -Wmaybe-uninitialized false alarm on release build with gcc */
+    if (!createInfoCount)
+@@ -1770,9 +1773,12 @@
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+    const VkAllocationCallbacks *alloc =
+       pAllocator ? pAllocator : &dev->base.vk.alloc;
+-   bool want_sync = false;
++   /* Host compilation can fail even for valid Vulkan input. Async creation
++    * would return a guest handle before knowing whether the host created it.
++    */
++   bool want_sync = true;
+    VkResult result;
+ 
+    memset(pPipelines, 0, sizeof(*pPipelines) * createInfoCount);
+ 

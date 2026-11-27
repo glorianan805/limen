@@ -1,0 +1,353 @@
+Subject: pe32 lowva mappings
+
+
+
+Assisted-by: LLM
+
+diff --git a/src/virtio/neptune/nptunix/meson.build b/src/virtio/neptune/nptunix/meson.build
+index acf62f321bb..645fbb65da2 100644
+--- a/src/virtio/neptune/nptunix/meson.build
++++ b/src/virtio/neptune/nptunix/meson.build
+@@ -80,8 +80,8 @@ endif
+ 
+ libnptunix = shared_library(
+   'nptunix',
+-  files('npt_unix.c', 'npt_unix_wow64.c', 'npt_unix_wsi.c',
+-        'npt_unix_virtgpu.c', 'npt_display_drm.c'),
++  files('npt_unix.c', 'npt_unix_lowva.c', 'npt_unix_wow64.c',
++        'npt_unix_wsi.c', 'npt_unix_virtgpu.c', 'npt_display_drm.c'),
+   name_prefix : '',
+   native : true,
+   include_directories : inc_include,
+diff --git a/src/virtio/neptune/nptunix/npt_unix.c b/src/virtio/neptune/nptunix/npt_unix.c
+index ff77b07eb49..0ebecb55da3 100644
+--- a/src/virtio/neptune/nptunix/npt_unix.c
++++ b/src/virtio/neptune/nptunix/npt_unix.c
+@@ -23,6 +23,7 @@
+ 
+ #include "../npt_display.h"
+ #include "npt_unix_internal.h"
++#include "npt_unix_lowva.h"
+ #include "npt_unixlib.h"
+ 
+ NTSTATUS npt_do_connect(void *args)
+@@ -101,14 +102,19 @@ NTSTATUS npt_do_receive_fd(void *args)
+    return STATUS_SUCCESS;
+ }
+ 
+-NTSTATUS npt_do_mmap(void *args)
++NTSTATUS npt_do_mmap_policy(void *args, enum npt_unix_mapping_policy policy)
+ {
+    struct npt_unix_mmap_params *p = args;
+-   void *r = mmap(NULL, p->size, PROT_READ | PROT_WRITE, MAP_SHARED, p->fd, 0);
++   void *r = npt_unix_map_fd(policy, p->size, p->fd, 0);
+    p->result_ptr = (r == MAP_FAILED) ? NULL : r;
+    return STATUS_SUCCESS;
+ }
+ 
++NTSTATUS npt_do_mmap(void *args)
++{
++   return npt_do_mmap_policy(args, NPT_UNIX_MAPPING_NATIVE);
++}
++
+ NTSTATUS npt_do_munmap(void *args)
+ {
+    struct npt_unix_munmap_params *p = args;
+diff --git a/src/virtio/neptune/nptunix/npt_unix_internal.h b/src/virtio/neptune/nptunix/npt_unix_internal.h
+index 655718bd945..81bac2ae2fc 100644
+--- a/src/virtio/neptune/nptunix/npt_unix_internal.h
++++ b/src/virtio/neptune/nptunix/npt_unix_internal.h
+@@ -16,6 +16,14 @@ typedef NTSTATUS (*unixlib_entry_t)(void *);
+ #define STATUS_SUCCESS 0
+ #define DECLSPEC_EXPORT __attribute__((visibility("default")))
+ 
++enum npt_unix_mapping_policy {
++   NPT_UNIX_MAPPING_NATIVE = 0,
++   NPT_UNIX_MAPPING_PE32_LOWVA = 1,
++};
++
++NTSTATUS npt_do_mmap_policy(void *args, enum npt_unix_mapping_policy policy);
++NTSTATUS npt_do_virtgpu_map_policy(void *args, enum npt_unix_mapping_policy policy);
++
+ struct npt_output_list;
+ 
+ /*
+diff --git a/src/virtio/neptune/nptunix/npt_unix_lowva.c b/src/virtio/neptune/nptunix/npt_unix_lowva.c
+new file mode 100644
+index 00000000000..f5953c40ddc
+--- /dev/null
++++ b/src/virtio/neptune/nptunix/npt_unix_lowva.c
+@@ -0,0 +1,160 @@
++/*
++ * Copyright 2026 Turing Software LLC
++ * SPDX-License-Identifier: MIT
++ */
++
++#define _GNU_SOURCE
++#include "npt_unix_lowva.h"
++
++#include <errno.h>
++#include <limits.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#ifndef MAP_FIXED_NOREPLACE
++#error "Linux MAP_FIXED_NOREPLACE is required for Neptune PE32 low-VA mappings"
++#endif
++
++static int
++is_power_of_two(size_t value)
++{
++   return value && !(value & (value - 1));
++}
++
++static int
++round_up_size(size_t value, size_t alignment, size_t *out)
++{
++   if (!value || !is_power_of_two(alignment)) {
++      errno = EINVAL;
++      return -1;
++   }
++   if (value > SIZE_MAX - (alignment - 1)) {
++      errno = EOVERFLOW;
++      return -1;
++   }
++   *out = (value + alignment - 1) & ~(alignment - 1);
++   return 0;
++}
++
++static int
++align_up_uintptr(uintptr_t value, size_t alignment, uintptr_t *out)
++{
++   uintptr_t mask = (uintptr_t)alignment - 1;
++   if (value > UINTPTR_MAX - mask) {
++      errno = EOVERFLOW;
++      return -1;
++   }
++   *out = (value + mask) & ~mask;
++   return 0;
++}
++
++struct npt_lowva_range
++npt_lowva_default_range(void)
++{
++   struct npt_lowva_range range = {
++      .begin = (uintptr_t)NPT_LOWVA_DEFAULT_BEGIN,
++      .end = (uintptr_t)NPT_LOWVA_DEFAULT_END,
++   };
++   return range;
++}
++
++void *
++npt_lowva_map_fd(struct npt_lowva_range range, size_t size,
++                  size_t alignment, int prot, int flags, int fd,
++                  off_t offset)
++{
++   long page_long = sysconf(_SC_PAGESIZE);
++   size_t page_size;
++   size_t map_size;
++   uintptr_t candidate;
++   uintptr_t last;
++
++   if (page_long <= 0) {
++      errno = ENOSYS;
++      return MAP_FAILED;
++   }
++   page_size = (size_t)page_long;
++
++   if (!is_power_of_two(page_size) ||
++       !is_power_of_two(alignment) ||
++       alignment < page_size ||
++       (alignment % page_size) != 0 ||
++       (range.begin % page_size) != 0 ||
++       (range.end % page_size) != 0 ||
++       range.begin >= range.end ||
++       (uint64_t)range.end > UINT64_C(0x100000000) ||
++       offset < 0 ||
++       ((uint64_t)offset % page_size) != 0 ||
++       (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE))) {
++      errno = EINVAL;
++      return MAP_FAILED;
++   }
++
++   if (round_up_size(size, page_size, &map_size) != 0)
++      return MAP_FAILED;
++   if ((uint64_t)map_size > UINT64_C(0x100000000) ||
++       (uintptr_t)map_size > range.end - range.begin) {
++      errno = ENOSPC;
++      return MAP_FAILED;
++   }
++   if (align_up_uintptr(range.begin, alignment, &candidate) != 0)
++      return MAP_FAILED;
++
++   last = range.end - (uintptr_t)map_size;
++   while (candidate <= last) {
++      void *requested = (void *)candidate;
++      void *mapped = mmap(requested, map_size, prot,
++                          flags | MAP_FIXED_NOREPLACE, fd, offset);
++      if (mapped != MAP_FAILED) {
++         if (mapped != requested) {
++            /* An old kernel silently ignoring MAP_FIXED_NOREPLACE is unsafe. */
++            munmap(mapped, map_size);
++            errno = ENOTSUP;
++            return MAP_FAILED;
++         }
++         return mapped;
++      }
++
++      if (errno != EEXIST)
++         return MAP_FAILED;
++
++      if (candidate > UINTPTR_MAX - alignment)
++         break;
++      candidate += alignment;
++   }
++
++   errno = ENOSPC;
++   return MAP_FAILED;
++}
++
++int
++npt_lowva_unmap(void *addr, size_t size)
++{
++   long page_long = sysconf(_SC_PAGESIZE);
++   size_t map_size;
++
++   if (page_long <= 0) {
++      errno = ENOSYS;
++      return -1;
++   }
++   if (round_up_size(size, (size_t)page_long, &map_size) != 0)
++      return -1;
++   return munmap(addr, map_size);
++}
++
++void *
++npt_unix_map_fd(enum npt_unix_mapping_policy policy, size_t size,
++                int fd, off_t offset)
++{
++   switch (policy) {
++   case NPT_UNIX_MAPPING_NATIVE:
++      return mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, offset);
++   case NPT_UNIX_MAPPING_PE32_LOWVA:
++      return npt_lowva_map_fd(npt_lowva_default_range(), size,
++                              NPT_LOWVA_DEFAULT_ALIGNMENT,
++                              PROT_READ | PROT_WRITE, MAP_SHARED, fd, offset);
++   default:
++      errno = EINVAL;
++      return MAP_FAILED;
++   }
++}
+diff --git a/src/virtio/neptune/nptunix/npt_unix_lowva.h b/src/virtio/neptune/nptunix/npt_unix_lowva.h
+new file mode 100644
+index 00000000000..2dfc42a9026
+--- /dev/null
++++ b/src/virtio/neptune/nptunix/npt_unix_lowva.h
+@@ -0,0 +1,39 @@
++/*
++ * Copyright 2026 Turing Software LLC
++ * SPDX-License-Identifier: MIT
++ */
++#ifndef NPT_UNIX_LOWVA_H
++#define NPT_UNIX_LOWVA_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <sys/types.h>
++
++#include "npt_unix_internal.h"
++
++/*
++ * The pinned AArch64 Wine runtime leaves this interval available to foreign
++ * PE32-visible native mappings.  MAP_FIXED_NOREPLACE keeps Wine/FEX mappings
++ * authoritative and skips any occupied 64 KiB slot without replacing it.
++ */
++#define NPT_LOWVA_DEFAULT_BEGIN UINT64_C(0x68000000)
++#define NPT_LOWVA_DEFAULT_END UINT64_C(0x7f000000)
++#define NPT_LOWVA_DEFAULT_ALIGNMENT ((size_t)65536)
++
++struct npt_lowva_range {
++   uintptr_t begin;
++   uintptr_t end; /* exclusive */
++};
++
++struct npt_lowva_range npt_lowva_default_range(void);
++void *npt_lowva_map_fd(struct npt_lowva_range range, size_t size,
++                       size_t alignment, int prot, int flags, int fd,
++                       off_t offset);
++int npt_lowva_unmap(void *addr, size_t size);
++
++/* Shared mapping primitive used by both generic mmap and virtgpu resource map. */
++void *npt_unix_map_fd(enum npt_unix_mapping_policy policy, size_t size,
++                      int fd, off_t offset);
++
++#endif /* NPT_UNIX_LOWVA_H */
+diff --git a/src/virtio/neptune/nptunix/npt_unix_virtgpu.c b/src/virtio/neptune/nptunix/npt_unix_virtgpu.c
+index 283be1f9276..3a7f0d4d035 100644
+--- a/src/virtio/neptune/nptunix/npt_unix_virtgpu.c
++++ b/src/virtio/neptune/nptunix/npt_unix_virtgpu.c
+@@ -17,6 +17,7 @@
+ #include "drm-uapi/virtgpu_drm.h"
+ 
+ #include "npt_unix_internal.h"
++#include "npt_unix_lowva.h"
+ #include "npt_unixlib.h"
+ 
+ NTSTATUS npt_do_virtgpu_open(void *args)
+@@ -103,7 +104,7 @@ NTSTATUS npt_do_virtgpu_create_blob(void *args)
+    return STATUS_SUCCESS;
+ }
+ 
+-NTSTATUS npt_do_virtgpu_map(void *args)
++NTSTATUS npt_do_virtgpu_map_policy(void *args, enum npt_unix_mapping_policy policy)
+ {
+    struct npt_unix_virtgpu_map_params *p = args;
+    p->result_ptr = NULL;
+@@ -111,9 +112,10 @@ NTSTATUS npt_do_virtgpu_map(void *args)
+    struct drm_virtgpu_map mp = { .handle = p->gem_handle };
+    if (drmIoctl(p->fd, DRM_IOCTL_VIRTGPU_MAP, &mp))
+       return STATUS_SUCCESS;
++   if (mp.offset > INT64_MAX)
++      return STATUS_SUCCESS;
+ 
+-   void *ptr = mmap(NULL, p->size, PROT_READ | PROT_WRITE,
+-                    MAP_SHARED, p->fd, mp.offset);
++   void *ptr = npt_unix_map_fd(policy, p->size, p->fd, (off_t)mp.offset);
+    if (ptr == MAP_FAILED)
+       return STATUS_SUCCESS;
+ 
+@@ -121,6 +123,11 @@ NTSTATUS npt_do_virtgpu_map(void *args)
+    return STATUS_SUCCESS;
+ }
+ 
++NTSTATUS npt_do_virtgpu_map(void *args)
++{
++   return npt_do_virtgpu_map_policy(args, NPT_UNIX_MAPPING_NATIVE);
++}
++
+ NTSTATUS npt_do_virtgpu_execbuffer(void *args)
+ {
+    struct npt_unix_virtgpu_execbuffer_params *p = args;
+diff --git a/src/virtio/neptune/nptunix/npt_unix_wow64.c b/src/virtio/neptune/nptunix/npt_unix_wow64.c
+index eafabc21657..fa523b41b5b 100644
+--- a/src/virtio/neptune/nptunix/npt_unix_wow64.c
++++ b/src/virtio/neptune/nptunix/npt_unix_wow64.c
+@@ -154,7 +154,7 @@ wow64_npt_do_mmap(void *args)
+       .fd = p32->fd,
+       .result_ptr = NULL,
+    };
+-   NTSTATUS status = npt_do_mmap(&p);
++   NTSTATUS status = npt_do_mmap_policy(&p, NPT_UNIX_MAPPING_PE32_LOWVA);
+    if (status)
+       return status;
+    status = npt_native_ptr_to_ptr32(&p32->result_ptr, p.result_ptr);
+@@ -368,7 +368,7 @@ wow64_npt_do_virtgpu_map(void *args)
+       .size = p32->size,
+       .result_ptr = NULL,
+    };
+-   NTSTATUS status = npt_do_virtgpu_map(&p);
++   NTSTATUS status = npt_do_virtgpu_map_policy(&p, NPT_UNIX_MAPPING_PE32_LOWVA);
+    if (status)
+       return status;
+    status = npt_native_ptr_to_ptr32(&p32->result_ptr, p.result_ptr);

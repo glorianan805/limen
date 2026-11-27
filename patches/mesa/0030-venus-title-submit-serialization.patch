@@ -1,0 +1,92 @@
+Limen compatibility workaround: serialize Detroit's overlapping submissions.
+Base: Mesa 7b5c29eef7a7508d368153b5cc187ac9f73e5f7b plus Venus patches 0011-0029.
+Upstream checked 2026-10-28: !45036 supersedes !45030's sync-count changes;
+we already carry it. Recent !45415/!45503 fixes do not serialize queue access.
+Review: https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45030
+
+Detroit under this Proton/FEX stack overlaps submissions from three native
+threads on the same VkQueue. This violates external queue synchronization;
+the source of the Windows locking failure is not yet isolated. Instrumentation
+proves queue->storage changes after init_syncs and before signal_syncs, replacing
+a valid renderer-sync pointer with 0x4. The resulting fault is virtgpu_submit's
+syncobj_handle dereference, on both host drivers.
+
+Opt in from title policy, not the VMM. Serialize the low-level submit transaction
+so its scratch storage and ring/virtqueue sequence bookkeeping stay together.
+WSI flush remains outside this lock, and a fence's GPU wait remains outside it.
+This is a local compatibility workaround, not an upstream queue API change.
+Assisted-by: LLM
+
+--- a/src/virtio/vulkan/vn_queue.h
++++ b/src/virtio/vulkan/vn_queue.h
+@@ -58,6 +58,10 @@ struct vn_queue {
+    /* for vn_queue_submission storage */
+    struct vn_cached_storage storage;
+ 
++   /* Opt-in compatibility for callers with broken external submit locking. */
++   bool limen_serialize_submits;
++   simple_mtx_t limen_submit_mutex;
++
+    /* for async queue present */
+    struct {
+       /* Protects VkQueue host access except async present states. */
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -48,6 +48,8 @@ vn_queue_fini(struct vn_queue *queue)
+       vn_DestroyFence(dev_handle, queue->wait_fence, NULL);
+    }
+    vn_cached_storage_fini(&queue->storage);
++   if (queue->limen_serialize_submits)
++      simple_mtx_destroy(&queue->limen_submit_mutex);
+    vn_queue_base_fini(&queue->base);
+ }
+ 
+@@ -68,6 +70,11 @@ vn_queue_init(struct vn_device *dev,
+    queue->index = array_index;
+ 
+    vn_cached_storage_init(&queue->storage, &dev->base.vk.alloc);
++   queue->limen_serialize_submits =
++      debug_get_bool_option("VN_LIMEN_SERIALIZE_SUBMITS", false);
++   if (queue->limen_serialize_submits)
++      simple_mtx_init(&queue->limen_submit_mutex, mtx_plain);
++
+ 
+    if (dev->physical_device->emulate_second_queue ==
+           queue_info->queueFamilyIndex &&
+@@ -88,6 +95,8 @@ vn_queue_init(struct vn_device *dev,
+    const int ring_idx = vn_instance_acquire_ring_idx(dev->instance);
+    if (ring_idx < 0) {
+       vn_cached_storage_fini(&queue->storage);
++      if (queue->limen_serialize_submits)
++         simple_mtx_destroy(&queue->limen_submit_mutex);
+       vn_queue_base_fini(&queue->base);
+       vn_log(dev->instance, "failed binding VkQueue to renderer timeline");
+       return VK_ERROR_INITIALIZATION_FAILED;
+--- a/src/virtio/vulkan/vn_queue.c
++++ b/src/virtio/vulkan/vn_queue.c
+@@ -1264,9 +1264,15 @@ vn_queue_submit(struct vn_queue_submission *submit)
+ 
+    if (p_atomic_read(&dev->limen_status_lost))
+       return vn_error(dev->instance, VK_ERROR_DEVICE_LOST);
++   if (queue->limen_serialize_submits)
++      simple_mtx_lock(&queue->limen_submit_mutex);
++
+    result = vn_queue_submission_prepare_submit(submit);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      if (queue->limen_serialize_submits)
++         simple_mtx_unlock(&queue->limen_submit_mutex);
+       return vn_error(dev->instance, result);
++   }
+ 
+    result = vn_queue_submission_do_submit(submit);
+    if (result != VK_SUCCESS)
+@@ -1280,6 +1286,8 @@ vn_queue_submit(struct vn_queue_submission *submit)
+ 
+ out_cleanup:
+    vn_queue_submission_cleanup(submit);
++   if (queue->limen_serialize_submits)
++      simple_mtx_unlock(&queue->limen_submit_mutex);
+    return vn_result(dev->instance, result);
+ }
+ 

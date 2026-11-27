@@ -1,0 +1,15 @@
+#!/bin/sh
+# Run on native x64 Linux, pass data to ARM64 assembly without emulation.
+set -eu
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+test "$(uname -m)" = x86_64
+output="$project_dir/build/runtime/x86-rootfs"
+mkdir -p "$output"
+image=limen-release-x86-rootfs
+docker build --platform linux/amd64 --tag "$image" \
+    --file "$project_dir/tools/runtime-x86_64.Dockerfile" "$project_dir/tools"
+container=$(docker create --platform linux/amd64 "$image" /bin/true)
+trap 'docker rm "$container" >/dev/null' EXIT HUP INT TERM
+docker export --output "$output/rootfs.tar" "$container"
+docker run --rm --platform linux/amd64 "$image" dpkg-query -W '-f=${Package}\t${Version}\n' \
+    | LC_ALL=C sort > "$output/packages.lock"

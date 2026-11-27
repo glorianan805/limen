@@ -1,0 +1,15 @@
+Tracks-upstream: none (Limen local integration patch)
+
+diff --git a/src/proxy/proxy_socket.c b/src/proxy/proxy_socket.c
+--- a/src/proxy/proxy_socket.c
++++ b/src/proxy/proxy_socket.c
+@@ -74,6 +74,9 @@ proxy_socket_is_connected(const struct proxy_socket *socket)
+ {
+    struct pollfd poll_fd = {
+       .fd = socket->fd,
++      /* Darwin reports a stream peer's write shutdown as readable EOF.
++       * Request readability so the non-consuming peek below can see it. */
++      .events = POLLIN,
+    };
+ 
+    while (true) {

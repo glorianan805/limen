@@ -1,0 +1,26 @@
+Subject: [PATCH] venus: publish per-instance compilation policy before host creation
+
+Local Limen data-only control bridge. The application name comes from the
+actual VkApplicationInfo, so native Vulkan and translated APIs use the same
+policy mechanism. No Vulkan application metadata is rewritten.
+Assisted-by: LLM
+
+--- a/src/virtio/vulkan/vn_instance.c
++++ b/src/virtio/vulkan/vn_instance.c
+@@ -6,3 +6,5 @@
+ #include "vn_instance.h"
++#define LIMEN_COMPILATION_POLICY_GUEST
++#include "limen_compilation_policy.h"
+ 
+ #include "vn_drirc.h"
+@@ -264,4 +266,10 @@
+    vn_env_init();
+ 
++   const char *policy_app = pCreateInfo->pApplicationInfo &&
++      pCreateInfo->pApplicationInfo->pApplicationName ?
++      pCreateInfo->pApplicationInfo->pApplicationName : "unknown";
++   if (!limen_publish_compilation_policy(policy_app))
++      return VK_ERROR_INITIALIZATION_FAILED;
++
+    instance = vk_zalloc(alloc, sizeof(*instance), VN_DEFAULT_ALIGN,
+                         VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);

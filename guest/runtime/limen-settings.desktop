@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Settings
+Comment=Sound, brightness, network, and power
+Exec=/usr/local/bin/limen-quick-settings --window
+Icon=preferences-system
+Terminal=false
+Categories=Settings;

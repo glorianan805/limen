@@ -1,0 +1,20 @@
+--- a/lib/PositionManager.vala
++++ b/lib/PositionManager.vala
+@@ -594,6 +594,8 @@
+ 			Logger.verbose ("PositionManager.update_regions ()");
+ 			
+ 			var old_region = static_dock_region;
++			var old_win_x = win_x;
++			var old_win_y = win_y;
+ 			
+ 			// width of the items-area of the dock
+ 			items_width = controller.VisibleItems.size * (ItemPadding + IconSize);
+@@ -658,6 +660,8 @@
+ 			update_dock_position ();
+ 			
+ 			if (!screen_is_composited
++				|| old_win_x != win_x
++				|| old_win_y != win_y
+ 				|| old_region.x != static_dock_region.x
+ 				|| old_region.y != static_dock_region.y
+ 				|| old_region.width != static_dock_region.width

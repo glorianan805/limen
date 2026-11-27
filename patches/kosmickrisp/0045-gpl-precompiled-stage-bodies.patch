@@ -1,0 +1,671 @@
+Reference-commit: 22055a2fcd8e2dd1d57dcfa0c56c632f6fea868a
+
+Assisted-by: LLM
+
+Rebased 2026-10-18 alongside fxgl/steamac sparse series (see comparison report).
+
+diff --git a/src/compiler/nir/nir_divergence_analysis.c b/src/compiler/nir/nir_divergence_analysis.c
+index ee14c084..803a2789 100644
+--- a/src/compiler/nir/nir_divergence_analysis.c
++++ b/src/compiler/nir/nir_divergence_analysis.c
+@@ -982,6 +982,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
+    case nir_intrinsic_load_helper_invocation:
+    case nir_intrinsic_is_helper_invocation:
+    case nir_intrinsic_load_scratch:
++   case nir_intrinsic_load_gpl_output_kk:
+    case nir_intrinsic_load_scratch_nv:
+    case nir_intrinsic_load_scratch_intel:
+    case nir_intrinsic_deref_atomic:
+diff --git a/src/compiler/nir/nir_intrinsics.py b/src/compiler/nir/nir_intrinsics.py
+index e7fab53d..41909d16 100644
+--- a/src/compiler/nir/nir_intrinsics.py
++++ b/src/compiler/nir/nir_intrinsics.py
+@@ -3308,6 +3308,8 @@ intrinsic("load_packed_sample_location_pco", src_comp=[1], dest_comp=1, flags=[C
+ intrinsic("is_null_descriptor", src_comp=[-1], dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER], bit_sizes=[1])
+ 
+ # KosmicKrisp-specific intrinsics
++intrinsic("load_gpl_output_kk", dest_comp=0, indices=[BASE, DEST_TYPE],
++          flags=[CAN_ELIMINATE, CAN_REORDER], bit_sizes=[32])
+ 
+ # Represents a pointer to the start of an argument buffer at the
+ # given binding
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.h b/src/kosmickrisp/bridge/mtl_compiler.h
+index e15ceed5..d14d67ee 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.h
++++ b/src/kosmickrisp/bridge/mtl_compiler.h
+@@ -18,6 +18,14 @@ enum mtl_pixel_format;
+ /* Compiler */
+ mtl_compiler *mtl_new_compiler(mtl_device *device);
+ void mtl_flush_compiler_cache(mtl_compiler *compiler);
++void *mtl_new_gpl_binary(mtl_compiler *compiler, mtl_library *library);
++mtl_library *mtl_new_gpl_wrapper(mtl_compiler *compiler, const char *source,
++                                 enum mtl_language_version version);
++mtl_render_pipeline_state *mtl_new_gpl_pipeline(mtl_compiler *compiler,
++   mtl_render_pipeline_descriptor *descriptor, void *vertex, void *fragment,
++   uint32_t callbacks, void **tables);
++void mtl_set_gpl_table(mtl_argument_table *table, void *function_table,
++                       uint32_t binding);
+ 
+ /* Library */
+ mtl_library *
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index 82352f1f..c8bad151 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -38,6 +38,127 @@ mtl_new_compiler(mtl_device *device)
+ }
+ 
+ /* Library */
++static char gpl_wrapper_cache_key;
++
++mtl_library *
++mtl_new_gpl_wrapper(mtl_compiler *compiler, const char *source,
++                    enum mtl_language_version version)
++{
++   @autoreleasepool {
++      id comp = (id)compiler;
++      NSCache *cache;
++      @synchronized(comp) {
++         cache = objc_getAssociatedObject(comp, &gpl_wrapper_cache_key);
++         if (!cache) {
++            cache = [[[NSCache alloc] init] autorelease];
++            cache.totalCostLimit = 16 * 1024 * 1024;
++            cache.countLimit = 256;
++            objc_setAssociatedObject(comp, &gpl_wrapper_cache_key, cache, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++         }
++      }
++      NSString *key = [NSString stringWithFormat:@"%u:%s", version, source];
++      id<MTLLibrary> library = [cache objectForKey:key];
++      if (library) {
++         fprintf(stderr, "LIMEN_GPL:wrapper-library-hit=1\n");
++         return [library retain];
++      }
++      fprintf(stderr, "LIMEN_GPL:wrapper-source-request=1\n");
++      library = (id<MTLLibrary>)mtl_new_library(compiler, source, version,
++         MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++      if (library)
++         [cache setObject:library forKey:key cost:strlen(source)];
++      return library;
++   }
++}
++
++void *
++mtl_new_gpl_binary(mtl_compiler *compiler, mtl_library *library)
++{
++   @autoreleasepool {
++      MTL4BinaryFunctionDescriptor *desc = [[MTL4BinaryFunctionDescriptor new] autorelease];
++      desc.name = @"kk_gpl_body";
++      MTL4LibraryFunctionDescriptor *fn = [[MTL4LibraryFunctionDescriptor new] autorelease];
++      fn.library = (id<MTLLibrary>)library;
++      fn.name = desc.name;
++      if (![((id<MTLLibrary>)library).functionNames containsObject:fn.name]) {
++         fprintf(stderr, "LIMEN_GPL:body-function-absent=1\n");
++         return NULL;
++      }
++      desc.functionDescriptor = fn;
++      desc.options = MTL4BinaryFunctionOptionPipelineIndependent;
++      NSError *error = nil;
++      id<MTL4BinaryFunction> binary = limen_metal4_binary((id<MTL4Compiler>)compiler, desc, &error);
++      fprintf(stderr, "LIMEN_GPL:body-binary-request=1:success=%d:%s\n", binary != nil,
++              error ? error.localizedDescription.UTF8String : "ok");
++      return binary;
++   }
++}
++
++void
++mtl_set_gpl_table(mtl_argument_table *table, void *function_table, uint32_t binding)
++{
++   [(id<MTL4ArgumentTable>)table setResource:[(id<MTLVisibleFunctionTable>)function_table gpuResourceID]
++                            atBufferIndex:binding];
++}
++
++mtl_render_pipeline_state *
++mtl_new_gpl_pipeline(mtl_compiler *compiler,
++   mtl_render_pipeline_descriptor *descriptor, void *vertex, void *fragment,
++   uint32_t callbacks, void **tables)
++{
++   @autoreleasepool {
++      MTL4RenderPipelineDescriptor *desc = (MTL4RenderPipelineDescriptor *)descriptor;
++      MTL4RenderPipelineDynamicLinkingDescriptor *link =
++         [[MTL4RenderPipelineDynamicLinkingDescriptor new] autorelease];
++      link.vertexLinkingDescriptor.binaryLinkedFunctions = @[(id)vertex];
++      link.fragmentLinkingDescriptor.binaryLinkedFunctions = @[(id)fragment];
++      link.vertexLinkingDescriptor.maxCallStackDepth = 2;
++      link.fragmentLinkingDescriptor.maxCallStackDepth = 2;
++      if (callbacks) {
++         NSMutableArray *helpers = [NSMutableArray array];
++         for (unsigned i = 0; i < 8; i++) {
++            if (!(callbacks & (1u << i)))
++               continue;
++            MTL4LibraryFunctionDescriptor *fn = [[MTL4LibraryFunctionDescriptor new] autorelease];
++            fn.name = [NSString stringWithFormat:@"kk_gpl_interp%u", i];
++            fn.library = ((MTL4LibraryFunctionDescriptor *)desc.fragmentFunctionDescriptor).library;
++            [helpers addObject:fn];
++         }
++         desc.fragmentStaticLinkingDescriptor.functionDescriptors = helpers;
++      }
++      NSError *error = nil;
++      id<MTLRenderPipelineState> pso = limen_metal4_render_linked((id<MTL4Compiler>)compiler, desc, link, &error);
++      if (!pso) {
++         fprintf(stderr, "LIMEN_GPL:linked-pso-failed:%s\n", error.localizedDescription.UTF8String);
++         return nil;
++      }
++      MTLVisibleFunctionTableDescriptor *td = [MTLVisibleFunctionTableDescriptor visibleFunctionTableDescriptor];
++      td.functionCount = 1;
++      for (unsigned i = 0; i < (callbacks ? 10u : 2u); i++) {
++         if (i >= 2 && !(callbacks & (1u << (i - 2))))
++            continue;
++         MTLRenderStages stage = i == 0 ? MTLRenderStageVertex : MTLRenderStageFragment;
++         id<MTLVisibleFunctionTable> table = [pso newVisibleFunctionTableWithDescriptor:td stage:stage];
++         id<MTLFunctionHandle> handle = i < 2 ?
++            [pso functionHandleWithBinaryFunction:(id)(i ? fragment : vertex) stage:stage] :
++            [pso functionHandleWithName:[NSString stringWithFormat:@"kk_gpl_interp%u", i - 2] stage:stage];
++         if (!table || !handle) {
++            [table release];
++            for (unsigned j = 0; j < i; j++) {
++               [(id)tables[j] release];
++               tables[j] = NULL;
++            }
++            [pso release];
++            fprintf(stderr, "LIMEN_GPL:function-table-failed:index=%u\n", i);
++            return nil;
++         }
++         [table setFunction:handle atIndex:0];
++         tables[i] = table;
++      }
++      return pso;
++   }
++}
++
+ void
+ mtl_flush_compiler_cache(mtl_compiler *compiler)
+ {
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_compiler.c b/src/kosmickrisp/bridge/stubs/mtl_compiler.c
+index d008077d..3534da07 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_compiler.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_compiler.c
+@@ -16,6 +16,14 @@ mtl_new_compiler(mtl_device *device)
+ }
+ 
+ /* Library */
++mtl_library *mtl_new_gpl_wrapper(mtl_compiler *compiler, const char *source,
++   enum mtl_language_version version) { return NULL; }
++void *mtl_new_gpl_binary(mtl_compiler *compiler, mtl_library *library) { return NULL; }
++mtl_render_pipeline_state *mtl_new_gpl_pipeline(mtl_compiler *compiler,
++   mtl_render_pipeline_descriptor *descriptor, void *vertex, void *fragment,
++   uint32_t callbacks, void **tables) { return NULL; }
++void mtl_set_gpl_table(mtl_argument_table *table, void *function_table, uint32_t binding) {}
++
+ void
+ mtl_flush_compiler_cache(mtl_compiler *compiler)
+ {
+diff --git a/src/kosmickrisp/compiler/msl_iomap.c b/src/kosmickrisp/compiler/msl_iomap.c
+index ce94f816..117007c1 100644
+--- a/src/kosmickrisp/compiler/msl_iomap.c
++++ b/src/kosmickrisp/compiler/msl_iomap.c
+@@ -275,7 +275,7 @@ fs_input_no_interpolant(struct nir_to_msl_ctx *ctx, uint64_t location)
+ static void
+ fs_input_block(nir_shader *shader, struct nir_to_msl_ctx *ctx)
+ {
+-   P(ctx, "struct FragmentIn {\n");
++   P(ctx, "struct %s {\n", ctx->gpl_mode == MSL_GPL_BODY ? "GPLFragmentIn" : "FragmentIn");
+    ctx->indentlevel++;
+    u_foreach_bit64(location, shader->info.inputs_read) {
+       struct io_slot_info info = ctx->inputs_info[location];
+@@ -329,6 +329,12 @@ struct gather_ctx {
+    struct io_slot_info *output;
+ };
+ 
++void
++msl_emit_gpl_input_block(struct nir_to_msl_ctx *ctx, nir_shader *shader)
++{
++   fs_input_block(shader, ctx);
++}
++
+ static bool
+ msl_nir_gather_io_info(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
+ {
+diff --git a/src/kosmickrisp/compiler/msl_private.h b/src/kosmickrisp/compiler/msl_private.h
+index 75da6539..3d4d0063 100644
+--- a/src/kosmickrisp/compiler/msl_private.h
++++ b/src/kosmickrisp/compiler/msl_private.h
+@@ -25,6 +25,7 @@ struct nir_to_msl_ctx {
+    struct _mesa_string_buffer *text;
+    uint64_t disabled_workarounds;
+    bool uses_per_draw_data;
++   unsigned gpl_mode;
+    unsigned short indentlevel;
+    struct io_slot_info inputs_info[NUM_TOTAL_VARYING_SLOTS];
+    struct io_slot_info outputs_info[NUM_TOTAL_VARYING_SLOTS];
+@@ -61,6 +62,7 @@ const char *msl_bitcast_for_src(struct hash_table *types, nir_src *src);
+ void msl_src_as_const(struct nir_to_msl_ctx *ctx, nir_src *src);
+ 
+ void msl_emit_io_blocks(struct nir_to_msl_ctx *ctx, nir_shader *shader);
++void msl_emit_gpl_input_block(struct nir_to_msl_ctx *ctx, nir_shader *shader);
+ 
+ void msl_emit_output_var(struct nir_to_msl_ctx *ctx, nir_shader *shader);
+ 
+diff --git a/src/kosmickrisp/compiler/msl_type_inference.c b/src/kosmickrisp/compiler/msl_type_inference.c
+index 0f4c8d8d..23128aab 100644
+--- a/src/kosmickrisp/compiler/msl_type_inference.c
++++ b/src/kosmickrisp/compiler/msl_type_inference.c
+@@ -277,6 +277,7 @@ infer_types_from_intrinsic(struct hash_table *types, nir_intrinsic_instr *instr)
+ {
+    switch (instr->intrinsic) {
+    case nir_intrinsic_load_input:
++   case nir_intrinsic_load_gpl_output_kk:
+    case nir_intrinsic_load_interpolated_input:
+    case nir_intrinsic_load_output: {
+       ti_type ty = ti_type_from_nir(nir_intrinsic_dest_type(instr));
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+index 2504d484..6095d5d8 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -1184,7 +1184,11 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+     * it'll be called before that and map it to simd_is_helper_thread. */
+    case nir_intrinsic_load_helper_invocation:
+    case nir_intrinsic_is_helper_invocation:
+-      P(ctx, "simd_is_helper_thread();\n");
++      if (ctx->gpl_mode == MSL_GPL_BODY) {
++         P(ctx, "(simd_is_helper_thread() || gpl_out[%u].x != 0u);\n", NUM_TOTAL_VARYING_SLOTS - 1);
++      } else {
++         P(ctx, "simd_is_helper_thread();\n");
++      }
+       break;
+    case nir_intrinsic_ddx:
+    case nir_intrinsic_ddx_coarse:
+@@ -1230,8 +1234,32 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+       uint32_t component = nir_intrinsic_component(instr);
+       uint32_t location = io.location + idx;
+ 
++      bool callback = ctx->gpl_mode == MSL_GPL_BODY &&
++                      ctx->inputs_info[location].uses_interpolant;
++      if (callback) {
++         struct io_slot_info *slot = &ctx->inputs_info[location];
++         unsigned cb = 2 * (slot->num_components - 1) +
++                       (slot->interpolation == INTERP_MODE_NOPERSPECTIVE);
++         P(ctx, "gpl_cb%u[0](", cb);
++      }
+       msl_input_name(ctx, location, component);
+-      if (ctx->inputs_info[location].uses_interpolant)
++      if (callback) {
++         nir_intrinsic_instr *interp = nir_src_as_intrinsic(instr->src[0]);
++         unsigned mode = interp->intrinsic == nir_intrinsic_load_barycentric_at_offset ? 0 :
++                         interp->intrinsic == nir_intrinsic_load_barycentric_at_sample ? 1 :
++                         interp->intrinsic == nir_intrinsic_load_barycentric_centroid ? 2 : 3;
++         P(ctx, ", ");
++         if (mode == 0)
++            src_to_msl(ctx, &interp->src[0]);
++         else
++            P(ctx, "float2(0)");
++         P(ctx, ", %u, ", mode);
++         if (mode == 1)
++            src_to_msl(ctx, &interp->src[0]);
++         else
++            P(ctx, "0u");
++         P(ctx, ")");
++      } else if (ctx->inputs_info[location].uses_interpolant)
+          msl_interpolant_method(ctx, &instr->src[0u]);
+       if (instr->num_components < msl_input_num_components(ctx, location)) {
+          P(ctx, ".");
+@@ -1247,6 +1275,16 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+       uint32_t component = nir_intrinsic_component(instr);
+       uint32_t location = io.location + idx;
+ 
++      if (ctx->gpl_mode == MSL_GPL_BODY &&
++          ctx->shader->info.stage == MESA_SHADER_VERTEX) {
++         P(ctx, "as_type<%s>(gpl_in[%u]", msl_type_for_def(ctx->types, &instr->def),
++           location - VERT_ATTRIB_GENERIC0);
++         P(ctx, ".");
++         for (unsigned i = 0; i < instr->num_components; i++)
++            P(ctx, "%c", "xyzw"[component + i]);
++         P(ctx, ");\n");
++         break;
++      }
+       msl_input_name(ctx, location, component);
+       if (instr->num_components < msl_input_num_components(ctx, location)) {
+          P(ctx, ".");
+@@ -1303,6 +1341,27 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+       uint32_t dst_num_components = msl_output_num_components(ctx, location);
+       uint32_t num_components = instr->num_components;
+ 
++      if (ctx->gpl_mode == MSL_GPL_BODY || ctx->gpl_mode == MSL_GPL_FETCH) {
++         if (ctx->gpl_mode == MSL_GPL_BODY && ctx->shader->info.stage == MESA_SHADER_FRAGMENT &&
++             io.dual_source_blend_index)
++            location += 64;
++         P(ctx, "gpl_out[%u].", location);
++         for (unsigned i = 0; i < num_components; i++)
++            if (write_mask & BITFIELD_BIT(i))
++               P(ctx, "%c", "xyzw"[component + i]);
++         P(ctx, " = as_type<%s>(", msl_uint_type(32, num_components));
++         src_to_msl(ctx, &instr->src[0]);
++         P(ctx, ")");
++         if (num_components > 1) {
++            P(ctx, ".");
++            for (unsigned i = 0; i < num_components; i++)
++               if (write_mask & BITFIELD_BIT(i))
++                  P(ctx, "%c", "xyzw"[i]);
++         }
++         P(ctx, ";\n");
++         break;
++      }
++
+       msl_output_name(ctx, location, component, false);
+       if (dst_num_components > 1u) {
+          P(ctx, ".");
+@@ -1321,6 +1380,14 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+       P(ctx, ";\n");
+       break;
+    }
++   case nir_intrinsic_load_gpl_output_kk: {
++      P(ctx, "as_type<%s>(gpl_out[%u].", msl_type_for_def(ctx->types, &instr->def),
++        nir_intrinsic_base(instr));
++      for (unsigned i = 0; i < instr->num_components; i++)
++         P(ctx, "%c", "xyzw"[i]);
++      P(ctx, ");\n");
++      break;
++   }
+    case nir_intrinsic_load_push_constant: {
+       const char *ty = msl_type_for_def(ctx->types, &instr->def);
+       assert(nir_intrinsic_base(instr) == 0);
+@@ -1481,27 +1548,36 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+       break;
+    }
+    case nir_intrinsic_demote:
++      if (ctx->gpl_mode == MSL_GPL_BODY)
++         P_IND(ctx, "gpl_out[%u].x = 1u;\n", NUM_TOTAL_VARYING_SLOTS - 1);
+       P_IND(ctx, "discard_fragment();\n");
+       break;
+    case nir_intrinsic_demote_if:
+       P_IND(ctx, "if (")
+       src_to_msl(ctx, &instr->src[0]);
+-      P(ctx, ")\n");
++      P(ctx, ") {\n");
+       ctx->indentlevel++;
++      if (ctx->gpl_mode == MSL_GPL_BODY)
++         P_IND(ctx, "gpl_out[%u].x = 1u;\n", NUM_TOTAL_VARYING_SLOTS - 1);
+       P_IND(ctx, "discard_fragment();\n");
+       ctx->indentlevel--;
++      P_IND(ctx, "}\n");
+       break;
+    case nir_intrinsic_terminate:
++      if (ctx->gpl_mode == MSL_GPL_BODY)
++         P_IND(ctx, "gpl_out[%u].x = 1u;\n", NUM_TOTAL_VARYING_SLOTS - 1);
+       P_IND(ctx, "discard_fragment();\n");
+-      P_IND(ctx, "return {};\n");
++      P_IND(ctx, "%s\n", ctx->gpl_mode == MSL_GPL_BODY ? "return;" : "return {};");
+       break;
+    case nir_intrinsic_terminate_if:
+       P_IND(ctx, "if (")
+       src_to_msl(ctx, &instr->src[0]);
+       P(ctx, ") {\n");
+       ctx->indentlevel++;
++      if (ctx->gpl_mode == MSL_GPL_BODY)
++         P_IND(ctx, "gpl_out[%u].x = 1u;\n", NUM_TOTAL_VARYING_SLOTS - 1);
+       P_IND(ctx, "discard_fragment();\n");
+-      P_IND(ctx, "return {};\n");
++      P_IND(ctx, "%s\n", ctx->gpl_mode == MSL_GPL_BODY ? "return;" : "return {};");
+       ctx->indentlevel--;
+       P_IND(ctx, "}\n");
+       break;
+@@ -2016,6 +2092,8 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+       nir_src *min_lod_clamp = nir_tex_get_src(tex, nir_tex_src_min_lod);
+       nir_src *offset = nir_tex_get_src(tex, nir_tex_src_offset);
+       nir_src *comparator = nir_tex_get_src(tex, nir_tex_src_comparator);
++      bool gpl_gradient = ctx->gpl_mode == MSL_GPL_BODY && !sparse &&
++         ctx->shader->info.stage == MESA_SHADER_FRAGMENT && !lod && !ddx && !comparator;
+       /* Metal samples the last level for LODs past it but reports residency
+        * of the level past it (NEAREST: the rounded LOD, LINEAR: both levels),
+        * which doesn't exist: not resident. Sparse samples keep the LOD at or
+@@ -2059,7 +2137,7 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+             P(ctx, ".%s",
+               tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ? "xyz" : "xy");
+          P(ctx, ")))");
+-      } else if (bias) {
++      } else if (bias && !gpl_gradient) {
+          P(ctx, ", bias(");
+          src_to_msl(ctx, bias);
+          P(ctx, ")");
+@@ -2083,6 +2161,23 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+          src_to_msl(ctx, ddy);
+          P(ctx, ")");
+       }
++      if (gpl_gradient) {
++         P(ctx, ", gradient%s(", texture_dim(tex->sampler_dim));
++         for (unsigned axis = 0; axis < 2; axis++) {
++            if (axis)
++               P(ctx, ", ");
++            P(ctx, "dfd%c(", axis ? 'y' : 'x');
++            texture_src_coord_swizzle(ctx, nir_tex_get_src(tex, nir_tex_src_coord),
++               tex->coord_components - tex->is_array, false, false);
++            P(ctx, ")");
++            if (bias) {
++               P(ctx, " * exp2(float(");
++               src_to_msl(ctx, bias);
++               P(ctx, "))");
++            }
++         }
++         P(ctx, ")");
++      }
+       if (min_lod_clamp) {
+          P(ctx, ", min_lod_clamp(");
+          if (sparse)
+@@ -2925,6 +3020,78 @@ msl_emit_constant_data(struct nir_to_msl_ctx *ctx, nir_shader *shader)
+    P(ctx, "};\n");
+ }
+ 
++static unsigned
++gpl_callbacks(struct nir_to_msl_ctx *ctx)
++{
++   unsigned mask = 0;
++   for (unsigned i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++)
++      if (ctx->inputs_info[i].uses_interpolant)
++         mask |= BITFIELD_BIT(2 * (ctx->inputs_info[i].num_components - 1) +
++                              (ctx->inputs_info[i].interpolation == INTERP_MODE_NOPERSPECTIVE));
++   return mask;
++}
++
++static void
++gpl_sysvals(struct nir_to_msl_ctx *ctx, nir_shader *shader, bool arguments)
++{
++   unsigned i;
++   BITSET_FOREACH_SET(i, shader->info.system_values_read, SYSTEM_VALUE_MAX) {
++      const char *decl = sysval_table[i];
++      assert(decl);
++      const char *end = strstr(decl, " [[");
++      assert(end);
++      const char *start = arguments ? strchr(decl, ' ') + 1 : decl;
++      P(ctx, "%.*s, ", (int)(end - start), start);
++   }
++}
++
++static void
++gpl_parameters(struct nir_to_msl_ctx *ctx, struct nir_to_msl_ctx *body,
++               bool arguments, bool fetch)
++{
++   nir_shader *nir = body->shader;
++   if (!fetch && nir->info.stage == MESA_SHADER_FRAGMENT)
++      P(ctx, "%s, ", arguments ? "gpl_body_in" : "GPLFragmentIn in");
++   if (!fetch && nir->info.stage == MESA_SHADER_VERTEX)
++      P(ctx, "%sgpl_in, ", arguments ? "" : "thread uint4 *");
++   P(ctx, "%sgpl_out, ", arguments ? "" : "thread uint4 *");
++   gpl_sysvals(ctx, nir, arguments);
++   P(ctx, "%sbuf0, %ssampler_table", arguments ? "" : "constant Buffer &",
++     arguments ? "" : "constant SamplerTable &");
++   if (body->uses_per_draw_data)
++      P(ctx, ", %sper_draw", arguments ? "" : "constant Buffer &");
++   if (!fetch && gpl_callbacks(body)) {
++      for (unsigned i = 0; i < 8; i++) {
++         if (!(gpl_callbacks(body) & BITFIELD_BIT(i)))
++            continue;
++         if (arguments)
++            P(ctx, ", gpl_cb%u", i)
++         else
++            P(ctx, ", GPLC%u gpl_cb%u", i, i)
++      }
++   }
++}
++
++static void
++gpl_callback_types(struct nir_to_msl_ctx *ctx, unsigned helpers)
++{
++   for (unsigned i = 0; i < 8; i++) {
++      const char *suffix = i / 2 ? (i / 2 == 1 ? "2" : i / 2 == 2 ? "3" : "4") : "";
++      P(ctx, "using GPLI%u = interpolant<float%s,interpolation::%s>;\n",
++        i, suffix, i % 2 ? "no_perspective" : "perspective");
++      P(ctx, "using GPLC%u = visible_function_table<float%s(GPLI%u,float2,uint,uint)>;\n",
++        i, suffix, i);
++      if (helpers & BITFIELD_BIT(i)) {
++         P(ctx, "[[visible]] float%s kk_gpl_interp%u(GPLI%u value,float2 offset,uint mode,uint sample) {\n",
++           suffix, i, i);
++         P(ctx, "if (mode==0) return value.interpolate_at_offset(offset + 0.5f);\n");
++         P(ctx, "if (mode==1) return value.interpolate_at_sample(sample);\n");
++         P(ctx, "if (mode==2) return value.interpolate_at_centroid();\n");
++         P(ctx, "return value.interpolate_at_center(); }\n");
++      }
++   }
++}
++
+ char *
+ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
+ {
+@@ -2937,10 +3104,26 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
+       .shader = shader,
+       .text = _mesa_string_buffer_create(options->mem_ctx, 1024),
+       .disabled_workarounds = options->disabled_workarounds,
++      .gpl_mode = options->gpl_mode,
+    };
+    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+    msl_gather_info(&ctx, options);
+-
++   struct nir_to_msl_ctx body = { .shader = options->gpl_body_nir,
++                                .text = ctx.text, .gpl_mode = MSL_GPL_BODY };
++   struct nir_to_msl_ctx fetch = { .shader = options->gpl_fetch_nir,
++                                 .text = ctx.text };
++   if (body.shader) {
++      msl_gather_info(&body, options);
++      for (unsigned i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++)
++         if (body.inputs_info[i].num_components)
++            ctx.inputs_info[i] = body.inputs_info[i];
++      shader->info.inputs_read |= body.shader->info.inputs_read;
++   }
++   if (fetch.shader)
++      msl_gather_info(&fetch, options);
++   ctx.uses_per_draw_data |= body.uses_per_draw_data || fetch.uses_per_draw_data;
++
++   if (options->gpl_mode != MSL_GPL_FETCH) {
+    P(&ctx, "// Generated by Mesa compiler\n");
+    if (shader->info.stage == MESA_SHADER_COMPUTE ||
+        shader->info.stage == MESA_SHADER_TESS_CTRL)
+@@ -2969,6 +3152,26 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
+    msl_emit_constant_data(&ctx, shader);
+ 
+    msl_emit_io_blocks(&ctx, shader);
++   if (body.shader && body.shader->info.stage == MESA_SHADER_FRAGMENT)
++      msl_emit_gpl_input_block(&body, body.shader);
++   }
++   struct nir_to_msl_ctx *signature = body.shader ? &body : &ctx;
++   if (gpl_callbacks(signature))
++      gpl_callback_types(&ctx, options->gpl_mode == MSL_GPL_WRAPPER ? gpl_callbacks(signature) : 0);
++   if (options->gpl_mode == MSL_GPL_WRAPPER) {
++      if (options->gpl_fetch)
++         P(&ctx, "%s\n", options->gpl_fetch);
++      P(&ctx, "using GPLBody = visible_function_table<void(");
++      gpl_parameters(&ctx, &body, false, false);
++      P(&ctx, ")>;\n");
++   }
++   bool callable = options->gpl_mode == MSL_GPL_BODY ||
++                   options->gpl_mode == MSL_GPL_FETCH;
++   if (callable) {
++      P(&ctx, "%s void %s(", options->gpl_mode == MSL_GPL_FETCH ? "static inline" : "[[visible]]",
++        options->gpl_mode == MSL_GPL_FETCH ? "kk_gpl_fetch" : "kk_gpl_body");
++      gpl_parameters(&ctx, &ctx, false, options->gpl_mode == MSL_GPL_FETCH);
++   } else {
+    if (shader->info.stage == MESA_SHADER_FRAGMENT &&
+        shader->info.fs.early_fragment_tests)
+       P(&ctx, "[[early_fragment_tests]]\n");
+@@ -2977,11 +3180,49 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
+    ctx.indentlevel++;
+    emit_sysvals(&ctx, shader);
+    emit_inputs(&ctx, shader);
++   if (options->gpl_mode == MSL_GPL_WRAPPER) {
++      P(&ctx, ", GPLBody gpl_bodies [[buffer(%u)]]", shader->info.stage == MESA_SHADER_VERTEX ? 3 : 4);
++      if (gpl_callbacks(&body)) {
++         for (unsigned i = 0; i < 8; i++)
++            if (gpl_callbacks(&body) & BITFIELD_BIT(i))
++               P(&ctx, ", GPLC%u gpl_cb%u [[buffer(%u)]]", i, i, i + 5);
++      }
++   }
+    ctx.indentlevel--;
++   }
+    P(&ctx, ")\n");
+    P(&ctx, "{\n");
+    ctx.indentlevel++;
+-   msl_emit_output_var(&ctx, shader);
++   if (!callable)
++      msl_emit_output_var(&ctx, shader);
++   if (options->gpl_mode == MSL_GPL_WRAPPER) {
++      P(&ctx, "uint4 gpl_in[%u] = {}; uint4 gpl_out[%u] = {};\n",
++        NUM_TOTAL_VARYING_SLOTS, NUM_TOTAL_VARYING_SLOTS);
++      if (fetch.shader) {
++         P(&ctx, "{ thread uint4 *gpl_out = gpl_in; kk_gpl_fetch(");
++         gpl_parameters(&ctx, &fetch, true, true);
++         P(&ctx, "); }\n");
++      }
++      if (body.shader->info.stage == MESA_SHADER_FRAGMENT) {
++         P(&ctx, "GPLFragmentIn gpl_body_in = {");
++         bool first = true;
++         u_foreach_bit64(location, body.shader->info.inputs_read) {
++            if (!first)
++               P(&ctx, ", ");
++            msl_input_name(&body, location, 0);
++            first = false;
++         }
++         P(&ctx, "};\n");
++      }
++      if (shader->info.stage == MESA_SHADER_FRAGMENT &&
++          BITSET_TEST(body.shader->info.system_values_read, SYSTEM_VALUE_SAMPLE_MASK_IN))
++         P(&ctx, "gl_SampleMask &= %uu;\n", options->gpl_sample_mask);
++      P(&ctx, "gpl_bodies[0](");
++      gpl_parameters(&ctx, &body, true, false);
++      P(&ctx, ");\n");
++      if (shader->info.stage == MESA_SHADER_FRAGMENT)
++         P(&ctx, "if (gpl_out[%u].x != 0u) discard_fragment();\n", NUM_TOTAL_VARYING_SLOTS - 1);
++   }
+    emit_local_vars(&ctx, shader);
+    predeclare_ssa_values(&ctx, impl);
+    if (shader->info.stage == MESA_SHADER_VERTEX) {
+@@ -3000,11 +3241,16 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
+    foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+       cf_node_to_metal(&ctx, node);
+    }
+-   emit_output_return(&ctx, shader);
++   if (!callable)
++      emit_output_return(&ctx, shader);
+    ctx.indentlevel--;
+    P(&ctx, "}\n");
+    char *ret = ctx.text->buf;
+    _mesa_hash_table_destroy(ctx.types, NULL);
++   if (body.shader)
++      _mesa_hash_table_destroy(body.types, NULL);
++   if (fetch.shader)
++      _mesa_hash_table_destroy(fetch.types, NULL);
+    ralloc_steal(options->mem_ctx, ctx.text->buf);
+    ralloc_free(ctx.text);
+    return ret;
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.h b/src/kosmickrisp/compiler/nir_to_msl.h
+index 53da148a..7b13d291 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.h
++++ b/src/kosmickrisp/compiler/nir_to_msl.h
+@@ -26,6 +26,11 @@ struct vk_color_attachment_location_state;
+ struct nir_to_msl_options {
+    void *mem_ctx;
+    uint64_t disabled_workarounds;
++   enum { MSL_GPL_NONE, MSL_GPL_BODY, MSL_GPL_FETCH, MSL_GPL_WRAPPER } gpl_mode;
++   nir_shader *gpl_body_nir;
++   nir_shader *gpl_fetch_nir;
++   const char *gpl_fetch;
++   uint32_t gpl_sample_mask;
+ 
+    /* Required to correctly declare fragment outputs. Shader may contain
+     * shrinked writes which can lead to writting less components than the ones

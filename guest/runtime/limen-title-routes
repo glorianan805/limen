@@ -1,0 +1,591 @@
+#!/usr/bin/python3 -I
+"""Read a host route snapshot as data; never source host/user shell text."""
+import json
+from pathlib import Path
+import re
+import runpy
+import shlex
+import sys
+import hashlib
+import os
+import uuid
+import time
+
+KEYS = {'LIMEN_API_' + api + '_PROFILE' for api in
+        ('VULKAN', 'OPENGL', 'D3D8', 'D3D9', 'D3D10', 'D3D11', 'D3D12')}
+
+
+def player_frame_limiter(env):
+    # Keep in step with tools/vk-frame-limiter/frame-rate-env. An external
+    # cross-API limiter, including its zero/off, suppresses our defaults.
+    return ('MANGOHUD_FPS_LIMIT' in env or 'STRANGLE_FPS' in env or
+            any(item.startswith('fps_limit=') for item in env.get('MANGOHUD_CONFIG', '').split(',')))
+
+
+CMDLINE = Path('/proc/cmdline')
+
+
+def graphics_memory_mib(path=None):
+    """Settings > Graphics memory, passed by the host as a kernel argument.
+
+    Linux RAM and graphics memory share the Mac's unified memory; the Venus
+    driver already reduces its heaps to this value (Mesa patch 0035). DXGI's
+    adapter description gets the same figure. None: absent or malformed.
+    """
+    try:
+        text = (path or CMDLINE).read_text(errors='replace')
+    except OSError:
+        return None
+    for token in text.split():
+        if token.startswith('limen.graphics_memory_mib='):
+            value = token.partition('=')[2]
+            if value.isascii() and value.isdecimal() and 256 <= int(value) <= 1 << 20:
+                return int(value)
+            return None
+    return None
+
+
+def dxvk_config_keys(config, *, global_only=False):
+    # DXVK splits on every semicolon (even inside quotes), then reads an
+    # ASCII key and '='. Don't mistake mentions inside values/comments for keys.
+    keys = set()
+    for line in (config or '').split(';'):
+        # Section overrides are evaluated by DXVK separately for each child
+        # executable. They must not suppress defaults for unrelated children.
+        if global_only and line.lstrip(' \t\r').startswith('['):
+            break
+        if match := re.match(r'[ \t\r]*([A-Za-z0-9_.]+)[ \t\r]*=', line):
+            keys.add(match[1])
+    return keys
+
+
+def merge_dxvk_config(config, defaults):
+    """Fill missing keys, preserving player text and duplicate-key ordering.
+
+    Explicit environment entries win over title/global/boot defaults, including
+    an empty value for a key. An explicitly blank variable opts out of all
+    generated entries. Prepend defaults so user sections cannot disable them
+    and DXVK's last-assignment-wins rule still applies to the original text.
+    """
+    if config is not None and not config.strip():
+        return config
+    keys = dxvk_config_keys(config, global_only=True)
+    generated = '; '.join(f'{key} = {value}' for key, value in defaults.items() if key not in keys)
+    return generated + ('; ' if generated and config else '') + (config or '')
+
+
+def reported_gpu_config(ids):
+    if ids and not re.fullmatch(r'[0-9a-f]{4}:[0-9a-f]{4}', ids):
+        raise ValueError('invalid reported GPU identity')
+    config = os.environ.get('DXVK_CONFIG')
+    defaults = dict(zip(('dxgi.customVendorId', 'dxgi.customDeviceId'), ids.split(':'))) if ids else {}
+    merged = merge_dxvk_config(config, defaults)
+    if config is not None or defaults:
+        print('export DXVK_CONFIG=' + shlex.quote(merged))
+    # Don't claim the complete policy identity when the player owns either ID
+    # or explicitly disabled generated config. Steam logs their tuning variable.
+    if not (config is not None and not config.strip()) and not (
+            dxvk_config_keys(config) & {'dxgi.customVendorId', 'dxgi.customDeviceId'}):
+        print('notice_reported_gpu=' + shlex.quote(ids or 'actual'))
+
+
+def compatibility_exports(options):
+    if not isinstance(options, dict):
+        raise ValueError('host title compatibility options are not an object')
+    exports = {}
+    for key, value in options.items():
+        if key == 'reported-gpu':
+            identities = {
+                'actual': '', 'amd-rx-6800': '1002:73bf',
+                'nvidia-rtx-3070': '10de:2484', 'intel-arc-a770': '8086:56a0',
+            }
+            if not isinstance(value, str) or value not in identities:
+                raise ValueError('host title has an invalid reported GPU')
+            exports['LIMEN_TITLE_REPORTED_GPU'] = identities[value]
+        elif key == 'd3d12-shader-model-66':
+            if type(value) is not bool:
+                raise ValueError('host title has an invalid shader-model choice')
+            exports['LIMEN_TITLE_D3D12_SHADER_MODEL'] = '6_6' if value else ''
+        elif key == 'd3d12-claimed-feature-level':
+            if not isinstance(value, str) or value not in ('actual', '12_0', '12_1'):
+                raise ValueError('host title has an invalid claimed feature level')
+            exports['LIMEN_TITLE_D3D12_FEATURE_LEVEL'] = '' if value == 'actual' else value
+        else:
+            raise ValueError('host title has an unsupported compatibility option')
+    return exports
+
+
+def selection(path, app_id):
+    if re.fullmatch(r'exe-[0-9a-f]{64}', app_id):
+        pass
+    elif not app_id.isascii() or not app_id.isdecimal() or str(int(app_id)) != app_id or not 0 < int(app_id) <= 0xffffffff:
+        app_id = 'unknown'  # Steam shortcuts have no canonical store AppID.
+    try:
+        with Path(path).open('rb') as stream:
+            raw = stream.read(4 * 1024 * 1024 + 1)
+    except FileNotFoundError:
+        print(f'LIMEN_TITLE_ROUTE:app_id={app_id}:source=global:reason=no-host-snapshot', file=sys.stderr)
+        return {}
+    if len(raw) > 4 * 1024 * 1024:
+        raise ValueError('host title route snapshot exceeds 4 MiB')
+    snapshot = json.loads(raw)
+    if (not isinstance(snapshot, dict) or type(snapshot.get('schema_version')) is not int
+            or snapshot['schema_version'] not in (1, 2, 3) or not isinstance(snapshot.get('titles'), dict)):
+        raise ValueError('unsupported host title route snapshot')
+    title = snapshot['titles'].get(app_id)
+    if title is not None and (not isinstance(title, dict) or 'error' in title):
+        raise ValueError(f'saved title route is unavailable: {title.get("error", "invalid record") if isinstance(title, dict) else "invalid record"}')
+    profiles = snapshot.get('profiles') if title is None else title.get('profiles')
+    if not isinstance(profiles, dict) or set(profiles) != KEYS:
+        raise ValueError('host title route has incomplete API profiles')
+    for value in profiles.values():
+        if not isinstance(value, str) or not re.fullmatch('[a-z0-9-]*', value):
+            raise ValueError('host title route has an invalid graphics profile')
+    options = {} if title is None else title.get('compatibility_options', {})
+    if options and snapshot['schema_version'] < 2:
+        raise ValueError('title compatibility options require snapshot schema 2')
+    exports = {}
+    if snapshot['schema_version'] == 3:
+        generation = snapshot.get('generation')
+        lane = snapshot.get('lane')
+        if type(generation) is not int or not 0 < generation <= 0xffffffffffffffff:
+            raise ValueError('invalid host graphics policy generation')
+        if lane not in ('kosmickrisp', 'moltenvk'):
+            raise ValueError('invalid host graphics policy lane')
+        states = snapshot.get('route_states') if title is None else title.get('route_states')
+        if not isinstance(states, dict) or set(states) != KEYS:
+            raise ValueError('host graphics policy has incomplete route states')
+        for key, record in states.items():
+            if not isinstance(record, dict):
+                raise ValueError('invalid host API route state')
+            state = record.get('state')
+            if state not in ('selected', 'inherited', 'unsupported', 'unavailable'):
+                raise ValueError('unknown host API route state')
+            if bool(profiles[key]) != (state in ('selected', 'inherited')):
+                raise ValueError('host route state contradicts its profile')
+            reason = record.get('reason')
+            if state in ('unsupported', 'unavailable') and (not isinstance(reason, str) or not reason):
+                raise ValueError('unavailable host API has no reason')
+            exports[key.removesuffix('_PROFILE') + '_STATE'] = state
+            requested = record.get('requested')
+            if state in ('unsupported', 'unavailable') and isinstance(requested, str) and re.fullmatch(r'[a-z0-9-]{1,80}', requested):
+                exports[key.removesuffix('_PROFILE') + '_REQUESTED'] = requested
+            print('LIMEN_API_ROUTE:' + json.dumps(dict(
+                key=key, state=state, reason=reason, generation=generation)), file=sys.stderr)
+        global_options = snapshot.get('compatibility_options')
+        if not isinstance(global_options, dict) or not isinstance(options, dict):
+            raise ValueError('host graphics compatibility policy is not an object')
+        # Read globals and overrides from this same generation, including
+        # explicit actual/off values that clear an older boot-time spoof.
+        if set(global_options) != {
+                'reported-gpu', 'd3d12-shader-model-66', 'd3d12-claimed-feature-level'}:
+            raise ValueError('host graphics compatibility policy is incomplete')
+        compatibility_exports(global_options)
+        options = global_options | options
+        exports['LIMEN_VULKAN_LANE'] = lane
+        exports['LIMEN_GRAPHICS_POLICY_GENERATION'] = str(generation)
+    exports |= compatibility_exports(options)
+    policies = snapshot.get('presentation_apps', {})
+    if not isinstance(policies, dict) or len(policies) > 64:
+        raise ValueError('invalid presentation policy map')
+    for policy_id, policy in policies.items():
+        if (not isinstance(policy_id, str) or not re.fullmatch(r'[1-9][0-9]{0,9}', policy_id)
+                or int(policy_id) > 0xffffffff or not isinstance(policy, dict)
+                or set(policy) - {'present_wait', 'd3d12_overlap'}
+                or any(type(value) is not bool for value in policy.values())):
+            raise ValueError('invalid title presentation policy')
+    presentation_defaults = snapshot.get('presentation_defaults', {})
+    if (not isinstance(presentation_defaults, dict)
+            or set(presentation_defaults) - {'present_wait', 'd3d12_overlap'}
+            or any(type(value) is not bool for value in presentation_defaults.values())):
+        raise ValueError('invalid default presentation policy')
+    if 'presentation_apps' in snapshot or 'presentation_defaults' in snapshot:
+        policy = policies.get(app_id, presentation_defaults)
+        exports['LIMEN_VENUS_PRESENT_WAIT'] = 'true' if policy.get('present_wait', False) else 'false'
+        exports['LIMEN_VKD3D_OVERLAP'] = '1' if policy.get('d3d12_overlap', False) else '0'
+        if policy.get('present_wait', False) or policy.get('d3d12_overlap', False):
+            exports['VKD3D_SWAPCHAIN_LATENCY_FRAMES'] = '2'
+    # Settings > Frame rate: the display's refresh rate, or 0 for unlimited.
+    frame_limit = 0
+    if 'frame_rate_limit_hz' in snapshot:
+        frame_limit = snapshot['frame_rate_limit_hz']
+        if type(frame_limit) is not int or not 0 <= frame_limit <= 480:
+            raise ValueError('invalid frame rate limit')
+        exports['LIMEN_FRAME_RATE_LIMIT'] = str(frame_limit)
+    # Detroit overlaps native submissions to one VkQueue under Proton/FEX.
+    # Keep its scratch/sequence transaction together; don't affect other titles.
+    # See reports/20261028-guest-venus.md and Venus local patch 0030.
+    if app_id == '1224230':
+        exports['VN_LIMEN_SERIALIZE_SUBMITS'] = '1'
+    defaults = snapshot.get('compilation_defaults', {})
+    if not isinstance(defaults, dict):
+        raise ValueError('invalid compilation defaults')
+    faster = defaults.get('faster_shader_preparation', False) if title is None else title.get(
+        'faster_shader_preparation', defaults.get('faster_shader_preparation', False))
+    if type(faster) is not bool:
+        raise ValueError('invalid faster shader preparation choice')
+    if defaults or (title is not None and 'faster_shader_preparation' in title):
+        exports['LIMEN_FASTER_SHADER_PREPARATION'] = '1' if faster else '0'
+        exports['VN_LIMEN_PIPELINE_CREATE'] = 'tracked' if faster else 'sync'
+        # Scheduling choices don't invalidate compiled shaders or recordings.
+        exports['LIMEN_SHADER_PRECOMPILE'] = 'recorded' if faster else 'off'
+        exports['LIMEN_SHADER_PRECOMPILE_EXACT_ONLY'] = '1'
+    dxvk_defaults = {}
+    if frame_limit and not player_frame_limiter(os.environ):
+        # DXVK's own limiter spaces frames without vsync's queueing delay.
+        # This DXVK reads it only from config, not DXVK_FRAME_RATE.
+        dxvk_defaults['dxgi.maxFrameRate'] = str(frame_limit)
+        dxvk_defaults['d3d9.maxFrameRate'] = str(frame_limit)
+    if (budget := graphics_memory_mib()) is not None:
+        # DXVK reads these in MB. A player's own keys win (merge below).
+        dxvk_defaults['dxgi.maxDeviceMemory'] = str(budget)
+        dxvk_defaults['dxgi.maxSharedMemory'] = str(budget)
+    compute = None if title is None else title.get('compute_at_load')
+    if defaults or (title is not None and 'faster_shader_preparation' in title):
+        compute = faster
+    if compute is not None:
+        if type(compute) is not bool:
+            raise ValueError('invalid compute at load choice')
+        dxvk_defaults['dxvk.enableComputePipelineLibrary'] = 'True' if compute else 'False'
+        exports['LIMEN_COMPUTE_AT_LOAD'] = '1' if compute else '0'
+    background = False if title is None else title.get('background_shaders', False)
+    if type(background) is not bool:
+        raise ValueError('invalid background shader preparation choice')
+    mode = ('on' if background else 'off') if title is None else title.get(
+        'background_shader_mode', 'on' if background else 'off')
+    if mode not in ('off', 'on', 'auto'):
+        raise ValueError('invalid background shader mode')
+    background_mode = mode
+    if snapshot['schema_version'] == 3:
+        # DXVK reads DXVK_CONFIG, not the historical diagnostic flag below.
+        # Explicit player keys win; policy fills only missing keys.
+        value = {'on': 'True', 'off': 'False', 'auto': 'Auto'}[mode]
+        dxvk_defaults['dxvk.enableGraphicsPipelineLibrary'] = value
+        exports['DXVK_ENABLE_GRAPHICS_PIPELINE_LIBRARY'] = '0' if mode == 'off' else '1'
+        exports['LIMEN_BACKGROUND_SHADER_PREPARATION'] = '0' if mode == 'off' else '1'
+        exports['LIMEN_BACKGROUND_SHADER_MODE'] = mode
+    if dxvk_defaults:
+        exports['DXVK_CONFIG'] = merge_dxvk_config(os.environ.get('DXVK_CONFIG'), dxvk_defaults)
+    cold = defaults.get('cold_draws', {}) if title is None else title.get('cold_draws', defaults.get('cold_draws', {}))
+    if cold is None:
+        cold = defaults.get('cold_draws', {})
+    if app_id == '230410' and defaults.get('warframe_skip_occlusion') and (title is None or 'cold_draws' not in title):
+        cold = dict(cold, skip_occlusion=True)
+    if not isinstance(cold, dict):
+        raise ValueError('invalid cold-scene effects policy')
+    mode = cold.get('mode', 'off')
+    wait = cold.get('wait_ms', 10)
+    protect = cold.get('repeated_targets_only', False)
+    occlusion = cold.get('skip_occlusion', False)
+    if (mode not in ('off', 'skip-until-ready', 'bounded') or type(wait) is not int
+            or not 0 <= wait <= 100 or type(protect) is not bool
+            or type(occlusion) is not bool):
+        raise ValueError('invalid cold-scene effects choice')
+    if snapshot['schema_version'] == 3 or cold:
+        exports['VN_LIMEN_DRAW_SKIP'] = '1' if mode != 'off' else '0'
+        exports['LIMEN_COLD_DRAW_MODE'] = mode
+        exports['LIMEN_COLD_DRAW_WAIT_MS'] = str(wait)
+        exports['LIMEN_COLD_DRAW_MIN_FRAMES'] = '2' if protect else '0'
+        exports['LIMEN_COLD_DRAW_SKIP_OCCLUSION'] = '1' if occlusion else '0'
+        if mode != 'off':
+            exports['VN_LIMEN_PIPELINE_CREATE'] = 'tracked'
+            exports['VN_LIMEN_PIPELINE_STATUS'] = '1'
+    if defaults or 'LIMEN_FASTER_SHADER_PREPARATION' in exports:
+        # Normal play keeps one warm title/lane cache. Only an explicit
+        # measurement harness gets independent, initially cold A/B arms.
+        arm = 'fast-' + str(int(faster)) + '-draw-' + mode + '-gpl-' + background_mode
+        # A replay is a child of the app launcher and inherits its selected
+        # arm. Retain the original base so replay and game don't nest arms.
+        cache_base = os.environ.get('LIMEN_COMPILE_CACHE_BASE') or os.environ.get(
+            'XDG_CACHE_HOME', str(Path.home()/'.cache'))
+        exports['LIMEN_COMPILE_CACHE_BASE'] = cache_base
+        exports['XDG_CACHE_HOME'] = (str(Path(cache_base) / 'limen-measurement-arms' / arm)
+                                     if os.environ.get('LIMEN_COMPILE_CACHE_ISOLATED') == '1'
+                                     else cache_base)
+        if faster:
+            exports['LIMEN_SHADER_CAPTURE_APPLICATION'] = '*'
+    acknowledgements = {} if title is None else title.get('acknowledged_routes', {})
+    if not isinstance(acknowledgements, dict):
+        raise ValueError('invalid remembered graphics answers')
+    for api, profile in acknowledgements.items():
+        key = 'LIMEN_API_' + api.upper() + '_PROFILE'
+        if key not in KEYS or not isinstance(profile, str):
+            raise ValueError('invalid remembered graphics answer')
+        requested = states[key].get('requested') if snapshot['schema_version'] == 3 else profiles[key]
+        if requested == profile:
+            exports['LIMEN_ACK_' + api.upper()] = profiles[key] or profile
+            if api in ('d3d10', 'd3d11'):
+                exports['LIMEN_ROUTE_KEEP_' + api.upper()] = '1'
+    print(f'LIMEN_TITLE_ROUTE:app_id={app_id}:source={"title" if title is not None else "global"}', file=sys.stderr)
+    return profiles | exports
+
+
+def identity(program, app_id):
+    if re.fullmatch(r'[1-9][0-9]{0,9}', app_id) and int(app_id) <= 0xffffffff:
+        return 'steam-' + app_id
+    # Path identity survives binary updates; different installations stay separate.
+    return 'exe-' + hashlib.sha256(os.fsencode(str(Path(program).resolve()))).hexdigest()
+
+
+def rejection_environment(program, app_id):
+    """Attach a before-Wine failure to the same title as a successful launch."""
+    env = dict(os.environ)
+    env['LIMEN_ROUTE_TITLE_ID'] = identity(program, app_id)
+    if not re.fullmatch(r'[0-9a-f]{32}', env.get('LIMEN_STEAM_ROUTE_NOTICE_ID', '')):
+        env['LIMEN_STEAM_ROUTE_NOTICE_ID'] = uuid.uuid4().hex
+    env['LIMEN_STEAM_ROUTE_NOTICE_APPID'] = app_id if re.fullmatch(r'[1-9][0-9]{0,9}', app_id) and int(app_id) <= 0xffffffff else '480'
+    env['LIMEN_STEAM_ROUTE_NOTICE_PROGRAM'] = ''.join(c for c in Path(program).name if c.isprintable())[:120]
+    return env
+
+
+def observe(program, title_id, share=Path('/mnt/mac/Shared/LimenControl')):
+    private_helper = Path(__file__).with_name('limen-app-discovery')
+    if private_helper.is_file():
+        try:
+            discovery = runpy.run_path(str(private_helper))
+            discovery['observe_program'](Path.home(), program, title_id,
+                                         os.environ.get('STEAM_COMPAT_DATA_PATH'))
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+            # Inventory bookkeeping must not turn a valid app launch into a
+            # graphics failure, including when its metadata store is full.
+            print('LIMEN_APP_OBSERVATION_UNAVAILABLE:' + type(error).__name__, file=sys.stderr)
+    if not share.is_dir():
+        return
+    apis = []  # Filled from per-launch loader decisions, not guessed from a file.
+    process_apis = []
+    directory = share / 'titles'
+    directory.mkdir(exist_ok=True)
+    destination = directory / (title_id + '.json')
+    name = Path(program).stem[:120]
+    name = ''.join(c for c in name if c.isprintable())
+    # Merge observed API hints, without claiming that static metadata proves use.
+    try:
+        previous = json.loads(destination.read_text())
+        apis = sorted(set(apis) | set(previous['apis']))
+        process_apis = previous.get('process_apis', [])[-16:]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    temporary = directory / ('.' + uuid.uuid4().hex)
+    temporary.write_text(json.dumps(dict(title_id=title_id, name=name, apis=apis, process_apis=process_apis)))
+    temporary.replace(destination)
+    try:
+        icon_helper = runpy.run_path(str(Path(__file__).with_name('limen-exe-icon')))
+        with Path(program).open('rb') as stream:
+            icon = icon_helper['pe_icon'](stream)
+        icons = share / 'title-icons'
+        icons.mkdir(exist_ok=True)
+        temporary = icons / ('.' + uuid.uuid4().hex)
+        temporary.write_bytes(icon)
+        temporary.replace(icons / (title_id + '.ico'))
+    except (OSError, ValueError, KeyError, IndexError):
+        pass  # A missing icon must never prevent a launch.
+
+
+def once(profiles, snapshot, title_id):
+    """An unchecked Remember box applies to exactly one launch, not the title."""
+    try:
+        path = Path(snapshot).parent / ('route-once-' + title_id + '.json')
+        raw = path.read_bytes()
+        if len(raw) > 4096:
+            raise ValueError('oversized one-launch choice')
+        choice = json.loads(raw)
+        if not re.fullmatch(r'[a-zA-Z0-9_.-]{1,80}', choice['token']):
+            raise ValueError('invalid one-launch token')
+        used = Path(os.environ.get('XDG_CACHE_HOME', str(Path.home() / '.cache'))) / 'limen/route-answers'
+        used.mkdir(parents=True, exist_ok=True)
+        marker = used / choice['token']
+        if marker.exists() or not time.time() <= choice['expires'] <= time.time() + 120:
+            return False
+        profile = choice['profile']
+        if not re.fullmatch(r'[a-z0-9-]{1,80}', profile):
+            raise ValueError('invalid one-launch profile')
+        marker.touch(exist_ok=False)
+        api = choice['api']
+        if 'LIMEN_API_' + api + '_PROFILE' not in KEYS:
+            raise ValueError('invalid one-launch API')
+        previous = profiles.get('LIMEN_API_' + api + '_PROFILE')
+        profiles['LIMEN_API_' + api + '_PROFILE'] = profile
+        profiles['LIMEN_API_' + api + '_STATE'] = 'selected'
+        if api in ('D3D10', 'D3D11') and previous == profile:
+            profiles['LIMEN_ROUTE_KEEP_' + api] = '1'
+        return api
+    except FileNotFoundError:
+        return False
+
+
+def launch_gate(profiles, program, title_id, share=Path('/mnt/mac/Shared/LimenControl'), settings=Path('/mnt/mac/Shared/LimenSettings'), *, wait_seconds=120, sleep=time.sleep):
+    """Ask on the Mac before starting a directly identifiable mixed-API image.
+
+    Wine repeats this gate for child images and transitive import closures.
+    A late or absent response never changes the requested translator.
+    """
+    helper = runpy.run_path(str(Path(__file__).with_name('limen-pe-apis')))
+    apis = helper['detect'](program, [])
+    if 'd3d12' in apis:
+        selected = profiles.get('LIMEN_API_D3D12_PROFILE', '')
+        if selected.startswith('vkd3d-proton-'):
+            alternate = selected.replace('vkd3d-proton-', 'dxvk-', 1)
+            if alternate == 'dxvk-lavapipe':
+                alternate = 'vulkan-software'
+        elif selected.startswith('wine-vkd3d-'):
+            lane = selected.rsplit('-', 1)[-1]
+            alternate = 'wined3d-llvmpipe' if lane == 'lavapipe' else 'wined3d-zink-' + lane
+        else:
+            alternate = ''
+    elif {'d3d10', 'd3d11'} <= apis and profiles.get('LIMEN_API_D3D11_PROFILE') == 'dxmt':
+        alternate = profiles.get('LIMEN_API_D3D10_PROFILE', '')
+    elif {'d3d10', 'd3d11'} <= apis:
+        alternate = profiles.get('LIMEN_API_D3D11_PROFILE', '')
+    else:
+        alternate = None
+    if alternate is not None and (not alternate or not re.fullmatch(r'[a-z0-9-]{1,80}', alternate)):
+        raise ValueError('No compatible graphics setting is available. Choose Help → Report a Problem… in Limen.')
+    for api in ('d3d11', 'd3d10'):
+        key = 'LIMEN_API_' + api.upper()
+        current = profiles.get(key + '_PROFILE', '')
+        if alternate is None or api not in apis or current == alternate:
+            continue
+        if profiles.get('LIMEN_ROUTE_KEEP_' + api.upper()) == '1':
+            raise ValueError('The selected graphics setting cannot run this program. Choose Help → Report a Problem… in Limen.')
+        chosen = request_choice(title_id, current, alternate, api, share, settings,
+                                wait_seconds=wait_seconds, sleep=sleep)
+        if not chosen or chosen != alternate:
+            raise ValueError('The selected graphics setting cannot run this program. Choose Help → Report a Problem… in Limen.')
+        profiles[key + '_PROFILE'] = chosen
+        profiles[key + '_STATE'] = 'selected'
+
+    # A process has one Vulkan device. Ask about every observed consumer
+    # whose driver would otherwise be replaced by graphics-profile-env.
+    def device(profile):
+        if profile == 'vulkan-software' or profile.endswith('-lavapipe'):
+            return 'lavapipe'
+        return next((lane for lane in ('kosmickrisp', 'moltenvk') if profile.endswith('-' + lane)), None)
+    ordered = [api for api in ('d3d12', 'd3d11', 'd3d10', 'd3d9', 'd3d8', 'vulkan', 'opengl') if api in apis]
+    lane = next((value for api in ordered if (value := device(profiles.get('LIMEN_API_' + api.upper() + '_PROFILE', '')))), None)
+    for api in ordered:
+        key = 'LIMEN_API_' + api.upper()
+        current = profiles.get(key + '_PROFILE', '')
+        old = device(current)
+        if not old or not lane or old == lane:
+            continue
+        alternate = current.removesuffix('-' + old) + '-' + lane
+        if lane == 'lavapipe':
+            if current.startswith(('dxvk-', 'venus-')):
+                alternate = 'vulkan-software'
+            elif current.startswith('wined3d-zink-'):
+                alternate = 'wined3d-llvmpipe'
+            elif current.startswith('opengl-zink-'):
+                alternate = 'opengl-software'
+        elif old == 'lavapipe':
+            if current == 'vulkan-software':
+                alternate = ('venus-' if api == 'vulkan' else 'dxvk-') + lane
+            elif current in ('opengl-software', 'wined3d-llvmpipe'):
+                alternate = ('opengl-zink-' if api == 'opengl' else 'wined3d-zink-') + lane
+        if profiles.get('LIMEN_ACK_' + api.upper()) == current or profiles.get('LIMEN_ROUTE_KEEP_' + api.upper()) == '1':
+            raise ValueError('The selected graphics settings cannot run together. Choose Help → Report a Problem… in Limen.')
+        chosen = request_choice(title_id, current, alternate, api, share, settings,
+                                wait_seconds=wait_seconds, sleep=sleep)
+        if chosen != alternate:
+            raise ValueError('The selected graphics settings cannot run together. Choose Help → Report a Problem… in Limen.')
+        profiles[key + '_PROFILE'] = chosen
+        profiles[key + '_STATE'] = 'selected'
+
+
+class NoAnswer(ValueError):
+    """The Mac question went unanswered; the requested setting is unchanged."""
+
+
+def request_choice(title_id, current, alternate, api, share, settings, *, wait_seconds=120, sleep=time.sleep):
+    token = uuid.uuid4().hex
+    directory = share / 'route-prompts'
+    directory.mkdir(exist_ok=True)
+    target = directory / (token + '.json')
+    temporary = directory / ('.' + token)
+    temporary.write_text(json.dumps(dict(title_id=title_id, requested=current, alternative=alternate, api=api)))
+    temporary.replace(target)
+    answer = settings / ('route-answer-' + token)
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline:
+        try:
+            value = answer.read_bytes()
+            if value == b'S':
+                return alternate
+            if value.startswith(b'S\n'):
+                profile = value[2:].decode('ascii')
+                if not re.fullmatch(r'[a-z0-9-]{1,80}', profile):
+                    raise ValueError('invalid graphics answer')
+                return profile
+            if value == b'K':
+                return ''
+            raise ValueError('invalid graphics answer')
+        except FileNotFoundError:
+            sleep(0.25)
+    raise NoAnswer('No answer received. Your graphics setting was kept. Choose Help → Report a Problem… in Limen.')
+
+
+def failed_route_gate(profiles, snapshot, title_id, approved_api=None):
+    failed = json.loads(Path(snapshot).read_bytes()).get('failed_routes', {}).get(title_id, {})
+    for api in ('D3D8', 'D3D9', 'D3D10', 'D3D11', 'D3D12', 'VULKAN', 'OPENGL'):
+        if api == approved_api:
+            continue
+        key = 'LIMEN_API_' + api + '_PROFILE'
+        if profiles.get(key) not in failed.get(api, []):
+            continue
+        if profiles.get('LIMEN_ACK_' + api) == profiles[key]:
+            continue
+        # A remembered failure is a warning, not a verdict: with no answer the
+        # app launches with the setting the player chose (a hidden or missed
+        # question on the Mac must never stop the game).
+        try:
+            chosen = request_choice(title_id, profiles[key], '', api.lower(),
+                                    Path('/mnt/mac/Shared/LimenControl'), Path(snapshot).parent)
+        except NoAnswer:
+            print(f'LIMEN_TITLE_ROUTE:app_id={title_id}:api={api}:source=failed-route:reason=no-answer-kept', file=sys.stderr)
+            continue
+        if chosen:
+            profiles[key] = chosen
+            profiles['LIMEN_API_' + api + '_STATE'] = 'selected'
+
+
+def unavailable_route_gate(profiles, title_id):
+    for api in ('D3D8', 'D3D9', 'D3D10', 'D3D11', 'D3D12', 'VULKAN', 'OPENGL'):
+        key = 'LIMEN_API_' + api
+        requested = profiles.get(key + '_REQUESTED')
+        if not requested or profiles.get(key + '_STATE') not in ('unavailable', 'unsupported'):
+            continue
+        if profiles.get('LIMEN_ACK_' + api) == requested:
+            raise ValueError('The selected graphics setting is unavailable. Choose Help → Report a Problem… in Limen.')
+        chosen = request_choice(title_id, requested, '', api.lower(), Path('/mnt/mac/Shared/LimenControl'), Path('/mnt/mac/Shared/LimenSettings'))
+        if not chosen:
+            raise ValueError('The selected graphics setting is unavailable. Choose Help → Report a Problem… in Limen.')
+        profiles[key + '_PROFILE'] = chosen
+        profiles[key + '_STATE'] = 'selected'
+
+
+if __name__ == '__main__':
+    try:
+        if sys.argv[1] == '--reported-gpu-config':
+            reported_gpu_config(sys.argv[2])
+            raise SystemExit(0)
+        profiles = selection(sys.argv[1], sys.argv[2])
+        if len(sys.argv) > 3:
+            title_id = identity(sys.argv[3], sys.argv[2])
+            if title_id.startswith('exe-'):
+                profiles = selection(sys.argv[1], title_id)
+            observe(sys.argv[3], title_id)
+            approved_api = once(profiles, sys.argv[1], title_id)
+            unavailable_route_gate(profiles, title_id)
+            failed_route_gate(profiles, sys.argv[1], title_id, approved_api)
+            launch_gate(profiles, sys.argv[3], title_id)
+            profiles['LIMEN_ROUTE_TITLE_ID'] = title_id
+            profiles['LIMEN_ROUTE_LAUNCH_TOKEN'] = uuid.uuid4().hex[:24]
+            share = Path('/mnt/mac/Shared/LimenControl')
+            if share.is_dir():
+                (share / 'route-prompts').mkdir(exist_ok=True)
+        for key, value in sorted(profiles.items()):
+            print('export ' + key + '=' + shlex.quote(value))
+    except (ValueError, OSError, IndexError) as error:
+        diagnostics = runpy.run_path(str(Path(__file__).with_name('limen-game-diagnostics')))
+        env = rejection_environment(sys.argv[3], sys.argv[2]) if len(sys.argv) > 3 else os.environ
+        diagnostics['route_notice'](f'LIMEN_GAME_PROFILE_REJECTED:requested=host-title-route:actual=none:reason={error}', env)
+        raise SystemExit(2)

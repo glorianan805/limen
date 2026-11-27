@@ -1,0 +1,3 @@
+#!/bin/sh
+root=$(dirname "$(readlink -f "$0")")
+exec /usr/bin/python3 -I "$root/limen-steam-policy" run "$@"

@@ -1,0 +1,187 @@
+Venus: persist driver caches for null-cache callers and Steam replay.
+Upstream checked 2026-10-16: virgl main 07a5bc398dff; cache MR listings and
+Fossilize 310/277 reviewed. No renderer-owned persistence implementation found.
+Shared read locks preserve parallel creation; exclusive locks protect cache
+snapshot/merge, and flock merges isolated workers before atomic replacement.
+Stable driver/device slots validate UUIDs and cap on-disk blobs to 64 MiB.
+Applies after 0025/0026. Local patch; Assisted-by: LLM
+
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index f6e68ed6..4b51b08d 100644
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -12,6 +12,7 @@
+ #include "vkr_descriptor_set.h"
+ #include "vkr_device_memory.h"
+ #include "vkr_physical_device.h"
++#include "limen_pipeline_cache.h"
+ #include "vkr_queue.h"
+ 
+ static VkResult
+@@ -242,6 +243,7 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+ 
+    list_add(&dev->base.track_head, &physical_dev->devices);
+ 
++   limen_cache_init(dev);
+    vkr_context_add_object(ctx, &dev->base);
+ }
+ 
+@@ -295,6 +297,10 @@ vkr_device_object_destroy(struct vkr_context *ctx,
+          vk->DestroyShaderModule(device, obj->handle.shader_module, NULL);
+          break;
+       case VK_OBJECT_TYPE_PIPELINE_CACHE:
++         if (dev->limen_cache) {
++            vk->MergePipelineCaches(device, dev->limen_cache, 1, &obj->handle.pipeline_cache);
++            dev->limen_cache_dirty++;
++         }
+          vk->DestroyPipelineCache(device, obj->handle.pipeline_cache, NULL);
+          break;
+       case VK_OBJECT_TYPE_PIPELINE_LAYOUT:
+@@ -394,6 +400,8 @@ vkr_device_destroy(struct vkr_context *ctx, struct vkr_device *dev, bool destroy
+ 
+    mtx_destroy(&dev->free_sync_mutex);
+ 
++   limen_cache_finish(dev, destroy_vk || ctx->on_worker_thread);
++
+    if (destroy_vk || ctx->on_worker_thread)
+       vk->DestroyDevice(device, NULL);
+ 
+diff --git a/src/venus/vkr_device.h b/src/venus/vkr_device.h
+index 535af8b4..e195bc7f 100644
+--- a/src/venus/vkr_device.h
++++ b/src/venus/vkr_device.h
+@@ -8,6 +8,8 @@
+ 
+ #include "vkr_common.h"
+ #include "limen_device_loss.h"
++#include <limits.h>
++#include <pthread.h>
+ 
+ #include "venus-protocol/vn_protocol_renderer_util.h"
+ 
+@@ -16,6 +18,10 @@
+ struct vkr_device {
+    struct vkr_object base;
+    struct limen_device_loss diagnostic_loss;
++   pthread_rwlock_t limen_cache_lock;
++   VkPipelineCache limen_cache;
++   unsigned limen_cache_dirty;
++   char limen_cache_path[PATH_MAX];
+ 
+    struct vkr_physical_device *physical_device;
+ 
+diff --git a/src/venus/vkr_pipeline.c b/src/venus/vkr_pipeline.c
+index f7491f75..0117eef6 100644
+--- a/src/venus/vkr_pipeline.c
++++ b/src/venus/vkr_pipeline.c
+@@ -5,6 +5,8 @@
+ 
+ #include "vkr_pipeline.h"
+ #include "vkr_pipeline_gen.h"
++#include "vkr_physical_device.h"
++#include "limen_pipeline_cache.h"
+ 
+ #include <stdio.h>
+ #include <unistd.h>
+@@ -104,14 +106,30 @@ static void
+ vkr_dispatch_vkCreatePipelineCache(struct vn_dispatch_context *dispatch,
+                                    struct vn_command_vkCreatePipelineCache *args)
+ {
+-   vkr_pipeline_cache_create_and_add(dispatch->data, args);
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   pthread_rwlock_wrlock(&dev->limen_cache_lock);
++   struct vkr_pipeline_cache *cache = vkr_pipeline_cache_create_and_add(dispatch->data, args);
++   if (cache && dev->limen_cache)
++      dev->proc_table.MergePipelineCaches(dev->base.handle.device,
++         cache->base.handle.pipeline_cache, 1, &dev->limen_cache);
++   pthread_rwlock_unlock(&dev->limen_cache_lock);
+ }
+ 
+ static void
+ vkr_dispatch_vkDestroyPipelineCache(struct vn_dispatch_context *dispatch,
+                                     struct vn_command_vkDestroyPipelineCache *args)
+ {
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   struct vkr_pipeline_cache *cache = vkr_pipeline_cache_from_handle(args->pipelineCache);
++   pthread_rwlock_wrlock(&dev->limen_cache_lock);
++   if (cache && dev->limen_cache) {
++      dev->proc_table.MergePipelineCaches(dev->base.handle.device,
++         dev->limen_cache, 1, &cache->base.handle.pipeline_cache);
++      dev->limen_cache_dirty++;
++      limen_cache_store(dev);
++   }
+    vkr_pipeline_cache_destroy_and_remove(dispatch->data, args);
++   pthread_rwlock_unlock(&dev->limen_cache_lock);
+ }
+ 
+ static void
+@@ -123,8 +141,10 @@ vkr_dispatch_vkGetPipelineCacheData(UNUSED struct vn_dispatch_context *dispatch,
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+    vn_replace_vkGetPipelineCacheData_args_handle(args);
++   pthread_rwlock_wrlock(&dev->limen_cache_lock);
+    args->ret = vk->GetPipelineCacheData(args->device, args->pipelineCache,
+                                         args->pDataSize, args->pData);
++   pthread_rwlock_unlock(&dev->limen_cache_lock);
+ }
+ 
+ static void
+@@ -136,8 +156,10 @@ vkr_dispatch_vkMergePipelineCaches(UNUSED struct vn_dispatch_context *dispatch,
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+    vn_replace_vkMergePipelineCaches_args_handle(args);
++   pthread_rwlock_wrlock(&dev->limen_cache_lock);
+    args->ret = vk->MergePipelineCaches(args->device, args->dstCache, args->srcCacheCount,
+                                        args->pSrcCaches);
++   pthread_rwlock_unlock(&dev->limen_cache_lock);
+ }
+ 
+ static void
+@@ -160,8 +182,21 @@ vkr_dispatch_vkCreateGraphicsPipelines(struct vn_dispatch_context *dispatch,
+    const bool keep_failed = !(((struct vkr_cs_decoder *)dispatch->decoder)->command_flags & VK_COMMAND_GENERATE_REPLY_BIT_EXT);
+    uint64_t operation = vkr_pipeline_event(ctx, 0, arr.count, true, 0, VK_SUCCESS);
+-   uint64_t started = vkr_pipeline_clock();
++   struct vkr_pipeline_cache persistent = { .base.handle.pipeline_cache = dev->limen_cache };
++   pthread_rwlock_rdlock(&dev->limen_cache_lock);
++   if (!args->pipelineCache && dev->limen_cache)
++      args->pipelineCache = (VkPipelineCache)&persistent;
++   uint64_t started = vkr_pipeline_clock();
+    vkr_graphics_pipeline_create_driver_handles(ctx, args, &arr);
++   uint64_t host_ns = vkr_pipeline_clock() - started;
++   pthread_rwlock_unlock(&dev->limen_cache_lock);
+-   vkr_pipeline_event(ctx, operation, arr.count, false, vkr_pipeline_clock() - started, args->ret);
++   vkr_pipeline_event(ctx, operation, arr.count, false, host_ns, args->ret);
++   pthread_rwlock_wrlock(&dev->limen_cache_lock);
++   if (dev->limen_cache && ++dev->limen_cache_dirty >= 128) {
++      if (args->pipelineCache && args->pipelineCache != dev->limen_cache)
++         dev->proc_table.MergePipelineCaches(dev->base.handle.device, dev->limen_cache, 1, &args->pipelineCache);
++      limen_cache_store(dev);
++   }
++   pthread_rwlock_unlock(&dev->limen_cache_lock);
+    if (args->ret != VK_SUCCESS) {
+       for (uint32_t i = 0; i < arr.count; i++) {
+          const struct vkr_object *obj = arr.objects[i];
+@@ -194,8 +228,21 @@ vkr_dispatch_vkCreateComputePipelines(struct vn_dispatch_context *dispatch,
+    const bool keep_failed = !(((struct vkr_cs_decoder *)dispatch->decoder)->command_flags & VK_COMMAND_GENERATE_REPLY_BIT_EXT);
+    uint64_t operation = vkr_pipeline_event(ctx, 0, arr.count, true, 0, VK_SUCCESS);
+-   uint64_t started = vkr_pipeline_clock();
++   struct vkr_pipeline_cache persistent = { .base.handle.pipeline_cache = dev->limen_cache };
++   pthread_rwlock_rdlock(&dev->limen_cache_lock);
++   if (!args->pipelineCache && dev->limen_cache)
++      args->pipelineCache = (VkPipelineCache)&persistent;
++   uint64_t started = vkr_pipeline_clock();
+    vkr_compute_pipeline_create_driver_handles(ctx, args, &arr);
++   uint64_t host_ns = vkr_pipeline_clock() - started;
++   pthread_rwlock_unlock(&dev->limen_cache_lock);
+-   vkr_pipeline_event(ctx, operation, arr.count, false, vkr_pipeline_clock() - started, args->ret);
++   vkr_pipeline_event(ctx, operation, arr.count, false, host_ns, args->ret);
++   pthread_rwlock_wrlock(&dev->limen_cache_lock);
++   if (dev->limen_cache && ++dev->limen_cache_dirty >= 128) {
++      if (args->pipelineCache && args->pipelineCache != dev->limen_cache)
++         dev->proc_table.MergePipelineCaches(dev->base.handle.device, dev->limen_cache, 1, &args->pipelineCache);
++      limen_cache_store(dev);
++   }
++   pthread_rwlock_unlock(&dev->limen_cache_lock);
+    if (args->ret != VK_SUCCESS) {
+       for (uint32_t i = 0; i < arr.count; i++) {
+          const struct vkr_object *obj = arr.objects[i];

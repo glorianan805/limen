@@ -1,0 +1,112 @@
+Subject: [PATCH] kk: admit vertex clip distances on the MSC path
+
+Detroit: Become Human (native Vulkan) and Dota 2 (D3D11 through DXVK)
+write a single gl_ClipDistance[1] from the vertex shader. The fragment
+shaders do not read it and no cull distance is written. Patch 0091
+rejected every CLIP_DIST0/CLIP_DIST1/CULL_DIST0 variable before Dozen
+lowering, so these whole pipelines left the converter path with
+"graphics builtin varying ABI unsupported".
+
+Dozen already lowers vertex-stage clip distances to the DXIL
+SV_ClipDistance system value (dxil_signature.c, CLIP_DIST0/1 ->
+SV_ClipDistance, "CLIPDST"). That semantic is not one of Limen's
+TEXCOORD<location> linkage names, so it does not perturb the
+vertex-to-fragment interface assigned by patch 0081.
+
+Admit CLIP_DIST0/CLIP_DIST1 only on vertex-shader outputs, only when
+the shader has 1..8 clip distances and no cull distance. Decide this
+from the sizes recorded before Dozen lowering: vk_spirv_to_nir()
+already merges gl_CullDistance into the compact CLIP_DIST0/1 array, and
+dxil_spirv_nir_prep() then re-gathers the sizes from the merged
+variable, which counts cull distances as clip distances. Without this,
+clip_cull_distance.vert.4_4 and .7_1 were converted as eight clip
+distances and failed rendering in a first draft of this patch.
+
+vk_spirv_to_nir() also marks that merged variable hidden, which
+dxil_spirv_nir_prep() asserts against before merging again. With no cull
+distances the merged array is exactly gl_ClipDistance, so restore its
+declaration first; release builds without the assertion computed the same
+sizes.
+
+Keep rejecting cull distances (Metal has no cull-distance output; the
+MSL path emulates them with a fragment discard) and any clip/cull input
+read by a fragment shader. Those keep the existing whole-pipeline MSL
+fallback. dEQP-VK.clipping.user_defined.clip_cull_distance.vert.8 has
+eight clip distances and no cull distance, so that former negative
+control is now expected to pass natively; use a case with cull planes,
+for example clip_cull_distance.vert.4_4, as the rejection control.
+
+Requires 0128: without derivative scalarization 116 Detroit pipelines
+crash the compiler worker once admitted.
+
+
+
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -1612,14 +1612,48 @@ msc_compile_stage_uncached(struct kk_device *dev, struct vk_shader_compile_info
+       state && state->ms && state->ms->sample_shading_enable;
+    conf.shader_model_max = SHADER_MODEL_6_6;
+    struct dxil_spirv_metadata metadata = {0};
++   /* vk_spirv_to_nir() already merged gl_CullDistance into the compact
++    * CLIP_DIST0/1 array and recorded both sizes. dxil_spirv_nir_prep()
++    * gathers the sizes again from that merged variable, which would count
++    * cull distances as clip distances, so decide admission from the sizes
++    * recorded before Dozen lowering. A vertex shader that writes only
++    * gl_ClipDistance maps to DXIL SV_ClipDistance and a Metal clip-distance
++    * output. Cull distances, and clip or cull distances read by a fragment
++    * shader, have no checked MSC mapping and keep the pipeline on MSL.
++    */
++   const bool vs_clip_only = info->stage == MESA_SHADER_VERTEX &&
++      nir->info.clip_distance_array_size > 0 &&
++      nir->info.clip_distance_array_size <= 8 &&
++      nir->info.cull_distance_array_size == 0;
++   /* With no cull distances the merged compact array is exactly
++    * gl_ClipDistance. Restore its declaration so dxil_spirv_nir_prep() can
++    * gather and merge it as for a shader built directly from SPIR-V. */
++   if (vs_clip_only) {
++      nir_foreach_variable_with_modes(var, nir, nir_var_shader_out) {
++         if (var->data.location == VARYING_SLOT_CLIP_DIST0 &&
++             var->data.how_declared == nir_var_hidden)
++            var->data.how_declared = nir_var_declared_normally;
++      }
++   }
+    if (state) {
+       nir_variable_mode modes = info->stage == MESA_SHADER_VERTEX ?
+          nir_var_shader_out : nir_var_shader_in;
+       NIR_PASS(_, nir, nir_remove_dead_variables, modes, NULL);
++      if (info->stage == MESA_SHADER_VERTEX && nir->info.cull_distance_array_size) {
++         fprintf(stderr, "LIMEN_KK_MSC unsupported_builtin stage=%u location=%d\n",
++                 info->stage, VARYING_SLOT_CULL_DIST0);
++         *reason = "graphics builtin varying ABI unsupported";
++         goto done;
++      }
+       nir_foreach_variable_with_modes(var, nir, modes) {
+-         if (var->data.location == VARYING_SLOT_CLIP_DIST0 ||
+-             var->data.location == VARYING_SLOT_CLIP_DIST1 ||
+-             var->data.location == VARYING_SLOT_CULL_DIST0) {
++         const bool vs_clip = vs_clip_only &&
++            (var->data.location == VARYING_SLOT_CLIP_DIST0 ||
++             var->data.location == VARYING_SLOT_CLIP_DIST1);
++         if (!vs_clip &&
++             (var->data.location == VARYING_SLOT_CLIP_DIST0 ||
++              var->data.location == VARYING_SLOT_CLIP_DIST1 ||
++              var->data.location == VARYING_SLOT_CULL_DIST0 ||
++              var->data.location == VARYING_SLOT_CULL_DIST1)) {
+             fprintf(stderr, "LIMEN_KK_MSC unsupported_builtin stage=%u location=%d\n",
+                     info->stage, var->data.location);
+             *reason = "graphics builtin varying ABI unsupported";
+@@ -1683,7 +1707,11 @@ msc_compile_stage_uncached(struct kk_device *dev, struct vk_shader_compile_info
+       nir->info.limen_msc_graphics_io = true;
+       nir_variable_mode modes = info->stage == MESA_SHADER_VERTEX ? nir_var_shader_out : nir_var_shader_in;
+       nir_foreach_variable_with_modes(var, nir, modes) {
+-         if (!(var->data.location >= VARYING_SLOT_VAR0 && var->data.location <= VARYING_SLOT_VAR31) &&
++         const bool clip = vs_clip_only &&
++            (var->data.location == VARYING_SLOT_CLIP_DIST0 ||
++             var->data.location == VARYING_SLOT_CLIP_DIST1);
++         if (!clip &&
++             !(var->data.location >= VARYING_SLOT_VAR0 && var->data.location <= VARYING_SLOT_VAR31) &&
+              var->data.location != VARYING_SLOT_POS && var->data.location != VARYING_SLOT_FACE &&
+              var->data.location != VARYING_SLOT_PRIMITIVE_ID &&
+              var->data.location != VARYING_SLOT_LAYER) {

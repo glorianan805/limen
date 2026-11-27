@@ -1,0 +1,271 @@
+#!/usr/bin/python3
+"""Run the pinned Proton Steam verbs with routing after its prefix update.
+
+Limen owns this adapter; Valve's source and Steam's compatdata remain intact.
+Session.run retains Steam integration, launch arguments and exit semantics.
+"""
+import importlib.machinery
+import importlib.util
+import os
+import shutil
+import subprocess
+import sys
+import runpy
+
+diagnostics = runpy.run_path(os.path.join(os.path.dirname(__file__), 'limen-game-diagnostics'))
+diagnostics['claim_diagnostics_retry'](os.environ, program=sys.argv[2] if len(sys.argv) > 2 else '')
+driver_probe = os.environ.get('LIMEN_STEAM_DRIVER_PROBE') == '1'
+if not driver_probe and os.environ.get('PROTON_LOG', '0') in ('', '0'):
+    # Match standalone Minimal logging: retain fatal Wine stderr, without
+    # enabling per-frame translator or loader traces. The sink is bounded and
+    # optional; its in-memory tail still reports a crash if the share is full.
+    os.environ['PROTON_LOG'] = '-fex'
+    diagnostics['minimal_log_environment'](os.environ)
+    os.environ['LIMEN_MINIMAL_CRASH_LOG'] = '1'
+notice_output = sys.stderr if driver_probe else sys.stdout
+
+path = "/opt/limen/proton/proton"
+sys.path.insert(0, os.path.dirname(path))  # Valve ships its own filelock module.
+loader = importlib.machinery.SourceFileLoader("limen_valve_proton", path)
+spec = importlib.util.spec_from_loader(loader.name, loader)
+proton = importlib.util.module_from_spec(spec)
+loader.exec_module(proton)
+diagnostics['install_logging'](proton.Session)
+
+
+def reject_route(message, status=2):
+    diagnostics['route_notice'](message)
+    log = getattr(proton.g_session, 'log_file', None)
+    if log:
+        log.write(message + '\n')
+        log.flush()
+    raise SystemExit(status)
+
+
+def install_dock_icon():
+    """Give the game's window an icon in the dock before it opens.
+
+    Proton names the window steam_app_<id> and the dock looks for the icon
+    steam_icon_<id>, which Steam installs only with a desktop shortcut. Steam
+    keeps every library game's icon in its library cache as <sha1>.jpg, so
+    convert that one. Best effort: a missing icon must never stop a launch.
+    """
+    appid = os.environ.get('SteamAppId', '')
+    client = os.environ.get('STEAM_COMPAT_CLIENT_INSTALL_PATH', '')
+    if not appid.isdigit() or not client:
+        return
+    target = os.path.join(os.path.expanduser('~'), '.local/share/icons/hicolor/32x32/apps',
+                          f'steam_icon_{appid}.png')
+    cache = os.path.join(client, 'appcache/librarycache', appid)
+    try:
+        if os.path.exists(target):
+            return
+        icons = sorted(name for name in os.listdir(cache)
+                       if len(name) == 44 and name.endswith('.jpg'))
+        if not icons:
+            return
+        subprocess.run(['/usr/bin/python3', '-I', '-c',
+                        'import os, sys, gi\n'
+                        'gi.require_version("GdkPixbuf", "2.0")\n'
+                        'from gi.repository import GdkPixbuf\n'
+                        'image = GdkPixbuf.Pixbuf.new_from_file_at_scale(sys.argv[1], 32, 32, True)\n'
+                        'os.makedirs(os.path.dirname(sys.argv[2]), exist_ok=True)\n'
+                        'image.savev(sys.argv[2] + ".part", "png", [], [])\n'
+                        'os.replace(sys.argv[2] + ".part", sys.argv[2])\n',
+                        os.path.join(cache, icons[0]), target],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+verb = sys.argv[1]
+if verb not in ("run", "waitforexitandrun"):
+    raise SystemExit("unsupported routed Steam verb")
+proton.g_proton = proton.Proton(os.path.dirname(path))
+proton.g_proton.cleanup_legacy_dist()
+proton.g_proton.do_steampipe_fixups()
+proton.g_compatdata = proton.CompatData(os.environ["STEAM_COMPAT_DATA_PATH"])
+proton.g_session = proton.Session()
+# Valve's hardcoded per-title compatibility flags must not silently select a
+# different translator. init_session reads the route's explicit env next.
+for option in ("wined3d", "wined3d11", "dxvkd3d8", "nod3d10", "nod3d11"):
+    config = getattr(proton.g_session, "compat_config", set())
+    if option in config:
+        diagnostics['route_notice'](f"LIMEN_GRAPHICS_ROUTE_OVERRIDDEN:variable=SteamCompatConfig.{option}:requested={option}:actual=saved-route-policy:reason=translator-config-stripped")
+        config.discard(option)
+proton.g_session.env['LIMEN_GRAPHICS_ROUTE_NOTICES'] = os.environ.get('LIMEN_GRAPHICS_ROUTE_NOTICES', '')
+proton.g_session.init_wine()
+if proton.g_proton.missing_default_prefix():
+    proton.g_proton.make_default_prefix()
+proton.g_session.init_session(True)
+# Proton's prefix update copies DXVK and appends native DLL overrides. A
+# builtin override alone cannot undo that copy. Install route-selected
+# graphics modules, preserving every other prefix file and Valve's
+# nongraphics overrides. Both PE namespaces must follow the same policy.
+route_overrides = os.environ.get("WINEDLLOVERRIDES", "")
+graphics_dlls = {"d3d8", "d3d9", "d3d10", "d3d10_1", "d3d10core", "d3d11",
+                 "dxgi", "d3d12", "d3d12core", "wined3d"}
+selected = {}
+for entry in route_overrides.split(";"):
+    names, separator, mode = entry.partition("=")
+    if separator:
+        for name in names.split(","):
+            if name in graphics_dlls:
+                selected[name] = mode
+for name, mode in selected.items():
+    if (mode == "n" and name in ("d3d11", "dxgi") and
+        os.environ.get("LIMEN_COMPOSED_D3D11") == "dxmt"):
+        # Neptune installation below owns these two native modules.
+        continue
+    if mode == 'n,b':
+        # Shared route names use native-first modes for the loader patch.
+        # Keep system32 on the session's D3D11 set for unpatched callers.
+        family = 'wine' if name in ('d3d10', 'd3d10_1') or os.environ.get('LIMEN_COMPOSED_D3D11') == 'wined3d' else 'wine/dxvk'
+        if name in ('d3d11', 'dxgi') and os.environ.get('LIMEN_COMPOSED_D3D11') == 'dxmt':
+            continue
+    elif mode == "b":
+        family = "wine"
+    elif mode == "n":
+        family = "wine/vkd3d-proton" if name in ("d3d12", "d3d12core") else "wine/dxvk"
+    elif mode == "":
+        # Explicitly disabled APIs must remain disabled after Proton appends
+        # its default overrides; no physical module can make the pair valid.
+        continue
+    else:
+        reject_route(f"LIMEN_GRAPHICS_ROUTE_REJECTED:requested={name}={mode}:actual=none:reason=unsupported-module-mode")
+    for wow64, namespace in ((False, "system32"), (True, "syswow64")):
+        source = os.path.join(proton.g_proton.arch_pe_dir(family, wow64), name + ".dll")
+        destination = os.path.join(proton.g_compatdata.prefix_dir, "drive_c/windows", namespace, name + ".dll")
+        if not os.path.isfile(source):
+            # Some optional Wine D3D12 modules aren't present in every ABI.
+            if name in ("d3d12", "d3d12core"):
+                continue
+            reject_route(f"LIMEN_GRAPHICS_ROUTE_REJECTED:requested={family}/{name}:actual=none:reason=missing-module:{namespace}")
+        if os.path.islink(destination):
+            os.unlink(destination)
+        shutil.copyfile(source, destination)
+        print(f"LIMEN_GRAPHICS_ROUTE_MODULE:module={name}:namespace={namespace}:source={family}", file=notice_output, flush=True)
+preserved = []
+for entry in proton.g_session.env.get("WINEDLLOVERRIDES", "").split(";"):
+    names, separator, mode = entry.partition("=")
+    remaining = [name for name in names.split(",") if name not in selected]
+    if separator and remaining:
+        preserved.append(",".join(remaining) + "=" + mode)
+proton.g_session.env["WINEDLLOVERRIDES"] = ";".join(preserved + [route_overrides])
+if os.environ.get("LIMEN_COMPOSED_D3D11") == "dxmt" or os.environ.get("LIMEN_GRAPHICS_PROFILE") == "dxmt":
+    profile = os.path.join(os.environ['LIMEN_STEAM_TOOL_ROOT'], 'graphics-profile-env') if os.environ.get('LIMEN_STEAM_TOOL_ROOT') else '/usr/local/lib/limen/graphics-profile-env'
+    installed = subprocess.run(["/bin/sh", "-ec",
+                    '. "$1"; limen_install_dxmt_prefix', 'limen-dxmt-install', profile],
+                    capture_output=True, text=True)
+    print(installed.stdout, end='', file=notice_output, flush=True)
+    print(installed.stderr, end='', file=sys.stderr, flush=True)
+    log = getattr(proton.g_session, 'log_file', None)
+    if log:
+        log.write(installed.stdout + installed.stderr)
+        log.flush()
+    if installed.returncode:
+        reject_route('LIMEN_GRAPHICS_ROUTE_REJECTED:requested=dxmt:actual=none:reason=neptune-prefix-install-failed')
+    dxmt_overrides = os.environ.get(
+        "LIMEN_COMPOSED_DXMT_OVERRIDES", "d3d11,dxgi,d3d10core,d3d10,d3d10_1=n,b;nptunix=b")
+    proton.g_session.env["WINEDLLOVERRIDES"] = ";".join(preserved + [dxmt_overrides])
+if os.environ.get('LIMEN_D3D11_ROUTE'):
+    profile = os.path.join(os.environ['LIMEN_STEAM_TOOL_ROOT'], 'graphics-profile-env') if os.environ.get('LIMEN_STEAM_TOOL_ROOT') else '/usr/local/lib/limen/graphics-profile-env'
+    try:
+        subprocess.run(['/bin/sh', '-ec', '. "$1"; limen_install_d3d_routes',
+                        'limen-route-install', profile], check=True,
+                       stdout=sys.stderr if driver_probe else None)
+    except subprocess.CalledProcessError:
+        # Preserve the prior uncaught subprocess failure status, while publishing
+        # a route reason even when Steam redirects all prefix-helper output.
+        reject_route('LIMEN_GRAPHICS_ROUTE_REJECTED:requested=composed:actual=none:reason=graphics-prefix-install-failed', status=1)
+proton.g_session.env.update(diagnostics['environment'](proton.g_session.env))
+try:
+    if (proton.g_session.env.get('LIMEN_SHADER_CAPTURE_APPLICATION') and
+            proton.g_session.env.get('LIMEN_MSC_CAPTURE_SESSION') and not driver_probe):
+        raise ValueError('automatic device capture conflicts with explicit diagnostic capture')
+    diagnostics['configure_msc_capture'](proton.g_session.env)
+except Exception as error:
+    diagnostics['skip_shader_capture'](proton.g_session.env, error)
+if os.environ.get('LIMEN_CRASH_DIAGNOSTICS') == '1':
+    diagnostics['configure_prefix'](proton.g_proton.wine_bin, proton.g_session.env,
+                                    proton.g_session.log_file)
+if verb == "waitforexitandrun":
+    proton.g_session.run_proc([proton.g_proton.wineserver_bin, "-w"])
+else:
+    proton.setup_game_dir_drive()
+    proton.setup_steam_dir_drive()
+if not driver_probe:
+    install_dock_icon()
+capture_policy = capture = None
+capture_requested = proton.g_session.env.get('LIMEN_SHADER_CAPTURE_APPLICATION')
+probe_capture_env = driver_probe and any(
+    key.startswith('LIMEN_FOSSILIZE_CAPTURE_') or key in (
+        'LIMEN_MSC_CAPTURE_SESSION', 'LIMEN_MSC_DEVICE_CAPTURE_DIR')
+    for key in proton.g_session.env)
+if capture_requested or probe_capture_env:
+    # Apply only after prefix setup, wineserver wait and helper processes.
+    # Automatic capture selects mapped title images in the native layers; the
+    # wrapper PID is only a lifecycle owner, never the game's device identity.
+    capture_policy, capture = diagnostics['begin_optional_device_capture'](
+        proton.g_session.env, sys.argv[2] if len(sys.argv) > 2 else '')
+watch = diagnostics['CrashWatch'](proton.g_session.env) if os.environ.get('LIMEN_CRASH_DIAGNOSTICS') == '1' else None
+status = None
+try:
+    if driver_probe:
+        # This helper isn't a game. steam.exe creates another process without
+        # inheriting its stdout and can register a fallback game cache instead
+        # of Steam's discovery job. Keep the query attached to the caller.
+        status = proton.g_session.run_proc([proton.g_proton.wine_bin, *sys.argv[2:]])
+    else:
+        # Prefix helpers may repeat profile evaluation. Publish one summary only
+        # at the actual game boundary; the native observer owns its guest dialog.
+        diagnostics['publish_route_notification'](os.environ)
+        status = proton.g_session.run()
+finally:
+    if watch:
+        watch.close()
+    if capture is not None:
+        try:
+            capture_policy['finish_device_capture'](capture, status)
+        except Exception as error:
+            # Recording bookkeeping cannot change the game's exit status.
+            diagnostics['skip_shader_capture'](proton.g_session.env, error)
+print(f"LIMEN_STEAM_GAME_EXIT:appid={os.environ.get('SteamAppId', 'unknown')}:status={status}", file=notice_output, flush=True)
+if driver_probe:
+    raise SystemExit(status)
+helpers = os.environ.get('LIMEN_STEAM_TOOL_ROOT', '/usr/local/bin')
+if os.path.isfile(os.path.join(helpers, 'limen-deps')):
+    subprocess.run(['python3', '-I', os.path.join(helpers, 'limen-deps'),
+                    os.environ['STEAM_COMPAT_DATA_PATH'], '--publish',
+                    '--appid', os.environ.get('SteamAppId', '')], check=False)
+if status and os.environ.get('LIMEN_DEPS_RELAUNCH') != '1' and not os.path.basename(sys.argv[2]).lower().startswith(('iscriptevaluator', 'steam.', 'wineboot')):
+    from pathlib import Path
+    helpers = Path(os.environ.get('LIMEN_STEAM_TOOL_ROOT', '/usr/local/bin'))
+    log = Path(os.environ.get('PROTON_LOG_DIR', os.environ.get('HOME', '/home/limen'))) / ('steam-' + os.environ.get('SteamGameId', os.environ.get('SteamAppId', '480')) + '.log')
+    if log.is_file():
+        import fcntl
+        # The game has returned; don't retain the launch's shared lock while
+        # the separate installer asks for its exclusive prefix transaction.
+        try:
+            fcntl.flock(9, fcntl.LOCK_UN)
+        except OSError:
+            pass  # Native adapter fixtures don't enter through proton-run.
+        if proton.g_session.log_file:
+            proton.g_session.log_file.flush()
+        result = subprocess.call(['python3', '-I', str(helpers / 'limen-deps'),
+                                  os.environ['STEAM_COMPAT_DATA_PATH'], '--offer',
+                                  '--program', sys.argv[2], '--appid', os.environ.get('SteamAppId', ''),
+                                  '--log', str(log)])
+        if result == 10:
+            shutil.copyfile(log, str(log) + '.before-dependencies')
+            os.environ['LIMEN_DEPS_RELAUNCH'] = '1'
+            try:
+                fcntl.flock(9, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError as error:
+                import errno
+                if error.errno != errno.EBADF:
+                    raise SystemExit('LIMEN_DEPS:prefix installer started before relaunch; relaunch stopped')
+            # Reapply the physical graphics route after installer prefix updates.
+            os.execv(sys.executable, [sys.executable, __file__, *sys.argv[1:]])
+raise SystemExit(status)

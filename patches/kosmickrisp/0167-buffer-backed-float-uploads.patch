@@ -1,0 +1,141 @@
+Subject: kk: back single-level sampled RGBA32F uploads with buffer textures
+Base: Mesa f5cb8ee032ad plus Limen local patches (apply after 0166).
+Checked: 2026-10-30. No matching upstream backing-layout fix found.
+Upstream: https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/44221
+Upstream: https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/44929
+Upstream: https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1692
+
+Experimental, off by default. Set KK_BUFFER_BACKED_FLOAT_UPLOADS=1 for
+the diagnostic candidate only. Valid 2D-array views of single-layer images
+need separate lowering/qualification before this can become a default.
+
+Do not remove the tiled-image memory guard. Imported pointers have an MTLBuffer,
+not an MTLHeap. Select a genuinely buffer-backed layout for the qualified upload
+shape so its existing linear binding path can expose both memory types. External
+queries constrain this optimal-tiling import to one level/layer/sample. Other
+formats, image flags/usages and tiled shapes keep their old requirements.
+
+The input-view guard backports the relevant part of merged Mesa !45325:
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45325
+
+Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_image.c
++++ b/src/kosmickrisp/vulkan/kk_image.c
+@@ -21,6 +21,28 @@
+ #include "vk_enum_to_str.h"
+ #include "vk_format.h"
+ #include "wsi_common_private.h"
++#include "util/u_debug.h"
++
++DEBUG_GET_ONCE_BOOL_OPTION(buffer_backed_float_uploads,
++                           "KK_BUFFER_BACKED_FLOAT_UPLOADS", false)
++
++/* Use a real buffer texture for sampled float upload tables. Unlike tiled
++ * heap textures, these can share the bytes of imported host memory. Keep the
++ * initial scope to the native format and usages tested on the Metal path;
++ * mipmaps, arrays, reinterpretation and storage images still need a heap.
++ */
++static bool
++kk_image_buffer_backed_upload(VkFormat format, VkImageType type,
++                             VkImageCreateFlags flags, VkImageUsageFlags usage)
++{
++   return debug_get_option_buffer_backed_float_uploads() &&
++          format == VK_FORMAT_R32G32B32A32_SFLOAT &&
++          type == VK_IMAGE_TYPE_2D && flags == 0 &&
++          (usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
++          !(usage & ~(VK_IMAGE_USAGE_SAMPLED_BIT |
++                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++                      VK_IMAGE_USAGE_TRANSFER_DST_BIT));
++}
+ 
+ static VkFormatFeatureFlags2
+ kk_get_image_plane_format_features(struct kk_physical_device *pdev,
+@@ -416,16 +438,26 @@
+          break;
+       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT:
+          if (pImageFormatInfo->tiling != VK_IMAGE_TILING_LINEAR) {
+-            return vk_errorf(pdev, VK_ERROR_FORMAT_NOT_SUPPORTED,
+-                             "MTLBuffer import image must be linear");
++            if (!kk_image_buffer_backed_upload(
++                   pImageFormatInfo->format, pImageFormatInfo->type,
++                   pImageFormatInfo->flags, pImageFormatInfo->usage))
++               return VK_ERROR_FORMAT_NOT_SUPPORTED;
++            maxMipLevels = 1;
++            maxArraySize = 1;
++            sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+          }
+          ext_mem_props = &kk_mtlbuffer_mem_props;
+          break;
+       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
+       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT: {
+          if (pImageFormatInfo->tiling != VK_IMAGE_TILING_LINEAR) {
+-            return vk_errorf(pdev, VK_ERROR_FORMAT_NOT_SUPPORTED,
+-                             "host memory import image must be linear");
++            if (!kk_image_buffer_backed_upload(
++                   pImageFormatInfo->format, pImageFormatInfo->type,
++                   pImageFormatInfo->flags, pImageFormatInfo->usage))
++               return VK_ERROR_FORMAT_NOT_SUPPORTED;
++            maxMipLevels = 1;
++            maxArraySize = 1;
++            sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+          }
+          ext_mem_props = &kk_host_mem_props;
+          break;
+@@ -616,7 +648,15 @@
+          ycbcr_info ? ycbcr_info->planes[plane].denominator_scales[0] : 1;
+       const uint8_t height_scale =
+          ycbcr_info ? ycbcr_info->planes[plane].denominator_scales[1] : 1;
+-      kk_image_layout_init(dev, &image->vk, vk_format_to_pipe_format(format),
++      struct vk_image backing = image->vk;
++      if (pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
++          pCreateInfo->samples == VK_SAMPLE_COUNT_1_BIT &&
++          pCreateInfo->mipLevels == 1 && pCreateInfo->arrayLayers == 1 &&
++          kk_image_buffer_backed_upload(pCreateInfo->format,
++                                       pCreateInfo->imageType,
++                                       pCreateInfo->flags, pCreateInfo->usage))
++         backing.tiling = VK_IMAGE_TILING_LINEAR;
++      kk_image_layout_init(dev, &backing, vk_format_to_pipe_format(format),
+                            width_scale, height_scale,
+                            &image->planes[plane].layout);
+    }
+--- a/src/kosmickrisp/vulkan/kk_image_view.c
++++ b/src/kosmickrisp/vulkan/kk_image_view.c
+@@ -251,17 +251,26 @@
+           * 0, 1) for d/s attachments and render targets cannot have swizzle
+           * according to Metal...
+           */
+-         if (requires_type_change || requires_format_change) {
+-            view_layout.view_type = requires_type_change
+-                                       ? VK_IMAGE_VIEW_TYPE_2D_ARRAY
+-                                       : original_type;
+-            view->planes[view_plane].mtl_handle_input =
+-               mtl_new_texture_view_with(mtl_handle, &view_layout);
+-         } else
+-            view->planes[view_plane].mtl_handle_input = mtl_retain(mtl_handle);
+-         view->planes[view_plane].input_gpu_resource_id =
+-            mtl_texture_get_gpu_resource_id(
+-               view->planes[view_plane].mtl_handle_input);
++         /* Backport !45325: buffer textures cannot have array views.
++          * Upload images do not use input attachments. Only with the
++          * experiment on, so default image views are unchanged. */
++         if (!debug_get_bool_option("KK_BUFFER_BACKED_FLOAT_UPLOADS", false) ||
++             image->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
++             !plane->layout.linear ||
++             (view->vk.usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) {
++            if (requires_type_change || requires_format_change) {
++               view_layout.view_type = requires_type_change
++                                          ? VK_IMAGE_VIEW_TYPE_2D_ARRAY
++                                          : original_type;
++               view->planes[view_plane].mtl_handle_input =
++                  mtl_new_texture_view_with(mtl_handle, &view_layout);
++            } else
++               view->planes[view_plane].mtl_handle_input = mtl_retain(mtl_handle);
++            view->planes[view_plane].input_gpu_resource_id =
++               mtl_texture_get_gpu_resource_id(
++                  view->planes[view_plane].mtl_handle_input);
++
++         }
+ 
+          /* Handle mutable formats */
+          view->planes[view_plane].render_is_view = requires_format_change;

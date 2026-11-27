@@ -1,0 +1,256 @@
+#!/usr/bin/python3 -I
+"""Launch-owned publisher-helper cleanup; never infer ownership from a name.
+
+The fresh telemetry prefix is inherited through the launch tree, including
+reparented Wine children. A matching Wine prefix alone is insufficient. Linux
+start ticks and retained Wine handles protect both PID namespaces from reuse.
+Unknown survivors (including another launch in the prefix) stop cleanup.
+"""
+import os
+from pathlib import Path
+import subprocess
+
+
+def basename(image):
+    return image.replace('\\', '/').rsplit('/', 1)[-1].lower()
+
+
+def publisher_helper(image):
+    image = image.replace('\\', '/').lower()
+    name = basename(image)
+    # Rockstar paths and Social Club's CrGpuMain owner are in the n10 evidence.
+    # Other publishers require the installation directory as well as the name;
+    # a game's generic Launcher.exe must never be enough on its own.
+    return (
+        (image.endswith('/grand theft auto iv/gtaiv/playgtaiv.exe')) or
+        ('/rockstar games/' in image and name in {
+            'launcher.exe', 'launcherpatcher.exe', 'rockstarservice.exe',
+            'rockstarerrorhandler.exe', 'socialclubhelper.exe'}) or
+        ('/electronic arts/ea desktop/' in image and name in {
+            'eadesktop.exe', 'ealauncher.exe', 'eabackgroundservice.exe', 'eacefsubprocess.exe'}) or
+        ('/ubisoft/ubisoft game launcher/' in image and name in {
+            'ubisoftconnect.exe', 'upc.exe', 'uplaywebcore.exe', 'ubisoftgamelauncher.exe'}) or
+        ('/epic games/launcher/' in image and name in {'epicgameslauncher.exe', 'epicwebhelper.exe'}) or
+        ('/2klauncher/' in image and name == 'launcherpatcher.exe')
+    )
+
+
+INFRASTRUCTURE = frozenset({
+    'services.exe', 'winedevice.exe', 'wineboot.exe', 'explorer.exe', 'rpcss.exe',
+    'plugplay.exe', 'svchost.exe', 'conhost.exe', 'tabtip.exe', 'launcher-process-watch.exe',
+    # Proton's system-marked steam.exe waits for the publisher's children.
+    # Never target it or wait for it before closing those children.
+    'steam.exe', 'steamwebhelper.exe', 'gameoverlayui.exe',
+})
+
+
+def process_table(env, proc=Path('/proc')):
+    """Return this launch's PE processes plus conflicting prefix peers.
+
+    Unreadable processes of our user prevent destructive actions. Other Unix
+    users and ordinary Linux processes cannot be Wine children of this launch.
+    """
+    result, uncertain = [], False
+    marker = env.get('LIMEN_VN_TELEMETRY_PREFIX')
+    prefix = env.get('WINEPREFIX')
+    if not prefix and env.get('STEAM_COMPAT_DATA_PATH'):
+        prefix = env['STEAM_COMPAT_DATA_PATH'].rstrip('/') + '/pfx'
+    if not marker or not prefix:
+        return [], True
+    for entry in proc.iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            if entry.stat().st_uid != os.getuid():
+                continue
+            fields = (entry / 'stat').read_text().rsplit(')', 1)[1].split()
+            if fields[0] == 'Z':
+                continue
+            image = (entry / 'cmdline').read_bytes().split(b'\0')[0].decode('utf-8', 'replace')
+            if not image.lower().endswith('.exe'):
+                continue
+            values = dict(part.split(b'=', 1) for part in (entry / 'environ').read_bytes().split(b'\0')
+                          if b'=' in part)
+            own = values.get(b'LIMEN_VN_TELEMETRY_PREFIX') == os.fsencode(marker)
+            same_prefix = (values.get(b'WINEPREFIX') == os.fsencode(prefix) or
+                           values.get(b'STEAM_COMPAT_DATA_PATH') == os.fsencode(str(Path(prefix).parent)))
+            if own or same_prefix:
+                result.append(dict(pid=int(entry.name), start=int(fields[19]), image=image, own=own))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, IndexError):
+            uncertain = True
+    return result, uncertain
+
+
+class CleanupPolicy:
+    """Pure policy: ten quiet seconds, normal close, ten more, terminate.
+
+    Every caller supplies a complete current process table. Timers restart on
+    uncertainty or any non-helper survivor; a new game can never inherit a
+    half-expired deadline. The opt-out suppresses cleanup, not exit observation.
+    """
+    def __init__(self, enabled=True):
+        self.enabled = enabled
+        self.seen = set()
+        self.gone_at = None
+        self.close_at = None
+        self.closed = set()
+        self.killed = set()
+
+    def step(self, now, game_identities, rows, uncertain=False):
+        identities = {(r['pid'], r['start']) for r in rows if r['own']}
+        self.seen.update(game_identities & identities)
+        helpers = [r for r in rows if r['own'] and publisher_helper(r['image'])]
+        blockers = [r for r in rows if basename(r['image']) not in INFRASTRUCTURE
+                    and not (r['own'] and publisher_helper(r['image']))]
+        if not self.enabled or not self.seen or uncertain or blockers or self.seen & identities:
+            self.gone_at = self.close_at = None
+            self.closed.clear()
+            self.killed.clear()
+            return []
+        if self.gone_at is None:
+            self.gone_at = now
+        if now - self.gone_at < 10:
+            return []
+        actions = []
+        for row in helpers:
+            identity = (row['pid'], row['start'])
+            if identity not in self.closed:
+                actions.append(('close', row))
+                self.closed.add(identity)
+                # A newly appearing helper gets its own full normal-close grace.
+                self.close_at = now
+        if self.close_at is not None and now - self.close_at >= 10:
+            for row in helpers:
+                identity = (row['pid'], row['start'])
+                if identity not in self.killed:
+                    actions.append(('kill', row))
+                    self.killed.add(identity)
+        return actions
+
+
+class LauncherLifecycle:
+    def __init__(self, env):
+        self.env = dict(env)
+        self.policy = CleanupPolicy(env.get('LIMEN_KEEP_LAUNCHER') != '1')
+        self.child = None
+        self.pending = b''
+        self.handles = {}  # Linux (pid, start) -> retained Wine process ID
+        self.statuses = {}
+        self.actions = []
+        self.action_targets = {}
+        self.receipt_deadline = None
+        self.attempted = False
+
+    def start(self):
+        if self.attempted:
+            return
+        self.attempted = True
+        binary = Path(__file__).with_name('launcher-process-watch.exe')
+        if not binary.is_file():
+            return
+        env = dict(self.env)
+        # The broker must not capture itself or publish a graphics stream.
+        for key in list(env):
+            if key.startswith(('LIMEN_MSC_', 'LIMEN_FOSSILIZE_', 'LIMEN_SHADER_CAPTURE',
+                               'LIMEN_VN_', 'LIMEN_NPT_')) or key == 'LIMEN_D3D_ROUTE_LOG':
+                env.pop(key, None)
+        env['WINEDLLOVERRIDES'] = env.get('WINEDLLOVERRIDES', '') + ';d3d11,d3d12,dxgi,vulkan-1='
+        self.child = subprocess.Popen(
+            ['/opt/limen/proton/files/bin-arm64/wine', str(binary)],
+            env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        os.set_blocking(self.child.stdout.fileno(), False)
+
+    def read(self, rows):
+        if self.child is None:
+            return
+        try:
+            data = os.read(self.child.stdout.fileno(), 65536)
+        except BlockingIOError:
+            data = b''
+        lines = (self.pending + data).split(b'\n')
+        self.pending = lines.pop()[-128:]
+        current = {r['pid']: (r['pid'], r['start']) for r in rows if r['own']}
+        for line in lines:
+            fields = line.split()
+            try:
+                kind, pid, wine = fields[:3]
+                pid, wine = int(pid), int(wine)
+                identity = (pid, int(fields[3]))
+                if kind == b'start' and len(fields) == 4 and current.get(pid) == identity:
+                    self.handles[identity] = wine
+                elif kind == b'exit' and len(fields) == 5 and self.handles.get(identity) == wine:
+                    value = int(fields[4])
+                    if 0 <= value < 2**32:
+                        self.statuses[identity] = value if value < 2**31 else value - 2**32
+            except (ValueError, TypeError, IndexError):
+                continue
+
+    def tick(self, now, game_pids, proc=Path('/proc')):
+        rows, uncertain = process_table(self.env, proc)
+        self.read(rows)
+        # A presenter must have been seen alive with our inherited launch tag.
+        # The producer sample also excludes a PID reused after its snapshot.
+        games = {(r['pid'], r['start']) for r in rows if r['own'] and r['pid'] in game_pids
+                 and r['start'] * 1_000_000_000 // os.sysconf('SC_CLK_TCK') <= game_pids[r['pid']]}
+        for action, row in self.policy.step(now, games, rows, uncertain):
+            identity = (row['pid'], row['start'])
+            wine = self.handles.get(identity)
+            if (wine is None or identity in self.statuses or self.child is None
+                    or self.child.poll() is not None or len(self.actions) >= 128):
+                continue
+            # Recheck the entire table immediately before each destructive
+            # request, including the launch association and start ticks.
+            fresh, unknown = process_table(self.env, proc)
+            if unknown or row not in fresh or any(
+                    basename(r['image']) not in INFRASTRUCTURE and
+                    not (r['own'] and publisher_helper(r['image'])) for r in fresh):
+                continue
+            try:
+                self.child.stdin.write(f'{action} {row["pid"]} {wine}\n'.encode())
+                self.child.stdin.flush()
+                item = dict(program=row['image'].replace('\\', '/').rsplit('/', 1)[-1],
+                            pid=row['pid'], action=action)
+                self.actions.append(item)
+                self.action_targets[identity] = item
+            except (OSError, ValueError):
+                pass
+        helpers = [r for r in rows if r['own'] and publisher_helper(r['image'])]
+        blockers = [r for r in rows if basename(r['image']) not in INFRASTRUCTURE
+                    and not (r['own'] and publisher_helper(r['image']))]
+        statuses = [self.statuses[i] for i in sorted(self.policy.seen) if i in self.statuses]
+        # Multiple game processes: prefer an observed failure over a clean exit.
+        status = next((value for value in statuses if value), statuses[-1] if statuses else None)
+        # History records completed closures, not requests sent to a live helper.
+        # Keep only the final method for a helper that needed forced termination.
+        live = {(r['pid'], r['start']) for r in rows}
+        # Wine can retire system-marked observers when its last client exits,
+        # before the broker flushes every helper receipt. A complete /proc
+        # table also proves the exact targeted incarnation has disappeared.
+        completed = [item for identity, item in self.action_targets.items()
+                     if identity in self.statuses or not uncertain and identity not in live]
+        waiting_receipt = bool(self.action_targets) and len(completed) < len(self.action_targets) and not helpers
+        if waiting_receipt and self.receipt_deadline is None:
+            self.receipt_deadline = now + 2
+        if not waiting_receipt:
+            self.receipt_deadline = None
+        pending = (bool(helpers) and self.policy.enabled and bool(self.policy.seen)
+                   and not uncertain and not blockers and self.child is not None
+                   and self.child.poll() is None)
+        pending |= (waiting_receipt and now < self.receipt_deadline and self.child is not None
+                    and self.child.poll() is None)
+        return dict(status=status, helpers_pending=pending,
+                    launcher_helpers_closed=completed)
+
+    def stop(self):
+        if self.child is None:
+            return
+        self.child.stdin.close()  # broker exits normally on EOF
+        try:
+            self.child.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            self.child.terminate()
+            self.child.wait(timeout=3)
+        self.child.stdout.close()
+        self.child = None

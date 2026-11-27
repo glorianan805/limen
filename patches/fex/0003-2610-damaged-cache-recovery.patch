@@ -1,0 +1,422 @@
+Subject: [LOCAL ONLY] FEX 2610: validate damaged disk caches before code reuse
+
+Checked 2026-10-10: FEX main 14c92681f4d6 remains the 2610 pin.
+Issue #5912 concerns FileID identity, not record recovery. Open #5500
+concerns multithreaded serialization; review requests a complete design.
+No upstream recovery fix was found. Apply after local 0002.
+Local format 31 adds integrity tags; unchecked format 30 is incompatible.
+Damaged pairs are ignored and rebuilt in a separate recovery namespace;
+never truncate files another process could have mapped. Disk cache remains
+opt-in. Integrity tags detect accidental damage, not hostile cache authors.
+FEX bans AI-written code upstream. Do not submit this patch.
+Assisted-by: LLM
+
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.cpp b/FEXCore/Source/Interface/Core/DiskCache.cpp
+index cf34191..a1b0b52 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.cpp
++++ b/FEXCore/Source/Interface/Core/DiskCache.cpp
+@@ -56,6 +56,98 @@ namespace DiskCache {
+ 
+   static FileMapperFunc FileMapper = nullptr;
+ 
++  // Local v31 integrity tag covers the key, layout and complete payload.
++  // This detects damaged files, not malicious authors who can rewrite tags.
++  static uint32_t RecordChecksum(const MesaFOZ::foz_payload_key& Key, MesaFOZ::foz_payload_header Header,
++                                 std::span<const std::span<const uint8_t>> Chunks) {
++    Header.crc = 0;
++    XXH3_state_t State;
++    XXH3_64bits_reset(&State);
++    XXH3_64bits_update(&State, &Key, sizeof(Key));
++    XXH3_64bits_update(&State, &Header, sizeof(Header));
++    for (auto Chunk : Chunks) {
++      XXH3_64bits_update(&State, Chunk.data(), Chunk.size());
++    }
++    return static_cast<uint32_t>(XXH3_64bits_digest(&State));
++  }
++
++  static constexpr uint64_t MaxRecordSize = 16 * 1024 * 1024;
++
++  static bool ValidCodeBlob(std::span<const uint8_t> Blob, const IndexExtraBlobHeader& IndexHeader) {
++    if (Blob.size() < sizeof(BlobFixedHeader)) {
++      return false;
++    }
++    BlobFixedHeader Header;
++    memcpy(&Header, Blob.data(), sizeof(Header));
++    uint64_t Needed = sizeof(Header) + static_cast<uint64_t>(Header.HostSize) + Header.GuestSize +
++                      static_cast<uint64_t>(Header.EntryPointCount) * 12 +
++                      static_cast<uint64_t>(Header.SmallRelocCount) * sizeof(BlobSmallRelocation) +
++                      static_cast<uint64_t>(Header.ThunkRelocCount) * sizeof(BlobThunkRelocation);
++    if (Needed != Blob.size() || Header.HostSize == 0 || Header.EntryPointCount == 0 ||
++        Header.GuestSize != IndexHeader.GuestSize || !XXH128_isEqual(Header.GuestHash, IndexHeader.GuestHash)) {
++      return false;
++    }
++    uint64_t Offset = sizeof(Header) + Header.HostSize;
++    for (uint32_t I = 0; I < Header.EntryPointCount; ++I, Offset += 8) {
++      uint64_t RIP;
++      memcpy(&RIP, Blob.data() + Offset, sizeof(RIP));
++      if (RIP >= Header.GuestSize) {
++        return false;
++      }
++    }
++    for (uint32_t I = 0; I < Header.EntryPointCount; ++I, Offset += 4) {
++      uint32_t HostOffset;
++      memcpy(&HostOffset, Blob.data() + Offset, sizeof(HostOffset));
++      if (HostOffset >= Header.HostSize || (HostOffset & 3)) {
++        return false;
++      }
++    }
++    for (uint32_t I = 0; I < Header.SmallRelocCount; ++I, Offset += sizeof(BlobSmallRelocation)) {
++      BlobSmallRelocation Reloc;
++      memcpy(&Reloc, Blob.data() + Offset, sizeof(Reloc));
++      const bool Literal = Reloc.Type == 0 || Reloc.Type == 2 || Reloc.Type == 5;
++      const uint32_t Width = Literal ? 8 : 16;
++      if (Reloc.Type > 7 || Reloc.Type == 1 || Reloc.Offset > Header.HostSize || Width > Header.HostSize - Reloc.Offset ||
++          (!Literal && (Reloc.Offset & 3)) || (Reloc.Type == 0 && Reloc.Named.Symbol != 0) ||
++          (Reloc.Type == 3 && Reloc.RIPMove.RegisterIndex > 31)) {
++        return false;
++      }
++      if (Reloc.Type >= 4 && (Reloc.PatchableData.RegisterIndex > 31 ||
++          (Reloc.PatchableData.ValueSize != 1 && Reloc.PatchableData.ValueSize != 2 &&
++           Reloc.PatchableData.ValueSize != 4 && Reloc.PatchableData.ValueSize != 8) ||
++          Reloc.PatchableData.SiteOffset > Header.GuestSize ||
++          Reloc.PatchableData.ValueSize > Header.GuestSize - Reloc.PatchableData.SiteOffset)) {
++        return false;
++      }
++    }
++    for (uint32_t I = 0; I < Header.ThunkRelocCount; ++I, Offset += sizeof(BlobThunkRelocation)) {
++      BlobThunkRelocation Reloc;
++      memcpy(&Reloc, Blob.data() + Offset, sizeof(Reloc));
++      if (Reloc.Offset > Header.HostSize || 16 > Header.HostSize - Reloc.Offset || (Reloc.Offset & 3) || Reloc.RegisterIndex > 31) {
++        return false;
++      }
++    }
++    return true;
++  }
++
++  static bool ReadRecord(FOZFile& File, uint64_t Offset, MesaFOZ::foz_payload_key& Key, fextl::vector<uint8_t>& Data) {
++    const auto FileSize = File.Size();
++    constexpr uint64_t Overhead = sizeof(Key) + sizeof(MesaFOZ::foz_payload_header);
++    if (FileSize < 0 || Offset > static_cast<uint64_t>(FileSize) || Overhead > static_cast<uint64_t>(FileSize) - Offset) {
++      return false;
++    }
++    MesaFOZ::foz_payload_header Header;
++    if (!File.ReadBlob(Offset, {reinterpret_cast<uint8_t*>(&Key), sizeof(Key)}) ||
++        !File.ReadBlob(Offset + sizeof(Key), {reinterpret_cast<uint8_t*>(&Header), sizeof(Header)}) ||
++        Header.format != MesaFOZ::FOSSILIZE_COMPRESSION_NONE || Header.uncompressed_size != Header.payload_size ||
++        Header.payload_size > MaxRecordSize || Header.payload_size > static_cast<uint64_t>(FileSize) - Offset - Overhead) {
++      return false;
++    }
++    Data.resize(Header.payload_size);
++    std::span<const uint8_t> Chunks[] = {Data};
++    return File.ReadBlob(Offset + Overhead, Data) && Header.crc == RecordChecksum(Key, Header, Chunks);
++  }
++
+   bool FOZFile::Open(const fextl::string& FOZFileName, bool ReadOnly) {
+     FileName = FOZFileName;
+     this->ReadOnly = ReadOnly;
+@@ -114,6 +206,9 @@ namespace DiskCache {
+     if (FileSize < FOZ_REF_MAGIC_SIZE) {
+       return false;
+     }
++    if (FileSize > 64 * 1024 * 1024) {
++      return false;
++    }
+     Out.resize((size_t)FileSize - FOZ_REF_MAGIC_SIZE);
+     return FD->PRead(Out.data(), Out.size(), FOZ_REF_MAGIC_SIZE) == (ssize_t)Out.size();
+   }
+@@ -147,6 +242,11 @@ namespace DiskCache {
+                                                .crc = 0, // todo? maybe
+                                                .uncompressed_size = (uint32_t)TotalBlobSize};
+ 
++    if (TotalBlobSize > MaxRecordSize) {
++      return false;
++    }
++    ScratchHeader.crc = RecordChecksum(Key, ScratchHeader, BlobChunks);
++
+     if (FD->PWrite(&ScratchHeader, sizeof(ScratchHeader), WriteOffset) != sizeof(ScratchHeader)) {
+       return false;
+     }
+@@ -175,32 +275,55 @@ namespace DiskCache {
+       return false;
+     }
+ 
+-    File::File::FileHandleType CacheFileHandle = CacheFOZ.GetHandle();
+-    if (FileMapper && CacheFileHandle != (File::File::FileHandleType)-1) {
+-      CacheFileMapping = reinterpret_cast<uint8_t*>(FileMapper(CacheFileHandle, ReadOnly ? CacheFOZ.Size() : BIG_MAPPING_SIZE));
+-      CacheFileSize = CacheFOZ.Size();
+-    }
++    // pread into private memory: truncation must be a cache miss, not SIGBUS.
++    CacheFileSize = CacheFOZ.Size();
+ 
+     this->ReadOnly = ReadOnly;
+     return true;
+   }
+ 
+-  void IndexedDB::PopulateIndex(Index& CacheIndex, bool& FoundMetadata) {
++  bool IndexedDB::PopulateIndex(Index& CacheIndex, bool& FoundMetadata) {
++    if (!CacheFOZ.Lock(STORE_LOCK_TIMEOUT_MS)) {
++      return false;
++    }
++    if (!IndexFOZ.Lock(STORE_LOCK_TIMEOUT_MS)) {
++      CacheFOZ.Unlock();
++      return false;
++    }
++    struct UnlockFiles {
++      FOZFile& Main;
++      FOZFile& Index;
++      ~UnlockFiles() { Index.Unlock(); Main.Unlock(); }
++    } Unlock {CacheFOZ, IndexFOZ};
+     fextl::vector<uint8_t> Data;
+     if (!IndexFOZ.ReadAll(Data)) {
+-      return;
++      return false;
+     }
+ 
+     ssize_t CacheFOZSize = CacheFOZ.Size();
+     if (CacheFOZSize < 0) {
+-      return;
++      return false;
+     }
+ 
+     const uint8_t* IndexDataStart = Data.data();
+     const size_t IndexDataSize = Data.size();
+     size_t ReadOffset = 0;
++    uint64_t MainRecords = 0;
++    uint64_t IndexRecords = 0;
++    // Reject an interrupted append even when it was never published by the
++    // index. Keep the damaged pair untouched; callers rebuild in a new pair.
++    for (uint64_t Offset = FOZ_REF_MAGIC_SIZE; Offset < static_cast<uint64_t>(CacheFOZSize);) {
++      MesaFOZ::foz_payload_key Key;
++      fextl::vector<uint8_t> Blob;
++      if (!ReadRecord(CacheFOZ, Offset, Key, Blob)) {
++        return false;
++      }
++      Offset += sizeof(Key) + sizeof(MesaFOZ::foz_payload_header) + Blob.size();
++      ++MainRecords;
++    }
+     while (ReadOffset + sizeof(MesaFOZ::foz_payload_key) + sizeof(MesaFOZ::foz_payload_header) <= IndexDataSize) {
+       const auto* FOZKey = reinterpret_cast<const MesaFOZ::foz_payload_key*>(IndexDataStart + ReadOffset);
++      ++IndexRecords;
+       ReadOffset += sizeof(MesaFOZ::foz_payload_key);
+       const auto* FOZHeader = reinterpret_cast<const MesaFOZ::foz_payload_header*>(IndexDataStart + ReadOffset);
+       ReadOffset += sizeof(MesaFOZ::foz_payload_header);
+@@ -208,7 +331,13 @@ namespace DiskCache {
+       uint64_t IndexBlobSize = sizeof(MesaFOZ::mesa_index_db_file_entry) + sizeof(IndexExtraBlobHeader);
+ 
+       if (FOZHeader->payload_size < IndexBlobSize || ReadOffset + FOZHeader->payload_size > IndexDataSize) {
+-        break;
++        return false;
++      }
++      const std::span<const uint8_t> IndexChunks[] = {{IndexDataStart + ReadOffset, FOZHeader->payload_size}};
++      if (FOZHeader->format != MesaFOZ::FOSSILIZE_COMPRESSION_NONE ||
++          FOZHeader->uncompressed_size != FOZHeader->payload_size ||
++          FOZHeader->crc != RecordChecksum(*FOZKey, *FOZHeader, IndexChunks)) {
++        return false;
+       }
+       const auto* IndexBlobCommon = reinterpret_cast<const MesaFOZ::mesa_index_db_file_entry*>(IndexDataStart + ReadOffset);
+       ReadOffset += sizeof(MesaFOZ::mesa_index_db_file_entry);
+@@ -218,31 +347,44 @@ namespace DiskCache {
+       // skip corrupt (carefully) so we don't have to figure that out in the hot path later
+       if (IndexBlobCommon->cache_db_file_offset > (uint64_t)CacheFOZSize ||
+           IndexBlobCommon->size > (uint64_t)CacheFOZSize - IndexBlobCommon->cache_db_file_offset) {
+-        continue;
++        return false;
+       }
+-      if (IndexBlobExtra->GuestSize + sizeof(BlobFixedHeader) > IndexBlobCommon->size) {
+-        continue;
++      MesaFOZ::foz_payload_key MainKey;
++      fextl::vector<uint8_t> MainBlob;
++      constexpr uint64_t Overhead = sizeof(MainKey) + sizeof(MesaFOZ::foz_payload_header);
++      if (IndexBlobCommon->cache_db_file_offset < FOZ_REF_MAGIC_SIZE + Overhead ||
++          !ReadRecord(CacheFOZ, IndexBlobCommon->cache_db_file_offset - Overhead, MainKey, MainBlob) ||
++          memcmp(&MainKey, FOZKey, sizeof(MainKey)) != 0 || MainBlob.size() != IndexBlobCommon->size) {
++        return false;
+       }
+-      IndexBlobSize += IndexBlobExtra->GuestExtentsCount * sizeof(uint32_t);
++      IndexBlobSize += static_cast<uint64_t>(IndexBlobExtra->GuestExtentsCount) * sizeof(uint32_t);
+       if (FOZHeader->payload_size != IndexBlobSize) {
+-        break;
++        return false;
+       }
+       const auto* GuestExtents = reinterpret_cast<const uint32_t*>(IndexDataStart + ReadOffset);
+       ReadOffset += IndexBlobExtra->GuestExtentsCount * sizeof(uint32_t);
+       if (FOZKey->bytes[39] != 0xFF) {
++        if (!ValidCodeBlob(MainBlob, *IndexBlobExtra)) {
++          return false;
++        }
++        if (static_cast<uint64_t>(IndexBlobExtra->GuestSize) + sizeof(BlobFixedHeader) > IndexBlobCommon->size ||
++            IndexBlobExtra->GuestExtentsCount == 0 || (IndexBlobExtra->GuestExtentsCount & 1)) {
++          return false;
++        }
+         IndexEntry NewEntry {this, IndexBlobCommon->cache_db_file_offset, IndexBlobCommon->size, IndexBlobExtra->GuestSize,
+                              IndexBlobExtra->GuestHash};
+         NewEntry.GuestExtents.resize(IndexBlobExtra->GuestExtentsCount);
+         memcpy(NewEntry.GuestExtents.data(), GuestExtents, IndexBlobExtra->GuestExtentsCount * sizeof(uint32_t));
+         bool ExtentsValid = true;
+         for (uint32_t i = 0; i < NewEntry.GuestExtents.size(); i += 2) {
+-          if ((uint64_t)NewEntry.GuestExtents[i] + NewEntry.GuestExtents[i + 1] > IndexBlobExtra->GuestSize) {
++          if (NewEntry.GuestExtents[i + 1] == 0 ||
++              (uint64_t)NewEntry.GuestExtents[i] + NewEntry.GuestExtents[i + 1] > IndexBlobExtra->GuestSize) {
+             ExtentsValid = false;
+             break;
+           }
+         }
+         if (!ExtentsValid) {
+-          continue;
++          return false;
+         }
+         auto It = CacheIndex.find(IndexBlobCommon->hash);
+         if (It == CacheIndex.end()) {
+@@ -254,23 +396,29 @@ namespace DiskCache {
+           It->second.MoreEntries->insert({IndexBlobExtra->GuestFootprint, std::move(NewEntry)});
+         }
+       } else {
++        uint16_t Version;
++        if (MainBlob.size() < sizeof(Version)) {
++          return false;
++        }
++        memcpy(&Version, MainBlob.data(), sizeof(Version));
++        if (Version != FormatVersion) {
++          return false;
++        }
+         FoundMetadata = true;
+       }
+     }
+-    // could truncate/delete index if we don't end up perfectly at end here
++    return ReadOffset == IndexDataSize && MainRecords == IndexRecords && (FoundMetadata || MainRecords == 0);
+   }
+ 
+   bool IndexedDB::ReadCacheBlob(uint64_t Offset, std::span<uint8_t> OutBlob) {
+-    if (CacheFileMapping && (ReadOnly || Offset + OutBlob.size() <= BIG_MAPPING_SIZE)) {
+-      if (Offset + OutBlob.size() > CacheFileSize) {
+-        return false;
+-      }
+-      // todo could reduce copies by having a private mapping for relocs, etc
+-      memcpy(OutBlob.data(), CacheFileMapping + Offset, OutBlob.size());
+-      return true;
+-    } else {
+-      return CacheFOZ.ReadBlob(Offset, OutBlob);
++    constexpr uint64_t Overhead = sizeof(MesaFOZ::foz_payload_key) + sizeof(MesaFOZ::foz_payload_header);
++    MesaFOZ::foz_payload_key Key;
++    fextl::vector<uint8_t> Blob;
++    if (Offset < FOZ_REF_MAGIC_SIZE + Overhead || !ReadRecord(CacheFOZ, Offset - Overhead, Key, Blob) || OutBlob.size() > Blob.size()) {
++      return false;
+     }
++    memcpy(OutBlob.data(), Blob.data(), OutBlob.size());
++    return true;
+   }
+ 
+   bool IndexedDB::StoreCacheBlob(const MesaFOZ::foz_payload_key& UniqueKey, uint64_t LookupKey, std::span<const uint8_t> Blob,
+@@ -335,17 +483,41 @@ namespace DiskCache {
+       return false;
+     }
+ 
+-    CurDB = fextl::make_unique<IndexedDB>();
+-    if (!CurDB) {
+-      return false;
++    FEXCore::DiskCache::Index LoadedIndex;
++    bool Metadata = false;
++    bool Valid = false;
++    // Never truncate a file another process could still be using. Discard
++    // the damaged pair logically and rebuild in a separate bounded namespace.
++    for (uint32_t Attempt = 0; Attempt < (ReadOnly ? 1U : 32U); ++Attempt) {
++      CurDB = fextl::make_unique<IndexedDB>();
++      const auto Name = Attempt == 0 ? CacheDBName : fextl::fmt::format("{}_recovery{}", CacheDBName, Attempt);
++      LoadedIndex.clear();
++      Metadata = false;
++      if (CurDB->Open(Name, ReadOnly) && CurDB->PopulateIndex(LoadedIndex, Metadata) &&
++          (Metadata || LoadedIndex.empty())) {
++        Valid = true;
++        break;
++      }
++      LogMan::Msg::IFmt("DiskCache: discarding damaged or incompatible pair {}", Name);
+     }
+-
+-    if (!CurDB->Open(CacheDBName, ReadOnly)) {
+-      CurDB.reset();
++    if (!Valid) {
+       return false;
+     }
+-
+-    CurDB->PopulateIndex(Index, FoundMetadata);
++    for (auto& [Key, Head] : LoadedIndex) {
++      auto It = Index.find(Key);
++      if (It == Index.end()) {
++        Index.emplace(Key, std::move(Head));
++      } else {
++        if (!It->second.MoreEntries) {
++          It->second.MoreEntries = fextl::make_unique<fextl::multimap<uint64_t, IndexEntry>>();
++        }
++        It->second.MoreEntries->emplace(Head.MainEntryFootprint, std::move(Head.MainEntry));
++        if (Head.MoreEntries) {
++          It->second.MoreEntries->merge(*Head.MoreEntries);
++        }
++      }
++    }
++    FoundMetadata = FoundMetadata || Metadata;
+ 
+     if (ReadOnly) {
+       ROCacheDBs.push_back(std::move(CurDB));
+@@ -795,8 +967,10 @@ namespace DiskCache {
+     memcpy(&Header, HitData.Blob.data() + BlobOffset, sizeof(Header));
+     BlobOffset += sizeof(Header);
+ 
+-    uint32_t SizeNeeded = sizeof(Header) + Header.HostSize + Header.EntryPointCount * (sizeof(uint64_t) + sizeof(uint32_t));
+-    SizeNeeded += Header.SmallRelocCount * sizeof(BlobSmallRelocation) + Header.ThunkRelocCount * sizeof(BlobThunkRelocation);
++    uint64_t SizeNeeded = sizeof(Header) + static_cast<uint64_t>(Header.HostSize) +
++                          static_cast<uint64_t>(Header.EntryPointCount) * (sizeof(uint64_t) + sizeof(uint32_t));
++    SizeNeeded += static_cast<uint64_t>(Header.SmallRelocCount) * sizeof(BlobSmallRelocation) +
++                  static_cast<uint64_t>(Header.ThunkRelocCount) * sizeof(BlobThunkRelocation);
+     if (EntrySizeWithoutGuestCode != SizeNeeded) {
+       return std::nullopt;
+     }
+@@ -812,7 +986,7 @@ namespace DiskCache {
+ 
+     if (StoreInMemory) {
+       auto NewBlobRef = fextl::make_shared<fextl::vector<uint8_t>>(EntrySizeWithoutGuestCode);
+-      memcpy(NewBlobRef->data(), HitData.Blob.data() + BlobOffset, EntrySizeWithoutGuestCode);
++      memcpy(NewBlobRef->data(), HitData.Blob.data() + BlobOffset - sizeof(Header), EntrySizeWithoutGuestCode);
+       std::lock_guard Guard(IndexLock);
+       auto CurrentIndexEntry = LookupLocked(LookupKey, Header.GuestHash, LastFootprintHashed);
+       if (CurrentIndexEntry && !CurrentIndexEntry->MemoryBlob) {
+@@ -843,6 +1017,17 @@ namespace DiskCache {
+ 
+     HitData.GuestPages = {reinterpret_cast<uint64_t*>(HitData.Blob.data()), GuestPages.size()};
+ 
++    for (auto Offset : HitData.EntryPointHostOffsets) {
++      if (Offset >= Header.HostSize || (Offset & 3)) {
++        return std::nullopt;
++      }
++    }
++    for (auto Offset : HitData.EntryPointRIPs) {
++      if (Offset >= Header.GuestSize || Offset > UINT64_MAX - GuestRIP) {
++        return std::nullopt;
++      }
++    }
++
+     for (auto& EntryPointRip : HitData.EntryPointRIPs) {
+       EntryPointRip += GuestRIP;
+     }
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index ab0264d..4a32cc0 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -164,7 +164,7 @@ namespace DiskCache {
+   class IndexedDB {
+   public:
+     bool Open(const fextl::string& CacheDBName, bool ReadOnly);
+-    void PopulateIndex(Index& CacheIndex, bool& FoundMetadata);
++    bool PopulateIndex(Index& CacheIndex, bool& FoundMetadata);
+     bool ReadCacheBlob(uint64_t Offset, std::span<uint8_t> OutBlob);
+     bool StoreCacheBlob(const MesaFOZ::foz_payload_key& UniqueKey, uint64_t LookupKey, std::span<const uint8_t> Blob,
+                         MesaFOZ::mesa_index_db_file_entry& IndexEntry, std::span<const uint8_t> IndexBlob);
+@@ -249,7 +249,8 @@ namespace DiskCache {
+   // The current version of the diskcache.
+   // This must be changed any time codegen changes occur!
+   // Be aware of the impact of changing this frequently!
+-  static constexpr uint16_t FormatVersion = 30;
++  // Local checksum-protected records must never reuse unchecked v30 code.
++  static constexpr uint16_t FormatVersion = 31;
+ 
+   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
+ 

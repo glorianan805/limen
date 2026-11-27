@@ -1,0 +1,28 @@
+#!/bin/sh
+set -eu
+# Chromium's unattended flag disables crash uploads without removing local
+# Crashpad dumps. Managed policy separately locks metrics/reporting off.
+export CHROME_HEADLESS=1
+export BREAKPAD_DUMP_LOCATION="${XDG_CACHE_HOME:-$HOME/.cache}/limen/browser-crashes"
+mkdir -p "$BREAKPAD_DUMP_LOCATION"
+# Links opened from Steam inherit its runtime library path and overlay
+# preload. Firefox crashed loading Steam's private libEGL/libGLESv2 this way;
+# never hand Steam's libraries to the browser.
+strip_steam() {
+    printf '%s' "$1" | tr "$2" '\n' |
+        grep -v -e '/Steam/' -e '/steamrt' -e '/ubuntu12_' -e 'gameoverlayrenderer' |
+        paste -sd "$2" -
+}
+if test -n "${LD_LIBRARY_PATH:-}"; then
+    LD_LIBRARY_PATH=$(strip_steam "$LD_LIBRARY_PATH" :)
+    test -n "$LD_LIBRARY_PATH" && export LD_LIBRARY_PATH || unset LD_LIBRARY_PATH
+fi
+if test -n "${LD_PRELOAD:-}"; then
+    LD_PRELOAD=$(strip_steam "$(printf '%s' "$LD_PRELOAD" | tr ' ' :)" :)
+    test -n "$LD_PRELOAD" && export LD_PRELOAD || unset LD_PRELOAD
+fi
+case "${XDG_SESSION_TYPE:-x11}" in
+    wayland) ozone=wayland ;;
+    *) ozone=x11 ;;
+esac
+exec /opt/limen/chromium/chromium --ozone-platform="$ozone" --disable-background-networking --no-first-run --no-default-browser-check "$@"

@@ -1,0 +1,48 @@
+From: Yiwei Zhang <zzyiwei@chromium.org>
+Date: Wed, 26 Aug 2026 16:32:58 -0700
+Subject: [PATCH] vkr: properly validate vkr_cs_encoder_get_blob_storage
+
+Part-of: <https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1676>
+
+Limen backport of an upstream virglrenderer hardening commit.
+Upstream MR: https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1676 (merged 2026-08-31)
+Upstream commit: https://gitlab.freedesktop.org/virgl/virglrenderer/-/commit/b4056332e4cc5ddd67de424a37e37b973e2a61cf
+Checked 2026-11-02: merged on main (head e0a1caf3b147); no revert, follow-up or
+objection in the MR discussion.
+Base: utmapp/virglrenderer a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e plus
+patches 0001-0041.
+Adaptation: none; the upstream diff applies unchanged.
+Assisted-by: LLM (backport integration)
+---
+ src/venus/vkr_cs.h | 18 +++++++++++++++---
+ 1 file changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/src/venus/vkr_cs.h b/src/venus/vkr_cs.h
+index dbbc00e6..9d7ff775 100644
+--- a/src/venus/vkr_cs.h
++++ b/src/venus/vkr_cs.h
+@@ -421,9 +421,21 @@ vkr_cs_decoder_get_blob_storage(struct vkr_cs_decoder *dec, size_t size)
+ static inline void *
+ vkr_cs_encoder_get_blob_storage(struct vkr_cs_encoder *enc, size_t offset, size_t size)
+ {
+-   return unlikely(offset + size > (size_t)(enc->end - enc->cur))
+-             ? NULL
+-             : (void *)(enc->cur + offset);
++   size_t end_offset;
++   if (unlikely(__builtin_add_overflow(offset, size, &end_offset))) {
++      vkr_log("encoder overflow with %zu requested at offset %zu", size, offset);
++      vkr_cs_encoder_set_fatal(enc);
++      return NULL;
++   }
++
++   if (unlikely(end_offset > (size_t)(enc->end - enc->cur))) {
++      vkr_log("encoder requested blob storage %zu + %zu exceeds %zu", offset, size,
++              (size_t)(enc->end - enc->cur));
++      vkr_cs_encoder_set_fatal(enc);
++      return NULL;
++   }
++
++   return (void *)(enc->cur + offset);
+ }
+ 
+ static inline bool

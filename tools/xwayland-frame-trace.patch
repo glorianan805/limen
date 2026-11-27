@@ -1,0 +1,90 @@
+From: Limen local diagnostics
+Subject: [LOCAL] xwayland: trace Present timer, callback and buffer release
+
+Pinned Xwayland 24.1.6, checked against upstream 98aed9ddba7b on 2026-10-15.
+Opt-in LIMEN_FRAME_TRACE logging only. Do not shorten TIMER_LEN_FLIP or change
+event, fence, buffer release or hidden-window scheduling behavior.
+No upstream submission. Assisted-by: LLM
+
+--- a/hw/xwayland/xwayland-present.c
++++ b/hw/xwayland/xwayland-present.c
+@@ -25,6 +25,7 @@
+ 
+ #include <xwayland-config.h>
+ 
++#include <time.h>
+ #include <compint.h>
+ #ifdef XWL_HAS_GLAMOR
+ #include <glamor.h>
+@@ -180,6 +181,29 @@
+            !xorg_list_is_empty(&xwl_present_window->blocked_queue);
+ }
+ 
++static void
++xwl_limen_trace(struct xwl_present_window *present, const char *stage, CARD32 timeout)
++{
++    const char *enabled = getenv("LIMEN_FRAME_TRACE");
++    if (!enabled || strcmp(enabled, "1"))
++        return;
++    struct timespec now;
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    struct xwl_window *window = xwl_window_from_window(present->window);
++    ErrorF("LIMEN_XWL_PRESENT:%ld.%09ld:%s:window=%llu:msc=%llu:armed=%u:"
++           "callback=%d:listed=%d:flip=%d:wait=%d:blocked=%d:timeout=%u:top=%llu:surface=%u\n",
++           (long)now.tv_sec, now.tv_nsec, stage,
++           (unsigned long long)present->window->drawable.id,
++           (unsigned long long)present->msc, present->timer_armed,
++           window && window->frame_callback != NULL,
++           !xorg_list_is_empty(&present->frame_callback_list),
++           xwl_present_get_pending_flip(present) != NULL,
++           !xorg_list_is_empty(&present->wait_list),
++           !xorg_list_is_empty(&present->blocked_queue), timeout,
++           (unsigned long long)(window && window->toplevel ? window->toplevel->drawable.id : 0),
++           window && window->surface ? wl_proxy_get_id((struct wl_proxy *)window->surface) : 0);
++}
++
+ void
+ xwl_present_reset_timer(struct xwl_present_window *xwl_present_window)
+ {
+@@ -193,6 +215,7 @@
+             timeout = TIMER_LEN_FLIP;
+         else
+             timeout = TIMER_LEN_COPY;
++        xwl_limen_trace(xwl_present_window, "timer-arm", timeout);
+ 
+         /* Make sure the timer callback runs if at least a second has passed
+          * since we first armed the timer. This can happen e.g. if the Wayland
+@@ -511,6 +534,7 @@
+         return;
+ 
+     vblank = &event->vblank;
++    xwl_limen_trace(xwl_present_window_priv(vblank->window), "buffer-release", 0);
+ 
+ #if defined(XWL_HAS_GLAMOR) && defined(DRI3)
+     if (vblank->release_syncobj) {
+@@ -561,6 +585,7 @@
+                            void *arg)
+ {
+     struct xwl_present_window *xwl_present_window = arg;
++    xwl_limen_trace(xwl_present_window, "timer-fire", 0);
+ 
+     /* If we were expecting a frame callback for this window, it didn't arrive
+      * in a second. Stop listening to it to avoid double-bumping the MSC
+@@ -575,6 +600,7 @@
+ void
+ xwl_present_frame_callback(struct xwl_present_window *xwl_present_window)
+ {
++    xwl_limen_trace(xwl_present_window, "frame-callback", 0);
+     xorg_list_del(&xwl_present_window->frame_callback_list);
+ 
+     xwl_present_msc_bump(xwl_present_window);
+@@ -940,7 +966,9 @@
+         wp_tearing_control_v1_set_presentation_hint(xwl_window->tearing_control, hint);
+     }
+ 
++    xwl_limen_trace(xwl_present_window, "flip-commit", 0);
+     wl_surface_commit(xwl_window->surface);
++    xwl_limen_trace(xwl_present_window, "flip-commit-return", 0);
+ 
+     if (!vblank->sync_flip) {
+         xwl_present_window->sync_callback =

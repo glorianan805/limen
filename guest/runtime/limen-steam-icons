@@ -1,0 +1,178 @@
+#!/usr/bin/python3
+"""Recover desktop Steam pictures locally, without fetching art or launching Steam.
+
+Steam can write Icon=steam (demos without an app icon) or an unavailable
+steam_icon_<appid>. Prefer cached app art, then the shipped Steam picture.
+Only Icon in the main desktop-entry group changes; names, commands, modes and
+PCManFM's saved positions stay intact. A session watcher also handles shortcuts
+created after login and upgrades our fallback when Steam caches art later.
+"""
+import hashlib
+import os
+from pathlib import Path
+import re
+import sys
+
+
+def steam_roots(home):
+    return list(dict.fromkeys(p.resolve() for p in (
+        home / '.local/share/Steam', home / '.steam/steam', home / '.steam/root')
+        if p.is_dir()))
+
+
+def art_candidates(roots, appid):
+    for root in roots:
+        cache = root / 'appcache/librarycache'
+        app = cache / appid
+        # Current cache layout: the square community icon has a SHA1 filename.
+        yield from sorted(p for p in app.glob('*.jpg')
+                          if re.fullmatch(r'[0-9a-fA-F]{40}\.jpg', p.name))
+        for kind in ('logo', 'library_600x900', 'header'):
+            yield from sorted(p for p in (app / kind).glob('*')
+                              if p.suffix.lower() in ('.png', '.webp', '.jpg'))
+        for name in ('logo.png', 'logo.webp', 'library_600x900.jpg',
+                     'library_600x900.png', 'library_600x900_2x.jpg',
+                     'header.jpg', 'header.png'):
+            yield app / name
+        for name in ('icon.jpg', 'logo.png', 'library_600x900.jpg', 'header.jpg'):
+            yield cache / f'{appid}_{name}'
+
+
+def desktop_fields(text):
+    """Return only the main group; never confuse a desktop action's Icon/Exec."""
+    group = ''
+    fields = {}
+    for line in text.splitlines():
+        if line.startswith('['):
+            group = line
+        elif group == '[Desktop Entry]' and '=' in line:
+            key, value = line.split('=', 1)
+            fields[key] = value
+    return fields
+
+
+def replace_icon(text, icon):
+    lines = text.splitlines(keepends=True)
+    group = ''
+    for index, line in enumerate(lines):
+        if line.startswith('['):
+            group = line.strip()
+        elif group == '[Desktop Entry]' and line.startswith('Icon='):
+            lines[index] = f'Icon={icon}\n'
+            return ''.join(lines)
+    return text.replace('[Desktop Entry]', f'[Desktop Entry]\nIcon={icon}', 1)
+
+
+def migrate_theme(config):
+    # IconThemeName is ignored by PCManFM-Qt 2.1.0. Replace only our old
+    # fallback, including on existing disks; leave custom themes alone.
+    if config.is_file():
+        text = config.read_text()
+        updated = text.replace('FallbackIconThemeName=Adwaita\n',
+                               'FallbackIconThemeName=Papirus\n')
+        if text != updated:
+            config.write_text(updated)
+
+
+def refresh(home, desktop, cache, lookup, convert):
+    roots = steam_roots(home)
+    managed = cache / 'limen/steam-icons'
+    for shortcut in sorted(desktop.glob('*.desktop')):
+        try:
+            # Don't follow desktop symlinks and overwrite another file.
+            if shortcut.is_symlink():
+                continue
+            text = shortcut.read_text()
+            fields = desktop_fields(text)
+            match = re.search(r'(?:^|\s)steam://rungameid/([0-9]+)(?:\s|$)',
+                              fields.get('Exec', ''))
+            if not match or fields.get('Type') != 'Application':
+                continue
+            appid = match[1]
+            icon = fields.get('Icon', '')
+            # GTK and Qt may pick different themes. Pin the actual file for
+            # recovered pictures; preserve valid title/user-supplied icons.
+            found = lookup(icon) if icon else None
+            managed_icon = (Path(icon).parent == managed and re.fullmatch(
+                rf'{appid}(?:-[0-9a-f]{{16}})?\.png', Path(icon).name))
+            if icon != 'steam' and not managed_icon and found:
+                continue
+            fallback = lookup('steam')
+            candidates = list(art_candidates(roots, appid))
+            if fallback:
+                candidates.append(Path(fallback))
+            for source in candidates:
+                if not source.is_file():
+                    continue
+                info = source.stat()
+                identity = hashlib.sha256(
+                    f'{source}:{info.st_size}:{info.st_mtime_ns}'.encode()).hexdigest()
+                # Qt caches image filenames. A new filename when art arrives
+                # forces the desktop to replace an already-displayed fallback.
+                target = managed / f'{appid}-{identity[:16]}.png'
+                managed.mkdir(parents=True, exist_ok=True)
+                if not target.is_file():
+                    temporary = target.with_suffix('.part')
+                    try:
+                        convert(source, temporary)
+                        temporary.replace(target)
+                    except Exception:
+                        temporary.unlink(missing_ok=True)
+                        continue  # A corrupt cached picture must not hide Steam.
+                updated = replace_icon(text, target)
+                if updated != text:
+                    # Same inode/mode: preserve Steam's executable permission
+                    # and PCManFM's filename-based desktop placement.
+                    shortcut.write_text(updated)
+                for old in managed.glob(f'{appid}*.png'):
+                    if old != target and re.fullmatch(
+                            rf'{appid}(?:-[0-9a-f]{{16}})?\.png', old.name):
+                        old.unlink(missing_ok=True)
+                break
+        except (OSError, UnicodeError):
+            continue  # One broken shortcut must not stop recovery of the rest.
+
+
+def main():
+    import gi
+    gi.require_version('Gtk', '3.0')
+    gi.require_version('GdkPixbuf', '2.0')
+    from gi.repository import GdkPixbuf, GLib, Gtk
+    home = Path.home()
+    data = Path(os.environ.get('XDG_DATA_HOME', home / '.local/share'))
+    cache = Path(os.environ.get('XDG_CACHE_HOME', home / 'build'))
+    config = Path(os.environ.get('XDG_CONFIG_HOME', home / '.config'))
+    # GTK doesn't need a display to resolve icon files.
+    theme = Gtk.IconTheme.new()
+    theme.set_custom_theme('Papirus')
+    theme.prepend_search_path(str(data / 'icons'))
+
+    def lookup(name):
+        if Path(name).is_absolute():
+            return name if Path(name).is_file() else None
+        found = theme.lookup_icon(name, 64, 0)
+        return found.get_filename() if found else None
+
+    def convert(source, target):
+        image = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(source), 64, 64, True)
+        image.savev(str(target), 'png', [], [])
+
+    # Respect XDG's localized/custom desktop directory.
+    desktop = Path(GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DESKTOP)
+                   or home / 'Desktop')
+
+    def update():
+        refresh(home, desktop, cache, lookup, convert)
+        return True
+
+    migrate_theme(config / 'pcmanfm-qt/limen/settings.conf')
+    update()
+    if '--watch' in sys.argv[1:]:
+        # Bounded local scan: no Steam/network requests, subprocesses or image
+        # decoding once a source filename matches. Also sees later cached art.
+        GLib.timeout_add_seconds(10, update)
+        GLib.MainLoop().run()
+
+
+if __name__ == '__main__':
+    main()

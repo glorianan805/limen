@@ -1,0 +1,162 @@
+From: Limen local changes <noreply@openai.com>
+Subject: [PATCH] dxvk: allow opt-in compute precompile independently of GPL
+
+Based on DXVK 3.1.1 b1a1c99 and applies to Proton a676404 as well.
+A compute-only library is an ordinary pipeline, so GPL admission need not
+exclude it. Retain the existing metadata checks, especially specialization.
+Auto preserves previous behaviour. True precompiles eligible compute shaders.
+DXVK_LIMEN_COMPUTE_TRACE=1 logs guest-clock shader registration, load compile,
+and first use with pipeline handles. It does not claim host readiness.
+
+Upstream checked 2026-10-27: master cbd2206; no matching compute/GPL PR found.
+Local integration; a human reviews and writes any upstream submission.
+Assisted-by: LLM
+
+--- a/dxvk.conf
++++ b/dxvk.conf
+@@ -466,6 +466,11 @@
+ 
+ # dxvk.enableGraphicsPipelineLibrary = Auto
+ 
++# Precompile eligible compute shaders at creation, independently of GPL.
++# Auto preserves GPL-dependent behaviour; True enables compute-only precompile;
++# False disables compute precompile. Dynamic specialization stays on the slow path.
++# dxvk.enableComputePipelineLibrary = Auto
++
+ 
+ # Controls descriptor model
+ #
+--- a/src/dxvk/dxvk_compute.cpp
++++ b/src/dxvk/dxvk_compute.cpp
+@@ -8,6 +8,7 @@
+ #include "dxvk_device.h"
+ #include "dxvk_graphics.h"
+ #include "dxvk_pipemanager.h"
++#include "dxvk_limen_trace.h"
+ 
+ namespace dxvk {
+   
+@@ -41,7 +42,9 @@
+       // Retrieve actual pipeline handle on first use. This
+       // may wait for an ongoing compile job to finish, or
+       // compile the pipeline immediately on the calling thread.
++      limenComputeTrace("first-use-begin", m_shaders.cs.ptr());
+       m_libraryHandle = m_library->acquirePipelineHandle().handle;
++      limenComputeTrace("first-use-return", m_shaders.cs.ptr(), *m_libraryHandle);
+     }
+ 
+     if (*m_libraryHandle) {
+--- /dev/null
++++ b/src/dxvk/dxvk_limen_trace.h
+@@ -0,0 +1,21 @@
++#pragma once
++
++#include "../util/util_env.h"
++#include "../util/util_time.h"
++#include "../util/log/log.h"
++
++namespace dxvk {
++  // Diagnostic only. Guest timestamps cannot be subtracted from host timestamps.
++  inline void limenComputeTrace(const char* phase, DxvkShader* shader,
++      VkPipeline pipeline = VK_NULL_HANDLE, int result = 0) {
++    static const bool enabled = env::getEnvVar("DXVK_LIMEN_COMPUTE_TRACE") == "1";
++    if (!enabled || !shader || shader->metadata().stage != VK_SHADER_STAGE_COMPUTE_BIT)
++      return;
++    auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
++      high_resolution_clock::now().time_since_epoch()).count();
++    Logger::info(str::format("LIMEN_DXVK_COMPUTE phase=", phase,
++      " key=", shader->debugName(), " ns=", ns,
++      " pipeline=", uint64_t(uintptr_t(pipeline)), " result=", result,
++      " spec=", shader->metadata().specConstantMask));
++  }
++}
+--- a/src/dxvk/dxvk_options.cpp
++++ b/src/dxvk/dxvk_options.cpp
+@@ -6,4 +6,5 @@
+     enableDebugUtils      = config.getOption<bool>    ("dxvk.enableDebugUtils",       false);
+     enableMemoryDefrag    = config.getOption<Tristate>("dxvk.enableMemoryDefrag",     Tristate::Auto);
+     numCompilerThreads    = config.getOption<int32_t> ("dxvk.numCompilerThreads",     0);
++    enableComputePipelineLibrary = config.getOption<Tristate>("dxvk.enableComputePipelineLibrary", Tristate::Auto);
+     enableGraphicsPipelineLibrary = config.getOption<Tristate>("dxvk.enableGraphicsPipelineLibrary", Tristate::Auto);
+--- a/src/dxvk/dxvk_options.h
++++ b/src/dxvk/dxvk_options.h
+@@ -23,6 +23,10 @@
+ 
+     /// Enable graphics pipeline library
+     Tristate enableGraphicsPipelineLibrary = Tristate::Auto;
++
++    /// Precompile eligible compute pipelines independently of GPL.
++    /// Auto retains the existing GPL-dependent behavior.
++    Tristate enableComputePipelineLibrary = Tristate::Auto;
+ 
+     /// Enable descriptor heap
+     Tristate enableDescriptorHeap = Tristate::Auto;
+--- a/src/dxvk/dxvk_pipemanager.cpp
++++ b/src/dxvk/dxvk_pipemanager.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "dxvk_device.h"
+ #include "dxvk_pipemanager.h"
++#include "dxvk_limen_trace.h"
+ 
+ namespace dxvk {
+   
+@@ -303,6 +304,7 @@
+   
+   void DxvkPipelineManager::registerShader(
+     const Rc<DxvkShader>&         shader) {
++    limenComputeTrace("register", shader.ptr());
+     DxvkShaderPipelineLibraryKey key;
+     key.addShader(shader);
+ 
+--- a/src/dxvk/dxvk_shader.cpp
++++ b/src/dxvk/dxvk_shader.cpp
+@@ -2,6 +2,7 @@
+ #include "dxvk_pipemanager.h"
+ #include "dxvk_shader.h"
+ #include "dxvk_shader_io.h"
++#include "dxvk_limen_trace.h"
+ 
+ #include <dxvk_dummy_frag.h>
+ 
+@@ -243,7 +244,9 @@
+       return;
+ 
+     // Compile the pipeline with default args
++    limenComputeTrace("load-begin", getShader(VK_SHADER_STAGE_COMPUTE_BIT));
+     DxvkShaderPipelineLibraryHandle pipeline = compileShaderPipelineLocked();
++    limenComputeTrace("load-return", getShader(VK_SHADER_STAGE_COMPUTE_BIT), pipeline.handle);
+ 
+     if (!pipeline.handle)
+       return;
+@@ -569,7 +572,9 @@
+       flagsInfo.pNext = std::exchange(info.pNext, &flagsInfo);
+ 
+     VkPipeline pipeline = VK_NULL_HANDLE;
++    limenComputeTrace("create-begin", m_shaders.getShader(0u));
+     VkResult vr = vk->vkCreateComputePipelines(vk->device(), VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
++    limenComputeTrace("create-return", m_shaders.getShader(0u), pipeline, vr);
+ 
+     if (vr && vr != VK_PIPELINE_COMPILE_REQUIRED_EXT)
+       Logger::err(str::format("DxvkShaderPipelineLibrary: Failed to create compute shader pipeline: ", vr));
+@@ -687,6 +692,20 @@
+ 
+ 
+   bool DxvkShaderPipelineLibrary::canCreatePipelineLibrary() const {
++    if (getShaderStages() == VK_SHADER_STAGE_COMPUTE_BIT) {
++      const auto mode = m_device->config().enableComputePipelineLibrary;
++
++      if (mode == Tristate::False)
++        return false;
++
++      // A compute library is an ordinary compute pipeline. It needs neither
++      // GPL nor graphics I/O support, but dynamic specialization still does
++      // not have a complete pipeline state at shader registration time.
++      if (mode == Tristate::True)
++        return m_shaders.getShaderCount() == 1u
++            && canCreatePipelineLibraryForShader(*m_shaders.getShader(0u), false);
++    }
++
+     // Check whether device supports GPL at all
+     if (!m_device->canUseGraphicsPipelineLibrary())
+       return false;

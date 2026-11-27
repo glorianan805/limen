@@ -1,0 +1,212 @@
+From: Limen local fix
+Subject: [PATCH] kk: emulate pre-Apple10 min/max samplers in the converter only once one exists
+
+Before Apple10 every VK_EXT_sampler_filter_minmax reduction sampler is
+software (0053). kk_msc_preflight_resources() therefore refused the
+converter for any shader that samples through a non-immutable sampler when
+samplerFilterMinmax is enabled, so on M1/M2 nearly every textured pipeline
+compiled through KosmicKrisp's MSL, where kk_nir_lower_sampler_minmax and
+the null-descriptor lowering wrap every texture sample. DXVK enables the
+feature for every D3D version, but D3D8/9 cannot create such a sampler and
+D3D10/11 titles rarely do.
+
+Measured on an M5 Max forced onto the same lowering (Unigine Heaven, D3D9,
+1280x720, whole-run per-pass GPU timestamps): 9.75 ms of GPU time per frame
+through MSL against 3.83 ms through the converter; the min/max lowering is
+3.9 ms of the difference and the null-descriptor lowering 1.7 ms.
+
+The converter already has a lean min/max emulation for custom-border
+reduction samplers (0106, 0155): a per-sampler slot with the filter flags
+and two point samplers, compiled into a shader variant only after such a
+sampler is observed. Use it for plain reduction samplers before Apple10 as
+well. Such a sampler gets a slot whose two point samplers are the sampler
+itself, so the footprint never selects the (zero) border colour, and the
+custom-border lowering's two samples agree. The preflight refusal goes
+away; the emulation no longer requires customBorderColors. Immutable
+reduction samplers still take MSL.
+
+LIMEN_KK_MSC_SOFTWARE_REDUCTION=0 restores the refusal, for A/B runs on
+M1/M2 hardware.
+
+LIMEN_KK_GPU_FAMILY=<7..> makes newer hardware take an older family's
+driver paths (features, software reduction, routing) so the M1/M2 route can
+be exercised on an M5. Hardware workarounds keep following the real family.
+Use fresh caches with it.
+
+No lowering changes: converter keys already carry the emulation mask, and
+refusals are decided before the cache lookup, so cached shaders stay valid.
+
+Upstream checked 2026-11-18: Mesa main exposes EXT_sampler_filter_minmax
+only for gpu_apple_family >= 10 (!43937, merged 2026-08-24) and has no
+converter path, so there is nothing to adopt.
+
+Assisted-by: LLM
+
+---
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+index 09926e3..23cc1bb 100644
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -307,11 +307,36 @@ msc_lean(void)
+    return lean;
+ }
+ 
++/* Before Apple10 every min/max reduction sampler is software, with or without
++ * a custom border. The compile worker has no physical device; its parent
++ * already chose the mask. */
++static bool
++msc_software_reduction(struct kk_device *dev)
++{
++   const struct kk_physical_device *pdev = kk_device_physical(dev);
++   return !pdev || pdev->info.gpu_apple_family < 10;
++}
++
++/* LIMEN_KK_MSC_SOFTWARE_REDUCTION=0 restores the earlier routing for A/B
++ * runs: shaders that may meet a software reduction sampler compile as MSL. */
++static bool
++msc_refuse_software_reduction(struct kk_device *dev)
++{
++   static int emulate = -1;
++   if (emulate < 0) {
++      const char *value = getenv("LIMEN_KK_MSC_SOFTWARE_REDUCTION");
++      emulate = !value || strcmp(value, "0");
++   }
++   return !emulate && dev->vk.enabled_features.samplerFilterMinmax &&
++          msc_software_reduction(dev);
++}
++
+ static uint32_t
+ msc_supported_emulation(struct kk_device *dev)
+ {
+    return (dev->vk.enabled_features.customBorderColors ? KK_MSC_EMULATE_CUSTOM_BORDER : 0) |
+-          (dev->vk.enabled_features.customBorderColors && dev->vk.enabled_features.samplerFilterMinmax ? KK_MSC_EMULATE_CUSTOM_MINMAX : 0) |
++          (dev->vk.enabled_features.samplerFilterMinmax &&
++           (dev->vk.enabled_features.customBorderColors || msc_software_reduction(dev)) ? KK_MSC_EMULATE_CUSTOM_MINMAX : 0) |
+           (dev->vk.enabled_features.minLod ? KK_MSC_EMULATE_VIEW_MIN_LOD : 0) |
+           (dev->vk.enabled_features.sparseBinding ? KK_MSC_EMULATE_SPARSE : 0);
+ }
+@@ -1040,9 +1065,14 @@ kk_msc_sampler_lod_finish(struct kk_device *dev, uint32_t index)
+ VkResult
+ kk_msc_custom_border_init(struct kk_device *dev, struct kk_sampler *sampler)
+ {
+-   if (!dev->msc || !sampler->has_border)
++   /* A software reduction sampler without a custom border uses itself as
++    * both point samplers, so the footprint never selects the (zero) border
++    * and the border lowering's two samples agree. */
++   if (!dev->msc || (!sampler->has_border && !sampler->filter_flags))
+       return VK_SUCCESS;
+-   kk_msc_note_emulation(dev, KK_MSC_EMULATE_CUSTOM_BORDER |
++   const unsigned zero_plane = sampler->has_border ? 1 : 0;
++   kk_msc_note_emulation(dev,
++      (sampler->has_border ? KK_MSC_EMULATE_CUSTOM_BORDER : 0) |
+       (sampler->filter_flags ? KK_MSC_EMULATE_CUSTOM_MINMAX : 0));
+    simple_mtx_lock(&dev->msc->lock);
+    uint32_t count = sampler->filter_flags ? 3 : 1;
+@@ -1063,18 +1093,19 @@ kk_msc_custom_border_init(struct kk_device *dev, struct kk_sampler *sampler)
+       ((uint64_t)sampler->lod_min_fp16 << 32) |
+       ((uint64_t)sampler->lod_max_fp16 << 48);
+    samplers[slot] = (struct kk_msc_entry){
+-      .address = mtl_sampler_get_gpu_resource_id(sampler->planes[1].hw->handle),
++      .address = mtl_sampler_get_gpu_resource_id(sampler->planes[zero_plane].hw->handle),
+       .texture = slot,
+    };
+    float bias = _mesa_half_to_float(sampler->lod_bias_fp16);
+    memcpy(&samplers[slot].metadata, &bias, sizeof(bias));
+-   min_lod[slot] = (uint64_t)sampler->planes[1].hw->index << 16;
++   min_lod[slot] = (uint64_t)sampler->planes[zero_plane].hw->index << 16;
+    if (sampler->filter_flags) {
+       /* Lambda and bias are applied once before point enumeration. */
+       for (unsigned p = 0; p < 2; p++) {
+          heap[slot + 1 + p] = (struct kk_msc_entry){0};
+          samplers[slot + 1 + p] = (struct kk_msc_entry){
+-            .address = mtl_sampler_get_gpu_resource_id(sampler->planes[p].hw->handle),
++            .address = mtl_sampler_get_gpu_resource_id(
++               sampler->planes[sampler->has_border ? p : 0].hw->handle),
+          };
+          min_lod[slot + 1 + p] = 0;
+       }
+@@ -1763,9 +1794,6 @@ bool
+ kk_msc_preflight_resources(struct kk_device *dev, const struct vk_shader_compile_info *info,
+                           const char **reason)
+ {
+-   const struct vk_features *features = &dev->vk.enabled_features;
+-   bool software_reduction = features->samplerFilterMinmax &&
+-      kk_device_physical(dev)->info.gpu_apple_family < 10;
+    nir_foreach_function_impl(impl, info->nir) {
+       nir_foreach_block(block, impl) {
+          nir_foreach_instr(instr, block) {
+@@ -1799,8 +1827,13 @@ kk_msc_preflight_resources(struct kk_device *dev, const struct vk_shader_compile
+                    * samples, so MSL and MSC both use the descriptor's
+                    * clamp-to-1 hardware sampler. Rejecting here only moved
+                    * the shader to MSL with identical results.
++                   *
++                   * Software min/max reduction (before Apple10) is a lean
++                   * emulation: kk_msc_custom_border_init() gives each such
++                   * sampler a slot and the variant with the footprint is
++                   * built once one exists.
+                    */
+-                  if (software_reduction) {
++                  if (msc_refuse_software_reduction(dev)) {
+                      *reason = "runtime sampler reduction may require MSL";
+                      return false;
+                   }
+@@ -2308,11 +2341,11 @@ msc_compile_stage_uncached(struct kk_device *dev, struct vk_shader_compile_info
+    dxil_spirv_nir_lower_bindless(nir, &bindless);
+    const uint32_t emulation = msc_effective_emulation(dev);
+    msc_audit_lowering(nir, "before-texture-emulation");
++   if (dev->vk.enabled_features.samplerFilterMinmax &&
++       (emulation & KK_MSC_EMULATE_CUSTOM_MINMAX))
++      NIR_PASS(_, nir, nir_shader_tex_pass, msc_lower_custom_minmax,
++               nir_metadata_none, (void *)(uintptr_t)emulation);
+    if (dev->vk.enabled_features.customBorderColors) {
+-      if (dev->vk.enabled_features.samplerFilterMinmax &&
+-          (emulation & KK_MSC_EMULATE_CUSTOM_MINMAX))
+-         NIR_PASS(_, nir, nir_shader_tex_pass, msc_lower_custom_minmax,
+-                  nir_metadata_none, (void *)(uintptr_t)emulation);
+       msc_audit_lowering(nir, "after-custom-minmax");
+       if (emulation & KK_MSC_EMULATE_CUSTOM_BORDER) {
+          NIR_PASS(_, nir, kk_nir_lower_custom_border);
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 6459244..425fb3d 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -1124,6 +1124,18 @@ get_metal_limits(struct kk_physical_device *pdev)
+       mtl_device_max_argument_buffer_sampler_count(pdev->mtl_dev_handle);
+    pdev->info.gpu_apple_family =
+       mtl_device_get_gpu_apple_family(pdev->mtl_dev_handle);
++   /* Test hook: take an older GPU family's driver paths (features, software
++    * sampler reduction, converter routing) on newer hardware. Hardware
++    * workarounds keep following the real family. */
++   const char *forced_family = getenv("LIMEN_KK_GPU_FAMILY");
++   if (forced_family && *forced_family) {
++      uint32_t family = (uint32_t)strtoul(forced_family, NULL, 10);
++      if (family >= 7 && family < pdev->info.gpu_apple_family) {
++         fprintf(stderr, "LIMEN_KK_GPU_FAMILY:hardware=%u forced=%u\n",
++                 pdev->info.gpu_apple_family, family);
++         pdev->info.gpu_apple_family = family;
++      }
++   }
+    pdev->info.placement_sparse =
+       mtl_device_supports_placement_sparse(pdev->mtl_dev_handle);
+ 
+@@ -1183,15 +1195,17 @@ kk_parse_environment_options(struct kk_physical_device *pdev)
+       settings->disabled_workarounds |= BITFIELD64_BIT(17);
+       settings->disabled_workarounds |= BITFIELD64_BIT(18);
+    }
++   const uint32_t hardware_family =
++      mtl_device_get_gpu_apple_family(pdev->mtl_dev_handle);
+    /* M5 only workarounds */
+-   if (pdev->info.gpu_apple_family >= 10) {
++   if (hardware_family >= 10) {
+       settings->disabled_workarounds &= ~BITFIELD64_BIT(2);
+    }
+-   if (pdev->info.gpu_apple_family < 10) {
++   if (hardware_family < 10) {
+       settings->disabled_workarounds |= BITFIELD64_BIT(16);
+    }
+    /* M3+ only workarounds */
+-   if (pdev->info.gpu_apple_family < 9) {
++   if (hardware_family < 9) {
+       settings->disabled_workarounds |= BITFIELD64_BIT(18);
+    }
+ }

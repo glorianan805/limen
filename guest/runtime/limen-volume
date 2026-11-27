@@ -1,0 +1,96 @@
+#!/usr/bin/python3
+"""One guest-wide output volume, shared by ALSA, PulseAudio and native clients."""
+import os
+import re
+import select
+import subprocess
+import sys
+import time
+
+SINK = "@DEFAULT_AUDIO_SINK@"
+MIXER_EVENT = re.compile(rb"Event '(?:new|change|remove)' on (?:sink|server) #\d+")
+
+
+def command(*args):
+    return subprocess.run(["/usr/bin/wpctl", *args], capture_output=True, text=True,
+                          timeout=3, check=False)
+
+
+def level(text):
+    match = re.fullmatch(r"Volume: ([0-9]+(?:\.[0-9]+)?)(?: \[MUTED\])?", text.strip())
+    if not match:
+        raise ValueError("invalid sink volume")
+    return 0 if "[MUTED]" in text else round(min(1, float(match[1])) * 100)
+
+
+def panel_label():
+    try:
+        result = command("get-volume", SINK)
+        if result.returncode == 0:
+            volume = level(result.stdout)
+            return "Muted" if volume == 0 else f"Volume {volume}%"
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return "No Sound"
+
+
+def watch_panel(events_fd):
+    """Wake on Pulse events and read the same WirePlumber mixer as the controls."""
+    previous = panel_label()
+    print(previous, flush=True)
+    pending = b""
+    # Reconcile once after the subscription has started, then occasionally
+    # check for a missed event or a slow mixer restart.
+    refresh_at = time.monotonic() + 2
+    while True:
+        ready, _, _ = select.select([events_fd], [], [], max(0, refresh_at - time.monotonic()))
+        changed = False
+        if ready:
+            chunk = os.read(events_fd, 4096)
+            if not chunk:
+                return  # Waybar restarts the subscription after disconnect.
+            lines = (pending + chunk).split(b"\n")
+            pending = lines.pop()
+            changed = any(MIXER_EVENT.fullmatch(line) for line in lines)
+        if changed or time.monotonic() >= refresh_at:
+            current = panel_label()
+            if current != previous:
+                print(current, flush=True)
+                previous = current
+            refresh_at = time.monotonic() + 30
+
+
+def main():
+    action = sys.argv[1:]
+    if action == ["panel"]:
+        print(panel_label())
+        return
+    if action == ["watch-panel"]:
+        watch_panel(sys.stdin.fileno())
+        return
+    if action == ["get"]:
+        result = command("get-volume", SINK)
+        if result.returncode == 0:
+            print(level(result.stdout))
+    elif action == ["mute"]:
+        result = command("set-mute", SINK, "toggle")
+    elif action in (["up"], ["down"]):
+        result = command("set-volume", "--limit", "1", SINK,
+                         "5%+" if action == ["up"] else "5%-")
+    elif len(action) == 2 and action[0] == "set" and action[1].isdigit() and 0 <= int(action[1]) <= 100:
+        result = command("set-volume", "--limit", "1", SINK, f"{int(action[1])}%")
+        if result.returncode == 0:
+            result = command("set-mute", SINK, "0")
+    else:
+        raise SystemExit("usage: limen-volume get|up|down|mute|set 0..100|panel|watch-panel")
+    if result.returncode:
+        print(f"LIMEN_AUDIO_VOLUME_FAILED:{result.stderr.strip()}", file=sys.stderr)
+    raise SystemExit(result.returncode)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        print(f"LIMEN_AUDIO_VOLUME_FAILED:{error}", file=sys.stderr)
+        raise SystemExit(1) from error

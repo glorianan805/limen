@@ -1,0 +1,63 @@
+Local Detroit compatibility path; keep subgroupSupportedStages unchanged.
+Mesa main c259a89ae6c7d143e99b2354c9dec5d9348d12ac checked 2026-10-16;
+issue #15719 remains open without an MR. Applies after 0039. Vertex-stage
+SIMD operations are outside Metal's documented stage support, so this is not
+a Vulkan capability advertisement. Entry ballot plus prefix rank recovers
+physical lane IDs even with holes; capture before any shader divergence.
+Local only. Assisted-by: LLM
+
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1210,7 +1210,9 @@
+ {
+    assert(nir->info.io_lowered && "nir must have lowered io");
+    if (nir->info.stage != MESA_SHADER_COMPUTE &&
+-       nir->info.stage != MESA_SHADER_FRAGMENT) {
++       nir->info.stage != MESA_SHADER_FRAGMENT &&
++       nir->info.stage != MESA_SHADER_VERTEX &&
++       nir->info.stage != MESA_SHADER_TESS_EVAL) {
+       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+       bool unsupported =
+          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SUBGROUP_INVOCATION) ||
+@@ -1242,7 +1244,7 @@
+       if (unsupported) {
+          ralloc_free(nir);
+          return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
+-            "Subgroup operations are supported only in compute and fragment stages");
++            "Subgroup operations are unsupported in this logical shader stage");
+       }
+    }
+    struct kk_physical_device *pdev = kk_device_physical(dev);
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -79,6 +79,10 @@
+ 
+    unsigned i;
+    BITSET_FOREACH_SET(i, shader->info.system_values_read, SYSTEM_VALUE_MAX) {
++      if (shader->info.stage == MESA_SHADER_VERTEX &&
++          (i == SYSTEM_VALUE_SUBGROUP_INVOCATION ||
++           i == SYSTEM_VALUE_SUBGROUP_SIZE))
++         continue;
+       const char *sysval;
+       if (is_frag_with_post_depth_coverage && i == SYSTEM_VALUE_SAMPLE_MASK_IN)
+          sysval = sysval_sample_mask_in_post_depth_coverage;
+@@ -2534,6 +2538,19 @@
+    msl_emit_output_var(&ctx, shader);
+    emit_local_vars(&ctx, shader);
+    predeclare_ssa_values(&ctx, impl);
++   if (shader->info.stage == MESA_SHADER_VERTEX) {
++      if (BITSET_TEST(shader->info.system_values_read,
++                      SYSTEM_VALUE_SUBGROUP_SIZE))
++         P_IND(&ctx, "const uint gl_SubGroupSize = 32u;\n");
++      if (BITSET_TEST(shader->info.system_values_read,
++                      SYSTEM_VALUE_SUBGROUP_INVOCATION)) {
++         P_IND(&ctx, "uint kk_entry_mask = uint((ulong)simd_ballot(true));\n");
++         P_IND(&ctx, "uint kk_entry_rank = simd_prefix_exclusive_sum(1u);\n");
++         P_IND(&ctx, "for (uint kk_i = 0u; kk_i < kk_entry_rank; ++kk_i)\n");
++         P_IND(&ctx, "   kk_entry_mask &= kk_entry_mask - 1u;\n");
++         P_IND(&ctx, "const uint gl_SubGroupInvocation = ctz(kk_entry_mask);\n");
++      }
++   }
+    foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+       cf_node_to_metal(&ctx, node);
+    }

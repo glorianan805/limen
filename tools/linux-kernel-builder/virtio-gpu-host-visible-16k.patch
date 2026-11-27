@@ -1,0 +1,34 @@
+--- a/drivers/gpu/drm/virtio/virtgpu_vram.c
++++ b/drivers/gpu/drm/virtio/virtgpu_vram.c
+@@ -2,7 +2,11 @@
+ #include "virtgpu_drv.h"
+ 
+ #include <linux/dma-mapping.h>
++#include <linux/sizes.h>
+ 
++/* Keep adjacent blobs out of the same Apple Silicon HVF host page. */
++#define LIMEN_HOST_VISIBLE_ALIGNMENT SZ_16K
++
+ static void virtio_gpu_vram_free(struct drm_gem_object *obj)
+ {
+ 	struct virtio_gpu_object *bo = gem_to_virtio_gpu_obj(obj);
+@@ -148,13 +152,17 @@
+ 	struct virtio_gpu_object_array *objs;
+ 	struct virtio_gpu_device *vgdev = bo->base.base.dev->dev_private;
+ 	struct virtio_gpu_object_vram *vram = to_virtio_gpu_vram(bo);
++	const u64 map_size = ALIGN(bo->base.base.size,
++				   LIMEN_HOST_VISIBLE_ALIGNMENT);
+ 
+ 	if (!vgdev->has_host_visible)
+ 		return -EINVAL;
+ 
+ 	spin_lock(&vgdev->host_visible_lock);
+-	ret = drm_mm_insert_node(&vgdev->host_visible_mm, &vram->vram_node,
+-				 bo->base.base.size);
++	ret = drm_mm_insert_node_generic(&vgdev->host_visible_mm,
++					 &vram->vram_node, map_size,
++					 LIMEN_HOST_VISIBLE_ALIGNMENT, 0,
++					 DRM_MM_INSERT_BEST);
+ 	spin_unlock(&vgdev->host_visible_lock);
+ 
+ 	if (ret)

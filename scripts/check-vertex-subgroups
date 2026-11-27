@@ -1,0 +1,53 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+driver=${1:?driver directory}
+kind=${2:?kosmickrisp or moltenvk}
+out=${3:?evidence directory}
+expected_full=${4:-0}
+expected_minimal=${5:-0}
+loader=${LIMEN_SUBGROUP_LOADER:-"$root/build/runtime/kosmickrisp/loader"}
+mkdir -p "$out"
+glslangValidator -V --target-env vulkan1.2 "$root/tools/tests/vertex_subgroups.vert" -o "$out/full.spv"
+glslangValidator -V --target-env vulkan1.2 -DREDUCE_ONLY=1 "$root/tools/tests/vertex_subgroups.vert" -o "$out/minimal.spv"
+cc -std=c11 -Wall -Wextra -Werror -I"$root/build/upstream/vulkan-headers/include" \
+    "$root/tools/tests/vertex_subgroups.c" -L"$loader/lib" -lvulkan \
+    -Wl,-rpath,"$loader/lib" -pthread -o "$out/vertex-subgroups"
+unset VK_ICD_FILENAMES
+case "$kind" in
+    kosmickrisp) export VK_DRIVER_FILES="$driver/icd.d/kosmickrisp_mesa_icd.aarch64.json"; libdir="$driver/lib" ;;
+    moltenvk)
+        python3 - "$driver" "$out/moltenvk.json" <<'PY'
+import json, sys
+from pathlib import Path
+Path(sys.argv[2]).write_text(json.dumps({'file_format_version': '1.0.0', 'ICD': {
+    'library_path': str(Path(sys.argv[1]).resolve() / 'libMoltenVK.dylib'),
+    'api_version': '1.3.0', 'is_portability_driver': True}}))
+PY
+        export VK_DRIVER_FILES="$out/moltenvk.json"; libdir="$driver" ;;
+    *) exit 2 ;;
+esac
+export DYLD_LIBRARY_PATH="$loader/lib:$libdir"
+printf 'VK_DRIVER_FILES=%s\nDYLD_LIBRARY_PATH=%s\n' "$VK_DRIVER_FILES" "$DYLD_LIBRARY_PATH" > "$out/environment.txt"
+pmset -g | rg powermode >> "$out/environment.txt" || true
+pmset -g batt | head -1 >> "$out/environment.txt"
+for fixture in minimal full; do
+    case "$fixture" in minimal) minimal=1; expected=$expected_minimal;; full) minimal=0; expected=$expected_full;; esac
+    LIMEN_SUBGROUP_DUMP="$out/$fixture" DYLD_PRINT_LIBRARIES=1 "$out/vertex-subgroups" "$out/$fixture.spv" "$minimal" "$expected" \
+        > "$out/$fixture.log" 2> "$out/$fixture.dyld.log"
+    python3 - "$out/$fixture.dyld.log" "$kind" "$libdir" "$loader/lib" <<'PY'
+from pathlib import Path
+import sys
+text = Path(sys.argv[1]).read_text()
+wrong = 'libMoltenVK.dylib' if sys.argv[2] == 'kosmickrisp' else 'libvulkan_kosmickrisp'
+if any(wrong in line and 'dyld[' in line for line in text.splitlines()):
+    raise SystemExit('unexpected Vulkan driver loaded: ' + wrong)
+libraries = [('libvulkan.1.dylib', sys.argv[4])]
+libraries += [('libvulkan_kosmickrisp', sys.argv[3]), ('libSPIRV-Tools', sys.argv[3])] if sys.argv[2] == 'kosmickrisp' else [('libMoltenVK.dylib', sys.argv[3])]
+for name, directory in libraries:
+    lines = [line for line in text.splitlines() if name in line and 'dyld[' in line]
+    if not lines or any(str(Path(directory).resolve()) not in line for line in lines):
+        raise SystemExit('unpinned or missing loaded library: ' + name)
+PY
+    cat "$out/$fixture.log"
+done

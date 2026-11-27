@@ -1,0 +1,96 @@
+MSL: atomics on vector components behind buffer device addresses.
+
+From fxgl/steamac 6ef3992, Apache-2.0, author line "steamac <steamac@localhost>":
+https://github.com/fxgl/steamac/blob/6ef3992d869e41291bb2841bef2e71ae318d2a02/host/moltenvk/patches/spirv-cross/0019-MSL-Atomics-on-vector-components-behind-buffer-devic.patch (2026-10-05)
+Original authorship is unverified; preserve the upstream source attribution.
+Rebased onto Limen UTM ef1c5461 + SPIRV-Cross 939b40b3 + patches 0000-0038.
+Repro: steamac device_address.c (pipeline failed to compile before; 12/12 values after).
+Upstream checked 2026-10-18: KhronosGroup/MoltenVK 5189f8de, KhronosGroup/SPIRV-Cross 300681bb,
+utmapp/MoltenVK geometry-shaders 0790efd5, utmapp/SPIRV-Cross geometry-shaders 939b40b3. No upstream fix found.
+Assisted-by: LLM
+
+diff --git a/External/SPIRV-Cross/spirv_glsl.cpp b/External/SPIRV-Cross/spirv_glsl.cpp
+index 86b0936..30d489d 100644
+--- a/External/SPIRV-Cross/spirv_glsl.cpp
++++ b/External/SPIRV-Cross/spirv_glsl.cpp
+@@ -20133,6 +20133,13 @@ uint32_t CompilerGLSL::get_accumulated_member_location(const SPIRVariable &var,
+ 
+ StorageClass CompilerGLSL::get_expression_effective_storage_class(uint32_t ptr)
+ {
++	// A physical pointer carries its storage class in its type. The variable it was loaded from
++	// (a push constant, a function variable holding the pointer value, ...) says nothing about the
++	// memory it points to.
++	auto &ptr_type = expression_type(ptr);
++	if (ptr_type.pointer && ptr_type.storage == StorageClassPhysicalStorageBuffer)
++		return StorageClassPhysicalStorageBuffer;
++
+ 	auto *var = maybe_get_backing_variable(ptr);
+ 
+ 	// If the expression has been lowered to a temporary, we need to use the Generic storage class.
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+index eaf568d..43a5b45 100644
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -10445,7 +10445,9 @@ bool CompilerMSL::prepare_access_chain_for_scalar_access(std::string &expr, cons
+ 	// For packed types, we could technically omit this if we know the reference does not have to turn into a pointer
+ 	// of some kind, but that requires external analysis passes to figure out, and
+ 	// this case is likely rare enough that we don't need to bother.
+-	if (storage == StorageClassStorageBuffer || storage == StorageClassWorkgroup)
++	// Behind buffer device addresses, only atomics need it: the cast made component loads slower.
++	if (storage == StorageClassStorageBuffer || storage == StorageClassWorkgroup ||
++	    (storage == StorageClassPhysicalStorageBuffer && emitting_atomic_access_chain))
+ 	{
+ 		const char *addr_space = storage == StorageClassWorkgroup ? "threadgroup" : "device";
+ 		expr = join("((", addr_space, " ", type_to_glsl(type), "*)&", enclose_expression(expr), ")");
+@@ -11578,7 +11580,11 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 				CompilerGLSL::emit_instruction(instruction);
+ 		}
+ 		else
++		{
++			emitting_atomic_access_chain = atomic_pointer_ids.count(ops[1]) != 0;
+ 			CompilerGLSL::emit_instruction(instruction);
++			emitting_atomic_access_chain = false;
++		}
+ 		fix_up_interpolant_access_chain(ops, instruction.length);
+ 
+ 		// If we have pending robust access info, associate it with the result ID
+@@ -20995,6 +21001,7 @@ bool CompilerMSL::OpCodePreprocessor::handle(Op opcode, const uint32_t *args, ui
+ 	case OpAtomicXor:
+ 	{
+ 		uses_atomics = true;
++		self.atomic_pointer_ids.insert(args[2]);
+ 		auto it = image_pointers_emulated.find(args[2]);
+ 		if (it != image_pointers_emulated.end())
+ 		{
+@@ -21009,6 +21016,7 @@ bool CompilerMSL::OpCodePreprocessor::handle(Op opcode, const uint32_t *args, ui
+ 	case OpAtomicStore:
+ 	{
+ 		uses_atomics = true;
++		self.atomic_pointer_ids.insert(args[0]);
+ 		auto it = image_pointers_emulated.find(args[0]);
+ 		if (it != image_pointers_emulated.end())
+ 		{
+@@ -21023,6 +21031,7 @@ bool CompilerMSL::OpCodePreprocessor::handle(Op opcode, const uint32_t *args, ui
+ 	case OpAtomicLoad:
+ 	{
+ 		uses_atomics = true;
++		self.atomic_pointer_ids.insert(args[2]);
+ 		auto it = image_pointers_emulated.find(args[2]);
+ 		if (it != image_pointers_emulated.end())
+ 		{
+diff --git a/External/SPIRV-Cross/spirv_msl.hpp b/External/SPIRV-Cross/spirv_msl.hpp
+index 540f0b7..513dc8f 100644
+--- a/External/SPIRV-Cross/spirv_msl.hpp
++++ b/External/SPIRV-Cross/spirv_msl.hpp
+@@ -1471,6 +1471,11 @@ protected:
+ 
+ 	SmallVector<uint32_t> buffer_aliases_discrete;
+ 	std::unordered_set<uint32_t> atomic_image_vars_emulated; // Emulate texture2D atomic operations
++	// Pointer operands of atomics, and whether the access chain being emitted is one of them: atomics on
++	// vector components behind buffer device addresses need a scalar pointer (see
++	// prepare_access_chain_for_scalar_access()).
++	std::unordered_set<uint32_t> atomic_pointer_ids;
++	bool emitting_atomic_access_chain = false;
+ 	std::unordered_set<uint32_t> pull_model_inputs;
+ 	std::unordered_set<uint32_t> recursive_inputs;
+ 

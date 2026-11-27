@@ -1,0 +1,7 @@
+[
+  {"name": "clean", "commands": [], "clean": true, "status": 0},
+  {"name": "pending-journal", "commands": ["feature needs_recovery"], "clean": false, "status": 0},
+  {"name": "summary-count", "commands": ["set_super_value free_blocks_count 1"], "clean": false, "status": 0},
+  {"name": "orphan-present", "commands": ["feature orphan_present"], "clean": false, "status": 0},
+  {"name": "corrupt-inode", "commands": ["write /etc/hosts broken-file", "clri broken-file"], "clean": false, "status": 4}
+]

@@ -1,0 +1,52 @@
+From: Limen contributors
+Subject: [PATCH] wsi/venus: reject zero-area allocations before reaching the host
+
+A minimized Wine client can request a 0 x 0 swapchain. Do not forward that
+extent into driver image allocation: Metal asserts on a zero-sized texture,
+aborting the isolated renderer. Treat it as an out-of-date surface so the
+client can recreate after restore. Check the effective extent, including a
+forced currentExtent. VKD3D also creates backing images before WSI: reject
+zero extents in Venus image creation too, rather than sending an invalid
+request to Metal. No valid, nonzero image or swapchain changes.
+
+Checked Mesa main and WSI/KK merge requests on 2026-11-10; no matching fix.
+This is defensive handling of an invalid create request, not new Vulkan
+capability. Local only; human contributors review and submit upstream work.
+
+# codegen-class: runtime-only
+Assisted-by: LLM
+
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -1456,6 +1456,13 @@ wsi_CreateSwapchainKHR(VkDevice _device,
+          info.imageExtent = caps2.surfaceCapabilities.currentExtent;
+    }
+ 
++   /* A minimized client may race surface-size changes. Never allocate a
++    * zero-sized image (in particular, Metal rejects zero-sized textures).
++    * Leave the old chain owned by the caller, ready for restore/recreate.
++    */
++   if (!info.imageExtent.width || !info.imageExtent.height)
++      return VK_ERROR_OUT_OF_DATE_KHR;
++
+    /* Ignore DEFERRED_MEMORY_ALLOCATION_BIT. Would require deep plumbing to be able to take advantage of it.
+     * bool deferred_allocation = pCreateInfo->flags & VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_EXT;
+     */
+diff --git a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
+--- a/src/virtio/vulkan/vn_image.c
++++ b/src/virtio/vulkan/vn_image.c
+@@ -533,6 +533,13 @@ vn_CreateImage(VkDevice device,
+                VkImage *pImage)
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
++   /* Invalid client extents must not abort the remote Metal worker. */
++   if (!pCreateInfo->extent.width || !pCreateInfo->extent.height ||
++       !pCreateInfo->extent.depth) {
++      *pImage = VK_NULL_HANDLE;
++      return vn_error(dev->instance, VK_ERROR_FORMAT_NOT_SUPPORTED);
++   }
++
+    const VkAllocationCallbacks *alloc =
+       pAllocator ? pAllocator : &dev->base.vk.alloc;
+    const VkExternalMemoryHandleTypeFlagBits renderer_handle_type =

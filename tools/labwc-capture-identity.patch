@@ -1,0 +1,70 @@
+From: Limen local patches
+Subject: [LOCAL, UNQUALIFIED] expose exact management-to-capture identity
+
+Only for the labwc 6ab9d3fe464b capture lane, after its candidate patch.
+Upstream checked 2026-10-19: labwc #2968 capture and #3519 protocol review.
+No title/app-id association; return the ext identifier of the exact live view.
+No upstream submission. labwc forbids AI-generated contributions.
+Assisted-by: LLM
+
+--- a/include/foreign-toplevel/foreign.h
++++ b/include/foreign-toplevel/foreign.h
+@@ -10,6 +10,8 @@
+ void limen_toplevel_process_init(struct server *server);
+ bool foreign_toplevel_has_resource(struct foreign_toplevel *toplevel,
+ 	struct wl_resource *resource);
++const char *foreign_toplevel_capture_identifier(struct foreign_toplevel *toplevel);
++void limen_toplevel_capture_init(void);
+ 
+ struct foreign_toplevel *foreign_toplevel_create(struct view *view);
+ void foreign_toplevel_set_parent(struct foreign_toplevel *toplevel,
+--- a/src/foreign-toplevel/foreign.c
++++ b/src/foreign-toplevel/foreign.c
+@@ -3,5 +3,6 @@
+ #include <assert.h>
+ #include <wlr/types/wlr_foreign_toplevel_management_v1.h>
++#include <wlr/types/wlr_ext_foreign_toplevel_list_v1.h>
+ #include "common/mem.h"
+ #include "foreign-toplevel/ext-foreign.h"
+ #include "foreign-toplevel/wlr-foreign.h"
+@@ -34,6 +35,13 @@
+ 	return false;
+ }
+ 
++const char *
++foreign_toplevel_capture_identifier(struct foreign_toplevel *toplevel)
++{
++	return toplevel && toplevel->ext_toplevel.handle
++		? toplevel->ext_toplevel.handle->identifier : "";
++}
++
+ struct foreign_toplevel *
+ foreign_toplevel_create(struct view *view)
+ {
+--- a/src/server.c
++++ b/src/server.c
+@@ -795,5 +795,6 @@
+ 		wlr_foreign_toplevel_manager_v1_create(server.wl_display);
+ 	limen_toplevel_process_init(&server);
++	limen_toplevel_capture_init();
+ 
+ 	server.foreign_toplevel_list =
+ 		wlr_ext_foreign_toplevel_list_v1_create(
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -1,5 +1,6 @@
+ labwc_sources = files(
+   'limen-toplevel-process.c',
++  'limen-toplevel-capture.c',
+   'action.c',
+   'buffer.c',
+   'debug.c',
+--- a/protocols/meson.build
++++ b/protocols/meson.build
+@@ -16,5 +16,6 @@
+ server_protocols = [
+ 	'limen-toplevel-process-v1.xml',
++	'limen-toplevel-capture-v1.xml',
+ 	'wlr-layer-shell-unstable-v1.xml',
+ 	'wlr-output-power-management-unstable-v1.xml',
+ ]

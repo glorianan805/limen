@@ -1,0 +1,41 @@
+From: Limen local patches
+Subject: [LOCAL PATCH] reject unsupported implicit Venus scanout layouts
+
+
+
+Assisted-by: LLM
+Generated-by: LLM
+---
+diff --git a/src/gallium/drivers/zink/zink_resource.c b/src/gallium/drivers/zink/zink_resource.c
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -887,7 +887,9 @@
+ 
+    if (screen->info.have_EXT_image_drm_format_modifier && modifiers_count)
+       ici->tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+-   else if (bind & (PIPE_BIND_LINEAR | ZINK_BIND_DMABUF))
++   else if ((bind & (PIPE_BIND_LINEAR | ZINK_BIND_DMABUF)) ||
++            ((bind & PIPE_BIND_SCANOUT) &&
++             screen->info.driver_props.driverID == VK_DRIVER_ID_MESA_VENUS))
+       ici->tiling = VK_IMAGE_TILING_LINEAR;
+    else
+       ici->tiling = VK_IMAGE_TILING_OPTIMAL;
+diff --git a/src/gbm/backends/dri/gbm_dri.c b/src/gbm/backends/dri/gbm_dri.c
+--- a/src/gbm/backends/dri/gbm_dri.c
++++ b/src/gbm/backends/dri/gbm_dri.c
+@@ -1025,8 +1025,13 @@
+ 
+    dri2_query_image(bo->image, __DRI_IMAGE_ATTRIB_HANDLE,
+                           &bo->base.v0.handle.s32);
+-   dri2_query_image(bo->image, __DRI_IMAGE_ATTRIB_STRIDE,
+-                          (int *) &bo->base.v0.stride);
++   if (!dri2_query_image(bo->image, __DRI_IMAGE_ATTRIB_STRIDE,
++                         (int *) &bo->base.v0.stride) ||
++       ((usage & GBM_BO_USE_SCANOUT) && !bo->base.v0.stride)) {
++      dri2_destroy_image(bo->image);
++      errno = EINVAL;
++      goto failed;
++   }
+ 
+    return &bo->base;
+ 

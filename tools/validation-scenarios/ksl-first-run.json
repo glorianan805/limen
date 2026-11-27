@@ -1,0 +1,164 @@
+{
+  "schema_version": 1,
+  "actions": [
+    {
+      "action": "wait-window",
+      "timeout_ms": 5000
+    },
+    {
+      "action": "focus-window"
+    },
+    {
+      "action": "wait-visual-state",
+      "checkpoint": "configuration",
+      "dhash": "001e0e0e16060e00",
+      "max_distance": 4,
+      "timeout_ms": 35000
+    },
+    {
+      "action": "focus-window"
+    },
+    {
+      "action": "pointer-move",
+      "x_milli": 500,
+      "y_milli": 500
+    },
+    {
+      "action": "pointer-click",
+      "button": "left",
+      "count": 1
+    },
+    {
+      "action": "pointer-move-guest",
+      "x_milli": 573,
+      "y_milli": 763,
+      "timeout_ms": 4000,
+      "tolerance_px": 8
+    },
+    {
+      "action": "pointer-click",
+      "button": "left",
+      "count": 1
+    },
+    {
+      "action": "wait-visual-transition",
+      "checkpoint": "configuration",
+      "timeout_ms": 10000,
+      "min_changed_milli": 120
+    },
+    {
+      "action": "capture",
+      "checkpoint": "eux-splash"
+    },
+    {
+      "action": "wait-visual-state",
+      "checkpoint": "start-game",
+      "dhash": "9166aeeeaca9d9dc",
+      "ahash": "00c0cdfda8a8f0f0",
+      "max_distance": 8,
+      "max_ahash_distance": 8,
+      "timeout_ms": 16000,
+      "qualification_role": "configuration-completed"
+    },
+    {
+      "action": "focus-window"
+    },
+    {
+      "action": "pointer-move-guest",
+      "x_milli": 500,
+      "y_milli": 680,
+      "timeout_ms": 3000,
+      "tolerance_px": 8
+    },
+    {
+      "action": "pointer-click",
+      "button": "left",
+      "count": 1
+    },
+    {
+      "action": "wait-visual-transition",
+      "checkpoint": "start-game",
+      "timeout_ms": 5000,
+      "min_changed_milli": 50
+    },
+    {
+      "action": "wait-visual-state",
+      "checkpoint": "taxi-tutorial",
+      "dhash": "002096164c4c4c08",
+      "ahash": "00003c3c18181800",
+      "max_distance": 4,
+      "max_ahash_distance": 2,
+      "timeout_ms": 8000
+    },
+    {
+      "action": "focus-window"
+    },
+    {
+      "action": "key-press",
+      "key": "return"
+    },
+    {
+      "action": "delay",
+      "duration_ms": 100
+    },
+    {
+      "action": "key-release",
+      "key": "return"
+    },
+    {
+      "action": "wait-visual-transition",
+      "checkpoint": "taxi-tutorial",
+      "timeout_ms": 5000,
+      "min_changed_milli": 10
+    },
+    {
+      "action": "wait-visual-state",
+      "checkpoint": "tutorial-dismissed",
+      "dhash": "002096164c4c4c08",
+      "ahash": "00003c3c18181800",
+      "max_distance": 4,
+      "max_ahash_distance": 2,
+      "timeout_ms": 7000
+    },
+    {
+      "action": "capture",
+      "checkpoint": "driving-start"
+    },
+    {
+      "action": "focus-window"
+    },
+    {
+      "action": "key-press",
+      "key": "w"
+    },
+    {
+      "action": "delay",
+      "duration_ms": 2000
+    },
+    {
+      "action": "key-release",
+      "key": "w"
+    },
+    {
+      "action": "wait-visual-transition",
+      "checkpoint": "driving-start",
+      "timeout_ms": 5000,
+      "min_changed_milli": 10
+    },
+    {
+      "action": "capture",
+      "checkpoint": "driving"
+    },
+    {
+      "action": "observe-visual-activity",
+      "duration_ms": 12000,
+      "sample_interval_ms": 500,
+      "min_changed_milli": 2,
+      "min_active_samples": 8
+    },
+    {
+      "action": "capture",
+      "checkpoint": "sustained-driving"
+    }
+  ]
+}

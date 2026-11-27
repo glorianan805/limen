@@ -1,0 +1,19 @@
+#version 450
+// Spins, then writes: the write lands late in the dispatch, so a consumer that
+// does not wait for it reads the previous value.
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) buffer Out { uint v[]; } o;
+layout(set = 0, binding = 1) buffer Scratch { uint s[]; } scratch;
+layout(push_constant) uniform P { uint value; uint spins; uint mode; } pc;
+void main() {
+    uint x = scratch.s[0];
+    for (uint i = 0u; i < pc.spins; i++)
+        x = x * 1664525u + 1013904223u;
+    scratch.s[0] = x;
+    uint value = pc.value + (x & scratch.s[1]); // scratch.s[1] is zero at run time
+    if (pc.mode == 0u) {
+        o.v[0] = value;
+    } else if (pc.mode == 1u) { // VkDrawIndirectCommand with the value as firstInstance
+        o.v[0] = 3u; o.v[1] = 1u; o.v[2] = 0u; o.v[3] = value;
+    }
+}

@@ -1,0 +1,27 @@
+Report the effective x86-TSO strategy from the ARM64EC/WoW64 FEX context
+itself. This runs after the Windows bridge asks its Unix library to enable the
+Linux hardware TSO memory model, so the marker distinguishes actual hardware
+TSO from FEX's software emulation instead of reusing standalone FEXGetConfig
+telemetry.
+
+diff --git a/Source/Windows/Common/TSOHandlerConfig.h b/Source/Windows/Common/TSOHandlerConfig.h
+--- a/Source/Windows/Common/TSOHandlerConfig.h
++++ b/Source/Windows/Common/TSOHandlerConfig.h
+@@ -17,8 +17,15 @@ public:
+       UnalignedHandlerType = FEXCore::ArchHelpers::Arm64::UnalignedHandlerType::NonAtomic;
+     }
+ 
+-    if (TSOEnabled() && FEX::Windows::UnixLib::TryEnableHardwareTSO()) {
+-      CTX.SetHardwareTSOSupport(true);
++    if (TSOEnabled()) {
++      if (FEX::Windows::UnixLib::TryEnableHardwareTSO()) {
++        CTX.SetHardwareTSOSupport(true);
++        LogMan::Msg::IFmt("FEX: Effective GPR TSO mode: hardware");
++      } else {
++        LogMan::Msg::IFmt("FEX: Effective GPR TSO mode: software");
++      }
++    } else {
++      LogMan::Msg::IFmt("FEX: Effective GPR TSO mode: disabled");
+     }
+ 
+     uint64_t Flags = (StrictInProcessSplitLocks() ? FEX_UNALIGN_ATOMIC_STRICT_SPLIT_LOCKS : 0) |

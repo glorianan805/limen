@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+. "$project_dir/scripts/lib/ensure-pinned-container-image"
+sdk_image=registry.gitlab.steamos.cloud/proton/steamrt4/sdk/arm64-llvm@sha256:99db33ac7a587feb12e91150787b5e7ca5380d5506ae019574b44d3c7b611f7a
+output=${1:?usage: build-msi-custom-action-smoke absolute-output-directory}
+mkdir -p "$output"
+ensure_pinned_container_image "$sdk_image"
+for entry in 'i686 0x014c' 'x86_64 0x8664' 'aarch64 0xaa64'; do
+    set -- $entry
+    docker run --rm --platform linux/arm64 --env SOURCE_DATE_EPOCH=1788504814 \
+        --volume "$project_dir/guest/dependency-smoke:/source:ro" --volume "$output:/out" "$sdk_image" \
+        "$1-w64-mingw32-gcc" -std=c11 -O2 -Wall -Wextra -Werror -static -shared \
+        -DFIXTURE_MACHINE="$2" /source/msi-custom-action.c -lmsi -Wl,--kill-at \
+        -o "/out/msi-ca-$1.dll"
+done
+for abi in aarch64 i686 x86_64; do
+    docker run --rm --platform linux/arm64 --env SOURCE_DATE_EPOCH=1788504814 \
+        --volume "$project_dir/guest/dependency-smoke:/source:ro" --volume "$output:/out" "$sdk_image" \
+        "$abi-w64-mingw32-gcc" -std=c11 -O2 -Wall -Wextra -Werror -static \
+        /source/msi-custom-action-driver.c -lmsi -o "/out/msi-driver-$abi.exe"
+done

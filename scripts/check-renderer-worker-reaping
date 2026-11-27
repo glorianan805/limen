@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Exercise the actual prepared worker source using only owned CPU children."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import signal
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parent.parent
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--build-dir", type=Path,
+                    default=root / "build/upstream/virglrenderer/build-limen")
+parser.add_argument("--source-file", type=Path,
+                    help="optional private patched render_worker.c for red/green controls")
+args = parser.parse_args()
+build = args.build_dir.resolve()
+if not build.is_relative_to(root / "build"):
+    parser.error("build must be a prepared .cache artifact")
+entries = json.loads((build / "compile_commands.json").read_text())
+entry = next(e for e in entries if e["file"].endswith("/render_worker.c"))
+source = (args.source_file or Path(entry["directory"]) / entry["file"]).resolve()
+if not source.is_relative_to(root / "build") or source.name != "render_worker.c":
+    parser.error("source must be an actual or private patched .cache render_worker.c")
+command = shlex.split(entry["command"])
+flags = []
+i = 1
+while i < len(command):
+    arg = command[i]
+    if arg in ("-o", "-c", "-MQ", "-MF"):
+        i += 2
+        continue
+    if arg not in ("-MD", "-DNDEBUG"):
+        flags.append(arg)
+    i += 1
+print(json.dumps({"source": str(source),
+                  "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                  "compile_directory": entry["directory"],
+                  "test": "CPU fork/wait only; no renderer initialization"}, sort_keys=True),
+      flush=True)
+with tempfile.TemporaryDirectory(prefix="limen-worker-reap-") as tmp:
+    binary = str(Path(tmp) / "worker-reaping")
+    subprocess.run([command[0], *flags,
+                    "-DLIMEN_RENDER_WORKER_SOURCE=" + json.dumps(str(source)),
+                    str(root / "tools/tests/renderer_worker_reaping.c"),
+                    "-o", binary], cwd=entry["directory"], check=True, timeout=30)
+    process = subprocess.Popen([binary], start_new_session=True)
+    try:
+        result = process.wait(timeout=10)
+    finally:
+        # Also clean up fork children if an assertion terminated the parent.
+        # This private group contains only this fixture and its fork children.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+    raise SystemExit(result)

@@ -1,0 +1,22 @@
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm b/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
+index 42e5646..fbac350 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
+@@ -485,11 +485,12 @@ VkResult MVKQueueCommandBufferSubmission::execute() {
+ // Returns the active MTLCommandBuffer, lazily retrieving it from the queue if needed.
+ id<MTLCommandBuffer> MVKQueueCommandBufferSubmission::getActiveMTLCommandBuffer() {
+ 	if ( !_activeMTLCommandBuffer ) {
+-		bool needsRetain = false;
+-		if (!_device->hasResidencySet() && (getEnabledDescriptorIndexingFeatures().descriptorBindingPartiallyBound || getMVKConfig().liveCheckAllResources)) {
+-			// Partially bound descriptors will get bound by us even if they're not used at runtime by the shader.
+-			// The application is free to destroy them even if they're not used at runtime even if we bound them.
+-			// Metal will be very unhappy if we destroy something we bound, even if it isn't used at runtime.
++		// Partially bound descriptors will get bound by us even if they're not used at runtime by the shader.
++		// The application is free to destroy them even if they're not used at runtime even if we bound them.
++		// A residency set keeps allocations resident, but does not retain a destroyed Metal resource object,
++		// so this correctness requirement applies even when a residency set is attached to the queue.
++		bool needsRetain = getEnabledDescriptorIndexingFeatures().descriptorBindingPartiallyBound;
++		if (!needsRetain && !_device->hasResidencySet() && getMVKConfig().liveCheckAllResources) {
+ 			needsRetain = true;
+ 		}
+ 		setActiveMTLCommandBuffer(_queue->getMTLCommandBuffer(_commandUse, needsRetain));

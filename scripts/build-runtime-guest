@@ -1,0 +1,2015 @@
+#!/bin/sh
+set -eu
+
+# CI restores only hash-verified component archives from this release's jobs.
+# Local builds keep the existing build-and-verify path.
+build_component() {
+    if test "${LIMEN_RUNTIME_COMPONENTS_PREPARED:-0}" != 1; then "$@"; fi
+}
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+. "$project_dir/scripts/lib/cargo-cache-env"
+cargo_target_dir=$CARGO_TARGET_DIR
+# A candidate guest image must never replace the reference disk.  The selected
+# Venus artifact and every generated disk/lock live below a named variant root,
+# so a smoke run can only mutate its disposable copy of that image.
+runtime_variant=${LIMEN_RUNTIME_GUEST_VARIANT:-baseline}
+desktop_zink=${LIMEN_RUNTIME_DESKTOP_ZINK:-0}
+cursor_disable_fix=${LIMEN_RUNTIME_LABWC_CURSOR_DISABLE_FIX:-0}
+case "$cursor_disable_fix" in
+    0) ;;
+    1) test -n "${LIMEN_RUNTIME_OUTPUT_ROOT:-}" || {
+        echo 'Cursor-disable candidate requires a fresh LIMEN_RUNTIME_OUTPUT_ROOT' >&2
+        exit 2
+    } ;;
+    *) echo 'LIMEN_RUNTIME_LABWC_CURSOR_DISABLE_FIX must be 0 or 1' >&2; exit 2 ;;
+esac
+proton_runtime="$project_dir/build/runtime/proton-arm64"
+neptune_arm64ec="$project_dir/build/runtime/neptune-arm64ec"
+neptune_pe32="$project_dir/build/runtime/neptune-pe32"
+neptune_frozen=${LIMEN_RUNTIME_NEPTUNE_ROOT:-}
+if test -n "$neptune_frozen"; then
+    case "$neptune_frozen" in /*) ;; *) echo 'LIMEN_RUNTIME_NEPTUNE_ROOT must be absolute' >&2; exit 2 ;; esac
+    test -n "${LIMEN_RUNTIME_OUTPUT_ROOT:-}" || { echo 'Frozen Neptune requires an isolated output root' >&2; exit 2; }
+    neptune_arm64ec="$neptune_frozen/arm64ec"
+    neptune_pe32="$neptune_frozen/pe32"
+    (cd "$neptune_frozen" && shasum -a 256 -c artifacts.sha256 >/dev/null)
+    for directory in "$neptune_arm64ec" "$neptune_pe32"; do
+        grep -Fqx 'virtio_win_mesa_revision=9af316b3d8690c6f8a3026e4e88bd8035362d0b1' "$directory/build.lock"
+        for number in 0005 0006 0007 0008 0009 0010 0011 0012; do
+            patch_path=$(find "$project_dir/patches/neptune" -name "$number-*.patch")
+            patch_hash=$(shasum -a 256 "$patch_path" | awk '{print $1}')
+            grep -Fqx "patch_${number}_sha256=$patch_hash" "$directory/build.lock"
+        done
+    done
+fi
+fex_runtime="$project_dir/build/runtime/fex"
+export LIMEN_PROTON_PROFILE=stable LIMEN_FEX_PROFILE=stable
+case "$desktop_zink" in
+    0) labwc_renderers=gles2 ;;
+    1)
+        labwc_renderers=gles2,vulkan
+        test -n "${LIMEN_RUNTIME_OUTPUT_ROOT:-}" || {
+            echo 'Experimental desktop build requires a fresh LIMEN_RUNTIME_OUTPUT_ROOT' >&2
+            exit 2
+        }
+        ;;
+    *) echo 'LIMEN_RUNTIME_DESKTOP_ZINK must be 0 or 1' >&2; exit 2 ;;
+esac
+case "$runtime_variant" in
+    mesa-26.2-stable)
+        . "$project_dir/config/guest-mesa-stable.env"
+        test -n "${LIMEN_RUNTIME_OUTPUT_ROOT:-}" || {
+            echo 'Mesa stable candidate requires a fresh output root' >&2; exit 2
+        }
+        runtime_dir="$project_dir/build/runtime/linux-guest-mesa-stable"
+        guest_dir="$project_dir/build/guest/mesa-stable"
+        venus_variant=mesa-26.2-stable
+        venus_runtime="$project_dir/build/runtime/venus-guest-stable"
+        venus_revision=$guest_mesa_stable_revision
+        export LIMEN_ZINK_MESA_VARIANT=mesa-26.2-stable
+        ;;
+    baseline|fex-2610-candidate)
+        runtime_dir="$project_dir/build/runtime/linux-guest"
+        guest_dir="$project_dir/build/guest"
+        venus_variant=baseline
+        venus_runtime="$project_dir/build/runtime/venus-guest"
+        venus_revision=31e9a6b2e95e30d84bf3177d1f497d063e59b6b2
+        if test "$runtime_variant" = fex-2610-candidate; then
+            test -n "${LIMEN_RUNTIME_OUTPUT_ROOT:-}" || {
+                echo 'FEX candidate requires a fresh LIMEN_RUNTIME_OUTPUT_ROOT' >&2
+                exit 2
+            }
+            export LIMEN_PROTON_PROFILE=fex-2610-candidate LIMEN_FEX_PROFILE=fex-2610-candidate
+            proton_runtime="$project_dir/build/runtime/proton-fex-2610-candidate"
+            fex_runtime="$project_dir/build/runtime/fex-2610-candidate"
+        fi
+        ;;
+    mesa-26.2.3)
+        runtime_dir="$project_dir/build/runtime/linux-guest-mesa-26.2.3"
+        guest_dir="$project_dir/build/guest/mesa-26.2.3"
+        venus_variant=mesa-26.2.3
+        venus_runtime="$project_dir/build/runtime/venus-guest-26.2.3"
+        venus_revision=31e9a6b2e95e30d84bf3177d1f497d063e59b6b2
+        ;;
+    vkd3d-3.0.1)
+        runtime_dir="$project_dir/build/runtime/linux-guest-vkd3d-3.0.1"
+        guest_dir="$project_dir/build/guest/vkd3d-3.0.1"
+        venus_variant=baseline
+        venus_runtime="$project_dir/build/runtime/venus-guest"
+        venus_revision=31e9a6b2e95e30d84bf3177d1f497d063e59b6b2
+        ;;
+    *)
+        printf '%s\n' "unsupported LIMEN_RUNTIME_GUEST_VARIANT: $runtime_variant" >&2
+        printf '%s\n' 'supported values: baseline, mesa-26.2.3, mesa-26.2-stable, vkd3d-3.0.1, fex-2610-candidate' >&2
+        exit 2
+        ;;
+esac
+# A frozen component is useful for offline integration: refreshing the paired
+# FEX bridge must not replace the reference Proton runtime or rebuild Wine.
+proton_frozen=${LIMEN_RUNTIME_PROTON_ROOT:-}
+if test -n "$proton_frozen"; then
+    case "$proton_frozen" in /*) ;; *) echo 'LIMEN_RUNTIME_PROTON_ROOT must be absolute' >&2; exit 2 ;; esac
+    test -n "${LIMEN_RUNTIME_OUTPUT_ROOT:-}" || { echo 'Frozen Proton requires an isolated output root' >&2; exit 2; }
+    test "$LIMEN_PROTON_PROFILE" = stable || { echo 'Frozen Proton currently supports the stable paired runtime only' >&2; exit 2; }
+    proton_runtime="$proton_frozen"
+    grep -Fqx 'proton_revision=5b89db940e0ebe3a137a6009a3589232fe084c09' "$proton_runtime/build.lock"
+    grep -Fqx 'fex_revision=1cc4b93e7a71c883ec021b71359f136394dc1f3c' "$proton_runtime/build.lock"
+    grep -Fqx 'fex_description=FEX-2607' "$proton_runtime/build.lock"
+    for entry in \
+        offline_patch_sha256:proton/0001-add-offline-prefix-verb.patch \
+        dxvk_shared_clear_patch_sha256:proton/0002-upstream-8438318967-shared-image-clears.patch \
+        fex_effective_tso_patch_sha256:proton/0003-fex-effective-tso-telemetry.patch \
+        wine_core_gamma_vao_patch_sha256:proton/0004-wine-core-gamma-blit-vao.patch \
+        dxvk_query_feature_patch_sha256:proton/0005-dxvk-reject-unsupported-pipeline-statistics.patch \
+        wine_msi_amd64_host_patch_sha256:proton/0006-wine-msi-amd64-custom-action-host.patch \
+        wine_arm64_system_info_patch_sha256:proton/0007-upstream-wine-arm64-native-system-info.patch \
+        dxvk_cache_lifetime_patch_sha256:proton/0008-dxvk-flush-cache-on-last-reference.patch \
+        dxvk_compute_patch_sha256:dxvk/0001-compute-precompile-without-gpl.patch \
+        wine_per_process_routes_patch_sha256:proton/0010-wine-per-process-d3d-routes.patch \
+        wine_follow_unscaled_output_patch_sha256:proton/0011-wine-follow-unscaled-output-mode.patch \
+        wine_swapchain_pnext_chain_patch_sha256:proton/0012-wine-keep-swapchain-pnext-chain.patch \
+        vkd3d_checkpoint_patch_sha256:proton/0013-vkd3d-time-bound-cache-flush.patch \
+        vkd3d_overlap_patch_sha256:proton/0023-vkd3d-bounded-frame-overlap.patch \
+        fex_process_config_path_patch_sha256:fex/0013-upstream-fix-process-config-path.patch
+    do
+        patch_hash=$(shasum -a 256 "$project_dir/patches/${entry#*:}" | awk '{print $1}')
+        grep -Fqx "${entry%%:*}=$patch_hash" "$proton_runtime/build.lock"
+    done
+    (cd "$proton_runtime" && shasum -a 256 -c artifacts.lock >/dev/null)
+    for bridge in libarm64ecfex libwow64fex; do
+        test -s "$proton_runtime/files/lib/wine/aarch64-unix/$bridge.so"
+        cmp -s "$proton_runtime/files/lib/wine/aarch64-windows/$bridge.dll" \
+            "$proton_runtime/files/share/default_pfx_arm64/drive_c/windows/system32/$bridge.dll"
+    done
+fi
+venus_runtime=${LIMEN_RUNTIME_VENUS_ROOT:-$venus_runtime}
+# Product/desktop qualification uses this same builder with a fresh output
+# root, not a second runtime recipe or an overwrite of the reference images.
+if test -n "${LIMEN_RUNTIME_OUTPUT_ROOT:-}"; then
+    case "$LIMEN_RUNTIME_OUTPUT_ROOT" in
+        /*) ;;
+        *) printf '%s\n' 'LIMEN_RUNTIME_OUTPUT_ROOT must be absolute' >&2; exit 2 ;;
+    esac
+    runtime_dir="$LIMEN_RUNTIME_OUTPUT_ROOT/runtime"
+    guest_dir="$LIMEN_RUNTIME_OUTPUT_ROOT/guest"
+    if test -e "$guest_dir/runtime-root.ext4" || test -e "$guest_dir/runtime-dev.ext4"; then
+        printf '%s\n' 'refusing to overwrite candidate images; choose a fresh output root' >&2
+        exit 2
+    fi
+fi
+# Two disks from one source of truth. the player disk is what someone plays
+# games on; the dev disk is that same disk plus the workloads, diagnostics and
+# tools the measurement harness needs. Nothing developer-only reaches the player
+# disk, and the dev disk cannot drift away from what users actually run.
+arm_user_image=limen-runtime-arm64:debian-trixie
+arm_dev_image=limen-runtime-arm64:debian-trixie-dev
+x86_image=limen-runtime-x86_64:debian-trixie
+base_digest=sha256:a99cfc517144bc59b1978475ec53b46ecabec7e43635402ee5b77cc54cd1b20a
+# New personal environments need room beyond the runtime and Steam updater.
+# mke2fs creates a sparse file: 32 GiB is capacity, not an eager host allocation.
+# Existing personal disks are never resized or replaced by this builder.
+user_disk_blocks=8388608
+disk_blocks=2097152
+e2fs_prefix=${LIMEN_E2FSPROGS_PREFIX:-/opt/homebrew/opt/e2fsprogs}
+if test "$(uname -s)" = Linux; then e2fs_prefix=${LIMEN_E2FSPROGS_PREFIX:-/usr}; fi
+
+for command in docker tar shasum; do
+    command -v "$command" >/dev/null 2>&1 || {
+        printf '%s\n' "missing required command: $command" >&2
+        exit 1
+    }
+done
+for tool in mke2fs debugfs dumpe2fs e2fsck; do
+    test -x "$e2fs_prefix/sbin/$tool" || {
+        printf '%s\n' "Homebrew e2fsprogs is required: $tool" >&2
+        exit 1
+    }
+done
+
+if test "${LIMEN_RUNTIME_COMPONENTS_PREPARED:-0}" = 1; then
+    python3 "$project_dir/tools/github_build.py" verify-components
+fi
+if test "$runtime_variant" = fex-2610-candidate; then
+    if test -z "$proton_frozen"; then build_component "$project_dir/scripts/build-proton-guest"; fi
+fi
+build_component "$project_dir/scripts/build-fex-guest"
+if test -z "$neptune_frozen"; then build_component "$project_dir/scripts/build-neptune-guest"; fi
+reuse_mesa=${LIMEN_RUNTIME_REUSE_MESA:-0}
+case "$reuse_mesa" in
+    0) LIMEN_VENUS_DESKTOP_WSI="$desktop_zink" LIMEN_VENUS_VARIANT="$venus_variant" build_component "$project_dir/scripts/build-venus-guest" ;;
+    1)
+        test "$runtime_variant" = mesa-26.2-stable || {
+            echo 'Mesa reuse is limited to the explicit stable candidate' >&2; exit 2
+        }
+        zink_reuse=${LIMEN_RUNTIME_ZINK_ROOT:-"$project_dir/build/runtime/zink-stable-$desktop_zink-guest"}
+        require_mesa_record() {
+            actual_record_value=$(sed -n "s/^$2=//p" "$1")
+            test "$actual_record_value" = "$3" || {
+                printf '%s\n' "runtime component mismatch: $1: $2 expected $3, got $actual_record_value" >&2
+                exit 1
+            }
+        }
+        require_mesa_record "$venus_runtime/build.lock" mesa_revision "$venus_revision"
+        require_mesa_record "$zink_reuse/build.lock" mesa_revision "$venus_revision"
+        require_mesa_record "$zink_reuse/build.lock" desktop_shadow "$desktop_zink"
+        require_mesa_record "$venus_runtime/build.lock" desktop_wsi_experiment "$desktop_zink"
+        require_mesa_record "$zink_reuse/build.lock" experimental_post_patch_sha256 none
+        patch_hash=$(shasum -a 256 "$project_dir/patches/mesa/0005-zink-update-pipeline-on-vertex-elements-change.patch" | awk '{print $1}')
+        grep -Fqx "vertex_pipeline_patch_sha256=$patch_hash" "$zink_reuse/build.lock"
+        patch_hash=$(shasum -a 256 "$project_dir/patches/mesa/0014-tc-failed-buffer-map.patch" | awk '{print $1}')
+        grep -Fqx "tc_failed_map_patch_sha256=$patch_hash" "$zink_reuse/build.lock"
+        if test "$desktop_zink" = 1; then
+            patch_hash=$(shasum -a 256 "$project_dir/patches/mesa/0004-zink-venus-desktop-scanout-layout.patch" | awk '{print $1}')
+            grep -Fqx "desktop_patch_sha256=$patch_hash" "$zink_reuse/build.lock"
+            patch_hash=$(shasum -a 256 "$project_dir/patches/mesa/0006-zink-venus-desktop-linear-export.patch" | awk '{print $1}')
+            grep -Fqx "desktop_shadow_patch_sha256=$patch_hash" "$zink_reuse/build.lock"
+        fi
+        # Venus records its ordered patch paths and hashes as sha256sum lines.
+        venus_reuse_patches='0003-venus-26.2.3-disable-unreliable-x11-present-wait.patch 0011-upstream-venus-sync-fd-signal-payload.patch 0013-venus-pipeline-creation-errors.patch 0015-venus-limen-context-lane.patch 0016-venus-context-process-name.patch 0017-venus-resource-creation-errors.patch 0018-venus-constructor-errors.patch 0019-venus-acquire-without-blocking-async-present.patch 0021-venus-feedback-tls-fixes.patch 0022-venus-ring-wait-fixes.patch 0023-venus-async-descriptor-sets-and-buffer-views.patch 0024-venus-off-thread-present-telemetry.patch 0025-venus-deferred-pipeline-status.patch 0026-venus-pipeline-creation-modes.patch'
+        if test "$desktop_zink" = 1; then
+            venus_reuse_patches="$venus_reuse_patches 0007-venus-wsi-renderable-modifiers.patch 0008-venus-wsi-prime-native-linear-pitch.patch"
+        fi
+        venus_reuse_patches="$venus_reuse_patches 0027-venus-draw-frame-marker.patch 0028-venus-compute-pipeline-trace.patch 0029-venus-app-compilation-policy.patch 0030-venus-title-submit-serialization.patch 0031-venus-frame-timeline.patch 0032-venus-opt-in-present-wait.patch 0033-wsi-reject-zero-area-swapchains.patch 0034-venus-deferred-descriptor-updates.patch 0035-venus-limen-graphics-memory-budget.patch"
+        for patch in $venus_reuse_patches; do
+            patch_path="$project_dir/patches/mesa/$patch"
+            patch_hash=$(shasum -a 256 "$patch_path" | awk '{print $1}')
+            # A committed source snapshot may live at a different absolute
+            # path while using the same verified cached Mesa artifacts.
+            awk -v hash="$patch_hash" -v suffix="/patches/mesa/$patch" '
+                $1 == hash && substr($2, length($2) - length(suffix) + 1) == suffix { found = 1 }
+                END { exit !found }
+            ' "$venus_runtime/build.lock"
+        done
+        policy_header_hash=$(shasum -a 256 "$project_dir/tools/limen_compilation_policy.h" | awk '{print $1}')
+        timeline_header_hash=$(shasum -a 256 "$project_dir/tools/limen_frame_timeline.h" | awk '{print $1}')
+        awk -v hash="$timeline_header_hash" '
+            $1 == hash && $2 ~ /\/tools\/limen_frame_timeline.h$/ { found = 1 }
+            END { exit !found }
+        ' "$venus_runtime/build.lock"
+        awk -v hash="$policy_header_hash" '
+            $1 == hash && $2 ~ /\/tools\/limen_compilation_policy.h$/ { found = 1 }
+            END { exit !found }
+        ' "$venus_runtime/build.lock"
+        sed -n '/^[0-9a-f]\{64\}  /p' "$venus_runtime/build.lock" | shasum -a 256 -c - >/dev/null
+        (cd "$venus_runtime" && shasum -a 256 -c artifacts.sha256 >/dev/null)
+        (cd "$zink_reuse/root" && shasum -a 256 -c ../artifacts.sha256 >/dev/null)
+        ;;
+    *) echo 'LIMEN_RUNTIME_REUSE_MESA must be 0 or 1' >&2; exit 2 ;;
+esac
+build_component "$project_dir/scripts/build-d3d11-smoke"
+build_component "$project_dir/scripts/build-d3d12-smoke"
+build_component "$project_dir/scripts/build-device-smoke"
+build_component "$project_dir/scripts/build-legacy-compat"
+if test -z "$proton_frozen"; then build_component "$project_dir/scripts/build-proton-guest"; fi
+media_runtime="$project_dir/build/runtime/proton-media-4.4.8"
+media_plugins="$project_dir/build/runtime/proton-media-plugins"
+media_wine="$project_dir/build/runtime/proton-media-wine"
+media_frozen=${LIMEN_RUNTIME_PROTON_MEDIA_ROOT:-}
+if test -n "$media_frozen"; then
+    case "$media_frozen" in /*) ;; *) echo 'Frozen media requires an absolute path' >&2; exit 2 ;; esac
+    test -n "$proton_frozen" && test -n "${LIMEN_RUNTIME_OUTPUT_ROOT:-}" || {
+        echo 'Frozen media requires a frozen Proton and isolated output root' >&2; exit 2
+    }
+    python3 "$project_dir/tools/frozen_proton_media.py" --root "$media_frozen" --proton "$proton_runtime"
+    media_runtime="$media_frozen/ffmpeg"
+    media_plugins="$media_frozen/plugins"
+    media_wine="$media_frozen/wine"
+else
+    build_component "$project_dir/scripts/build-proton-media"
+    build_component "$project_dir/scripts/build-proton-media-plugins"
+    build_component "$project_dir/scripts/build-proton-media-wine"
+fi
+build_component "$project_dir/scripts/build-media-probes"
+build_component "$project_dir/scripts/build-native-media"
+build_component "$project_dir/scripts/build-native-media-probes"
+# Qualification uses the same pinned, public client snapshot on every rebuild.
+# It stays out of the guest seed; first-use delivery remains unchanged.
+mkdir -p "$runtime_dir"
+"$project_dir/scripts/stage-steam-arm64" > "$runtime_dir/steam-media-probe-stage.log" 2>&1
+build_component "$project_dir/scripts/build-dxvk-compat"
+if test "$reuse_mesa" = 0; then
+    LIMEN_ZINK_DESKTOP="$desktop_zink" LIMEN_ZINK_DESKTOP_SHADOW="$desktop_zink" build_component "$project_dir/scripts/build-zink-guest"
+fi
+python3 "$project_dir/tools/steam_arm64_stage.py" \
+    --lock "$project_dir/config/steam-client-linuxarm64.lock.toml" verify-manifest \
+    --manifest "$project_dir/config/steam-client-linuxarm64.manifest.vdf"
+build_component "$project_dir/scripts/build-guest-control"
+build_component "$project_dir/scripts/build-launcher-process-watch"
+build_component "$project_dir/scripts/build-earlyoom"
+# Small first-party component, built even with prebuilt upstream archives.
+# This keeps CI's COMPONENTS_PREPARED path from omitting a new launch helper.
+sh "$project_dir/tools/vk-frame-limiter/build.sh"
+# The exact-device recorder/replayer is an explicit, private tool. Building it
+# does not enable capture or install a global Vulkan layer.
+prewarm_component_root=${LIMEN_RUNTIME_PREWARM_ROOT:-}
+if test -z "$prewarm_component_root"; then
+    mkdir -p "$project_dir/build/results"
+    prewarm_work=$(mktemp -d "$project_dir/build/results/prewarm-guest-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")
+    prewarm_component_root="$prewarm_work/component"
+    prewarm_toolchain="$prewarm_work/toolchain"
+    mkdir "$prewarm_toolchain"
+    # Recreate the pinned compiler recipe; a prior local image ID can disappear
+    # during Docker cleanup. This does not read or modify FEX source.
+    install -m 0644 "$project_dir/tools/fex-builder.Dockerfile" "$prewarm_toolchain/Dockerfile"
+    install -m 0644 "$project_dir/tools/debian-trixie.sources" "$prewarm_toolchain/debian-trixie.sources"
+    (
+        prewarm_image_container=
+        trap 'test -z "$prewarm_image_container" || docker rm "$prewarm_image_container" >/dev/null 2>&1 || true' EXIT
+        trap 'exit 1' HUP INT TERM
+        docker build --platform linux/arm64 \
+            --iidfile "$prewarm_toolchain/image.id" \
+            --file "$prewarm_toolchain/Dockerfile" "$prewarm_toolchain"
+        prewarm_image=$(cat "$prewarm_toolchain/image.id")
+        case "$prewarm_image" in sha256:*) ;; *) echo 'invalid prewarm compiler image ID' >&2; exit 2 ;; esac
+        test "${#prewarm_image}" -eq 71 || { echo 'invalid prewarm compiler image ID' >&2; exit 2; }
+        case "${prewarm_image#sha256:}" in *[!0-9a-f]*) echo 'invalid prewarm compiler image ID' >&2; exit 2 ;; esac
+        # A stopped container keeps this exact image referenced during compile,
+        # without starting a workload or depending on a mutable tag.
+        prewarm_image_container=$(docker create --platform linux/arm64 "$prewarm_image" /bin/true)
+        python3 -B "$project_dir/tools/build_prewarm_guest.py" \
+            --image "$prewarm_image" --output "$prewarm_component_root" --jobs "${LIMEN_BUILD_JOBS:-2}"
+        # Keep the toolchain inputs with a newly built component for reproduction.
+        cp -R "$prewarm_toolchain" "$prewarm_component_root/toolchain"
+    )
+else
+    case "$prewarm_component_root" in /*) ;; *) echo 'LIMEN_RUNTIME_PREWARM_ROOT must be absolute' >&2; exit 2 ;; esac
+fi
+python3 -B "$project_dir/tools/build_prewarm_guest.py" --validate-package "$prewarm_component_root"
+prewarm_stage="$prewarm_component_root/stage/opt/limen/steam-compat"
+if test "$runtime_variant" = vkd3d-3.0.1; then
+    "$project_dir/scripts/build-vkd3d-proton-candidate"
+fi
+
+# The probe's public key is compiled by build-guest-control. Resolve the same
+# key for signing the final staged bytes below. Development keys are generated
+# outside the repository; release callers must supply their secret explicitly.
+key_settings=$("$project_dir/scripts/runtime-manifest-key")
+IFS='|' read -r signing_key manifest_public_key manifest_key_id <<EOF
+$key_settings
+EOF
+test -r "$manifest_public_key" || {
+    printf '%s\n' "runtime-manifest public key is unreadable: $manifest_public_key" >&2
+    exit 1
+}
+if test "$signing_key" != environment; then
+    runtime_manifest_signing_key=$(cat "$signing_key")
+else
+    runtime_manifest_signing_key=${LIMEN_RUNTIME_MANIFEST_SIGNING_KEY:?missing release runtime-manifest signing key}
+fi
+
+
+docker build --platform linux/arm64 \
+    --target user \
+    --build-arg "LIMEN_LABWC_RENDERERS=$labwc_renderers" \
+    --build-arg "LIMEN_LABWC_CURSOR_DISABLE_FIX=$cursor_disable_fix" \
+    --tag "$arm_user_image" \
+    --file "$project_dir/tools/runtime-arm64.Dockerfile" \
+    "$project_dir/tools"
+docker build --platform linux/arm64 \
+    --target dev \
+    --build-arg "LIMEN_LABWC_RENDERERS=$labwc_renderers" \
+    --build-arg "LIMEN_LABWC_CURSOR_DISABLE_FIX=$cursor_disable_fix" \
+    --tag "$arm_dev_image" \
+    --file "$project_dir/tools/runtime-arm64.Dockerfile" \
+    "$project_dir/tools"
+if test -z "${LIMEN_RUNTIME_X86_ROOTFS_TAR:-}"; then
+docker build --platform linux/amd64 \
+    --tag "$x86_image" \
+    --file "$project_dir/tools/runtime-x86_64.Dockerfile" \
+    "$project_dir/tools"
+fi
+
+mkdir -p "$runtime_dir" "$guest_dir"
+# Extracted directories keep upstream timestamps. Keep the long-lived tree
+# with this build's outputs, outside macOS's periodically cleaned /tmp.
+stage=$(mktemp -d "$runtime_dir/.stage-root.XXXXXX")
+arm_tar=$(mktemp /tmp/limen-runtime-arm64.XXXXXX)
+arm_dev_tar=$(mktemp /tmp/limen-runtime-arm64-dev.XXXXXX)
+x86_tar=$(mktemp /tmp/limen-runtime-x86.XXXXXX)
+arm_meta=$(mktemp /tmp/limen-runtime-arm64-meta.XXXXXX)
+arm_dev_meta=$(mktemp /tmp/limen-runtime-arm64-dev-meta.XXXXXX)
+x86_meta=$(mktemp /tmp/limen-runtime-x86-meta.XXXXXX)
+disk_temporary=$(mktemp "$guest_dir/runtime-root.ext4.XXXXXX")
+# The developer harness image is a second full ext4 build that only the
+# repository's smoke scripts boot. Candidate builds for testers set
+# LIMEN_RUNTIME_DEV_IMAGE=0 and skip it.
+build_dev_image=${LIMEN_RUNTIME_DEV_IMAGE:-1}
+case "$build_dev_image" in 0|1) ;; *) echo 'LIMEN_RUNTIME_DEV_IMAGE must be 0 or 1' >&2; exit 2 ;; esac
+dev_disk_temporary=
+if test "$build_dev_image" = 1; then
+    dev_disk_temporary=$(mktemp "$guest_dir/runtime-dev.ext4.XXXXXX")
+fi
+# Timestamped phase lines: a build log must show where its time went.
+phase() { printf '== %s %s\n' "$(date +%T)" "$1"; }
+arm_container=
+x86_container=
+dev_container=
+symbols_work=
+seed_work=
+build_complete=0
+cleanup() {
+    test -z "$arm_container" || docker rm -f "$arm_container" >/dev/null 2>&1 || true
+    test -z "$x86_container" || docker rm -f "$x86_container" >/dev/null 2>&1 || true
+    test -z "$dev_container" || docker rm -f "$dev_container" >/dev/null 2>&1 || true
+    if test "$build_complete" = 0 && test "${LIMEN_RUNTIME_KEEP_FAILED_STAGE:-0}" = 1; then
+        case "$runtime_dir" in "$project_dir"/build/results/*)
+            if test -d "$stage"; then
+                saved_stage="$runtime_dir/failed-stage-$$"
+                mv "$stage" "$saved_stage"
+                printf '%s\n' "kept failed staging tree for diagnosis: $saved_stage" >&2
+            fi
+            ;;
+        esac
+    fi
+    rm -rf "$stage"
+    rm -f "$arm_tar" "$arm_dev_tar" "$x86_tar" "$disk_temporary" "$dev_disk_temporary"
+    rm -f "$arm_meta" "$arm_dev_meta" "$x86_meta"
+    test -z "$symbols_work" || rm -rf "$symbols_work"
+    test -z "$seed_work" || rm -rf "$seed_work"
+}
+trap cleanup EXIT HUP INT TERM
+
+(
+    cd "$venus_runtime"
+    shasum -a 256 -c artifacts.sha256 >/dev/null
+)
+install_venus_guest() {
+    install -d \
+        "$stage/usr/lib/aarch64-linux-gnu" \
+        "$stage/usr/share/vulkan/icd.d" \
+        "$stage/opt/limen/venus-guest"
+    install -m 0755 "$venus_runtime/lib/libvulkan_virtio.so" \
+        "$stage/usr/lib/aarch64-linux-gnu/libvulkan_virtio.so"
+    install -m 0644 "$venus_runtime/icd.d/virtio_icd.json" \
+        "$stage/usr/share/vulkan/icd.d/virtio_icd.json"
+    for file in build.lock artifacts.sha256 needed.lock builder-packages.lock; do
+        install -m 0644 "$venus_runtime/$file" \
+            "$stage/opt/limen/venus-guest/$file"
+    done
+    (
+        cd "$stage/opt/limen/venus-guest"
+        shasum -a 256 \
+            ../../../usr/lib/aarch64-linux-gnu/libvulkan_virtio.so \
+            ../../../usr/share/vulkan/icd.d/virtio_icd.json \
+            > staged-artifacts.sha256
+    )
+}
+
+install_zink_guest() {
+    zink_runtime="$project_dir/build/runtime/zink-guest"
+    if test "$desktop_zink" = 1; then
+        zink_runtime="$project_dir/build/runtime/zink-desktop-guest"
+    fi
+    if test "$runtime_variant" = mesa-26.2-stable; then
+        zink_runtime="$project_dir/build/runtime/zink-stable-$desktop_zink-guest"
+    fi
+    zink_runtime=${LIMEN_RUNTIME_ZINK_ROOT:-$zink_runtime}
+    (
+        cd "$zink_runtime/root"
+        shasum -a 256 -c ../artifacts.sha256 >/dev/null
+    )
+    test -f "$zink_runtime/build.lock" || {
+        printf '%s\n' "Zink build identity is missing: $zink_runtime/build.lock" >&2
+        exit 1
+    }
+    install -d "$stage/opt/limen/zink"
+    cp -a "$zink_runtime/root/opt/limen/zink/." "$stage/opt/limen/zink/"
+    install -m 0644 "$zink_runtime/build.lock" "$stage/opt/limen/zink/build.lock"
+    install -m 0644 "$zink_runtime/artifacts.sha256" "$stage/opt/limen/zink/artifacts.sha256"
+    (
+        cd "$stage"
+        sha256sum -c opt/limen/zink/artifacts.sha256 >/dev/null
+    )
+}
+
+install_steam_client() {
+    # Ship the downloader and reviewed metadata only. First launch obtains the
+    # native client directly from Valve; existing personal Steam state survives
+    # runtime upgrades and never enters this immutable runtime payload.
+    install -d "$stage/opt/limen/steam-client"
+    install -m 0644 "$project_dir/config/steam-client-linuxarm64.lock.toml" \
+        "$stage/opt/limen/steam-client/manifest.lock.toml"
+    install -m 0644 "$project_dir/config/steam-client-linuxarm64.manifest.vdf" \
+        "$stage/opt/limen/steam-client/manifest.vdf"
+    install -m 0644 "$project_dir/tools/steam_arm64_stage.py" \
+        "$stage/opt/limen/steam-client/steam_arm64_stage.py"
+}
+
+apply_container_metadata() {
+    # Everything in a Linux root filesystem is root-owned unless an archive
+    # says otherwise, and the Mac-side `install`/`cp -a` steps appear in no
+    # archive at all, so default every inode to root first and let the
+    # recorded archive metadata restore the few non-root owners and the
+    # setuid/setgid bits, including the guest account's home, which the ARM64
+    # archive already owns as uid 1000. `set_guest_user_ownership` still runs
+    # after this as the account check and the home's final word.
+    disk=$1
+    shift
+    python3 "$project_dir/tools/ext4_image_metadata.py" apply \
+        --image "$disk" --metadata "$@" \
+        --removed-index "$symbols_work/player/index.json" --stage-root "$stage" \
+        --debugfs "$e2fs_prefix/sbin/debugfs" \
+        --dumpe2fs "$e2fs_prefix/sbin/dumpe2fs" \
+        --default-owner 0:0 --report "$disk.metadata.json"
+    python3 "$project_dir/tools/ext4_image_metadata.py" verify \
+        --image "$disk" --metadata "$@" \
+        --removed-index "$symbols_work/player/index.json" --stage-root "$stage" \
+        --debugfs "$e2fs_prefix/sbin/debugfs" \
+        --report "$disk.metadata-verify.json"
+}
+
+set_guest_user_ownership() {
+    # docker export/import crosses the macOS host filesystem. Numeric owners
+    # from that extraction are host UIDs (for example 501), not guest account
+    # IDs. A mode-0700 home with the host owner makes the `limen` login fail
+    # even though the account exists. The staging directory belongs to macOS,
+    # so changing it to Linux UID 1000 is both wrong and prohibited. Set the
+    # owner in the completed ext4 filesystem, where this UID has its intended
+    # meaning.
+    disk=$1
+    grep -q '^limen:x:1000:1000:' "$stage/etc/passwd" || {
+        printf '%s\n' 'the ARM64 runtime image does not define limen uid 1000' >&2
+        exit 1
+    }
+    printf '%s\n' \
+        'set_inode_field /home/limen uid 1000' \
+        'set_inode_field /home/limen gid 1000' \
+        | "$e2fs_prefix/sbin/debugfs" -w -f - "$disk" >/dev/null 2>&1
+}
+
+arm_container=$(docker create --platform linux/arm64 "$arm_user_image" /bin/true)
+docker export --output "$arm_tar" "$arm_container"
+if test -n "${LIMEN_RUNTIME_X86_ROOTFS_TAR:-}"; then
+    # A native x64 Linux job can supply this exact Docker export. Never
+    # execute an x86 container on the ARM64 assembly runner.
+    test -s "${LIMEN_RUNTIME_X86_PACKAGES:?set the matching package inventory}"
+    cp "$LIMEN_RUNTIME_X86_ROOTFS_TAR" "$x86_tar"
+else
+    x86_container=$(docker create --platform linux/amd64 "$x86_image" /bin/true)
+    docker export --output "$x86_tar" "$x86_container"
+    docker rm "$x86_container" >/dev/null
+fi
+docker rm "$arm_container" >/dev/null
+arm_container=
+x86_container=
+
+dev_container=$(docker create --platform linux/arm64 "$arm_dev_image" /bin/true)
+docker export --output "$arm_dev_tar" "$dev_container"
+docker rm "$dev_container" >/dev/null
+dev_container=
+
+# `tar -xf` as an unprivileged macOS user cannot keep UID 0, a non-login GID
+# such as `shadow`, or any setuid/setgid bit, and `mke2fs -d` then copies the
+# staging tree's host metadata into the image. Record what each archive
+# intended now, and write it back into the sealed filesystem below, where
+# these numeric IDs have their guest meaning.
+python3 "$project_dir/tools/ext4_image_metadata.py" collect \
+    --tar "$arm_tar" --out "$arm_meta"
+python3 "$project_dir/tools/ext4_image_metadata.py" collect \
+    --tar "$x86_tar" --out "$x86_meta" --prefix /opt/limen/x86-rootfs
+python3 "$project_dir/tools/ext4_image_metadata.py" collect \
+    --tar "$arm_dev_tar" --out "$arm_dev_meta"
+
+tar -xf "$arm_tar" -C "$stage"
+install -d "$stage/opt/limen/x86-rootfs"
+tar -xf "$x86_tar" -C "$stage/opt/limen/x86-rootfs"
+cp -a "$fex_runtime/root/." "$stage/"
+install_venus_guest
+install_zink_guest
+install_steam_client
+
+# Debian's wine64 loader resolves PE DLLs through WINEDLLPATH, but prefix
+# creation opens the architecture-independent wine.inf at this absolute host
+# path. Expose that data in the ARM root while keeping executable Wine code in
+# the nested x86 root used by FEX.
+cp -a "$stage/opt/limen/x86-rootfs/usr/share/wine" "$stage/usr/share/"
+
+install -d \
+    "$stage/usr/share/fex-emu" \
+    "$stage/opt/limen/proton" \
+    "$stage/opt/limen/fex-steam" \
+    "$stage/opt/limen/steam-stub/steamapps" \
+    "$stage/opt/limen/neptune/aarch64-windows" \
+    "$stage/opt/limen/neptune/i386-windows" \
+    "$stage/opt/limen/neptune/aarch64-unix"
+install -m 0644 "$project_dir/guest/runtime/fex-config.json" \
+    "$stage/usr/share/fex-emu/Config.json"
+# The FEX Steam compatibility-tool payload is staged separately from the
+# system install. Steam sees it through the player's persistent library, while
+# the native ARM64 client remains responsible for Limen Proton itself.
+install -m 0755 "$fex_runtime/root/FEXCompatTool" \
+    "$stage/opt/limen/fex-steam/FEXCompatTool"
+install -d "$stage/opt/limen/fex-steam/bin"
+install -m 0755 "$fex_runtime/root/usr/bin/FEXServerManager" \
+    "$stage/opt/limen/fex-steam/bin/FEXServerManager"
+cp -a "$fex_runtime/root/usr" \
+    "$stage/opt/limen/fex-steam/"
+for file in VERSIONS.txt ConfigTemplate.json emulator.json toolmanifest.vdf; do
+    install -m 0644 "$fex_runtime/root/$file" \
+        "$stage/opt/limen/fex-steam/$file"
+done
+install -m 0755 "$project_dir/guest/runtime/limen-runtime-init" \
+    "$stage/sbin/limen-runtime-init"
+install -d "$stage/etc/limen" "$stage/usr/local/sbin"
+install -m 0644 "$project_dir/guest/runtime/sshd_config" "$stage/etc/limen/sshd_config"
+install -m 0755 "$project_dir/guest/runtime/limen-developer-access" "$stage/usr/local/sbin/limen-developer-access"
+install -d "$stage/usr/local/bin" "$stage/usr/local/lib/limen" \
+    "$stage/usr/local/sbin" "$stage/usr/local/share/limen"
+install -m 0755 \
+    "$cargo_target_dir/aarch64-unknown-linux-musl/release/limen-agent" \
+    "$stage/usr/local/bin/limen-agent"
+install -m 0755 \
+    "$cargo_target_dir/aarch64-unknown-linux-musl/release/limen-probe" \
+    "$stage/usr/local/bin/limen-probe"
+install -m 0755 "$project_dir/guest/runtime/limen-agent-service" \
+    "$stage/usr/local/sbin/limen-agent-service"
+install -m 0755 "$project_dir/guest/runtime/limen-gamepads" \
+    "$stage/usr/local/sbin/limen-gamepads"
+# Native guest crash collector; the host share, not the guest disk, owns cores.
+install -m 0755 "$project_dir/guest/runtime/limen-core-dump" \
+    "$stage/usr/local/bin/limen-core-dump"
+for helper in limen-memory-guard limen-memory-notices limen-steam-observer; do
+    install -m 0755 "$project_dir/guest/runtime/$helper" "$stage/usr/local/bin/$helper"
+done
+for helper in limen-memory-setup limen-memory-notify; do
+    install -m 0755 "$project_dir/guest/runtime/$helper" "$stage/usr/local/sbin/$helper"
+done
+(cd "$project_dir/build/runtime/earlyoom" && shasum -a 256 -c artifacts.sha256 >/dev/null)
+cp -a "$project_dir/build/runtime/earlyoom/usr/." "$stage/usr/"
+frame_limiter="$project_dir/build/runtime/vk-frame-limiter"
+(cd "$frame_limiter" && shasum -a 256 -c artifacts.sha256 >/dev/null)
+install -d "$stage/opt/limen/frame-limiter"
+for file in libVkLayer_LIMEN_frame_limiter.so VkLayer_LIMEN_frame_limiter.json \
+    frame-rate-env LICENSE-MIT Vulkan-Headers.copyright toolchain.lock build.lock artifacts.sha256; do
+    install -m 0644 "$frame_limiter/$file" "$stage/opt/limen/frame-limiter/$file"
+done
+# Minimal init does not install modules or assume utilities from a full init.
+# Verify the zram tools in the staged user root, not merely on the builder.
+for tool in mkswap swapon; do
+    found=0
+    for prefix in usr/sbin usr/bin sbin bin; do
+        test ! -x "$stage/$prefix/$tool" || found=1
+    done
+    test "$found" = 1 || { echo "missing guest memory utility: $tool" >&2; exit 1; }
+done
+# Guest-control crates inherit the workspace package version, so take it from
+# the workspace manifest rather than treating an inherited package field as a
+# concrete version.
+control_version=$(sed -n 's/^version = "\(.*\)"/\1/p' \
+    "$project_dir/Cargo.toml" | head -n 1)
+test -n "$control_version" || {
+    printf '%s\n' 'could not determine the workspace guest-control version' >&2
+    exit 1
+}
+project_revision=$(git -C "$project_dir" rev-parse HEAD)
+# The manifest is computed from the completed user-runtime tree. Proton used
+# to be copied later in this builder, which made an otherwise correct manifest
+# name a file that did not exist at signing time.
+cp -a "$proton_runtime/." \
+    "$stage/opt/limen/proton/"
+(cd "$media_runtime" && shasum -a 256 -c artifacts.sha256 >/dev/null)
+install -d "$stage/opt/limen/proton/files/lib/limen-media"
+cp -a "$media_runtime/lib/." "$stage/opt/limen/proton/files/lib/limen-media/"
+install -d "$stage/usr/share/doc/limen-proton-media"
+cp -a "$media_runtime/source" "$media_runtime/build.lock" \
+    "$media_runtime/dav1d.lock" \
+    "$media_runtime/COPYING.LGPLv2.1" "$media_runtime/LICENSE.md" \
+    "$stage/usr/share/doc/limen-proton-media/"
+# Steam's private FFmpeg allocation/broadcast ABI is not interchangeable with
+# upstream FFmpeg. Keep Valve's client libraries intact; qualification below
+# tests them explicitly and records their known coverage gaps.
+(cd "$media_plugins" && shasum -a 256 -c artifacts.sha256 >/dev/null)
+cp -a "$media_plugins/lib/." "$stage/opt/limen/proton/files/lib/aarch64-linux-gnu/gstreamer-1.0/"
+cp -a "$media_plugins/core/." "$stage/opt/limen/proton/files/lib/aarch64-linux-gnu/"
+# GStreamer's stable 1.x ABI permits older plugins on a newer core. Deliver
+# the same patched LGPL ASF demuxer to the desktop; never load newer Debian
+# plugins into Proton's older core. Both loader/decode/malformed-input paths
+# are exercised below, against their actual cores.
+install -m 0755 "$media_plugins/lib/libgstasf.so" "$stage/usr/lib/aarch64-linux-gnu/gstreamer-1.0/libgstasf.so"
+install -d "$stage/usr/share/doc/limen-proton-media-plugins"
+cp -a "$media_plugins/source" "$media_plugins/build.lock" \
+    "$stage/usr/share/doc/limen-proton-media-plugins/"
+ln -s limen-proton-media-plugins "$stage/usr/share/doc/limen-system-media-asf"
+(cd "$media_wine" && shasum -a 256 -c artifacts.sha256 >/dev/null)
+for arch in aarch64-windows i386-windows aarch64-unix; do
+    # A fresh Proton redist marks its DLLs read-only. Replace these generated
+    # staging files rather than relying on write access to the old inode.
+    cp -af "$media_wine/$arch/." "$stage/opt/limen/proton/files/lib/wine/$arch/"
+done
+install -d "$stage/usr/share/doc/limen-proton-media-wine"
+cp -a "$media_wine/source" "$media_wine/build.lock" \
+    "$stage/usr/share/doc/limen-proton-media-wine/"
+GIT_CEILING_DIRECTORIES="$stage" git -C "$stage/opt/limen/proton" apply \
+    "$project_dir/patches/proton/0014-select-bundled-abi58-media.patch"
+GIT_CEILING_DIRECTORIES="$stage" git -C "$stage/opt/limen/proton" apply \
+    "$project_dir/patches/proton/0018-refresh-media-registration.patch"
+# The prefix refresh reruns whenever the media payload or the refresh itself
+# changes; a refresh fix must reach prefixes already marked by an older one.
+cat "$media_runtime/artifacts.sha256" "$media_plugins/artifacts.sha256" "$media_wine/artifacts.sha256" \
+    "$project_dir/patches/proton/0014-select-bundled-abi58-media.patch" \
+    "$project_dir/patches/proton/0018-refresh-media-registration.patch" \
+    | shasum -a 256 | awk '{print $1}' > "$stage/opt/limen/proton/limen-media.version"
+grep -Fq 'prepend_to_env_str(g_session.env, ld_path_var, g_proton.path("files/lib/limen-media"), ":")' \
+    "$stage/opt/limen/proton/proton"
+proton_build_lock="$stage/opt/limen/proton/build.lock"
+proton_version=$(sed -n 's/^proton_tag=//p' "$proton_build_lock")
+proton_revision=$(sed -n 's/^proton_revision=//p' "$proton_build_lock")
+proton_fex_version=$(sed -n 's/^fex_description=//p' "$proton_build_lock")
+proton_fex_revision=$(sed -n 's/^fex_revision=//p' "$proton_build_lock")
+vkd3d_revision=$(sed -n 's/^vkd3d_revision=//p' "$proton_build_lock")
+wine_revision=$(awk '$2 == "wine" { print $1; exit }' \
+    "$stage/opt/limen/proton/submodules.lock" | sed 's/^-//')
+zink_build_lock="$stage/opt/limen/zink/build.lock"
+zink_revision=$(sed -n 's/^mesa_revision=//p' "$zink_build_lock")
+zink_version=$(sed -n 's/^mesa_version=//p' "$zink_build_lock")
+if test -z "$proton_fex_revision"; then
+    proton_fex_revision=$(awk '$2 == "FEX" { print $1; exit }' \
+        "$stage/opt/limen/proton/submodules.lock")
+fi
+if test -z "$vkd3d_revision"; then
+    vkd3d_revision=$(awk '$2 == "vkd3d-proton" { print $1; exit }' \
+        "$stage/opt/limen/proton/submodules.lock" | sed 's/^-//')
+fi
+test -n "$proton_version" && test -n "$proton_revision" && \
+    test -n "$proton_fex_version" && test -n "$proton_fex_revision" && \
+    test -n "$vkd3d_revision" && test -n "$wine_revision" && \
+    test -n "$zink_revision" && test -n "$zink_version" || {
+    printf '%s\n' 'Proton build metadata is incomplete; rebuild the pinned Proton runtime' >&2
+    exit 1
+}
+manifest_path="$stage/usr/local/share/limen/runtime-manifest.toml"
+manifest_signature_path="$manifest_path.sig"
+
+# All paths in the document are guest paths, and every digest comes from the
+# completed staging tree. This keeps the probe honest about what was actually
+# installed rather than what happened to exist in a host build cache.
+manifest_artifact() {
+    table_path=$1
+    guest_path=$2
+    staged_path="$stage$guest_path"
+    test -f "$staged_path" || {
+        printf '%s\n' "manifest artifact was not staged: $guest_path" >&2
+        exit 1
+    }
+    artifact_sha256=$(shasum -a 256 "$staged_path" | awk '{print $1}')
+    printf '%s\n' \
+        "[[$table_path.artifacts]]" \
+        "path = \"$guest_path\"" \
+        "sha256 = \"$artifact_sha256\""
+}
+
+write_component() {
+    component_name=$1
+    component_version=$2
+    component_repository=$3
+    component_revision=$4
+    shift 4
+    printf '\n[components.%s]\nversion = "%s"\nsource_repository = "%s"\nsource_revision = "%s"\n' \
+        "$component_name" "$component_version" "$component_repository" "$component_revision"
+    for component_path in "$@"; do
+        manifest_artifact "components.$component_name" "$component_path"
+    done
+}
+
+write_component_patches() {
+    patch_component=$1
+    shift
+    for patch_path in "$@"; do
+        test -f "$patch_path" || {
+            printf '%s\n' "manifest patch is missing: $patch_path" >&2
+            exit 1
+        }
+        patch_sha256=$(shasum -a 256 "$patch_path" | awk '{print $1}')
+        printf '\n[[components.%s.patches]]\nid = "%s"\nsha256 = "%s"\n' \
+            "$patch_component" "$(basename "$patch_path")" "$patch_sha256"
+    done
+}
+
+write_backend() {
+    backend_name=$1
+    backend_version=$2
+    backend_translators=$3
+    backend_features=$4
+    shift 4
+    printf '\n[backends.%s]\nimplementation_version = "%s"\ntranslators = %s\nfeatures = %s\n' \
+        "$backend_name" "$backend_version" "$backend_translators" "$backend_features"
+    for backend_path in "$@"; do
+        manifest_artifact "backends.$backend_name" "$backend_path"
+    done
+}
+
+write_runtime_manifest() {
+{
+    printf 'schema_version = 1\nid = "limen-runtime-%s"\n' "$runtime_variant"
+    write_component guest-control "$control_version" \
+        'urn:limen:source' "$project_revision" \
+        /usr/local/bin/limen-agent \
+        /usr/local/bin/limen-probe \
+        /usr/local/sbin/limen-agent-service \
+        /usr/local/sbin/limen-gamepads \
+        /usr/local/bin/limen-core-dump \
+        /usr/local/share/limen/runtime-symbols.json \
+        /sbin/limen-runtime-init
+    write_component frame-limiter 1 \
+        'urn:limen:source' "$project_revision" \
+        /opt/limen/frame-limiter/libVkLayer_LIMEN_frame_limiter.so \
+        /opt/limen/frame-limiter/VkLayer_LIMEN_frame_limiter.json \
+        /opt/limen/frame-limiter/frame-rate-env \
+        /opt/limen/frame-limiter/LICENSE-MIT \
+        /opt/limen/frame-limiter/Vulkan-Headers.copyright \
+        /opt/limen/frame-limiter/toolchain.lock \
+        /opt/limen/frame-limiter/build.lock \
+        /opt/limen/frame-limiter/artifacts.sha256
+    write_component memory-guard 1.9.0-limen \
+        'https://github.com/rfjakob/earlyoom' v1.9.0 \
+        /usr/local/bin/earlyoom \
+        /usr/local/bin/limen-memory-guard \
+        /usr/local/bin/limen-memory-notices \
+        /usr/local/sbin/limen-memory-setup \
+        /usr/local/sbin/limen-memory-notify \
+        /usr/share/doc/earlyoom/limen/source.sha256 \
+        /usr/share/doc/earlyoom/limen/limen-pressure.h \
+        /usr/share/doc/earlyoom/limen/limen-pressure.patch
+    write_component_patches memory-guard "$project_dir/tools/earlyoom/limen-pressure.patch"
+    fex_linux_revision=$(sed -n 's/^revision=//p' "$fex_runtime/build.lock")
+    fex_linux_version=2609
+    test "$runtime_variant" != fex-2610-candidate || fex_linux_version=2610
+    write_component fex-linux "$fex_linux_version" \
+        'https://github.com/FEX-Emu/FEX' "$fex_linux_revision" \
+        /usr/bin/FEX \
+        /usr/bin/FEXServerManager \
+        /usr/share/fex-emu/Config.json \
+        /opt/limen/fex-steam/FEXCompatTool \
+        /opt/limen/fex-steam/bin/FEXServerManager
+    write_component proton "$proton_version" \
+        'https://github.com/ValveSoftware/Proton' "$proton_revision" \
+        /opt/limen/proton/proton \
+        /opt/limen/proton/build.lock \
+        /opt/limen/proton/submodules.lock \
+        /opt/limen/proton/files/bin-arm64/wine \
+        /opt/limen/proton/files/bin-arm64/wineserver \
+        /opt/limen/proton/files/lib/wine/aarch64-windows/ntdll.dll \
+        /opt/limen/proton/files/lib/wine/dxvk/aarch64-windows/d3d11.dll \
+        /opt/limen/proton/files/lib/wine/dxvk/aarch64-windows/dxgi.dll
+    write_component proton-media 4.4.8 \
+        'https://github.com/FFmpeg/FFmpeg' 209fceb8783e7996d04f35503d62fae0c42f2575 \
+        /opt/limen/proton/files/lib/limen-media/libavcodec.so.58 \
+        /opt/limen/proton/files/lib/limen-media/libavformat.so.58 \
+        /opt/limen/proton/files/lib/limen-media/libavfilter.so.7 \
+        /opt/limen/proton/files/lib/limen-media/libavutil.so.56 \
+        /opt/limen/proton/files/lib/limen-media/libswresample.so.3 \
+        /opt/limen/proton/files/lib/limen-media/libswscale.so.5 \
+        /usr/share/doc/limen-proton-media/build.lock \
+        /usr/share/doc/limen-proton-media/source/ffmpeg-4.4.8.tar.gz \
+        /usr/share/doc/limen-proton-media/source/build-proton-media \
+        /usr/share/doc/limen-proton-media/source/config.h \
+        /usr/share/doc/limen-proton-media/source/config.mak
+    write_component proton-media-plugins 1.22.5 \
+        'https://github.com/ValveSoftware/gstreamer' bf6ce1d64a0697e7910826147b48f8f658366a5a \
+        /opt/limen/proton/files/lib/aarch64-linux-gnu/gstreamer-1.0/libgstasf.so \
+        /opt/limen/proton/files/lib/aarch64-linux-gnu/gstreamer-1.0/libgstmpegpsdemux.so \
+        /opt/limen/proton/files/lib/aarch64-linux-gnu/gstreamer-1.0/libgstadpcmdec.so \
+        /opt/limen/proton/files/lib/aarch64-linux-gnu/libgstriff-1.0.so.0 \
+        /usr/share/doc/limen-proton-media-plugins/build.lock \
+        /usr/share/doc/limen-proton-media-plugins/source/gstreamer.tar.gz \
+        /usr/share/doc/limen-proton-media-plugins/source/config.h \
+        /usr/share/doc/limen-proton-media-plugins/source/build-proton-media-plugins
+    write_component proton-media-wine "$wine_revision" \
+        'https://github.com/ValveSoftware/wine' "$wine_revision" \
+        /opt/limen/proton/limen-media.version \
+        /opt/limen/proton/files/lib/wine/aarch64-unix/ntdll.so \
+        /opt/limen/proton/files/lib/wine/aarch64-unix/winedmo.so \
+        /opt/limen/proton/files/lib/wine/aarch64-unix/winegstreamer.so \
+        /opt/limen/proton/files/lib/wine/aarch64-windows/winegstreamer.dll \
+        /opt/limen/proton/files/lib/wine/i386-windows/winegstreamer.dll \
+        /opt/limen/proton/files/lib/wine/aarch64-windows/wmvdecod.dll \
+        /opt/limen/proton/files/lib/wine/i386-windows/wmvdecod.dll \
+        /opt/limen/proton/files/lib/wine/aarch64-windows/msauddecmft.dll \
+        /opt/limen/proton/files/lib/wine/i386-windows/msauddecmft.dll \
+        /usr/share/doc/limen-proton-media-wine/build.lock \
+        /usr/share/doc/limen-proton-media-wine/source/wine.tar.gz \
+        /usr/share/doc/limen-proton-media-wine/source/build-proton-media-wine
+    write_component system-media-asf 1.22.5 \
+        'https://github.com/ValveSoftware/gstreamer' bf6ce1d64a0697e7910826147b48f8f658366a5a \
+        /usr/lib/aarch64-linux-gnu/gstreamer-1.0/libgstasf.so \
+        /usr/share/doc/limen-system-media-asf/build.lock \
+        /usr/share/doc/limen-system-media-asf/source/gstreamer.tar.gz \
+        /usr/share/doc/limen-system-media-asf/source/build-proton-media-plugins
+    write_component media-client-probe 1.10.0 \
+        'https://github.com/websocket-client/websocket-client.git' b6cff278b0bfa515884da4037a175e2fe9318c7e \
+        /opt/limen/media/media_steam_client_probe.py \
+        /opt/limen/media/vendor/source.json \
+        /opt/limen/media/vendor/websocket/__init__.py \
+        /opt/limen/media/vendor/websocket-client.LICENSE
+    write_component proton-fex "$proton_fex_version" \
+        'https://github.com/FEX-Emu/FEX' "$proton_fex_revision" \
+        /opt/limen/proton/files/lib/wine/aarch64-unix/libarm64ecfex.so \
+        /opt/limen/proton/files/lib/wine/aarch64-unix/libwow64fex.so \
+        /opt/limen/proton/files/lib/wine/aarch64-windows/libarm64ecfex.dll \
+        /opt/limen/proton/files/lib/wine/aarch64-windows/libwow64fex.dll
+    write_component_patches proton \
+        "$project_dir/patches/proton/0001-add-offline-prefix-verb.patch" \
+        "$project_dir/patches/proton/0002-upstream-8438318967-shared-image-clears.patch" \
+        "$project_dir/patches/proton/0004-wine-core-gamma-blit-vao.patch" \
+        "$project_dir/patches/proton/0005-dxvk-reject-unsupported-pipeline-statistics.patch" \
+        "$project_dir/patches/proton/0006-wine-msi-amd64-custom-action-host.patch" \
+        "$project_dir/patches/proton/0007-upstream-wine-arm64-native-system-info.patch" \
+        "$project_dir/patches/proton/0010-wine-per-process-d3d-routes.patch" \
+        "$project_dir/patches/proton/0011-wine-follow-unscaled-output-mode.patch" \
+        "$project_dir/patches/proton/0012-wine-keep-swapchain-pnext-chain.patch" \
+        "$project_dir/patches/proton/0013-vkd3d-time-bound-cache-flush.patch" \
+        "$project_dir/patches/proton/0014-select-bundled-abi58-media.patch" \
+        "$project_dir/patches/proton/0018-refresh-media-registration.patch" \
+        "$project_dir/patches/dxvk/0001-compute-precompile-without-gpl.patch"
+    if test "$LIMEN_PROTON_PROFILE" = stable; then
+        write_component_patches proton "$project_dir/patches/proton/0023-vkd3d-bounded-frame-overlap.patch"
+    fi
+    write_component_patches proton-media-wine \
+        "$project_dir/patches/proton/0015-upstream-wma-input-current-type.patch" \
+        "$project_dir/patches/proton/0016-upstream-wma-output-current-type.patch" \
+        "$project_dir/patches/proton/0017-media-format-coverage.patch" \
+        "$project_dir/patches/proton/0019-pull-source-buffer-offsets.patch" \
+        "$project_dir/patches/proton/0020-winedmo-release-filters-before-context.patch" \
+        "$project_dir/patches/proton/0021-upstream-winedmo-wow64-destroy-params.patch" \
+        "$project_dir/patches/proton/0022-wine-block-quit-during-pthread-teardown.patch"
+    write_component_patches proton-media-plugins \
+        "$project_dir/patches/gstreamer/0001-upstream-adpcm-timestamps.patch" \
+        "$project_dir/patches/gstreamer/0002-upstream-asf-stream-bounds.patch" \
+        "$project_dir/patches/gstreamer/0003-bound-asf-simple-index.patch"
+    write_component_patches system-media-asf \
+        "$project_dir/patches/gstreamer/0002-upstream-asf-stream-bounds.patch" \
+        "$project_dir/patches/gstreamer/0003-bound-asf-simple-index.patch"
+    if test "$runtime_variant" = fex-2610-candidate; then
+        write_component_patches proton "$project_dir/patches/proton/0009-dxvk-seq-cst-cache-flush.patch"
+    else
+        write_component_patches proton "$project_dir/patches/proton/0008-dxvk-flush-cache-on-last-reference.patch"
+    fi
+    write_component_patches proton-fex \
+        "$project_dir/patches/proton/0003-fex-effective-tso-telemetry.patch"
+    if test "$proton_fex_version" = FEX-2607; then
+        write_component_patches proton-fex \
+            "$project_dir/patches/fex/0013-upstream-fix-process-config-path.patch"
+    fi
+    write_component vkd3d-proton "$vkd3d_revision" \
+        'https://github.com/HansKristian-Work/vkd3d-proton' "$vkd3d_revision" \
+        /opt/limen/proton/files/lib/wine/vkd3d-proton/aarch64-windows/d3d12.dll \
+        /opt/limen/proton/files/lib/wine/vkd3d-proton/aarch64-windows/d3d12core.dll
+    write_component wine-vkd3d 2.1 \
+        'https://gitlab.winehq.org/wine/wine' "$wine_revision" \
+        /opt/limen/proton/files/lib/wine/aarch64-windows/d3d12.dll \
+        /opt/limen/proton/files/lib/wine/aarch64-windows/d3d12core.dll \
+        /opt/limen/proton/files/lib/wine/aarch64-windows/dxgi.dll
+    write_component zink "$zink_version" \
+        'https://gitlab.freedesktop.org/mesa/mesa' "$zink_revision" \
+        /opt/limen/zink/lib/aarch64-linux-gnu/libGL.so.1 \
+        "/opt/limen/zink/lib/aarch64-linux-gnu/libgallium-$zink_version.so" \
+        /opt/limen/zink/lib/aarch64-linux-gnu/dri/libdril_dri.so \
+        /opt/limen/zink/lib/aarch64-linux-gnu/dri/zink_dri.so \
+        /opt/limen/zink/bin/zink_check_requirements \
+        /opt/limen/zink/share/VP_ZINK_requirements.json \
+        /opt/limen/zink/build.lock \
+        /opt/limen/zink/artifacts.sha256
+    write_component_patches zink "$project_dir/patches/mesa/0005-zink-update-pipeline-on-vertex-elements-change.patch"
+    write_component_patches zink "$project_dir/patches/mesa/0014-tc-failed-buffer-map.patch"
+    if test "$runtime_variant" != mesa-26.2-stable; then
+        write_component_patches zink "$project_dir/patches/mesa/0009-upstream-zink-ordered-read-sync.patch"
+    fi
+    if test "$desktop_zink" = 1; then
+        write_component zink-desktop "$zink_version" \
+            'https://gitlab.freedesktop.org/mesa/mesa' "$zink_revision" \
+            /opt/limen/zink/lib/aarch64-linux-gnu/libEGL.so.1 \
+            /opt/limen/zink/lib/aarch64-linux-gnu/libgbm.so.1 \
+            /opt/limen/zink/lib/aarch64-linux-gnu/libGLESv2.so.2 \
+            /opt/limen/zink/lib/aarch64-linux-gnu/gbm/dri_gbm.so
+        write_component_patches zink-desktop \
+            "$project_dir/patches/mesa/0004-zink-venus-desktop-scanout-layout.patch" \
+            "$project_dir/patches/mesa/0006-zink-venus-desktop-linear-export.patch"
+    fi
+    write_component neptune 9af316b3d8690c6f8a3026e4e88bd8035362d0b1 \
+        'https://gitlab.freedesktop.org/mesa/mesa' 9af316b3d8690c6f8a3026e4e88bd8035362d0b1 \
+        /opt/limen/neptune/aarch64-windows/d3d11.dll \
+        /opt/limen/neptune/aarch64-windows/dxgi.dll \
+        /opt/limen/neptune/aarch64-windows/nptunix.dll \
+        /opt/limen/neptune/i386-windows/d3d11.dll \
+        /opt/limen/neptune/i386-windows/dxgi.dll \
+        /opt/limen/neptune/i386-windows/nptunix.dll \
+        /opt/limen/neptune/aarch64-unix/nptunix.so
+    write_component_patches neptune \
+        "$project_dir/patches/neptune/0001-neptune-arm64ec-llvm-mingw.patch" \
+        "$project_dir/patches/neptune/0002-wsi-validation-and-retirement.patch" \
+        "$project_dir/patches/neptune/0003-multi-swapchain-wsi-sessions.patch" \
+        "$project_dir/patches/neptune/0004-pe32-wow64-unixlib.patch" \
+        "$project_dir/patches/neptune/0005-pe32-lowva-mappings.patch" \
+        "$project_dir/patches/neptune/0006-null-render-target-outputs.patch" \
+        "$project_dir/patches/neptune/0007-timeline-explicit-sync-present.patch" \
+        "$project_dir/patches/neptune/0008-explicit-sync-release-points.patch" \
+        "$project_dir/patches/neptune/0009-nullable-binding-command-sizing.patch" \
+        "$project_dir/patches/neptune/0010-upstream-query-end-versions.patch" \
+        "$project_dir/patches/neptune/0011-recycle-feedback-slots.patch" \
+        "$project_dir/patches/neptune/0012-off-thread-present-telemetry.patch"
+    write_component venus "$venus_revision" \
+        'https://gitlab.freedesktop.org/mesa/mesa' "$venus_revision" \
+        /usr/lib/aarch64-linux-gnu/libvulkan_virtio.so \
+        /usr/share/vulkan/icd.d/virtio_icd.json
+    write_component_patches venus \
+        "$project_dir/patches/mesa/0013-venus-pipeline-creation-errors.patch" \
+        "$project_dir/patches/mesa/0015-venus-limen-context-lane.patch" \
+        "$project_dir/patches/mesa/0016-venus-context-process-name.patch" \
+        "$project_dir/patches/mesa/0017-venus-resource-creation-errors.patch" \
+        "$project_dir/patches/mesa/0018-venus-constructor-errors.patch" \
+        "$project_dir/patches/mesa/0019-venus-acquire-without-blocking-async-present.patch" \
+        "$project_dir/patches/mesa/0021-venus-feedback-tls-fixes.patch" \
+        "$project_dir/patches/mesa/0022-venus-ring-wait-fixes.patch" \
+        "$project_dir/patches/mesa/0023-venus-async-descriptor-sets-and-buffer-views.patch" \
+        "$project_dir/patches/mesa/0024-venus-off-thread-present-telemetry.patch" \
+        "$project_dir/patches/mesa/0025-venus-deferred-pipeline-status.patch" \
+        "$project_dir/patches/mesa/0026-venus-pipeline-creation-modes.patch" \
+        "$project_dir/patches/mesa/0027-venus-draw-frame-marker.patch" \
+        "$project_dir/patches/mesa/0028-venus-compute-pipeline-trace.patch" \
+        "$project_dir/patches/mesa/0029-venus-app-compilation-policy.patch" \
+        "$project_dir/patches/mesa/0030-venus-title-submit-serialization.patch" \
+        "$project_dir/patches/mesa/0031-venus-frame-timeline.patch" \
+        "$project_dir/patches/mesa/0032-venus-opt-in-present-wait.patch" \
+        "$project_dir/patches/mesa/0033-wsi-reject-zero-area-swapchains.patch" \
+        "$project_dir/patches/mesa/0034-venus-deferred-descriptor-updates.patch" \
+        "$project_dir/patches/mesa/0035-venus-limen-graphics-memory-budget.patch"
+    case "$runtime_variant" in
+        baseline|mesa-26.2.3|mesa-26.2-stable|vkd3d-3.0.1)
+            write_component_patches venus \
+                "$project_dir/patches/mesa/0003-venus-26.2.3-disable-unreliable-x11-present-wait.patch"
+            ;;
+    esac
+    if test "$desktop_zink" = 1; then
+        write_component_patches venus \
+            "$project_dir/patches/mesa/0007-venus-wsi-renderable-modifiers.patch" \
+            "$project_dir/patches/mesa/0008-venus-wsi-prime-native-linear-pitch.patch"
+    fi
+    if test "$runtime_variant" = mesa-26.2-stable; then
+        write_component_patches venus "$project_dir/patches/mesa/0011-upstream-venus-sync-fd-signal-payload.patch"
+    else
+        write_component_patches venus "$project_dir/patches/mesa/0010-upstream-venus-tls-unload.patch"
+    fi
+    write_component dependencies f3890f670867b5ffbc3938726db45c0f7d16c8ba \
+        'https://github.com/Winetricks/winetricks' f3890f670867b5ffbc3938726db45c0f7d16c8ba \
+        /opt/limen/dependencies/winetricks \
+        /opt/limen/dependencies/dependency-table.json \
+        /opt/limen/dependencies/native/cabextract \
+        /opt/limen/dependencies/native/unzip \
+        /opt/limen/dependencies/native/libmspack.so.0.1.0 \
+        /usr/local/bin/limen-deps /usr/local/bin/limen-deps-wine /usr/local/bin/limen_deps_host.py \
+        /opt/limen/steam-compat/limen-deps /opt/limen/steam-compat/limen-deps-wine /opt/limen/steam-compat/limen_deps_host.py
+    write_component fossilize-prewarm 1 \
+        'https://github.com/ValveSoftware/Fossilize' 556da9ff7d7616704dda515756219ab1dab693ec \
+        /usr/local/bin/limen-fossilize-replay-exact \
+        /opt/limen/steam-compat/limen-fossilize-replay-exact \
+        /opt/limen/steam-compat/prewarm/build.lock \
+        /opt/limen/steam-compat/prewarm/build.json \
+        /opt/limen/steam-compat/prewarm/LICENSE.Fossilize \
+        /opt/limen/steam-compat/prewarm/layers/liblimen_msc_device_capture.so \
+        /opt/limen/steam-compat/prewarm/layers/libVkLayer_fossilize.so \
+        /opt/limen/steam-compat/prewarm/layers/VkLayer_LIMEN_msc_device_capture.json \
+        /opt/limen/steam-compat/prewarm/layers/VkLayer_LIMEN_device_fossilize.json
+    write_component desktop "$control_version" \
+        'urn:limen:source' "$project_revision" \
+        /etc/limen/sshd_config \
+        /usr/local/sbin/limen-developer-access \
+        /usr/local/lib/limen/console-login \
+        /usr/sbin/sshd /usr/lib/openssh/sshd-session /usr/lib/openssh/sshd-auth \
+        /usr/bin/ssh-keygen /etc/pam.d/sshd /usr/share/limen-openssh-package.lock \
+        /usr/local/bin/proton-run \
+        /usr/local/bin/limen-proton-steam \
+        /usr/local/bin/limen-exe-icon \
+        /usr/local/bin/limen-game-diagnostics \
+        /usr/local/bin/limen-launcher-lifecycle \
+        /usr/local/bin/launcher-process-watch.exe \
+        /usr/local/bin/limen-run-logged \
+        /usr/local/bin/limen-steam-observer \
+        /usr/local/bin/limen-steam-record \
+        /usr/local/bin/limen-steam-policy \
+        /usr/local/bin/limen-steam-builds \
+        /usr/local/share/limen/online-multiplayer.toml \
+        /usr/local/bin/limen-title-routes \
+        /usr/local/bin/limen-app-discovery \
+        /usr/local/bin/limen-add-app \
+        /usr/local/bin/limen-shader-cache \
+        /usr/local/bin/limen-prepared-shaders \
+        /usr/local/bin/limen-steam-prefix \
+        /opt/limen/steam-compat/proton \
+        /opt/limen/steam-compat/toolmanifest.vdf \
+        /opt/limen/steam-compat/compatibilitytool.vdf \
+        /opt/limen/steam-compat-diagnostics/proton \
+        /opt/limen/steam-compat-diagnostics/toolmanifest.vdf \
+        /opt/limen/steam-linux/limen-linux-scout/limen-linux-run \
+        /opt/limen/steam-linux/limen-linux-scout/toolmanifest.vdf \
+        /opt/limen/steam-linux/limen-linux-scout/compatibilitytool.vdf \
+        /opt/limen/steam-linux/limen-linux-soldier/limen-linux-run \
+        /opt/limen/steam-linux/limen-linux-soldier/toolmanifest.vdf \
+        /opt/limen/steam-linux/limen-linux-soldier/compatibilitytool.vdf \
+        /opt/limen/steam-linux/limen-linux-sniper/limen-linux-run \
+        /opt/limen/steam-linux/limen-linux-sniper/toolmanifest.vdf \
+        /opt/limen/steam-linux/limen-linux-sniper/compatibilitytool.vdf \
+        /opt/limen/steam-compat-diagnostics/compatibilitytool.vdf \
+        /opt/limen/steam-compat/limen-steam-policy \
+        /opt/limen/steam-compat/steam-runtime-packages.json \
+        /opt/limen/steam-compat/online-multiplayer.toml \
+        /opt/limen/steam-compat-diagnostics/online-multiplayer.toml \
+        /opt/limen/steam-compat-diagnostics/steam-runtime-packages.json \
+        /opt/limen/steam-compat/limen-title-routes \
+        /opt/limen/steam-compat/limen-app-discovery \
+        /opt/limen/steam-compat/limen-shader-cache \
+        /opt/limen/steam-compat/limen-fossilize-replay \
+        /opt/limen/steam-compat/proton-run \
+        /opt/limen/steam-compat/graphics-profile-env \
+        /opt/limen/steam-compat/limen-pe-apis \
+        /opt/limen/steam-compat/limen-proton-steam \
+        /opt/limen/steam-compat/limen-game-diagnostics \
+        /opt/limen/steam-compat/limen-launcher-lifecycle \
+        /opt/limen/steam-compat/launcher-process-watch.exe \
+        /opt/limen/steam-compat-diagnostics/limen-launcher-lifecycle \
+        /opt/limen/steam-compat-diagnostics/launcher-process-watch.exe \
+        /opt/limen/steam-compat/libvulkan_virtio.so \
+        /opt/limen/steam-compat/virtio_icd.json \
+        /usr/local/bin/limen-desktop-session \
+        /usr/local/bin/limen-desktop-setup \
+        /usr/local/bin/limen-steam-icons \
+        /usr/local/bin/limen-status \
+        /usr/local/bin/limen-quick-settings \
+        /usr/local/bin/limen-apps \
+        /usr/local/bin/limen-window-control \
+        /usr/local/bin/limen-dock-app \
+        /etc/xdg/pcmanfm-qt/limen/settings.conf \
+        /usr/local/bin/limen-shutdown \
+        /usr/local/bin/limen-display-dimmer \
+        /usr/local/bin/limen-display-follow \
+        /usr/lib/aarch64-linux-gnu/libplank.so.1.0.0 \
+        /usr/share/doc/libplank1/limen-build/source.sha256 \
+        /usr/local/bin/limen-terminal \
+        /usr/share/backgrounds/limen/limen-wallpaper.png \
+        /etc/xdg/tint2/limen.tint2rc \
+        /etc/asound.conf \
+        /etc/pipewire/pipewire.conf.d/90-limen.conf \
+        /etc/wireplumber/wireplumber.conf.d/90-limen.conf \
+        /etc/security/limits.d/90-limen-audio.conf \
+        /usr/local/lib/limen/audio-session \
+        /usr/local/bin/limen-audio-session \
+        /usr/local/bin/limen-volume \
+        /etc/xdg/openbox/limen-menu.xml \
+        /etc/skel/.config/picom/picom.conf \
+        /etc/skel/.config/pcmanfm/limen/desktop-items-0.conf \
+        /usr/local/bin/limen-steam \
+        /usr/local/bin/limen-browser \
+        /usr/share/applications/limen-browser.desktop \
+        /etc/chromium/policies/managed/limen.json \
+        /usr/local/bin/limen-steam-autostart \
+        /usr/local/lib/limen/graphics-profile-env \
+        /etc/limen/xorg/gpu.conf \
+        /etc/limen/xorg/software.conf
+    write_component_patches desktop \
+        "$project_dir/tools/plank-limen-geometry.patch" \
+        "$project_dir/tools/plank-window-position-refresh.patch" \
+        "$project_dir/tools/plank-gio-theme-attributes.patch"
+    write_backend neptune-dxmt 9af316b3d8690c6f8a3026e4e88bd8035362d0b1 \
+        '["dxmt"]' '["d3d11", "arm64ec"]' \
+        /opt/limen/neptune/aarch64-windows/d3d11.dll \
+        /opt/limen/neptune/aarch64-windows/dxgi.dll \
+        /opt/limen/neptune/aarch64-windows/nptunix.dll \
+        /opt/limen/neptune/aarch64-unix/nptunix.so
+    write_backend venus-molten-vk "$venus_revision" \
+        '["dxvk", "vkd3d-proton", "wine-vkd3d", "native-vulkan"]' '["vulkan", "virtio-gpu"]' \
+        /usr/lib/aarch64-linux-gnu/libvulkan_virtio.so \
+        /usr/share/vulkan/icd.d/virtio_icd.json
+    write_backend venus-kosmickrisp "$venus_revision" \
+        '["dxvk", "vkd3d-proton", "wine-vkd3d", "native-vulkan"]' '["vulkan", "virtio-gpu"]' \
+        /usr/lib/aarch64-linux-gnu/libvulkan_virtio.so \
+        /usr/share/vulkan/icd.d/virtio_icd.json
+    write_backend zink-venus-molten-vk "$zink_revision" \
+        '["wined3d", "native-opengl"]' '["opengl", "vulkan", "virtio-gpu"]' \
+        /usr/lib/aarch64-linux-gnu/libvulkan_virtio.so \
+        /usr/share/vulkan/icd.d/virtio_icd.json \
+        /opt/limen/zink/lib/aarch64-linux-gnu/libGL.so.1 \
+        "/opt/limen/zink/lib/aarch64-linux-gnu/libgallium-$zink_version.so"
+    write_backend zink-venus-kosmickrisp "$zink_revision" \
+        '["wined3d", "native-opengl"]' '["opengl", "vulkan", "virtio-gpu"]' \
+        /usr/lib/aarch64-linux-gnu/libvulkan_virtio.so \
+        /usr/share/vulkan/icd.d/virtio_icd.json \
+        /opt/limen/zink/lib/aarch64-linux-gnu/libGL.so.1 \
+        "/opt/limen/zink/lib/aarch64-linux-gnu/libgallium-$zink_version.so"
+    write_backend virgl-angle "$project_revision" \
+        '["wined3d", "native-opengl"]' '["opengl", "virgl"]' \
+        /usr/lib/aarch64-linux-gnu/dri/virtio_gpu_dri.so
+    # The guest driver is shared; the host launcher selects the separate CGL
+    # renderer/VMM explicitly. This manifest entry ships in the next runtime.
+    write_backend virgl-cgl "$project_revision" \
+        '["wined3d", "native-opengl"]' '["opengl", "virgl"]' \
+        /usr/lib/aarch64-linux-gnu/dri/virtio_gpu_dri.so
+    # These are diagnostic CPU renderers, never hardware comparison entries.
+    # Keep their Mesa artifacts in the signed manifest so the guest agent can
+    # reject a missing or changed software route instead of treating the
+    # presence of a profile name as proof it can run.
+    write_backend llvmpipe 26.1.2-1~bpo13+1 \
+        '["wined3d", "native-opengl"]' '["opengl", "software", "diagnostic"]' \
+        /usr/lib/aarch64-linux-gnu/dri/swrast_dri.so
+    write_backend lavapipe 26.1.2-1~bpo13+1 \
+        '["dxvk", "wine-vkd3d", "vkd3d-proton", "native-vulkan"]' '["vulkan", "software", "diagnostic"]' \
+        /usr/share/vulkan/icd.d/lvp_icd.json \
+        /usr/lib/aarch64-linux-gnu/libvulkan_lvp.so
+} >"$manifest_path"
+LIMEN_RUNTIME_MANIFEST_SIGNING_KEY="$runtime_manifest_signing_key" \
+    cargo run --quiet --manifest-path "$project_dir/Cargo.toml" \
+    -p limen-core --bin limen-manifest-tool -- \
+    sign --manifest "$manifest_path" --signature "$manifest_signature_path" \
+    --key-id "$manifest_key_id"
+}
+install -m 0755 "$project_dir/guest/runtime/graphics-profile-env" \
+    "$stage/usr/local/lib/limen/graphics-profile-env"
+install -m 0444 "$project_dir/guest/runtime/machine-id" \
+    "$stage/etc/machine-id"
+# Keep selectable profiles outside Xorg's auto-discovery directory. Passing a
+# profile with -config does not stop Xorg from also loading every file under
+# /etc/X11/xorg.conf.d; installing both profiles there made the software device
+# primary and silently disabled DRI3 for accelerated backends.
+install -d "$stage/etc/limen/xorg"
+install -m 0644 "$project_dir/guest/runtime/20-limen-gpu.conf" \
+    "$stage/etc/limen/xorg/gpu.conf"
+install -m 0644 "$project_dir/guest/runtime/20-limen-gpu-software.conf" \
+    "$stage/etc/limen/xorg/software.conf"
+install -d \
+    "$stage/usr/share/backgrounds/limen" \
+    "$stage/etc/xdg/tint2" \
+    "$stage/etc/skel/.config/picom" \
+    "$stage/etc/skel/.config/pcmanfm/limen"
+install -m 0644 "$project_dir/guest/runtime/limen-wallpaper.png" \
+    "$stage/usr/share/backgrounds/limen/limen-wallpaper.png"
+python3 "$project_dir/tools/build-openbox-theme.py" \
+    "$project_dir/guest/runtime/openbox-themerc" "$stage/usr/share/themes"
+install -m 0644 "$project_dir/guest/runtime/tint2rc" \
+    "$stage/etc/xdg/tint2/limen.tint2rc"
+install -m 0644 "$project_dir/guest/runtime/asound.conf" \
+    "$stage/etc/asound.conf"
+install -d "$stage/etc/pipewire/pipewire.conf.d" "$stage/etc/wireplumber/wireplumber.conf.d"
+install -m 0644 "$project_dir/guest/runtime/pipewire-limen.conf" \
+    "$stage/etc/pipewire/pipewire.conf.d/90-limen.conf"
+install -m 0644 "$project_dir/guest/runtime/wireplumber-limen.conf" \
+    "$stage/etc/wireplumber/wireplumber.conf.d/90-limen.conf"
+install -d "$stage/etc/security/limits.d"
+install -m 0644 "$project_dir/guest/runtime/limits-limen-audio.conf" \
+    "$stage/etc/security/limits.d/90-limen-audio.conf"
+install -m 0644 "$project_dir/guest/runtime/audio-session" \
+    "$stage/usr/local/lib/limen/audio-session"
+install -m 0755 "$project_dir/guest/runtime/console-login" "$stage/usr/local/lib/limen/console-login"
+install -m 0755 "$project_dir/guest/runtime/limen-audio-session" \
+    "$stage/usr/local/bin/limen-audio-session"
+install -m 0755 "$project_dir/guest/runtime/limen-volume" \
+    "$stage/usr/local/bin/limen-volume"
+install -m 0755 "$project_dir/guest/runtime/limen-status" \
+    "$stage/usr/local/bin/limen-status"
+install -m 0755 "$project_dir/guest/runtime/limen-quick-settings" \
+    "$stage/usr/local/bin/limen-quick-settings"
+install -m 0755 "$project_dir/guest/runtime/limen-apps" \
+    "$stage/usr/local/bin/limen-apps"
+install -m 0755 "$project_dir/guest/runtime/limen-window-control" \
+    "$stage/usr/local/bin/limen-window-control"
+install -m 0755 "$project_dir/guest/runtime/limen-shutdown" \
+    "$stage/usr/local/bin/limen-shutdown"
+install -m 0755 "$project_dir/guest/runtime/limen-display-dimmer" \
+    "$stage/usr/local/bin/limen-display-dimmer"
+install -m 0644 "$project_dir/guest/runtime/picom.conf" \
+    "$stage/etc/skel/.config/picom/picom.conf"
+install -m 0755 "$project_dir/guest/runtime/proton-run" \
+    "$stage/usr/local/bin/proton-run"
+install -m 0755 "$project_dir/guest/runtime/limen-proton-steam" "$stage/usr/local/bin/limen-proton-steam"
+install -m 0755 "$project_dir/guest/runtime/limen-exe-icon" "$stage/usr/local/bin/limen-exe-icon"
+install -m 0755 "$project_dir/guest/runtime/limen-game-diagnostics" "$stage/usr/local/bin/limen-game-diagnostics"
+install -m 0755 "$project_dir/guest/runtime/limen-launcher-lifecycle" "$stage/usr/local/bin/limen-launcher-lifecycle"
+install -m 0644 "$project_dir/build/runtime/launcher-watch/launcher-process-watch.exe" "$stage/usr/local/bin/launcher-process-watch.exe"
+install -m 0644 "$project_dir/build/runtime/launcher-watch/build.lock" "$stage/usr/local/bin/launcher-process-watch.build.lock"
+install -m 0755 "$project_dir/guest/runtime/limen-run-logged" "$stage/usr/local/bin/limen-run-logged"
+install -m 0755 "$project_dir/guest/runtime/limen-steam-policy" "$stage/usr/local/bin/limen-steam-policy"
+install -m 0755 "$project_dir/guest/runtime/limen-steam-builds" "$stage/usr/local/bin/limen-steam-builds"
+install -d "$stage/usr/local/share/limen"
+install -m 0644 "$project_dir/config/steam-runtime-packages.json" "$stage/usr/local/share/limen/steam-runtime-packages.json"
+install -m 0644 "$project_dir/config/online-multiplayer.toml" "$stage/usr/local/share/limen/online-multiplayer.toml"
+install -m 0755 "$project_dir/guest/runtime/limen-title-routes" "$stage/usr/local/bin/limen-title-routes"
+install -m 0755 "$project_dir/guest/runtime/limen-app-discovery" "$stage/usr/local/bin/limen-app-discovery"
+install -m 0755 "$project_dir/guest/runtime/limen-add-app" "$stage/usr/local/bin/limen-add-app"
+install -m 0755 "$project_dir/guest/runtime/limen-shader-cache" "$stage/usr/local/bin/limen-shader-cache"
+install -m 0755 "$project_dir/guest/runtime/limen-prepared-shaders" "$stage/usr/local/bin/limen-prepared-shaders"
+install -m 0755 "$project_dir/guest/runtime/limen-steam-prefix" "$stage/usr/local/bin/limen-steam-prefix"
+install -d "$stage/opt/limen/steam-compat"
+python3 "$project_dir/tools/build_dependency_payload.py" "$stage/opt/limen/dependencies"
+# Same-version Runtime 5 refresh updates /opt and /usr/local, not Debian's
+# /usr/bin or /usr/lib. Carry the pinned extractor closure in that payload too;
+# Steam Runtime likewise owns /usr inside its container.
+install -d "$stage/opt/limen/dependencies/native"
+install -m 0755 "$stage/usr/bin/cabextract" "$stage/usr/bin/unzip" "$stage/opt/limen/dependencies/native/"
+cp -a "$stage/usr/lib/aarch64-linux-gnu/"libmspack.so.* "$stage/opt/limen/dependencies/native/"
+for package in cabextract libmspack0t64 unzip; do
+    install -m 0644 "$stage/usr/share/doc/$package/copyright" "$stage/opt/limen/dependencies/$package.copyright"
+done
+for helper in limen-deps limen-deps-wine limen_deps_host.py; do
+    install -m 0755 "$project_dir/guest/runtime/$helper" "$stage/usr/local/bin/$helper"
+    install -m 0755 "$project_dir/guest/runtime/$helper" "$stage/opt/limen/steam-compat/$helper"
+done
+ln -s limen-deps-wine "$stage/usr/local/bin/limen-deps-wineserver"
+ln -s limen-deps-wine "$stage/opt/limen/steam-compat/limen-deps-wineserver"
+for helper in limen-steam-policy limen-title-routes limen-app-discovery proton-run graphics-profile-env limen-pe-apis limen-proton-steam limen-game-diagnostics limen-shader-cache limen-fossilize-replay; do
+    install -m 0755 "$project_dir/guest/runtime/$helper" "$stage/opt/limen/steam-compat/$helper"
+done
+# Copy only the admitted private component, never its build tree or test DLLs.
+# Both helper entry points require a regular adjacent executable; the importer
+# deliberately rejects symlink tooling. Keep Steam and direct launches equivalent.
+install -m 0755 "$prewarm_stage/limen-fossilize-replay-exact" "$stage/usr/local/bin/limen-fossilize-replay-exact"
+install -m 0755 "$prewarm_stage/limen-fossilize-replay-exact" "$stage/opt/limen/steam-compat/limen-fossilize-replay-exact"
+install -d -m 0755 "$stage/opt/limen/steam-compat/prewarm/layers"
+for name in build.lock build.json LICENSE.Fossilize; do
+    install -m 0644 "$prewarm_stage/prewarm/$name" "$stage/opt/limen/steam-compat/prewarm/$name"
+done
+for name in liblimen_msc_device_capture.so libVkLayer_fossilize.so; do
+    install -m 0755 "$prewarm_stage/prewarm/layers/$name" "$stage/opt/limen/steam-compat/prewarm/layers/$name"
+done
+for name in VkLayer_LIMEN_msc_device_capture.json VkLayer_LIMEN_device_fossilize.json; do
+    install -m 0644 "$prewarm_stage/prewarm/layers/$name" "$stage/opt/limen/steam-compat/prewarm/layers/$name"
+done
+install -m 0644 "$venus_runtime/lib/libvulkan_virtio.so" "$stage/opt/limen/steam-compat/libvulkan_virtio.so"
+python3 - "$venus_runtime/icd.d/virtio_icd.json" "$stage/opt/limen/steam-compat/virtio_icd.json" <<'PY'
+import json, sys
+from pathlib import Path
+manifest = json.loads(Path(sys.argv[1]).read_text())
+manifest['ICD']['library_path'] = '/opt/limen/steam-compat/libvulkan_virtio.so'
+Path(sys.argv[2]).write_text(json.dumps(manifest, indent=2) + "\n")
+PY
+install -m 0755 "$project_dir/guest/runtime/steam-compat/proton" "$stage/opt/limen/steam-compat/proton"
+install -m 0644 "$project_dir/guest/runtime/steam-compat/toolmanifest.vdf" "$project_dir/guest/runtime/steam-compat/compatibilitytool.vdf" "$stage/opt/limen/steam-compat/"
+# A game's Linux version keeps the container Steam requires for it; Limen's
+# matching tool adds that app's compilation choices inside the container.
+for runtime in scout soldier sniper; do
+    install -d -m 0755 "$stage/opt/limen/steam-linux/limen-linux-$runtime"
+    install -m 0755 "$project_dir/guest/runtime/limen-linux-run" \
+        "$stage/opt/limen/steam-linux/limen-linux-$runtime/limen-linux-run"
+    install -m 0644 "$project_dir/guest/runtime/steam-linux/limen-linux-$runtime/toolmanifest.vdf" \
+        "$project_dir/guest/runtime/steam-linux/limen-linux-$runtime/compatibilitytool.vdf" \
+        "$stage/opt/limen/steam-linux/limen-linux-$runtime/"
+done
+install -d -m 0755 "$stage/opt/limen/steam-compat-diagnostics"
+install -m 0755 "$project_dir/guest/runtime/steam-compat-diagnostics/proton" "$stage/opt/limen/steam-compat-diagnostics/proton"
+install -m 0644 "$project_dir/guest/runtime/steam-compat-diagnostics/toolmanifest.vdf" "$project_dir/guest/runtime/steam-compat-diagnostics/compatibilitytool.vdf" "$stage/opt/limen/steam-compat-diagnostics/"
+for tool in steam-compat steam-compat-diagnostics; do
+    install -m 0644 "$project_dir/config/steam-runtime-packages.json" \
+        "$stage/opt/limen/$tool/steam-runtime-packages.json"
+    install -m 0644 "$project_dir/config/online-multiplayer.toml" \
+        "$stage/opt/limen/$tool/online-multiplayer.toml"
+    for helper in limen-launcher-lifecycle launcher-process-watch.exe launcher-process-watch.build.lock; do
+        install -m 0644 "$stage/usr/local/bin/$helper" "$stage/opt/limen/$tool/$helper"
+    done
+done
+install -m 0755 "$project_dir/guest/runtime/proton-loader-watch" \
+    "$stage/usr/local/bin/proton-loader-watch"
+install -m 0755 "$project_dir/guest/runtime/limen-desktop-session" \
+    "$stage/usr/local/bin/limen-desktop-session"
+install -m 0755 "$project_dir/guest/runtime/limen-labwc-session" \
+    "$stage/usr/local/bin/limen-labwc-session"
+install -m 0755 "$project_dir/guest/runtime/limen-desktop-setup" \
+    "$stage/usr/local/bin/limen-desktop-setup"
+install -m 0755 "$project_dir/guest/runtime/limen-steam-icons" \
+    "$stage/usr/local/bin/limen-steam-icons"
+install -m 0755 "$project_dir/guest/runtime/limen-display-follow" \
+    "$stage/usr/local/bin/limen-display-follow"
+install -m 0755 "$project_dir/guest/runtime/limen-wayland-display-follow" \
+    "$stage/usr/local/bin/limen-wayland-display-follow"
+install -m 0755 "$project_dir/guest/runtime/limen-desktop-smoke" \
+    "$stage/usr/local/bin/limen-desktop-smoke"
+install -m 0755 "$project_dir/guest/runtime/limen-steam" \
+    "$stage/usr/local/bin/limen-steam"
+# Steam writes its desktop and menu shortcuts as `Exec=steam steam://...`.
+# Debian's launcher isn't installed, so give that name to ours; it forwards
+# URIs to the running client or starts it with them.
+ln -sfn limen-steam "$stage/usr/local/bin/steam"
+install -m 0755 "$project_dir/guest/runtime/limen-steam-autostart" \
+    "$stage/usr/local/bin/limen-steam-autostart"
+install -m 0755 "$project_dir/guest/runtime/limen-steam-record" \
+    "$stage/usr/local/bin/limen-steam-record"
+install -m 0755 "$project_dir/guest/runtime/limen-terminal" \
+    "$stage/usr/local/bin/limen-terminal"
+install -m 0644 "$project_dir/guest/runtime/pcmanfm-desktop.conf" \
+    "$stage/etc/skel/.config/pcmanfm/limen/desktop-items-0.conf"
+install -d "$stage/etc/xdg/pcmanfm-qt/limen"
+install -m 0644 "$project_dir/guest/runtime/pcmanfm-qt-settings.conf" \
+    "$stage/etc/xdg/pcmanfm-qt/limen/settings.conf"
+install -d "$stage/etc/xdg/labwc" "$stage/etc/xdg/waybar"
+install -m 0644 "$project_dir/guest/runtime/labwc-rc.xml" \
+    "$stage/etc/xdg/labwc/rc.xml"
+install -m 0644 "$project_dir/guest/runtime/labwc-menu.xml" \
+    "$stage/etc/xdg/labwc/menu.xml"
+install -m 0755 "$project_dir/guest/runtime/labwc-autostart" \
+    "$stage/etc/xdg/labwc/autostart"
+install -m 0644 "$project_dir/guest/runtime/labwc-waybar-top.json" \
+    "$stage/etc/xdg/waybar/limen-top.json"
+install -d "$stage/opt/limen/sfwbar/limen/applications"
+install -m 0644 "$project_dir/guest/runtime/limen-dock.config" \
+    "$stage/opt/limen/sfwbar/limen/limen-dock.config"
+install -m 0644 "$project_dir"/guest/runtime/limen-dock-pins/*.desktop \
+    "$stage/opt/limen/sfwbar/limen/applications/"
+# A window no icon or desktop entry names (a Wine program's .exe) gets a
+# generic program icon instead of sfwbar's own "missing" placeholder.
+install -d "$stage/opt/limen/sfwbar/limen/sfwbar/icons/misc"
+install -m 0644 "$stage/usr/share/icons/Papirus/64x64/apps/application-default-icon.svg" \
+    "$stage/opt/limen/sfwbar/limen/sfwbar/icons/misc/missing.svg"
+# sfwbar ignores the Icon of NoDisplay pins. Give each unmatched app_id an
+# icon of its own on a default XDG data path, so labwc's switcher resolves the
+# same names; Waybar additionally needs app_ids-mapping to desktop files.
+# /usr/local/share has no icon index. Refresh keeps directory times, so a new
+# file under /usr/share/icons/hicolor stays hidden behind its old index.
+install -d "$stage/usr/local/share/icons/hicolor/scalable/apps"
+while read -r app_id icon; do
+    install -m 0644 "$stage/usr/share/icons/Papirus/64x64/apps/$icon.svg" \
+        "$stage/usr/local/share/icons/hicolor/scalable/apps/$app_id.svg"
+done <<'WINDOW_ICONS'
+steamwebhelper steam
+LimenTerminal utilities-terminal
+limen-apps applications-all
+limen-quick-settings preferences-system
+WINDOW_ICONS
+# The Docker root may contain a cache built before these aliases existed.
+# Let GTK rebuild its in-memory index from the staged icon directories.
+rm -f "$stage/usr/share/icons/hicolor/icon-theme.cache"
+install -m 0755 "$project_dir/guest/runtime/limen-dock" \
+    "$stage/usr/local/bin/limen-dock"
+install -m 0755 "$project_dir/guest/runtime/limen-dock-app" \
+    "$stage/usr/local/bin/limen-dock-app"
+install -m 0644 "$project_dir/guest/runtime/labwc-waybar.css" \
+    "$stage/etc/xdg/waybar/limen.css"
+
+# Desktop launch path: an app menu, panel launchers, and the association that
+# makes a downloaded .exe open with Proton instead of doing nothing.
+install -d \
+    "$stage/etc/xdg/openbox" \
+    "$stage/usr/share/applications" \
+    "$stage/root/.config"
+install -m 0644 "$project_dir/guest/runtime/openbox-menu.xml" \
+    "$stage/etc/xdg/openbox/limen-menu.xml"
+install -m 0755 "$project_dir/guest/runtime/limen-open-exe" \
+    "$stage/usr/local/bin/limen-open-exe"
+install -m 0755 "$project_dir/guest/runtime/limen-pe-apis" \
+    "$stage/usr/local/bin/limen-pe-apis"
+install -m 0755 "$project_dir/guest/runtime/limen-grow-root" \
+    "$stage/usr/local/bin/limen-grow-root"
+install -m 0644 "$project_dir/guest/runtime/limen-exe.desktop" \
+    "$stage/usr/share/applications/limen-exe.desktop"
+install -m 0644 "$project_dir/guest/runtime/limen-exe-diagnostics.desktop" \
+    "$stage/usr/share/applications/limen-exe-diagnostics.desktop"
+install -m 0644 "$project_dir/guest/runtime/limen-terminal.desktop" \
+    "$stage/usr/share/applications/limen-terminal.desktop"
+install -m 0644 "$project_dir/guest/runtime/limen-settings.desktop" \
+    "$stage/usr/share/applications/limen-settings.desktop"
+install -m 0644 "$project_dir/guest/runtime/limen-apps.desktop" \
+    "$stage/usr/share/applications/limen-apps.desktop"
+# Debian's own pcmanfm.desktop names an icon Adwaita no longer ships as a
+# full-colour variant, so the panel drew a generic placeholder. Ship our own
+# entry naming the symbolic icon that exists.
+install -m 0644 "$project_dir/guest/runtime/limen-files.desktop" \
+    "$stage/usr/share/applications/limen-files.desktop"
+install -m 0644 "$project_dir/guest/runtime/limen-browser.desktop" \
+    "$stage/usr/share/applications/limen-browser.desktop"
+install -m 0755 "$project_dir/guest/runtime/limen-browser" "$stage/usr/local/bin/limen-browser"
+install -d "$stage/etc/chromium/policies/managed"
+install -m 0644 "$project_dir/guest/runtime/chromium-policy.json" "$stage/etc/chromium/policies/managed/limen.json"
+# The image bundles Chromium under /opt/limen/chromium (see chromium-bundle.sh)
+# and removes Debian's package. Keep the usual browser entry points working.
+test -x "$stage/opt/limen/chromium/chromium" || {
+    echo 'runtime image lacks the bundled Chromium' >&2; exit 1
+}
+test ! -e "$stage/usr/lib/chromium" || {
+    echo 'runtime image still carries Debian Chromium files' >&2; exit 1
+}
+ln -sfn /usr/local/bin/limen-browser "$stage/usr/bin/chromium"
+for alternative in x-www-browser gnome-www-browser; do
+    ln -sfn "/usr/local/bin/limen-browser" "$stage/etc/alternatives/$alternative"
+    ln -sfn "/etc/alternatives/$alternative" "$stage/usr/bin/$alternative"
+done
+install -m 0644 "$project_dir/guest/runtime/limen-downloads.desktop" \
+    "$stage/usr/share/applications/limen-downloads.desktop"
+install -m 0644 "$project_dir/guest/runtime/limen-steam.desktop" \
+    "$stage/usr/share/applications/limen-steam.desktop"
+install -m 0644 "$project_dir/guest/runtime/mimeapps.list" \
+    "$stage/usr/share/applications/mimeapps.list"
+install -m 0644 "$project_dir/guest/runtime/mimeapps.list" \
+    "$stage/root/.config/mimeapps.list"
+install -m 0644 "$project_dir/guest/runtime/mimeapps.list" \
+    "$stage/etc/skel/.config/mimeapps.list"
+
+# Original fixture bytes and source-built Windows controls travel with the
+# runtime so live qualification uses the same gate as assembly.
+install -d "$stage/opt/limen/media/fixtures"
+cp -a "$project_dir/tools/tests/fixtures/media/." "$stage/opt/limen/media/fixtures/"
+for file in media_regression.py media_gstreamer_probe.py media_browser_probe.py media_browser_probe.html media_native_probe.py media_progress.py media_audio_monitor.py media_steam_client_probe.py; do
+    install -m 0644 "$project_dir/tools/$file" "$stage/opt/limen/media/$file"
+done
+python3 "$project_dir/tools/stage_media_client_probe.py" --output "$stage/opt/limen/media/vendor"
+(cd "$project_dir/build/runtime/media-probes" && shasum -a 256 -c artifacts.sha256 >/dev/null)
+cp -a "$project_dir/build/runtime/media-probes/"*.exe "$stage/opt/limen/media/"
+(cd "$project_dir/build/runtime/native-media-probes" && shasum -a 256 -c artifacts.sha256 >/dev/null)
+cp -a "$project_dir/build/runtime/native-media-probes/"native-reader-* "$stage/opt/limen/media/"
+cp -a "$project_dir/build/runtime/native-media-probes/native-output" "$stage/opt/limen/media/"
+# Execute against this staged Proton, even when components came from cache.
+# Decoder availability is insufficient: verify original decoded bytes,
+# geometry, duration and both Windows bitnesses before signing a new runtime.
+# Each consumer runs in its own container, LIMEN_MEDIA_GATE_JOBS at a time:
+# 10.3 and 11.3 minutes in two passing runs on 2026-11-16 (176 checks each)
+# against 25.6 in one container; the longest consumer alone takes 9.5. The
+# consumers have fixed stall timeouts (30-300 s), so the order and limits
+# matter: side by side they failed three times before the native GStreamer
+# consumers were run first (the first Media Foundation decode started cold)
+# and with only 2 CPUs each (the FEX FFmpeg probe). A consumer that still
+# fails beside others gets one run alone. LIMEN_MEDIA_GATE_JOBS=1 is the
+# original single container; the container VM needs jobs x CPUs cores.
+media_gate_cpus=${LIMEN_MEDIA_GATE_CPUS:-4}
+media_gate_memory=${LIMEN_MEDIA_GATE_MEMORY:-4g}
+media_gate_jobs=${LIMEN_MEDIA_GATE_JOBS:-3}
+# The gate only reads these inputs, so an unchanged set has an unchanged
+# answer: key the pass on their exact bytes (and the container image) and run
+# again only when one of them changed. Of the init script, the gate reads only
+# its desktop-user launch lines. Release builds always run it. Container
+# limits and parallelism don't change what a pass means and aren't in the
+# key; the fixed "limits" text keeps passes recorded on 2026-11-16 valid.
+media_key=$(python3 "$project_dir/tools/build_cache.py" digest \
+    --text "image=$(docker image inspect -f '{{.Id}}' "$arm_dev_image")" \
+    --text "limits=6 cpus 6g" \
+    --text "init=$(grep -o '/bin/busybox setsid [^ ]* -s /bin/sh "\$desktop_user" -c' "$stage/sbin/limen-runtime-init" | LC_ALL=C sort)" \
+    "$stage/etc/security/limits.d/90-limen-audio.conf" \
+    "$project_dir/tools/media_desktop_limits.py" \
+    "$stage/opt/limen/proton" "$stage/opt/limen/media" "$stage/opt/limen/x86-rootfs" \
+    "$stage/usr/bin/FEX" "$stage/usr/bin/FEXServer" "$stage/usr/share/fex-emu" \
+    "$project_dir/build/runtime/native-media-probes/scout-libs" \
+    "$stage/usr/lib/aarch64-linux-gnu/gstreamer-1.0/libgstasf.so" \
+    "$stage/opt/limen/chromium" \
+    "$project_dir/build/runtime/steam-linuxarm64/1790380355" \
+    "$stage/usr/local/bin/limen-browser" \
+    "$project_dir/tools/media_container_session.sh" "$project_dir/tools/media_build_gate.sh")
+if python3 "$project_dir/tools/build_cache.py" passed media-regression "$media_key"; then
+    phase "media regression gate: inputs unchanged since a recorded pass ($media_key), not rerun"
+else
+phase "media regression gate: running ($media_key)"
+media_gate=$(mktemp -d "$runtime_dir/media-regression.XXXXXX")
+chmod 0777 "$media_gate"
+media_logs=$(mktemp -d "$runtime_dir/.media-logs.XXXXXX")
+export LIMEN_MEDIA_GATE_STAGE="$stage" LIMEN_MEDIA_GATE_PROJECT="$project_dir" LIMEN_MEDIA_GATE_OUT="$media_gate" \
+    LIMEN_MEDIA_GATE_LOGS="$media_logs" LIMEN_MEDIA_GATE_IMAGE="$arm_dev_image" \
+    LIMEN_MEDIA_GATE_CPUS="$media_gate_cpus" LIMEN_MEDIA_GATE_MEMORY="$media_gate_memory"
+media_gate_status=0
+if test "$media_gate_jobs" = 1; then
+    # One container, the gate's own order, with its original limits.
+    LIMEN_MEDIA_GATE_CPUS=${LIMEN_MEDIA_GATE_CPUS:-6} LIMEN_MEDIA_GATE_MEMORY=${LIMEN_MEDIA_GATE_MEMORY:-6g} \
+        sh "$project_dir/tools/media_gate_container.sh" all || media_gate_status=$?
+    mv "$media_logs/all.log" "$runtime_dir/media-regression.log"
+else
+    # One container per consumer, several at a time. The two native
+    # GStreamer consumers go first, as in the single container: they read the
+    # staged Proton media libraries in, and a Windows decode that starts
+    # before that has timed out. The rest follow, slowest first.
+    media_consumers=$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import media_regression as m; print(" ".join(c for c in m.CONSUMERS if c != "steam-client"))' "$project_dir/tools")
+    media_first=
+    media_order=
+    for consumer in system-gstreamer proton-gstreamer; do
+        case " $media_consumers " in *" $consumer "*) media_first="$media_first $consumer" ;; esac
+    done
+    for consumer in mf directshow native-ffmpeg linux-ffmpeg steam-cef xaudio xact $media_consumers; do
+        case " $media_consumers " in *" $consumer "*) ;; *) continue ;; esac
+        case " $media_first $media_order " in *" $consumer "*) ;; *) media_order="$media_order $consumer" ;; esac
+    done
+    for media_batch in "$media_first" "$media_order"; do
+        # shellcheck disable=SC2086
+        printf '%s\n' $media_batch \
+            | xargs -P "$media_gate_jobs" -n 1 sh "$project_dir/tools/media_gate_container.sh" || media_gate_status=$?
+    done
+    : > "$runtime_dir/media-regression.log"
+    # A consumer that failed beside others gets one run alone: its stall
+    # timeouts assume it isn't sharing the machine. A real regression fails
+    # alone too, and the first attempt's log is kept.
+    media_gate_status=0
+    for consumer in $media_consumers; do
+        if python3 -c 'import json, sys; rows = json.load(open(sys.argv[1])); sys.exit(0 if rows and all(r.get("passed") for r in rows) else 1)' \
+                "$media_gate/.run-$consumer/results.json" 2>/dev/null; then
+            continue
+        fi
+        phase "media regression gate: $consumer failed beside others, running it alone"
+        { printf '== %s (first attempt)\n' "$consumer"; cat "$media_logs/$consumer.log" 2>/dev/null || true; } \
+            >> "$runtime_dir/media-regression.log"
+        mv "$media_gate/.run-$consumer" "$media_gate/first-attempt-$consumer" 2>/dev/null || true
+        sh "$project_dir/tools/media_gate_container.sh" "$consumer" || media_gate_status=$?
+    done
+    for consumer in $media_consumers; do
+        { printf '== %s\n' "$consumer"; cat "$media_logs/$consumer.log" 2>/dev/null || true; } \
+            >> "$runtime_dir/media-regression.log"
+    done
+    # shellcheck disable=SC2086
+    python3 "$project_dir/tools/media_gate_merge.py" "$media_gate" $media_consumers \
+        >> "$runtime_dir/media-regression.log" 2>&1 || media_gate_status=$?
+fi
+rm -rf "$media_logs"
+if test "$media_gate_status" != 0; then
+    echo "Media regression gate failed; see $runtime_dir/media-regression.log" >&2
+    echo "Media evidence: $media_gate" >&2
+    exit 1
+fi
+chmod 0755 "$media_gate"
+python3 "$project_dir/tools/build_cache.py" record media-regression "$media_key" \
+    --evidence "$media_gate/results.json"
+phase "media regression gate: passed"
+fi
+
+for dll in d3d11.dll dxgi.dll nptunix.dll; do
+    install -m 0644 "$neptune_arm64ec/$dll" \
+        "$stage/opt/limen/neptune/aarch64-windows/$dll"
+    install -m 0644 "$neptune_pe32/$dll" \
+        "$stage/opt/limen/neptune/i386-windows/$dll"
+done
+install -m 0755 "$neptune_arm64ec/nptunix.so" \
+    "$stage/opt/limen/neptune/aarch64-unix/nptunix.so"
+install -m 0644 "$neptune_arm64ec/build.lock" \
+    "$stage/opt/limen/neptune/build.lock"
+install -m 0644 "$neptune_pe32/build.lock" \
+    "$stage/opt/limen/neptune/pe32.build.lock"
+# Split before hashing/signing the staged artifacts. Keep optional symbols
+# outside both player and developer images; the signed guest index binds them
+# to the exact shipped binaries. No source component output is modified.
+objcopy=${LIMEN_LLVM_OBJCOPY:-llvm-objcopy}
+if ! command -v "$objcopy" >/dev/null 2>&1 && test "$(uname -s)" = Darwin; then
+    objcopy=/opt/homebrew/opt/llvm/bin/llvm-objcopy
+fi
+phase "splitting symbols"
+symbols_work=$(mktemp -d "$runtime_dir/.symbols.XXXXXX")
+python3 "$project_dir/tools/trim_runtime.py" --root "$stage" \
+    --symbols "$symbols_work/player" --objcopy "$objcopy" \
+    > "$runtime_dir/size-trim.json"
+python3 "$project_dir/tools/runtime_seed.py" --symbols "$symbols_work/player" \
+    "$symbols_work/LimenRuntime-symbols.tar.zst"
+mv "$symbols_work/LimenRuntime-symbols.tar.zst" "$runtime_dir/LimenRuntime-symbols.tar.zst"
+cp "$symbols_work/player/index.json" "$runtime_dir/runtime-symbols-index.json"
+(cd "$runtime_dir" && shasum -a 256 LimenRuntime-symbols.tar.zst) \
+    > "$runtime_dir/LimenRuntime-symbols.tar.zst.sha256"
+python3 "$project_dir/tools/runtime_size.py" "$stage" --output "$runtime_dir/size-tree.json"
+# The builder's manifest records host absolute paths. Recreate it inside the
+# guest with relative names so the runtime can check the exact four staged
+# pieces before it changes an isolated Proton prefix.
+(
+    cd "$stage/opt/limen/neptune"
+    shasum -a 256 \
+        aarch64-windows/d3d11.dll \
+        aarch64-windows/dxgi.dll \
+        aarch64-windows/nptunix.dll \
+        i386-windows/d3d11.dll \
+        i386-windows/dxgi.dll \
+        i386-windows/nptunix.dll \
+        aarch64-unix/nptunix.so
+) > "$stage/opt/limen/neptune/artifacts.sha256"
+python3 "$project_dir/tools/public_material.py" guest-locks "$stage"
+# Every user-facing executable, profile, and backend artifact is staged now.
+# Generate and sign this final tree immediately before sealing it into ext4.
+write_runtime_manifest
+# Carry the original notices and a machine-readable component/source inventory.
+# An incomplete inventory is allowed only for an isolated developer candidate.
+set -- python3 -B "$project_dir/tools/third_party_notices.py" \
+    --project "$project_dir" --output "$stage/usr/local/share/limen/third-party"
+case "${LIMEN_RUNTIME_ALLOW_INCOMPLETE_NOTICES:-0}" in
+    0) ;;
+    1)
+        case "$runtime_dir" in "$project_dir"/build/results/*) ;; *)
+            echo 'Incomplete notices require an isolated results build' >&2; exit 2 ;;
+        esac
+        test "${LIMEN_RELEASE_BUILD:-0}" != 1 || {
+            echo 'Release builds require complete notices' >&2; exit 2;
+        }
+        set -- "$@" --allow-incomplete
+        ;;
+    *) echo 'LIMEN_RUNTIME_ALLOW_INCOMPLETE_NOTICES must be 0 or 1' >&2; exit 2 ;;
+esac
+"$@" guest --root "$stage" --source-cache "$runtime_dir/notice-sources" --fetch-sources
+phase "notices collected"
+# The staged tree is now exactly the player runtime. Seal it before any
+# developer payload is added, so contamination is impossible by construction
+# rather than by review.
+"$e2fs_prefix/sbin/mke2fs" -q -F -t ext4 -b 4096 -m 0 -L limen-runtime \
+    -U 6d7a3033-b97a-49d6-b59b-270f86be6d67 \
+    -d "$stage" "$disk_temporary" "$user_disk_blocks"
+apply_container_metadata "$disk_temporary" "$arm_meta" "$x86_meta"
+set_guest_user_ownership "$disk_temporary"
+python3 "$project_dir/tools/ext4_image.py" "$disk_temporary" --e2fsck "$e2fs_prefix/sbin/e2fsck" --log "$disk_temporary.fsck.log"
+mv "$disk_temporary" "$guest_dir/runtime-root.ext4"
+
+phase "user image sealed"
+if test "$build_dev_image" = 1; then
+# Everything below is developer-only and lands solely in the dev disk. The dev
+# package layer is extracted over the same tree, so the dev disk is the player
+# disk plus tools.
+tar -xf "$arm_dev_tar" -C "$stage"
+# The package layer also contains Debian's older ASF plugin. Reapply this
+# source-built runtime replacement before trimming; the developer image must
+# satisfy the same signed media manifest as the player image.
+install -m 0755 "$media_plugins/lib/libgstasf.so" "$stage/usr/lib/aarch64-linux-gnu/gstreamer-1.0/libgstasf.so"
+python3 "$project_dir/tools/trim_runtime.py" --root "$stage" \
+    --symbols "$symbols_work/developer" --objcopy "$objcopy" --preserve-index \
+    > "$runtime_dir/developer-size-trim.json"
+install_venus_guest
+install -d \
+    "$stage/opt/limen/workloads" \
+    "$stage/opt/limen/dxvk-compat"
+install -m 0755 "$project_dir/guest/runtime/graphics-preflight.py" \
+    "$stage/opt/limen/graphics-preflight.py"
+install -m 0755 "$project_dir/guest/runtime/gl-version-probe.py" \
+    "$stage/opt/limen/gl-version-probe.py"
+install -m 0755 "$project_dir/guest/runtime/graphics-contract-preflight.py" \
+    "$stage/opt/limen/graphics-contract-preflight.py"
+install -m 0644 "$project_dir/config/graphics-catalogue.toml" \
+    "$stage/opt/limen/graphics-catalogue.toml"
+install -m 0644 "$project_dir/guest/runtime/vulkan-probe.py" \
+    "$stage/opt/limen/vulkan-probe.py"
+install -m 0755 "$project_dir/build/runtime/d3d11-smoke/d3d11-smoke.exe" \
+    "$stage/opt/limen/workloads/d3d11-smoke.exe"
+install -m 0755 "$project_dir/build/runtime/d3d11-smoke/d3d11-smoke-i386.exe" \
+    "$stage/opt/limen/workloads/d3d11-smoke-i386.exe"
+install -m 0755 "$project_dir/build/runtime/d3d11-smoke/d3d9-smoke-i386.exe" \
+    "$stage/opt/limen/workloads/d3d9-smoke-i386.exe"
+install -m 0755 "$project_dir/build/runtime/d3d11-smoke/d3d11-loop.exe" \
+    "$stage/opt/limen/workloads/d3d11-loop.exe"
+install -m 0755 "$project_dir/build/runtime/d3d11-smoke/ordering-smoke.exe" \
+    "$stage/opt/limen/workloads/ordering-smoke.exe"
+install -m 0755 "$project_dir/build/runtime/d3d11-smoke/ordering-smoke-i386.exe" \
+    "$stage/opt/limen/workloads/ordering-smoke-i386.exe"
+# Proton's ARM64EC D3D11 DLL includes the shared-backbuffer clear fix. The older
+# DXVK overlay remains a separately identified, explicitly requested path.
+install -m 0755 "$project_dir/build/runtime/d3d11-smoke/d3d11-window.exe" "$stage/opt/limen/workloads/d3d11-window.exe"
+for exe in \
+    legacy-helper-i386.exe \
+    d3d8-window-i386.exe d3d8-window-x86_64.exe \
+    d3d9-window-i386.exe d3d9-window-x86_64.exe \
+    d3d10-window-i386.exe d3d10-window-x86_64.exe \
+    d3d11-window-i386.exe; do
+    install -m 0755 "$project_dir/build/runtime/legacy-compat/$exe" \
+        "$stage/opt/limen/workloads/$exe"
+done
+for file in d3d11.dll dxgi.dll artifacts.sha256 build.lock; do
+    install -m 0644 "$project_dir/build/runtime/dxvk-compat/$file" "$stage/opt/limen/dxvk-compat/$file"
+done
+for exe in d3d11-smoke.exe d3d11-loop.exe d3d11-window.exe; do
+    install -m 0755 "$project_dir/build/runtime/d3d11-smoke/$exe" "$stage/opt/limen/dxvk-compat/$exe"
+done
+install -m 0755 "$project_dir/build/runtime/d3d12-smoke/d3d12-smoke.exe" \
+    "$stage/opt/limen/workloads/d3d12-smoke.exe"
+if test "$runtime_variant" = vkd3d-3.0.1; then
+    candidate="$project_dir/build/runtime/vkd3d-proton-3.0.1-arm64ec"
+    install -d "$stage/opt/limen/vkd3d-candidate"
+    cp -a "$candidate/." "$stage/opt/limen/vkd3d-candidate/"
+fi
+install -m 0755 "$project_dir/build/runtime/device-smoke/input-smoke" \
+    "$stage/opt/limen/input-smoke"
+
+"$e2fs_prefix/sbin/mke2fs" -q -F -t ext4 -b 4096 -m 0 -L limen-runtime-dev \
+    -U 6d7a3033-b97a-49d6-b59b-270f86be6d68 \
+    -d "$stage" "$dev_disk_temporary" "$disk_blocks"
+apply_container_metadata "$dev_disk_temporary" "$arm_meta" "$x86_meta" "$arm_dev_meta"
+set_guest_user_ownership "$dev_disk_temporary"
+python3 "$project_dir/tools/ext4_image.py" "$dev_disk_temporary" --e2fsck "$e2fs_prefix/sbin/e2fsck" --log "$dev_disk_temporary.fsck.log"
+mv "$dev_disk_temporary" "$guest_dir/runtime-dev.ext4"
+phase "developer image sealed"
+fi
+
+# Verify exactly what entered ext4, including symlink targets. A successful
+# signature alone is insufficient if a staged file was omitted or changed.
+if test "$build_dev_image" = 1; then
+    "$project_dir/scripts/verify-runtime-manifest-image" \
+        "$guest_dir/runtime-root.ext4" "$guest_dir/runtime-dev.ext4"
+else
+    "$project_dir/scripts/verify-runtime-manifest-image" "$guest_dir/runtime-root.ext4"
+fi
+phase "image manifests verified"
+
+# Package the immutable sparse user seed once beside the canonical image.
+# Limen.app iterations can copy this archive instead of recompressing the
+# same multi-gigabyte ext4 file for every host-shell build.
+phase "compressing seed"
+seed_work=$(mktemp -d "$guest_dir/.seed.XXXXXX")
+python3 "$project_dir/tools/runtime_seed.py" "$guest_dir/runtime-root.ext4" "$seed_work/runtime-root.ext4.tar.zst" \
+    --receipt "$seed_work/runtime-root.ext4.tar.zst.compression.json"
+mv "$seed_work/runtime-root.ext4.tar.zst" "$guest_dir/runtime-root.ext4.tar.zst"
+mv "$seed_work/runtime-root.ext4.tar.zst.compression.json" "$guest_dir/runtime-root.ext4.tar.zst.compression.json"
+phase "seed compressed"
+
+docker run --rm --platform linux/arm64 "$arm_user_image" \
+    dpkg-query -W '-f=${Package}\t${Version}\n' \
+    | LC_ALL=C sort >"$runtime_dir/arm64-packages.lock"
+docker run --rm --platform linux/arm64 "$arm_dev_image" \
+    dpkg-query -W '-f=${Package}\t${Version}\n' \
+    | LC_ALL=C sort >"$runtime_dir/arm64-dev-packages.lock"
+if test -n "${LIMEN_RUNTIME_X86_ROOTFS_TAR:-}"; then
+    cp "$LIMEN_RUNTIME_X86_PACKAGES" "$runtime_dir/x86_64-packages.lock"
+else
+docker run --rm --platform linux/amd64 "$x86_image" \
+    dpkg-query -W '-f=${Package}\t${Version}\n' \
+    | LC_ALL=C sort >"$runtime_dir/x86_64-packages.lock"
+fi
+
+{
+    printf 'base_image=%s\n' "$base_digest"
+    sed -n 's/^revision=/fex_revision=/p' "$fex_runtime/build.lock"
+    sed -n 's/^cache_fix_patch_sha256=/fex_cache_fix_patch_sha256=/p' "$fex_runtime/build.lock"
+    sed -n 's/^cache_recovery_patch_sha256=/fex_cache_recovery_patch_sha256=/p' "$fex_runtime/build.lock"
+    printf 'proton_revision=%s\n' "$proton_revision"
+    sed -n 's/^sdk_image=/proton_sdk=/p' "$proton_build_lock"
+    printf 'steam_client_first_use_download:\n'
+    shasum -a 256 \
+        "$project_dir/config/steam-client-linuxarm64.lock.toml" \
+        "$project_dir/config/steam-client-linuxarm64.manifest.vdf" \
+        "$project_dir/tools/steam_arm64_stage.py"
+    printf 'dxvk_compat_version=%s\n' "$(awk -F= '$1 == "dxvk_version" { print $2; exit }' "$project_dir/build/runtime/dxvk-compat/build.lock")"
+    printf 'dxvk_compat_revision=%s\n' "$(awk -F= '$1 == "dxvk_revision" { print $2; exit }' "$project_dir/build/runtime/dxvk-compat/build.lock")"
+    printf 'dxvk_compat_build_lock_sha256=%s\n' "$(shasum -a 256 "$project_dir/build/runtime/dxvk-compat/build.lock" | awk '{print $1}')"
+    sed 's#  #  dxvk-compat/#' \
+        "$project_dir/build/runtime/dxvk-compat/artifacts.sha256"
+    printf 'virtio_win_mesa_revision=%s\n' 9af316b3d8690c6f8a3026e4e88bd8035362d0b1
+    printf 'runtime_variant=%s\n' "$runtime_variant"
+    printf 'labwc_cursor_disable_fix=%s\n' "$cursor_disable_fix"
+    printf 'venus_guest_variant=%s\n' "$venus_variant"
+    printf 'venus_guest_mesa_revision=%s\n' "$venus_revision"
+    sed 's#  #  venus-guest/#' \
+        "$venus_runtime/artifacts.sha256"
+    shasum -a 256 \
+        "$fex_runtime/root/usr/bin/FEX" \
+        "$fex_runtime/root/FEXCompatTool" \
+        "$fex_runtime/root/usr/bin/FEXServerManager" \
+        "$neptune_arm64ec/d3d11.dll" \
+        "$neptune_arm64ec/dxgi.dll" \
+        "$neptune_arm64ec/nptunix.dll" \
+        "$neptune_arm64ec/nptunix.so" \
+        "$neptune_pe32/d3d11.dll" \
+        "$neptune_pe32/dxgi.dll" \
+        "$neptune_pe32/nptunix.dll" \
+        "$neptune_pe32/build.lock" \
+        "$venus_runtime/lib/libvulkan_virtio.so" \
+        "$venus_runtime/icd.d/virtio_icd.json" \
+        "$project_dir/build/runtime/d3d11-smoke/d3d11-smoke.exe" \
+        "$project_dir/build/runtime/d3d11-smoke/d3d11-smoke-i386.exe" \
+        "$project_dir/build/runtime/d3d11-smoke/d3d9-smoke-i386.exe" \
+        "$project_dir/build/runtime/d3d11-smoke/d3d11-loop.exe" \
+        "$project_dir/build/runtime/d3d11-smoke/ordering-smoke.exe" \
+        "$project_dir/build/runtime/d3d11-smoke/ordering-smoke-i386.exe" \
+        "$project_dir/build/runtime/d3d12-smoke/d3d12-smoke.exe" \
+        "$project_dir/build/runtime/d3d12-smoke/build.lock" \
+        "$project_dir/build/runtime/legacy-compat/legacy-helper-i386.exe" \
+        "$project_dir/build/runtime/legacy-compat/d3d8-window-i386.exe" \
+        "$project_dir/build/runtime/legacy-compat/d3d8-window-x86_64.exe" \
+        "$project_dir/build/runtime/legacy-compat/d3d9-window-i386.exe" \
+        "$project_dir/build/runtime/legacy-compat/d3d9-window-x86_64.exe" \
+        "$project_dir/build/runtime/legacy-compat/d3d10-window-i386.exe" \
+        "$project_dir/build/runtime/legacy-compat/d3d10-window-x86_64.exe" \
+        "$project_dir/build/runtime/legacy-compat/d3d11-window-i386.exe"
+    shasum -a 256 "$project_dir/build/runtime/device-smoke/input-smoke"
+    printf 'frame_limiter_runtime:\n'
+    shasum -a 256 "$project_dir"/tools/vk-frame-limiter/* \
+        "$frame_limiter/build.lock" "$frame_limiter/artifacts.sha256"
+    printf 'graphics_profile_runtime:\n'
+    printf 'windows_dependencies:\n'
+    shasum -a 256 "$project_dir/tools/build_dependency_payload.py" \
+        "$project_dir/guest/runtime/limen-deps" "$project_dir/guest/runtime/limen-deps-wine" \
+        "$project_dir/guest/runtime/limen_deps_host.py" \
+        "$project_dir/vendor/windows-dependencies/winetricks" \
+        "$project_dir/vendor/windows-dependencies/umu-protonfixes.tar.gz" \
+        "$project_dir/config/windows-dependencies.json"
+    shasum -a 256 \
+        "$project_dir/guest/runtime/graphics-profile-env" \
+        "$project_dir/guest/runtime/proton-run" \
+        "$project_dir/guest/runtime/limen-proton-steam" \
+        "$project_dir/guest/runtime/limen-exe-icon" \
+        "$project_dir/guest/runtime/limen-game-diagnostics" \
+        "$project_dir/guest/runtime/limen-launcher-lifecycle" \
+        "$project_dir/guest/runtime/launcher-process-watch.c" \
+        "$project_dir/scripts/build-launcher-process-watch" \
+        "$project_dir/build/runtime/launcher-watch/build.lock" \
+        "$project_dir/build/runtime/launcher-watch/launcher-process-watch.exe" \
+        "$project_dir/guest/runtime/limen-run-logged" \
+        "$project_dir/guest/runtime/limen-steam-policy" \
+        "$project_dir/guest/runtime/limen-steam-builds" \
+        "$project_dir/config/online-multiplayer.toml" \
+        "$project_dir/config/steam-runtime-packages.json" \
+        "$project_dir/guest/runtime/limen-title-routes" \
+        "$project_dir/guest/runtime/limen-app-discovery" \
+        "$project_dir/guest/runtime/limen-add-app" \
+        "$project_dir/guest/runtime/limen-shader-cache" \
+        "$project_dir/guest/runtime/limen-prepared-shaders" \
+        "$project_dir/guest/runtime/limen-fossilize-replay" \
+        "$project_dir/guest/runtime/limen-steam-observer" \
+        "$project_dir/guest/runtime/limen-steam-prefix" \
+        "$project_dir/guest/runtime/steam-compat/proton" \
+        "$project_dir/guest/runtime/steam-compat/toolmanifest.vdf" \
+        "$project_dir/guest/runtime/steam-compat/compatibilitytool.vdf" \
+        "$project_dir/guest/runtime/steam-compat-diagnostics/proton" \
+        "$project_dir/guest/runtime/steam-compat-diagnostics/toolmanifest.vdf" \
+        "$project_dir/guest/runtime/limen-linux-run" \
+        "$project_dir/guest/runtime/steam-linux/limen-linux-scout/toolmanifest.vdf" \
+        "$project_dir/guest/runtime/steam-linux/limen-linux-scout/compatibilitytool.vdf" \
+        "$project_dir/guest/runtime/steam-linux/limen-linux-soldier/toolmanifest.vdf" \
+        "$project_dir/guest/runtime/steam-linux/limen-linux-soldier/compatibilitytool.vdf" \
+        "$project_dir/guest/runtime/steam-linux/limen-linux-sniper/toolmanifest.vdf" \
+        "$project_dir/guest/runtime/steam-linux/limen-linux-sniper/compatibilitytool.vdf" \
+        "$project_dir/guest/runtime/steam-compat-diagnostics/compatibilitytool.vdf" \
+        "$project_dir/guest/runtime/limen-exe-diagnostics.desktop" \
+        "$project_dir/guest/runtime/limen-open-exe" \
+        "$project_dir/guest/runtime/limen-core-dump" \
+        "$project_dir/guest/runtime/limen-pe-apis" \
+        "$project_dir/guest/runtime/limen-grow-root" \
+        "$project_dir/guest/runtime/graphics-preflight.py" \
+        "$project_dir/guest/runtime/gl-version-probe.py" \
+        "$project_dir/guest/runtime/graphics-contract-preflight.py" \
+        "$project_dir/config/graphics-catalogue.toml" \
+        "$project_dir/guest/runtime/20-limen-gpu.conf" \
+        "$project_dir/guest/runtime/20-limen-gpu-software.conf"
+    if test "$runtime_variant" = vkd3d-3.0.1; then
+        printf 'vkd3d_candidate_runtime:\n'
+        shasum -a 256 \
+            "$project_dir/build/runtime/vkd3d-proton-3.0.1-arm64ec/build.lock" \
+            "$project_dir/build/runtime/vkd3d-proton-3.0.1-arm64ec/artifacts.sha256" \
+            "$project_dir/build/runtime/vkd3d-proton-3.0.1-arm64ec/VP_D3D12_VKD3D_PROTON_profile.json" \
+            "$project_dir/build/runtime/vkd3d-proton-3.0.1-arm64ec/lib/wine/vkd3d-proton/aarch64-windows/d3d12.dll" \
+            "$project_dir/build/runtime/vkd3d-proton-3.0.1-arm64ec/lib/wine/vkd3d-proton/aarch64-windows/d3d12core.dll"
+    fi
+    printf 'desktop_runtime:\n'
+    shasum -a 256 \
+        "$project_dir/tools/earlyoom/Dockerfile" \
+        "$project_dir/tools/earlyoom/limen-pressure.h" \
+        "$project_dir/tools/earlyoom/limen-pressure.patch" \
+        "$project_dir/scripts/build-earlyoom" \
+        "$project_dir/guest/runtime/limen-memory-setup" \
+        "$project_dir/guest/runtime/limen-memory-guard" \
+        "$project_dir/guest/runtime/limen-memory-notify" \
+        "$project_dir/guest/runtime/limen-memory-notices" \
+        "$project_dir/guest/runtime/limen-runtime-init" \
+        "$project_dir/guest/runtime/sshd_config" \
+        "$project_dir/guest/runtime/limen-developer-access" \
+        "$project_dir/guest/runtime/console-login" \
+        "$project_dir/guest/runtime/limen-agent-service" \
+        "$project_dir/guest/runtime/limen-gamepads" \
+        "$project_dir/guest/runtime/limen-desktop-session" \
+        "$project_dir/guest/runtime/limen-labwc-session" \
+        "$project_dir/guest/runtime/labwc-autostart" \
+        "$project_dir/guest/runtime/labwc-rc.xml" \
+        "$project_dir/guest/runtime/labwc-menu.xml" \
+        "$project_dir/guest/runtime/labwc-waybar-top.json" \
+        "$project_dir/guest/runtime/limen-dock" \
+        "$project_dir/guest/runtime/limen-dock.config" \
+        "$project_dir/guest/runtime/limen-dock-app" \
+        "$project_dir"/guest/runtime/limen-dock-pins/*.desktop \
+        "$project_dir/guest/runtime/labwc-waybar.css" \
+        "$project_dir/guest/runtime/limen-desktop-setup" \
+        "$project_dir/guest/runtime/limen-steam-icons" \
+        "$project_dir/guest/runtime/limen-status" \
+        "$project_dir/guest/runtime/limen-quick-settings" \
+        "$project_dir/guest/runtime/limen-apps" \
+        "$project_dir/guest/runtime/limen-window-control" \
+        "$project_dir/guest/runtime/limen-settings.desktop" \
+        "$project_dir/guest/runtime/limen-apps.desktop" \
+        "$project_dir/guest/runtime/limen-shutdown" \
+        "$project_dir/guest/runtime/limen-display-dimmer" \
+        "$project_dir/guest/runtime/openbox-themerc" \
+        "$project_dir/tools/build-openbox-theme.py" \
+        "$project_dir/guest/runtime/asound.conf" \
+        "$project_dir/guest/runtime/pipewire-limen.conf" \
+        "$project_dir/guest/runtime/wireplumber-limen.conf" \
+        "$project_dir/guest/runtime/limits-limen-audio.conf" \
+        "$project_dir/guest/runtime/audio-session" \
+        "$project_dir/guest/runtime/limen-audio-session" \
+        "$project_dir/guest/runtime/limen-volume" \
+        "$project_dir/guest/runtime/limen-display-follow" \
+        "$project_dir/guest/runtime/limen-wayland-display-follow" \
+        "$project_dir/tools/plank-limen-geometry.patch" \
+        "$project_dir/tools/plank-window-position-refresh.patch" \
+        "$project_dir/tools/plank-gio-theme-attributes.patch" \
+        "$project_dir/guest/runtime/limen-steam" \
+        "$project_dir/guest/runtime/limen-browser" \
+        "$project_dir/guest/runtime/limen-browser.desktop" \
+        "$project_dir/guest/runtime/chromium-policy.json" \
+        "$project_dir/guest/runtime/limen-steam-autostart" \
+        "$project_dir/guest/runtime/limen-steam-record" \
+        "$project_dir/guest/runtime/limen-terminal" \
+        "$project_dir/guest/runtime/pcmanfm-desktop.conf" \
+        "$project_dir/guest/runtime/pcmanfm-qt-settings.conf" \
+        "$project_dir/guest/runtime/picom.conf" \
+        "$project_dir/guest/runtime/tint2rc" \
+        "$project_dir/guest/runtime/openbox-menu.xml"
+    printf 'guest_control_runtime:\n'
+    shasum -a 256 \
+        "$cargo_target_dir/aarch64-unknown-linux-musl/release/limen-agent" \
+        "$cargo_target_dir/aarch64-unknown-linux-musl/release/limen-probe"
+    sed 's#  .*/#  proton/#' \
+        "$proton_runtime/artifacts.lock"
+} >"$runtime_dir/artifacts.lock"
+
+shasum -a 256 "$guest_dir/runtime-root.ext4"
+printf '%s\n' "built $guest_dir/runtime-root.ext4 (user)"
+if test "$build_dev_image" = 1; then
+    shasum -a 256 "$guest_dir/runtime-dev.ext4"
+    printf '%s\n' "built $guest_dir/runtime-dev.ext4 (developer harness)"
+fi
+
+trap - EXIT HUP INT TERM
+build_complete=1
+cleanup

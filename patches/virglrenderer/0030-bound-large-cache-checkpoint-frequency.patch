@@ -1,0 +1,43 @@
+Venus: avoid snapshotting large persistent caches on every small batch.
+Limen's storage helper now accepts up to 1 GiB per driver/device instead of
+64 MiB, following a measured 374 MiB Warframe cache that couldn't persist.
+Require at least 512 calls and 60 seconds between periodic checkpoints;
+device/cache destruction still forces a final store. The helper owns timing.
+Upstream checked 2026-10-20: virgl main 07a5bc398dff; no open or recently
+merged renderer-owned persistence work in cache MR searches. Local policy,
+not a Vulkan driver change. Applies after 0029. Assisted-by: LLM
+
+diff --git a/src/venus/vkr_device.h b/src/venus/vkr_device.h
+--- a/src/venus/vkr_device.h
++++ b/src/venus/vkr_device.h
+@@ -22,6 +22,7 @@ struct vkr_device {
+    pthread_rwlock_t limen_cache_lock;
+    VkPipelineCache limen_cache;
+    unsigned limen_cache_dirty;
++   uint64_t limen_cache_checkpoint_ns;
+    char limen_cache_path[PATH_MAX];
+ 
+    struct vkr_physical_device *physical_device;
+diff --git a/src/venus/vkr_pipeline.c b/src/venus/vkr_pipeline.c
+--- a/src/venus/vkr_pipeline.c
++++ b/src/venus/vkr_pipeline.c
+@@ -191,7 +191,8 @@ vkr_dispatch_vkCreateGraphicsPipelines(struct vn_dispatch_context *dispatch,
+    pthread_rwlock_unlock(&dev->limen_cache_lock);
+    vkr_pipeline_event(ctx, operation, arr.count, false, host_ns, args->ret);
+    pthread_rwlock_wrlock(&dev->limen_cache_lock);
+-   if (dev->limen_cache && ++dev->limen_cache_dirty >= 128) {
++   if (dev->limen_cache && ++dev->limen_cache_dirty >= 512 &&
++       limen_cache_checkpoint_due(dev)) {
+       if (args->pipelineCache && args->pipelineCache != dev->limen_cache)
+          dev->proc_table.MergePipelineCaches(dev->base.handle.device, dev->limen_cache, 1, &args->pipelineCache);
+       limen_cache_store(dev);
+@@ -238,7 +239,8 @@ vkr_dispatch_vkCreateComputePipelines(struct vn_dispatch_context *dispatch,
+    pthread_rwlock_unlock(&dev->limen_cache_lock);
+    vkr_pipeline_event(ctx, operation, arr.count, false, host_ns, args->ret);
+    pthread_rwlock_wrlock(&dev->limen_cache_lock);
+-   if (dev->limen_cache && ++dev->limen_cache_dirty >= 128) {
++   if (dev->limen_cache && ++dev->limen_cache_dirty >= 512 &&
++       limen_cache_checkpoint_due(dev)) {
+       if (args->pipelineCache && args->pipelineCache != dev->limen_cache)
+          dev->proc_table.MergePipelineCaches(dev->base.handle.device, dev->limen_cache, 1, &args->pipelineCache);
+       limen_cache_store(dev);

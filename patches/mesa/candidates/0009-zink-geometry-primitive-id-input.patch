@@ -1,0 +1,51 @@
+Experimental Zink geometry PrimitiveId input canonicalization, local only.
+Base: Mesa 26.2.3, 31e9a6b2e95e30d84bf3177d1f497d063e59b6b2.
+Upstream checked 2026-10-06: Mesa !32397 and !32394 discussions read.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/32397
+The pin already includes PrimitiveId passthrough. No duplicate-input fix
+was found in the current MR search; the current mirrored source has the same
+translator input/intrinsic split. Xorg glamor generated a shader rejected by
+spirv-val VUID-StandaloneSpirv-OpEntryPoint-09658: two input PrimitiveId
+variables. Reuse the declared scalar input when emitting a PrimitiveId intrinsic,
+loading with its declared type and bitcasting signed bits to uint. The first
+NIR-pass prototype failed to remove the input and was discarded.
+No MoltenVK deduplication of invalid input, feature overrides or version bump.
+Experimental pending captured-shader validation and desktop/GL CTS.
+Assisted-by: LLM
+
+--- a/src/gallium/drivers/zink/nir_to_spirv/nir_to_spirv.c
++++ b/src/gallium/drivers/zink/nir_to_spirv/nir_to_spirv.c
+@@ -3872,9 +3872,30 @@
+       emit_load_uint_input(ctx, intr, &ctx->vertex_id_var, "gl_VertexId", SpvBuiltInVertexIndex);
+       break;
+ 
+-   case nir_intrinsic_load_primitive_id:
+-      emit_load_uint_input(ctx, intr, &ctx->primitive_id_var, "gl_PrimitiveIdIn", SpvBuiltInPrimitiveId);
+-      break;
++   case nir_intrinsic_load_primitive_id: {
++      /* Passthrough geometry can have both an input variable and this
++       * intrinsic. SPIR-V permits only one input per builtin. Reuse the
++       * declared scalar and preserve its bits when it is signed. */
++      SpvId input = 0;
++      nir_foreach_shader_in_variable(var, ctx->nir) {
++         if (var->data.location != VARYING_SLOT_PRIMITIVE_ID)
++            continue;
++         struct hash_entry *entry = _mesa_hash_table_search(ctx->vars, var);
++         assert(entry && glsl_get_vector_elements(var->type) == 1);
++         SpvId type = get_glsl_type(ctx, var->type, false);
++         input = spirv_builder_emit_load(&ctx->builder, type,
++                                        (SpvId)(intptr_t)entry->data, false);
++         SpvId uint_type = spirv_builder_type_uint(&ctx->builder, 32);
++         if (type != uint_type)
++            input = emit_bitcast(ctx, uint_type, input);
++         break;
++      }
++      if (input)
++         store_def(ctx, intr->def.index, input, nir_type_uint);
++      else
++         emit_load_uint_input(ctx, intr, &ctx->primitive_id_var, "gl_PrimitiveIdIn", SpvBuiltInPrimitiveId);
++      break;
++   }
+ 
+    case nir_intrinsic_load_invocation_id:
+       emit_load_uint_input(ctx, intr, &ctx->invocation_id_var, "gl_InvocationId", SpvBuiltInInvocationId);

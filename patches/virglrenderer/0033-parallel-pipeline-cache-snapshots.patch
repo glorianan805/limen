@@ -1,0 +1,185 @@
+Venus: keep pipeline replies independent of cache persistence.
+
+Replace the unconditional per-pipeline write lock with atomic dirty accounting
+and snapshot-based background persistence. Device teardown joins the store and
+performs a final flush; failures retain dirty state. Optional detailed timing
+keeps the existing activity wire records unchanged. Storage implementation and
+regressions live in Limen's tools/limen_pipeline_cache.h.
+
+Upstream checked 2026-10-20: utmapp/virglrenderer macos-next vkr pipeline history
+through a5c02158a54e; freedesktop virglrenderer open pipeline search has no
+renderer-owned cache/checkpoint equivalent. This changes Limen's local cache
+policy, not the guest wire or Vulkan driver. Apply after 0032.
+Assisted-by: LLM
+
+diff --git a/src/venus/vkr_device.h b/src/venus/vkr_device.h
+--- a/src/venus/vkr_device.h
++++ b/src/venus/vkr_device.h
+@@ -21,8 +21,9 @@
+    atomic_bool pipeline_failed;
+    pthread_rwlock_t limen_cache_lock;
+    VkPipelineCache limen_cache;
+-   unsigned limen_cache_dirty;
+-   uint64_t limen_cache_checkpoint_ns;
++   atomic_uint limen_cache_dirty;
++   atomic_uint_fast64_t limen_cache_checkpoint_ns;
++   struct limen_cache_worker *limen_cache_worker;
+    char limen_cache_path[PATH_MAX];
+ 
+    struct vkr_physical_device *physical_device;
+diff --git a/src/venus/vkr_pipeline.c b/src/venus/vkr_pipeline.c
+--- a/src/venus/vkr_pipeline.c
++++ b/src/venus/vkr_pipeline.c
+@@ -42,6 +42,44 @@
+       } while (written < 0 && errno == EINTR);
+    }
+    return operation;
++}
++
++static pthread_once_t pipeline_timing_once = PTHREAD_ONCE_INIT;
++static bool pipeline_timing_enabled;
++
++static void
++vkr_pipeline_timing_init(void)
++{
++   const char *value = getenv("LIMEN_PIPELINE_TIMING");
++   pipeline_timing_enabled = value && !strcmp(value, "1");
++}
++
++static bool
++vkr_pipeline_timing(void)
++{
++   pthread_once(&pipeline_timing_once, vkr_pipeline_timing_init);
++   return pipeline_timing_enabled;
++}
++
++static void
++vkr_pipeline_timing_record(struct vkr_context *ctx, uint64_t operation,
++                          uint64_t driver_ns, uint64_t read_wait_ns,
++                          uint64_t write_wait_ns, uint64_t checkpoint_ns,
++                          uint64_t dispatch_ns)
++{
++   char line[512];
++   int size = snprintf(line, sizeof(line), "LIMEN_PIPELINE_TIMING:{\"context\":%u,\"worker\":%u,"
++      "\"operation\":%" PRIu64 ",\"driver_ns\":%" PRIu64
++      ",\"cache_read_wait_ns\":%" PRIu64 ",\"cache_write_wait_ns\":%" PRIu64
++      ",\"checkpoint_ns\":%" PRIu64 ",\"dispatch_ns\":%" PRIu64 "}\n",
++      ctx->ctx_id, (unsigned)getpid(), operation, driver_ns, read_wait_ns,
++      write_wait_ns, checkpoint_ns, dispatch_ns);
++   if (size > 0 && size < (int)sizeof(line)) {
++      ssize_t written;
++      do {
++         written = write(STDERR_FILENO, line, size);
++      } while (written < 0 && errno == EINTR);
++   }
+ }
+ 
+ static void
+@@ -126,10 +164,10 @@
+       dev->proc_table.MergePipelineCaches(dev->base.handle.device,
+          dev->limen_cache, 1, &cache->base.handle.pipeline_cache);
+       dev->limen_cache_dirty++;
+-      limen_cache_store(dev);
+    }
+    vkr_pipeline_cache_destroy_and_remove(dispatch->data, args);
+    pthread_rwlock_unlock(&dev->limen_cache_lock);
++   limen_cache_schedule(dev, VK_NULL_HANDLE);
+ }
+ 
+ static void
+@@ -170,6 +208,8 @@
+    struct vkr_context *ctx = dispatch->data;
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct object_array arr;
++   bool timing = vkr_pipeline_timing();
++   uint64_t dispatch_started = timing ? vkr_pipeline_clock() : 0;
+ 
+    if (vkr_graphics_pipeline_init_array(ctx, args, &arr) != VK_SUCCESS) {
+       memset(args->pPipelines, 0, args->createInfoCount * sizeof(*args->pPipelines));
+@@ -182,7 +222,9 @@
+    const bool keep_failed = !(((struct vkr_cs_decoder *)dispatch->decoder)->command_flags & VK_COMMAND_GENERATE_REPLY_BIT_EXT);
+    uint64_t operation = vkr_pipeline_event(ctx, 0, arr.count, true, 0, VK_SUCCESS);
+    struct vkr_pipeline_cache persistent = { .base.handle.pipeline_cache = dev->limen_cache };
++   uint64_t read_started = timing ? vkr_pipeline_clock() : 0;
+    pthread_rwlock_rdlock(&dev->limen_cache_lock);
++   uint64_t read_wait_ns = timing ? vkr_pipeline_clock() - read_started : 0;
+    if (!args->pipelineCache && dev->limen_cache)
+       args->pipelineCache = (VkPipelineCache)&persistent;
+    uint64_t started = vkr_pipeline_clock();
+@@ -190,14 +232,10 @@
+    uint64_t host_ns = vkr_pipeline_clock() - started;
+    pthread_rwlock_unlock(&dev->limen_cache_lock);
+    vkr_pipeline_event(ctx, operation, arr.count, false, host_ns, args->ret);
+-   pthread_rwlock_wrlock(&dev->limen_cache_lock);
+-   if (dev->limen_cache && ++dev->limen_cache_dirty >= 512 &&
+-       limen_cache_checkpoint_due(dev)) {
+-      if (args->pipelineCache && args->pipelineCache != dev->limen_cache)
+-         dev->proc_table.MergePipelineCaches(dev->base.handle.device, dev->limen_cache, 1, &args->pipelineCache);
+-      limen_cache_store(dev);
+-   }
+-   pthread_rwlock_unlock(&dev->limen_cache_lock);
++   uint64_t checkpoint_started = timing ? vkr_pipeline_clock() : 0;
++   atomic_fetch_add_explicit(&dev->limen_cache_dirty, 1, memory_order_relaxed);
++   limen_cache_schedule(dev, args->pipelineCache);
++   uint64_t checkpoint_ns = timing ? vkr_pipeline_clock() - checkpoint_started : 0;
+    if (args->ret != VK_SUCCESS) {
+       for (uint32_t i = 0; i < arr.count; i++) {
+          const struct vkr_object *obj = arr.objects[i];
+@@ -208,6 +246,9 @@
+    }
+ 
+    vkr_pipeline_add_array(ctx, dev, &arr, args->pPipelines, keep_failed);
++   if (timing)
++      vkr_pipeline_timing_record(ctx, operation, host_ns, read_wait_ns, 0,
++                                checkpoint_ns, vkr_pipeline_clock() - dispatch_started);
+ }
+ 
+ static void
+@@ -218,6 +259,8 @@
+    struct vkr_context *ctx = dispatch->data;
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct object_array arr;
++   bool timing = vkr_pipeline_timing();
++   uint64_t dispatch_started = timing ? vkr_pipeline_clock() : 0;
+ 
+    if (vkr_compute_pipeline_init_array(ctx, args, &arr) != VK_SUCCESS) {
+       memset(args->pPipelines, 0, args->createInfoCount * sizeof(*args->pPipelines));
+@@ -230,7 +273,9 @@
+    const bool keep_failed = !(((struct vkr_cs_decoder *)dispatch->decoder)->command_flags & VK_COMMAND_GENERATE_REPLY_BIT_EXT);
+    uint64_t operation = vkr_pipeline_event(ctx, 0, arr.count, true, 0, VK_SUCCESS);
+    struct vkr_pipeline_cache persistent = { .base.handle.pipeline_cache = dev->limen_cache };
++   uint64_t read_started = timing ? vkr_pipeline_clock() : 0;
+    pthread_rwlock_rdlock(&dev->limen_cache_lock);
++   uint64_t read_wait_ns = timing ? vkr_pipeline_clock() - read_started : 0;
+    if (!args->pipelineCache && dev->limen_cache)
+       args->pipelineCache = (VkPipelineCache)&persistent;
+    uint64_t started = vkr_pipeline_clock();
+@@ -238,14 +283,10 @@
+    uint64_t host_ns = vkr_pipeline_clock() - started;
+    pthread_rwlock_unlock(&dev->limen_cache_lock);
+    vkr_pipeline_event(ctx, operation, arr.count, false, host_ns, args->ret);
+-   pthread_rwlock_wrlock(&dev->limen_cache_lock);
+-   if (dev->limen_cache && ++dev->limen_cache_dirty >= 512 &&
+-       limen_cache_checkpoint_due(dev)) {
+-      if (args->pipelineCache && args->pipelineCache != dev->limen_cache)
+-         dev->proc_table.MergePipelineCaches(dev->base.handle.device, dev->limen_cache, 1, &args->pipelineCache);
+-      limen_cache_store(dev);
+-   }
+-   pthread_rwlock_unlock(&dev->limen_cache_lock);
++   uint64_t checkpoint_started = timing ? vkr_pipeline_clock() : 0;
++   atomic_fetch_add_explicit(&dev->limen_cache_dirty, 1, memory_order_relaxed);
++   limen_cache_schedule(dev, args->pipelineCache);
++   uint64_t checkpoint_ns = timing ? vkr_pipeline_clock() - checkpoint_started : 0;
+    if (args->ret != VK_SUCCESS) {
+       for (uint32_t i = 0; i < arr.count; i++) {
+          const struct vkr_object *obj = arr.objects[i];
+@@ -256,6 +297,9 @@
+    }
+ 
+    vkr_pipeline_add_array(ctx, dev, &arr, args->pPipelines, keep_failed);
++   if (timing)
++      vkr_pipeline_timing_record(ctx, operation, host_ns, read_wait_ns, 0,
++                                checkpoint_ns, vkr_pipeline_clock() - dispatch_started);
+ }
+ 
+ static void

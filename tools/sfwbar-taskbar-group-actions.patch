@@ -1,0 +1,83 @@
+From: Limen <limen@local>
+Subject: [PATCH] taskbar: give a grouped launcher a window and a running class
+
+A `group = popup` taskbar resolved its configured actions through
+flow_grid_get_sole_source(), which only answers while a group holds exactly
+one window. With two windows open for one application the launcher had no
+window context at all, so neither the left-click action nor a right-click
+menu ran: clicking the dock icon did nothing.
+
+Resolve the group's window the way a user means it instead: the focused
+window when the group holds the focus, otherwise the group's first window.
+A pin placeholder still launches, and a single-window group behaves as
+before.
+
+The same group button could not express "running" either. A pinned
+application always holds a window - a placeholder with win->pin set while it
+is not running - so the existing `pin` class marks configuration, not state,
+and a theme had no way to draw a running indicator. Set a `running` class
+when the group's window is a real one.
+
+Upstream: LBCrion/sfwbar at a3594e55f47e (2026-10-08), which is still
+upstream head on 2026-10-19. No upstream issue or merge request proposes
+either change; the nearest requests are #445 (tint2-like Toggle/Iconify
+actions) and #475 (tint2-like taskbar styling), both still open and about
+different behaviour.
+
+Assisted-by: LLM
+---
+--- a/src/gui/taskbarpopup.c
++++ b/src/gui/taskbarpopup.c
+@@ -36,6 +36,30 @@
+ 
+   priv = taskbar_popup_get_instance_private(TASKBAR_POPUP(holder));
+   return priv->tgroup;
++}
++
++/* The sole active source only exists while a group holds one window, so a
++ * group with several windows had no window context: its configured actions
++ * never ran and a right-click on the launcher did nothing. Offer the window
++ * the user means: the focused one if this group holds the focus, otherwise
++ * the group's first window. */
++static window_t *taskbar_popup_window ( GtkWidget *tgroup )
++{
++  window_t *win, *first;
++  GList *iter;
++
++  first = NULL;
++  for(iter=flow_grid_children_get(tgroup); iter; iter=g_list_next(iter))
++    if(flow_item_get_active(iter->data) &&
++        (win = flow_item_get_source(iter->data)))
++    {
++      if(wintree_is_focused(win->uid))
++        return win;
++      if(!first)
++        first = win;
++    }
++
++  return first;
+ }
+ 
+ static void taskbar_popup_dimensions_set ( GtkWidget *self )
+@@ -230,6 +254,12 @@
+   css_set_class(priv->button, "focused", !!flow_grid_find_child(
+         priv->tgroup, wintree_from_id(wintree_get_focus())));
+ 
++  /* A pinned launcher holds a placeholder window whenever the application is
++   * not running, so themes had no way to tell a running application from a
++   * pin. Mark the ones with a real window. */
++  win = taskbar_popup_window(priv->tgroup);
++  css_set_class(priv->button, "running", win && !win->pin);
++
+   if(priv->icon)
+     capture_window_image_set_appid(priv->icon, priv->appid);
+ 
+@@ -326,7 +356,7 @@
+ 
+   if(slot==2 && (win = wintree_pin_get(priv->appid)) )
+     exec_launch(win->pin);
+-  else if((win = flow_grid_get_sole_source(priv->tgroup)))
++  else if((win = taskbar_popup_window(priv->tgroup)))
+   {
+     if(!win->pin && (action = base_widget_get_action(priv->shell, slot,
+             base_widget_get_modifiers(self))))

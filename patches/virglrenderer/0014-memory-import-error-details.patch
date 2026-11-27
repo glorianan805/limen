@@ -1,0 +1,27 @@
+Limen local patch: identify rejected Venus external-memory resources.
+Base: a2c0dbada964e2f2fa3cdf26f2fa736b6e32ec0e plus builder patches through 0013.
+Upstream checked 2026-10-02: main aafa9bd234a43c31004ec768ce000b21cf7b99ca;
+SHM import search and !1685 review. Error-only logging makes failed allocations
+visible before asynchronous binds report a missing memory object.
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1685
+
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -34,6 +34,8 @@
+       handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+       break;
+    default:
++      vkr_log("memory resource import rejected: resource=%u fd_type=%d size=%zu",
++              res->res_id, res->fd_type, res->size);
+       return false;
+    }
+ 
+@@ -511,6 +513,8 @@
+    }
+ 
+    if (res->fd_type != VIRGL_RESOURCE_FD_DMABUF) {
++      vkr_log("memory resource properties rejected: resource=%u fd_type=%d size=%zu",
++              res->res_id, res->fd_type, res->size);
+       args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+       return;
+    }

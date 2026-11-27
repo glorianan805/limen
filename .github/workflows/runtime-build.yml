@@ -1,0 +1,154 @@
+name: Linux runtime stages
+on:
+  workflow_call:
+    inputs:
+      input-hash:
+        required: true
+        type: string
+      release-tag:
+        required: true
+        type: string
+permissions:
+  contents: read
+env:
+  EXPECTED_RUNTIME_INPUT_HASH: ${{ inputs.input-hash }}
+  LIMEN_BUILD_JOBS: '2'
+  CARGO_TARGET_DIR: ${{ github.workspace }}/build/cargo-target
+  LIMEN_RUNTIME_MANIFEST_PUBLIC_KEY: ${{ vars.LIMEN_RUNTIME_MANIFEST_PUBLIC_KEY }}
+  LIMEN_RUNTIME_MANIFEST_KEY_ID: ${{ vars.LIMEN_RUNTIME_MANIFEST_KEY_ID }}
+  LIMEN_RELEASE_INPUTS_URL: ${{ vars.LIMEN_RELEASE_INPUTS_URL }}
+  LIMEN_RELEASE_INPUTS_SHA256: ${{ vars.LIMEN_RELEASE_INPUTS_SHA256 }}
+jobs:
+  components:
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        component: [kernel, mesa, fex, proton, neptune, tools, prewarm, initrd, filesystem, x86-rootfs]
+    runs-on: ${{ matrix.component == 'x86-rootfs' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Prepare ephemeral runner
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          sudo docker system prune --all --force --volumes
+          df -h .
+          sudo apt-get update
+          sudo apt-get install -y zstd libarchive-tools llvm-15 rsync cpio p7zip-full e2fsprogs uuid-dev libblkid-dev
+          sudo ln -sf /usr/bin/make /usr/local/bin/gmake
+      - name: Identify pinned component inputs
+        id: identity
+        env:
+          COMPONENT: ${{ matrix.component }}
+        run: |
+          python3 tools/github_build.py check-inputs
+          echo "key=$(python3 tools/github_build.py component-key --component "$COMPONENT")" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        id: cache
+        with:
+          path: build/github/component.tar.gz
+          key: runtime-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.component }}-${{ steps.identity.outputs.key }}
+      - name: Build one component on its native architecture
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          COMPONENT: ${{ matrix.component }}
+        run: |
+          if test "$COMPONENT" = initrd; then
+            python3 tools/github_release.py prepare-inputs
+          else
+            python3 tools/github_build.py build --component "$COMPONENT"
+          fi
+          python3 tools/github_build.py pack --component "$COMPONENT" --path build/github/component.tar.gz
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: build/github/component.tar.gz
+          key: runtime-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.component }}-${{ steps.identity.outputs.key }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: component-${{ matrix.component }}
+          path: build/github/component.tar.gz
+          compression-level: 0
+          retention-days: 2
+          if-no-files-found: error
+  assemble:
+    needs: components
+    environment: release
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      RELEASE_TAG: ${{ inputs.release-tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Prepare ephemeral runner
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          sudo docker system prune --all --force --volumes
+          sudo apt-get update
+          sudo apt-get install -y zstd libarchive-tools e2fsprogs
+          df -h .
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: component-*
+          path: build/github/downloads
+      - name: Verify component archives and prepare public trust
+        run: |
+          python3 tools/github_build.py check-inputs
+          find build/github/downloads -name component.tar.gz -exec python3 tools/github_build.py unpack --path {} \;
+          python3 tools/github_build.py verify-components
+          python3 tools/github_release.py prepare-inputs
+          printf '%s\n' "$LIMEN_RUNTIME_MANIFEST_PUBLIC_KEY" > "$RUNNER_TEMP/runtime-public-key"
+          echo "LIMEN_RUNTIME_MANIFEST_PUBLIC_KEY_PATH=$RUNNER_TEMP/runtime-public-key" >> "$GITHUB_ENV"
+      - name: Assemble and sign the native ARM64 guest
+        env:
+          LIMEN_RUNTIME_MANIFEST_SIGNING_KEY: ${{ secrets.LIMEN_RUNTIME_MANIFEST_SIGNING_KEY }}
+        run: |
+          export LIMEN_RUNTIME_OUTPUT_ROOT="$GITHUB_WORKSPACE/build/github/assembled"
+          export LIMEN_RUNTIME_GUEST_VARIANT=mesa-26.2-stable
+          export LIMEN_RUNTIME_DESKTOP_ZINK=1 LIMEN_RUNTIME_LABWC_CURSOR_DISABLE_FIX=1
+          export LIMEN_RUNTIME_COMPONENTS_PREPARED=1
+          export LIMEN_RUNTIME_PREWARM_ROOT="$GITHUB_WORKSPACE/build/runtime/prewarm"
+          export LIMEN_RUNTIME_X86_ROOTFS_TAR="$GITHUB_WORKSPACE/build/runtime/x86-rootfs/rootfs.tar"
+          export LIMEN_RUNTIME_X86_PACKAGES="$GITHUB_WORKSPACE/build/runtime/x86-rootfs/packages.lock"
+          export LIMEN_E2FSPROGS_PREFIX="$GITHUB_WORKSPACE/build/runtime/ext4-tools"
+          scripts/build-guest-control
+          scripts/build-zstd-host
+          export PATH="$GITHUB_WORKSPACE/build/runtime/zstd-host/bin:$PATH"
+          scripts/build-runtime-guest
+          export LIMEN_GUEST_SEED="$LIMEN_RUNTIME_OUTPUT_ROOT/guest/runtime-root.ext4"
+          export LIMEN_INITRD_NOTICES="$GITHUB_WORKSPACE/build/github/release-inputs/initrd-notices"
+          scripts/build-runtime-package "$GITHUB_WORKSPACE/build/github/runtime.tar.zst"
+          python3 tools/stage_github_runtime.py --package build/github/runtime.tar.zst \
+            --output build/github/runtime --repository "$GITHUB_REPOSITORY" \
+            --tag "$RELEASE_TAG" --version "$(cat config/runtime-version)"
+          cp "$LIMEN_RUNTIME_OUTPUT_ROOT/runtime/LimenRuntime-symbols.tar.zst" \
+            "build/github/runtime/LimenRuntime-$(cat config/runtime-version)-symbols.tar.zst"
+          mkdir build/github/guest-notices
+          "$LIMEN_E2FSPROGS_PREFIX/sbin/debugfs" -R \
+            "rdump /usr/local/share/limen/third-party $GITHUB_WORKSPACE/build/github/guest-notices" "$LIMEN_GUEST_SEED"
+          "$LIMEN_E2FSPROGS_PREFIX/sbin/debugfs" -R \
+            "dump /usr/local/share/limen/third-party/inventory.json $GITHUB_WORKSPACE/build/github/runtime/guest-notices.json" "$LIMEN_GUEST_SEED"
+          tar -C build/github/guest-notices -czf build/github/runtime/guest-notices.tar.gz .
+          python3 tools/github_release.py runtime-receipt build/github/runtime
+          mv build/github/runtime.tar.zst build/github/runtime/runtime.tar.zst
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: build/github/runtime/runtime.tar.zst
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: runtime
+          path: build/github/runtime/
+          compression-level: 0
+          retention-days: 2
+          if-no-files-found: error

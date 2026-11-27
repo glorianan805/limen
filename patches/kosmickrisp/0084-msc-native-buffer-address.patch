@@ -1,0 +1,851 @@
+From: Limen local development
+Subject: [PATCH] kk, dxil: preserve native buffer addresses through submission directories
+
+Private experimental patch, not for publication. Applies after 0082 and 0083.
+
+Resolve real Vulkan GPU addresses through a submission-owned immutable directory
+of actual BDA-enabled buffer ranges. Translate accesses to public SM6.6 bindless
+raw-buffer operations, preserving non-uniform resource selection, memory-model
+lowering, volatile/coherent access and atomics. Do not reinterpret native pointer
+bits as Dozen descriptor indices. Directory generations, overlapping aliases and
+chunk bounds retain Vulkan address and lifetime semantics.
+
+Remove the declaration-only PhysicalStorageBuffer, VulkanMemoryModel and Layer
+exclusions. Cache ABI changes invalidate prior deterministic negative records.
+Qualification remains pending; compiler creation is not an output pass.
+
+Upstream checked 2026-10-21: Mesa 33bec4b8899759b83ecea265f79b63c51f87478e.
+Reviewed merged Dozen BDA work !28028 and current DXIL build work !42577,
+including available discussion. Current Dozen uses its own descriptor-index
+address ABI and cannot consume KosmicKrisp native Metal GPU addresses directly.
+The public DXIL legality table disallows IntToPtr/PtrToInt; the exploratory
+public-converter acceptance of those instructions is not used here.
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/28028
+https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/42577
+https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html
+https://github.com/microsoft/DirectXShaderCompiler/blob/main/utils/hct/hctdb.py
+https://developer.apple.com/metal/shader-converter/
+
+Generated-by: LLM
+Assisted-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_buffer.c b/src/kosmickrisp/vulkan/kk_buffer.c
+--- a/src/kosmickrisp/vulkan/kk_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_buffer.c
+@@ -11,6 +11,7 @@
+ #include "kk_entrypoints.h"
+ #include "kk_physical_device.h"
+ #include "kk_sparse.h"
++#include "kk_msc.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ 
+@@ -70,6 +71,7 @@
+       kk_device_add_allocation_to_residency_set(dev, buffer->metal.handle);
+    }
+ 
++   kk_msc_register_buffer(dev, buffer);
+    *pBuffer = kk_buffer_to_handle(buffer);
+ 
+    return VK_SUCCESS;
+@@ -85,6 +87,7 @@
+    if (!buffer)
+       return;
+ 
++   kk_msc_unregister_buffer(dev, buffer);
+    if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
+       kk_device_remove_allocation_from_residency_set(dev, buffer->metal.handle);
+       kk_buffer_sparse_finish(dev, buffer);
+@@ -198,8 +201,14 @@
+    VK_FROM_HANDLE(kk_buffer, buffer, info->buffer);
+ 
+    if (mem->bo->mtl_handle) {
++      /* Keep aligned raw-word accesses inside the actual Metal view while
++       * retaining the original Vulkan size for every logical range check. */
++      uint64_t length = buffer->vk.size;
++      if (buffer->vk.usage & (VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT |
++                              VK_BUFFER_USAGE_2_VERTEX_BUFFER_BIT))
++         length = ALIGN_POT(length, 4);
+       buffer->metal.handle = mtl_new_buffer_with_length(
+-         mem->bo->mtl_handle, buffer->vk.size, info->memoryOffset);
++         mem->bo->mtl_handle, length, info->memoryOffset);
+       buffer->metal.offset = 0u;
+    } else {
+       /* If the memory is not heap backed, for example if we imported a host
+@@ -217,6 +226,7 @@
+    /* We need Metal to give us a CPU mapping so it correctly captures the
+     * data in the GPU debugger... */
+    mtl_get_contents(buffer->metal.handle);
++   kk_msc_register_buffer(dev, buffer);
+ 
+    return VK_SUCCESS;
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_buffer.h b/src/kosmickrisp/vulkan/kk_buffer.h
+--- a/src/kosmickrisp/vulkan/kk_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_buffer.h
+@@ -14,6 +14,7 @@
+ #include "kosmickrisp/bridge/mtl_types.h"
+ 
+ #include "vk_buffer.h"
++#include "util/list.h"
+ 
+ struct kk_buffer {
+    struct vk_buffer vk;
+@@ -27,6 +28,8 @@
+ 
+    /* Sparse buffers: page mappings for texel buffer views (kk_sparse.c) */
+    struct kk_sparse_buffer *sparse;
++   struct list_head msc_address_link;
++   bool msc_address_registered;
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(kk_buffer, vk.base, VkBuffer,
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -105,6 +105,7 @@
+    kk_cmd_release_resources(cmd);
+    util_dynarray_fini(&cmd->large_bos);
+    util_dynarray_fini(&cmd->msc_allocations);
++   util_dynarray_fini(&cmd->msc_address_roots);
+    util_dynarray_fini(&cmd->transient_allocations);
+    util_dynarray_fini(&cmd->post_render_writes);
+    util_dynarray_fini(&cmd->post_render_adds);
+@@ -159,6 +160,7 @@
+ 
+    cmd->large_bos = UTIL_DYNARRAY_INIT;
+    cmd->msc_allocations = UTIL_DYNARRAY_INIT;
++   cmd->msc_address_roots = UTIL_DYNARRAY_INIT;
+    cmd->transient_allocations = UTIL_DYNARRAY_INIT;
+ 
+    cmd->vk.dynamic_graphics_state.vi = &cmd->state.gfx._dynamic_vi;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -318,6 +318,8 @@
+    /* Owned large BOs */
+    struct util_dynarray large_bos;
+    struct util_dynarray msc_allocations;
++   struct util_dynarray msc_address_roots;
++   struct msc_address_snapshot *msc_address_snapshot;
+    void *msc_vertex_snapshot;
+ 
+    /*
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -441,6 +441,10 @@
+    return VK_SUCCESS;
+ 
+ fail_sampler_heap:
++   if (dev->has_queue) {
++      kk_queue_finish(dev, &dev->queue);
++      dev->has_queue = false;
++   }
+    kk_msc_device_finish(dev);
+    kk_destroy_sampler_heap(dev, &dev->samplers);
+ fail_query_table:
+@@ -482,6 +486,10 @@
+    /* Meta first since it may destroy Vulkan objects */
+    kk_device_finish_meta(dev);
+    kk_device_finish_lib(dev);
++   if (dev->has_queue) {
++      kk_queue_finish(dev, &dev->queue);
++      dev->has_queue = false;
++   }
+    kk_msc_device_finish(dev);
+    kk_oq_heap_finish(dev, &dev->occlusion_queries);
+    kk_destroy_sampler_heap(dev, &dev->samplers);
+@@ -489,11 +497,6 @@
+    /* Geometry heap */
+    if (dev->heap)
+       kk_destroy_bo(dev, dev->heap);
+-
+-   if (dev->has_queue) {
+-      kk_queue_finish(dev, &dev->queue);
+-      dev->has_queue = false;
+-   }
+ 
+    /* Release the residency set last once all BOs are released. */
+    mtl_release(dev->residency_set.handle);
+diff --git a/src/kosmickrisp/vulkan/kk_msc.m b/src/kosmickrisp/vulkan/kk_msc.m
+--- a/src/kosmickrisp/vulkan/kk_msc.m
++++ b/src/kosmickrisp/vulkan/kk_msc.m
+@@ -33,6 +33,8 @@
+ #define MSC_SAMPLER_OFFSET (MSC_SLOTS * sizeof(struct kk_msc_entry))
+ struct msc_allocation { uint32_t base, count; };
+ #include "kk_msc_vertex.h"
++#include "kk_msc_address_runtime.h"
++#include "kk_msc_address_nir.h"
+ #define MSC_API(X) \
+  X(IRCompilerCreate) X(IRCompilerDestroy) X(IRCompilerSetMinimumGPUFamily) X(IRCompilerSetCompatibilityFlags) \
+  X(IRCompilerSetEntryPointName) X(IRObjectCreateFromDXIL) X(IRObjectDestroy) \
+@@ -171,7 +173,7 @@
+    id<MTLDevice> metal = (id<MTLDevice>)dev->mtl_handle;
+    struct blob b;
+    blob_init(&b);
+-   const char abi[] = "limen-msc-cache-v2-sm66-val18-root32-runtime256-metal3-bounds-minlod-bias-naninf-pullv1";
++   const char abi[] = "limen-msc-cache-v3-sm66-val18-root32-runtime256-metal3-bounds-minlod-bias-naninf-pullv1-bdav1";
+    blob_write_bytes(&b, abi, sizeof(abi));
+    blob_write_bytes(&b, pdev->vk.properties.pipelineCacheUUID, VK_UUID_SIZE);
+    blob_write_bytes(&b, pdev->vk.properties.deviceUUID, VK_UUID_SIZE);
+@@ -450,6 +452,7 @@
+    memset(msc->heap->cpu, 0, msc->heap->size_B);
+    simple_mtx_init(&msc->lock, mtx_plain);
+    util_vma_heap_init(&msc->slots, 1, MSC_SLOTS - 1);
++   list_inithead(&msc->address_buffers);
+    dev->msc = msc;
+    @autoreleasepool { msc->cache = [[KKMSCCache alloc] initWithDevice:dev]; }
+    return VK_SUCCESS;
+@@ -460,11 +463,13 @@
+ {
+    if (!dev->msc) return;
+    [(KKMSCCache *)dev->msc->cache release];
++   msc_address_unref_locked(dev, dev->msc->address_snapshot);
+    kk_destroy_bo(dev, dev->msc->heap);
+    kk_destroy_bo(dev, dev->msc->null_table);
+    util_vma_heap_finish(&dev->msc->slots);
+    simple_mtx_destroy(&dev->msc->lock);
+    free(dev->msc);
++   dev->msc = NULL;
+ }
+ 
+ void
+@@ -481,6 +486,7 @@
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+    if (!dev->msc) return;
+    simple_mtx_lock(&dev->msc->lock);
++   msc_address_release_cmd_locked(dev, cmd);
+    util_dynarray_foreach(&cmd->msc_allocations, struct msc_allocation, a)
+       util_vma_heap_free(&dev->msc->slots, a->base, a->count);
+    simple_mtx_unlock(&dev->msc->lock);
+@@ -1029,11 +1035,6 @@
+    nir_shader_compiler_options opts;
+    dxil_get_nir_compiler_options(&opts, SHADER_MODEL_6_6, 16 | 32 | 64, 16 | 32 | 64);
+    nir->options = &opts;
+-   *reason = "physical buffer address or Vulkan memory model";
+-   if (nir->info.limen_msc_unsupported) {
+-      *rejection = KK_MSC_CACHE_REJECT_ADDRESS;
+-      goto done;
+-   }
+    KKMSCCache *cache = dev->msc->cache;
+    uint8_t dxil_key[32];
+    if (key) {
+@@ -1060,6 +1061,7 @@
+    struct dxil_spirv_metadata metadata = {0};
+    dxil_spirv_nir_prep(nir);
+    msc_lower_vertex_inputs(nir);
++   msc_lower_buffer_addresses(nir);
+    if (info->stage == MESA_SHADER_COMPUTE)
+       NIR_PASS(_, nir, nir_lower_system_values);
+    if (info->stage == MESA_SHADER_COMPUTE &&
+@@ -1113,6 +1115,7 @@
+    const struct nir_to_dxil_options options = {
+       .environment = DXIL_ENVIRONMENT_VULKAN, .shader_model_max = SHADER_MODEL_6_6,
+       .validator_version_max = DXIL_VALIDATOR_1_8,
++      .bindless_buffers_are_coherent = true,
+    };
+    struct dxil_logger logger = {.log = msc_log};
+    *reason = "NIR to DXIL failed";
+@@ -1474,6 +1477,7 @@
+    memcpy(runtime + 4, desc->root.cs.base_group, sizeof(desc->root.cs.base_group));
+    msc_set_counts(shader, desc, runtime);
+    struct kk_ptr rt = kk_pool_upload(cmd, runtime, sizeof(runtime), 16);
++   msc_address_track_runtime(cmd, rt);
+    if (!top.gpu || !push.gpu || !rt.gpu) return;
+    memset(top.cpu, 0, MAX2(shader->msc.top_size, 8));
+    for (uint32_t i = 0; i < shader->msc.resource_count; i++) {
+@@ -1527,6 +1531,7 @@
+    msc_set_counts(shader, desc, runtime);
+    if (!msc_vertex_metadata(cmd, shader, &runtime[MSC_VERTEX_RUNTIME_WORD])) return;
+    struct kk_ptr rt = kk_pool_upload(cmd, runtime, sizeof(runtime), 16);
++   msc_address_track_runtime(cmd, rt);
+    uint16_t index_type = indexed ? (index_size == 2 ? 1 : 2) : 0;
+    struct kk_ptr draw_info = kk_pool_upload(cmd, &index_type, sizeof(index_type), 16);
+    if (!top.gpu || !push.gpu || !rt.gpu || !draw_info.gpu) return;
+diff --git a/src/kosmickrisp/vulkan/kk_msc.h b/src/kosmickrisp/vulkan/kk_msc.h
+--- a/src/kosmickrisp/vulkan/kk_msc.h
++++ b/src/kosmickrisp/vulkan/kk_msc.h
+@@ -5,6 +5,7 @@
+ #include "kk_bo.h"
+ #include "util/vma.h"
+ #include "util/simple_mtx.h"
++#include "util/list.h"
+ #include "vk_shader.h"
+ 
+ struct kk_device;
+@@ -13,12 +14,17 @@
+ struct kk_descriptor_set;
+ struct kk_graphics_state;
+ struct kk_buffer_view;
++struct kk_buffer;
++struct msc_address_snapshot;
+ struct kk_msc_device {
+    void *cache;
+    struct kk_bo *heap;
+    struct kk_bo *null_table;
+    struct util_vma_heap slots;
+    simple_mtx_t lock;
++   struct list_head address_buffers;
++   uint64_t address_generation;
++   struct msc_address_snapshot *address_snapshot;
+ };
+ struct kk_msc_entry { uint64_t address, texture, metadata; };
+ struct kk_msc_binding { uint32_t base; };
+@@ -39,6 +45,9 @@
+ void kk_msc_device_finish(struct kk_device *dev);
+ void kk_msc_enable_attribute_strides(void *descriptor);
+ void kk_msc_release_cmd(struct kk_cmd_buffer *cmd);
++void kk_msc_register_buffer(struct kk_device *dev, struct kk_buffer *buffer);
++void kk_msc_unregister_buffer(struct kk_device *dev, struct kk_buffer *buffer);
++VkResult kk_msc_prepare_address_snapshot(struct kk_cmd_buffer *cmd);
+ VkResult kk_msc_set_init(struct kk_device *dev, struct kk_descriptor_set *set,
+                          uint32_t variable_count);
+ void kk_msc_set_finish(struct kk_device *dev, struct kk_descriptor_set *set);
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -13,6 +13,7 @@
+ #include "kk_physical_device.h"
+ #include "kk_sparse.h"
+ #include "kk_sync.h"
++#include "kk_msc.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ #include "kosmickrisp/bridge/vk_to_mtl_map.h"
+@@ -147,6 +148,10 @@
+       goto release;
+ 
+    if (!kk_cmd_buffer_has_work(rerecord))
++      goto release;
++
++   result = kk_msc_prepare_address_snapshot(rerecord);
++   if (result != VK_SUCCESS)
+       goto release;
+ 
+    struct kk_commit_data *commit = vk_alloc(&dev->vk.alloc, sizeof(*commit), 8,
+@@ -193,6 +198,15 @@
+        * the dependency, so never enqueue them for Vulkan semaphores. */
+       assert(mtl_shared_event_get_signaled_value(sync->mtl_handle) >=
+              wait->wait_value);
++   }
++
++   for (uint32_t i = 0; i < submit->command_buffer_count; ++i) {
++      struct kk_cmd_buffer *cmd = container_of(submit->command_buffers[i],
++         struct kk_cmd_buffer, vk);
++      if (!cmd->submitted && kk_cmd_buffer_has_work(cmd)) {
++         VkResult result = kk_msc_prepare_address_snapshot(cmd);
++         if (result != VK_SUCCESS) return result;
++      }
+    }
+ 
+    /* Ensure any changes to residency are propagated before we submit any
+diff --git a/src/kosmickrisp/vulkan/kk_msc_address_runtime.h b/src/kosmickrisp/vulkan/kk_msc_address_runtime.h
+new file mode 100644
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_msc_address_runtime.h
+@@ -0,0 +1,204 @@
++/* SPDX-License-Identifier: MIT */
++
++#ifndef KK_MSC_ADDRESS_RUNTIME_H
++#define KK_MSC_ADDRESS_RUNTIME_H
++
++/* Addresses are native Metal GPU addresses, never Dozen heap-index encodings.
++ * Sorted intervals and prefix_end preserve enclosing ranges across aliases.
++ * Chunk overlap covers the maximum lowered access; logical ends stay exact. */
++#define MSC_ADDRESS_RUNTIME_WORD 29
++#define MSC_ADDRESS_CHUNK_SIZE (UINT64_C(1) << 31)
++#define MSC_ADDRESS_CHUNK_OVERLAP 256u
++#define MSC_ADDRESS_RECORD_OFFSET 256u
++
++struct msc_address_record {
++   uint64_t base, end, prefix_end;
++   uint32_t heap_index, reserved;
++};
++static_assert(sizeof(struct msc_address_record) == 32, "address directory ABI");
++
++struct msc_address_snapshot {
++   struct kk_bo *bo;
++   uint64_t generation;
++   uint32_t references, heap_base, heap_count;
++};
++
++void
++kk_msc_register_buffer(struct kk_device *dev, struct kk_buffer *buffer)
++{
++   if (!dev->msc ||
++       !(buffer->vk.usage & VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT) ||
++       !buffer->vk.device_address)
++      return;
++   simple_mtx_lock(&dev->msc->lock);
++   if (!buffer->msc_address_registered) {
++      list_addtail(&buffer->msc_address_link, &dev->msc->address_buffers);
++      buffer->msc_address_registered = true;
++   }
++   ++dev->msc->address_generation;
++   simple_mtx_unlock(&dev->msc->lock);
++}
++
++void
++kk_msc_unregister_buffer(struct kk_device *dev, struct kk_buffer *buffer)
++{
++   if (!dev->msc || !buffer->msc_address_registered)
++      return;
++   simple_mtx_lock(&dev->msc->lock);
++   list_del(&buffer->msc_address_link);
++   buffer->msc_address_registered = false;
++   ++dev->msc->address_generation;
++   simple_mtx_unlock(&dev->msc->lock);
++}
++
++static int
++msc_address_compare(const void *a_, const void *b_)
++{
++   const struct msc_address_record *a = a_, *b = b_;
++   if (a->base != b->base) return a->base < b->base ? -1 : 1;
++   if (a->end != b->end) return a->end < b->end ? -1 : 1;
++   return 0;
++}
++
++/* Caller holds the MSC lock. Commands retain snapshots through completion or
++ * reset; the device also retains the current generation for reuse. */
++static void
++msc_address_unref_locked(struct kk_device *dev,
++                          struct msc_address_snapshot *snapshot)
++{
++   if (!snapshot || --snapshot->references)
++      return;
++   util_vma_heap_free(&dev->msc->slots, snapshot->heap_base, snapshot->heap_count);
++   kk_destroy_bo(dev, snapshot->bo);
++   free(snapshot);
++}
++
++static VkResult
++msc_address_build_locked(struct kk_device *dev,
++                           struct msc_address_snapshot **out)
++{
++   uint64_t count = 0;
++   list_for_each_entry(struct kk_buffer, buffer, &dev->msc->address_buffers,
++                       msc_address_link) {
++      if (buffer->vk.device_address > UINT64_MAX - buffer->vk.size)
++         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++      count += DIV_ROUND_UP(buffer->vk.size, MSC_ADDRESS_CHUNK_SIZE);
++      if (count > MSC_SLOTS - 3)
++         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
++   uint64_t bytes = MSC_ADDRESS_RECORD_OFFSET +
++                    count * sizeof(struct msc_address_record);
++   struct msc_address_snapshot *snapshot = calloc(1, sizeof(*snapshot));
++   if (!snapshot) return VK_ERROR_OUT_OF_HOST_MEMORY;
++   snapshot->heap_count = (uint32_t)count + 2;
++   snapshot->heap_base =
++      util_vma_heap_alloc(&dev->msc->slots, snapshot->heap_count, 1);
++   if (!snapshot->heap_base) {
++      free(snapshot);
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
++   VkResult result = kk_alloc_bo(dev, NULL, bytes, 64, &snapshot->bo);
++   if (result != VK_SUCCESS) {
++      util_vma_heap_free(&dev->msc->slots, snapshot->heap_base,
++                         snapshot->heap_count);
++      free(snapshot);
++      return result;
++   }
++   memset(snapshot->bo->cpu, 0, bytes);
++   uint32_t *header = snapshot->bo->cpu;
++   header[0] = count;
++   header[1] = snapshot->heap_base + 1;
++   struct msc_address_record *records =
++      (void *)((uint8_t *)snapshot->bo->cpu + MSC_ADDRESS_RECORD_OFFSET);
++   unsigned n = 0;
++   list_for_each_entry(struct kk_buffer, buffer, &dev->msc->address_buffers,
++                       msc_address_link) {
++      for (uint64_t offset = 0; offset < buffer->vk.size;
++           offset += MSC_ADDRESS_CHUNK_SIZE) {
++         uint64_t length = MIN2(buffer->vk.size - offset,
++            MSC_ADDRESS_CHUNK_SIZE + MSC_ADDRESS_CHUNK_OVERLAP);
++         records[n++] = (struct msc_address_record) {
++            .base = buffer->vk.device_address + offset,
++            .end = buffer->vk.device_address + offset + length,
++         };
++      }
++   }
++   qsort(records, count, sizeof(*records), msc_address_compare);
++   struct kk_msc_entry *heap = dev->msc->heap->cpu;
++   heap[snapshot->heap_base] = (struct kk_msc_entry) {
++      .address = snapshot->bo->gpu, .metadata = MSC_ADDRESS_RECORD_OFFSET,
++   };
++   heap[snapshot->heap_base + 1] = (struct kk_msc_entry) {
++      .address = snapshot->bo->gpu, .metadata = bytes,
++   };
++   uint64_t prefix_end = 0;
++   for (unsigned i = 0; i < count; i++) {
++      records[i].prefix_end = prefix_end = MAX2(prefix_end, records[i].end);
++      records[i].heap_index = snapshot->heap_base + 2 + i;
++      heap[records[i].heap_index] = (struct kk_msc_entry) {
++         .address = records[i].base,
++         /* Aligned word accesses may include padding. Heap-backed BDA and
++          * vertex Metal views are explicitly rounded up; imported/sparse
++          * backing already covers aligned Vulkan memory requirements. */
++         .metadata = ALIGN_POT(records[i].end - records[i].base, 4),
++      };
++   }
++   snapshot->references = 1; /* Device's current-generation reference. */
++   snapshot->generation = dev->msc->address_generation;
++   *out = snapshot;
++   if (debug_get_bool_option("LIMEN_KK_MSC_ADDRESS_LOG", false))
++      fprintf(stderr, "LIMEN_KK_MSC_ADDRESS snapshot=new generation=%llu entries=%llu bytes=%llu\n",
++         (unsigned long long)snapshot->generation, (unsigned long long)count,
++         (unsigned long long)bytes);
++   return VK_SUCCESS;
++}
++
++/* Called after assisted waits and before residency/commit. Repeated submits
++ * use private rerecorded commands, so no pending root is modified. KK exposes
++ * one real queue; common runtime serializes all emulated queue aliases. */
++VkResult
++kk_msc_prepare_address_snapshot(struct kk_cmd_buffer *cmd)
++{
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   if (!dev->msc || !cmd->msc_address_roots.size)
++      return VK_SUCCESS;
++   simple_mtx_lock(&dev->msc->lock);
++   struct msc_address_snapshot *snapshot = dev->msc->address_snapshot;
++   if (!snapshot || snapshot->generation != dev->msc->address_generation) {
++      VkResult result = msc_address_build_locked(dev, &snapshot);
++      if (result != VK_SUCCESS) {
++         simple_mtx_unlock(&dev->msc->lock);
++         return result;
++      }
++      msc_address_unref_locked(dev, dev->msc->address_snapshot);
++      dev->msc->address_snapshot = snapshot;
++   }
++   if (cmd->msc_address_snapshot != snapshot) {
++      ++snapshot->references;
++      msc_address_unref_locked(dev, cmd->msc_address_snapshot);
++      cmd->msc_address_snapshot = snapshot;
++   }
++   util_dynarray_foreach(&cmd->msc_address_roots, uint32_t *, word)
++      **word = snapshot->heap_base;
++   simple_mtx_unlock(&dev->msc->lock);
++   return VK_SUCCESS;
++}
++
++static void
++msc_address_release_cmd_locked(struct kk_device *dev,
++                                struct kk_cmd_buffer *cmd)
++{
++   msc_address_unref_locked(dev, cmd->msc_address_snapshot);
++   cmd->msc_address_snapshot = NULL;
++   util_dynarray_clear(&cmd->msc_address_roots);
++}
++
++static void
++msc_address_track_runtime(struct kk_cmd_buffer *cmd, struct kk_ptr runtime)
++{
++   if (runtime.cpu) {
++      uint32_t *word = (uint32_t *)runtime.cpu + MSC_ADDRESS_RUNTIME_WORD;
++      util_dynarray_append(&cmd->msc_address_roots, word);
++   }
++}
++#endif
+diff --git a/src/kosmickrisp/vulkan/kk_msc_address_nir.h b/src/kosmickrisp/vulkan/kk_msc_address_nir.h
+new file mode 100644
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_msc_address_nir.h
+@@ -0,0 +1,206 @@
++/* SPDX-License-Identifier: MIT */
++
++#ifndef KK_MSC_ADDRESS_NIR_H
++#define KK_MSC_ADDRESS_NIR_H
++
++static nir_def *
++msc_address_heap_descriptor(nir_builder *b, nir_def *index,
++                             nir_descriptor_type type)
++{
++   nir_def *descriptor = nir_load_vulkan_descriptor(b, 2, 32,
++      nir_vec2(b, index, nir_imm_int(b, 0)), .desc_type = type);
++   return nir_channel(b, descriptor, 0);
++}
++
++static nir_def *
++msc_address_record_load(nir_builder *b, nir_def *directory,
++                         nir_def *index, unsigned field)
++{
++   return nir_load_ssbo(b, 4, 32, directory,
++      nir_iadd_imm(b, nir_imul_imm(b, index, sizeof(struct msc_address_record)),
++         MSC_ADDRESS_RECORD_OFFSET + field),
++      .align_mul = 16, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
++}
++
++static nir_def *
++msc_address_u64(nir_builder *b, nir_def *words, unsigned component)
++{
++   return nir_pack_64_2x32_split(b, nir_channel(b, words, component),
++      nir_channel(b, words, component + 1));
++}
++
++static nir_def *
++msc_address_lookup(nir_builder *b, nir_def *address, unsigned bytes,
++                     nir_def **offset)
++{
++   nir_def *runtime_index = nir_vulkan_resource_index(b, 2, 32,
++      nir_imm_int(b, 0), .desc_set = 31, .binding = 0,
++      .desc_type = nir_descriptor_type_uniform_buffer);
++   nir_def *runtime = nir_load_vulkan_descriptor(b, 2, 32, runtime_index,
++      .desc_type = nir_descriptor_type_uniform_buffer);
++   nir_def *root_index = nir_load_ubo(b, 1, 32, nir_channel(b, runtime, 0),
++      nir_imm_int(b, MSC_ADDRESS_RUNTIME_WORD * 4), .align_mul = 4,
++      .range_base = MSC_ADDRESS_RUNTIME_WORD * 4, .range = 4);
++   nir_def *root = msc_address_heap_descriptor(b, root_index,
++      nir_descriptor_type_uniform_buffer);
++   nir_def *header = nir_load_ubo(b, 2, 32, root, nir_imm_int(b, 0),
++      .align_mul = 8, .range = 8);
++   nir_def *directory = msc_address_heap_descriptor(b,
++      nir_channel(b, header, 1), nir_descriptor_type_storage_buffer);
++   nir_variable *lo = nir_local_variable_create(b->impl, glsl_uint_type(), "bda_lo");
++   nir_variable *hi = nir_local_variable_create(b->impl, glsl_uint_type(), "bda_hi");
++   nir_variable *result = nir_local_variable_create(b->impl, glsl_uint_type(), "bda_heap");
++   nir_variable *result_offset = nir_local_variable_create(b->impl, glsl_uint_type(), "bda_offset");
++   nir_store_var(b, lo, nir_imm_int(b, 0), 1);
++   nir_store_var(b, hi, nir_channel(b, header, 0), 1);
++   nir_store_var(b, result, nir_imm_int(b, 0), 1);
++   nir_store_var(b, result_offset, nir_imm_int(b, 0), 1);
++   nir_push_loop(b);
++   nir_def *low = nir_load_var(b, lo), *high = nir_load_var(b, hi);
++   nir_push_if(b, nir_uge(b, low, high));
++   nir_jump(b, nir_jump_break);
++   nir_pop_if(b, NULL);
++   nir_def *mid = nir_iadd(b, low, nir_ushr_imm(b, nir_isub(b, high, low), 1));
++   nir_def *record = msc_address_record_load(b, directory, mid, 0);
++   nir_push_if(b, nir_uge(b, address, msc_address_u64(b, record, 0)));
++   nir_store_var(b, lo, nir_iadd_imm(b, mid, 1), 1);
++   nir_push_else(b, NULL);
++   nir_store_var(b, hi, mid, 1);
++   nir_pop_if(b, NULL);
++   nir_pop_loop(b, NULL);
++
++   nir_def *needed_end = nir_iadd_imm(b, address, bytes);
++   nir_push_loop(b);
++   nir_def *upper = nir_load_var(b, lo);
++   nir_push_if(b, nir_ieq_imm(b, upper, 0));
++   nir_jump(b, nir_jump_break);
++   nir_pop_if(b, NULL);
++   nir_def *index = nir_iadd_imm(b, upper, -1);
++   nir_def *tail = msc_address_record_load(b, directory, index, 16);
++   nir_push_if(b, nir_ult(b, msc_address_u64(b, tail, 0), needed_end));
++   nir_jump(b, nir_jump_break);
++   nir_pop_if(b, NULL);
++   record = msc_address_record_load(b, directory, index, 0);
++   nir_def *base = msc_address_u64(b, record, 0);
++   nir_def *end = msc_address_u64(b, record, 2);
++   nir_def *fits = nir_iand(b, nir_uge(b, address, base),
++      nir_iand(b, nir_uge(b, end, needed_end), nir_uge(b, needed_end, address)));
++   nir_push_if(b, fits);
++   nir_store_var(b, result, nir_channel(b, tail, 2), 1);
++   nir_store_var(b, result_offset, nir_u2u32(b, nir_isub(b, address, base)), 1);
++   nir_jump(b, nir_jump_break);
++   nir_pop_if(b, NULL);
++   nir_store_var(b, lo, index, 1);
++   nir_pop_loop(b, NULL);
++   *offset = nir_load_var(b, result_offset);
++   return msc_address_heap_descriptor(b, nir_load_var(b, result),
++      nir_descriptor_type_storage_buffer);
++}
++
++static bool
++msc_lower_global_address(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   unsigned *lookup_count = data;
++   if (intr->intrinsic == nir_intrinsic_barrier) {
++      nir_variable_mode modes = nir_intrinsic_memory_modes(intr);
++      if (!(modes & nir_var_mem_global)) return false;
++      nir_intrinsic_set_memory_modes(intr,
++         (modes & ~nir_var_mem_global) | nir_var_mem_ssbo);
++      return true;
++   }
++   unsigned addr_src, bytes;
++   switch (intr->intrinsic) {
++   case nir_intrinsic_load_global:
++   case nir_intrinsic_load_global_constant:
++      addr_src = 0;
++      bytes = intr->def.num_components * intr->def.bit_size / 8;
++      break;
++   case nir_intrinsic_store_global:
++      addr_src = 1;
++      bytes = intr->src[0].ssa->num_components * intr->src[0].ssa->bit_size / 8;
++      break;
++   case nir_intrinsic_global_atomic:
++   case nir_intrinsic_global_atomic_swap:
++      addr_src = 0;
++      bytes = intr->def.bit_size / 8;
++      break;
++   default:
++      return false;
++   }
++   assert(bytes <= MSC_ADDRESS_CHUNK_OVERLAP);
++   ++*lookup_count;
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *offset;
++   nir_def *descriptor = msc_address_lookup(b, intr->src[addr_src].ssa,
++      bytes, &offset);
++   enum gl_access_qualifier access = ACCESS_NON_UNIFORM;
++   if (nir_intrinsic_has_access(intr)) access |= nir_intrinsic_access(intr);
++   if (access & ACCESS_VOLATILE) access |= ACCESS_COHERENT;
++   nir_def *replacement = NULL;
++   switch (intr->intrinsic) {
++   case nir_intrinsic_load_global:
++   case nir_intrinsic_load_global_constant:
++      replacement = nir_load_ssbo(b, intr->def.num_components, intr->def.bit_size,
++         descriptor, offset, .access = access,
++         .align_mul = nir_intrinsic_align_mul(intr),
++         .align_offset = nir_intrinsic_align_offset(intr));
++      break;
++   case nir_intrinsic_store_global:
++      nir_store_ssbo(b, intr->src[0].ssa, descriptor, offset, .access = access,
++         .align_mul = nir_intrinsic_align_mul(intr),
++         .align_offset = nir_intrinsic_align_offset(intr),
++         .write_mask = nir_intrinsic_write_mask(intr));
++      break;
++   case nir_intrinsic_global_atomic:
++      replacement = nir_ssbo_atomic(b, intr->def.bit_size, descriptor, offset,
++         intr->src[1].ssa, .access = access,
++         .atomic_op = nir_intrinsic_atomic_op(intr));
++      break;
++   case nir_intrinsic_global_atomic_swap:
++      replacement = nir_ssbo_atomic_swap(b, intr->def.bit_size, descriptor, offset,
++         intr->src[1].ssa, intr->src[2].ssa, .access = access,
++         .atomic_op = nir_intrinsic_atomic_op(intr));
++      break;
++   default:
++      UNREACHABLE("global address operation");
++   }
++   if (replacement) nir_def_rewrite_uses(&intr->def, replacement);
++   nir_instr_remove(&intr->instr);
++   return true;
++}
++
++static bool
++msc_lower_buffer_addresses(nir_shader *nir)
++{
++   bool progress = false;
++   NIR_PASS(progress, nir, nir_lower_memory_model);
++   NIR_PASS(_, nir, dxil_nir_split_unaligned_loads_stores, nir_var_mem_global);
++   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
++      nir_address_format_64bit_global);
++   NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_mem_global, NULL, NULL);
++   unsigned lookup_count = 0;
++   progress |= nir_shader_intrinsics_pass(nir, msc_lower_global_address,
++      nir_metadata_none, &lookup_count);
++   if (debug_get_bool_option("LIMEN_KK_MSC_ADDRESS_LOG", false))
++      fprintf(stderr, "LIMEN_KK_MSC_ADDRESS stage=%s lookups=%u\n",
++         _mesa_shader_stage_to_string(nir->info.stage), lookup_count);
++   if (!lookup_count) return progress;
++   bool runtime_declared = false;
++   nir_foreach_variable_with_modes(var, nir, nir_var_mem_ubo)
++      runtime_declared |= var->data.descriptor_set == 31 && var->data.binding == 0;
++   if (!runtime_declared) {
++      const struct glsl_struct_field field = {
++         glsl_array_type(glsl_uint_type(), 64, 4), "runtime",
++      };
++      nir_variable *runtime = nir_variable_create(nir, nir_var_mem_ubo,
++         glsl_struct_type(&field, 1, "msc_runtime", false), "msc_runtime");
++      runtime->data.descriptor_set = 31;
++      runtime->data.binding = 0;
++      runtime->data.how_declared = nir_var_hidden;
++   }
++   NIR_PASS(_, nir, nir_opt_deref);
++   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
++   NIR_PASS(_, nir, nir_opt_dce);
++   return true;
++}
++#endif
+diff --git a/src/microsoft/compiler/dxil_module.c b/src/microsoft/compiler/dxil_module.c
+--- a/src/microsoft/compiler/dxil_module.c
++++ b/src/microsoft/compiler/dxil_module.c
+@@ -2186,7 +2186,8 @@
+ const struct dxil_value *
+ dxil_module_get_buffer_res_props_const(struct dxil_module *m,
+                                        enum dxil_resource_class class,
+-                                       enum dxil_resource_kind kind)
++                                       enum dxil_resource_kind kind,
++                                       bool globally_coherent)
+ {
+    const struct dxil_type *type = dxil_module_get_res_props_type(m);
+    if (!type)
+@@ -2198,7 +2199,7 @@
+       dwords[1] = 4096 /* vec4s */ * 4 /* components */ * 4 /* bytes */;
+    } else {
+       dwords[0] = get_basic_srv_uav_res_props_dword(class == DXIL_RESOURCE_CLASS_UAV,
+-                                                    false, false /*TODO*/, false,
++                                                    globally_coherent, false, false,
+                                                     kind);
+       dwords[1] = 0;
+    }
+diff --git a/src/microsoft/compiler/dxil_module.h b/src/microsoft/compiler/dxil_module.h
+--- a/src/microsoft/compiler/dxil_module.h
++++ b/src/microsoft/compiler/dxil_module.h
+@@ -454,7 +454,8 @@
+ const struct dxil_value *
+ dxil_module_get_buffer_res_props_const(struct dxil_module *m,
+                                        enum dxil_resource_class class,
+-                                       enum dxil_resource_kind kind);
++                                       enum dxil_resource_kind kind,
++                                       bool globally_coherent);
+ 
+ const struct dxil_mdnode *
+ dxil_get_metadata_string(struct dxil_module *m, const char *str);
+diff --git a/src/microsoft/compiler/nir_to_dxil.c b/src/microsoft/compiler/nir_to_dxil.c
+--- a/src/microsoft/compiler/nir_to_dxil.c
++++ b/src/microsoft/compiler/nir_to_dxil.c
+@@ -4575,7 +4575,8 @@
+       if (!heap_index_value)
+          return false;
+       const struct dxil_value *unannotated_handle = emit_createhandle_heap(ctx, heap_index_value, false, true);
+-      const struct dxil_value *res_props = dxil_module_get_buffer_res_props_const(&ctx->mod, resource_class, resource_kind);
++      const struct dxil_value *res_props = dxil_module_get_buffer_res_props_const(&ctx->mod,
++         resource_class, resource_kind, ctx->opts->bindless_buffers_are_coherent);
+       if (!unannotated_handle || !res_props)
+          return false;
+       handle = emit_annotate_handle(ctx, unannotated_handle, res_props);
+diff --git a/src/microsoft/compiler/nir_to_dxil.h b/src/microsoft/compiler/nir_to_dxil.h
+--- a/src/microsoft/compiler/nir_to_dxil.h
++++ b/src/microsoft/compiler/nir_to_dxil.h
+@@ -81,6 +81,7 @@
+    bool disable_math_refactoring;
+    bool last_ubo_is_not_arrayed;
+    bool advanced_texture_ops;
++   bool bindless_buffers_are_coherent;
+    unsigned provoking_vertex;
+    unsigned num_kernel_globals;
+    unsigned input_clip_size;
+diff --git a/src/compiler/spirv/spirv_to_nir.c b/src/compiler/spirv/spirv_to_nir.c
+--- a/src/compiler/spirv/spirv_to_nir.c
++++ b/src/compiler/spirv/spirv_to_nir.c
+@@ -7901,26 +7901,6 @@
+    }
+ 
+    b->shader = nir_shader_create(b, stage, nir_options);
+-   for (size_t i = 5; i < word_count;) {
+-      uint32_t length = words[i] >> 16;
+-      if (!length || length > word_count - i)
+-         break;
+-      if ((words[i] & 0xffff) == SpvOpCapability && length == 2 &&
+-          (words[i + 1] == SpvCapabilityVulkanMemoryModel ||
+-           words[i + 1] == SpvCapabilityGroupNonUniformShuffleRelative ||
+-           words[i + 1] == SpvCapabilityShaderLayer))
+-         b->shader->info.limen_msc_unsupported = words[i + 1];
+-      if ((words[i] & 0xffff) == SpvOpConvertUToPtr ||
+-          (words[i] & 0xffff) == SpvOpConvertPtrToU)
+-         b->shader->info.limen_msc_unsupported = SpvCapabilityPhysicalStorageBufferAddresses;
+-      /* Original native GPU pointers must not enter Dozen's encoded descriptor
+-       * address lowering. OpBitcast can create them without ConvertUToPtr. */
+-      if ((((words[i] & 0xffff) == SpvOpTypePointer && length == 4) ||
+-           ((words[i] & 0xffff) == SpvOpTypeForwardPointer && length == 3)) &&
+-          words[i + 2] == SpvStorageClassPhysicalStorageBuffer)
+-         b->shader->info.limen_msc_unsupported = SpvCapabilityPhysicalStorageBufferAddresses;
+-      i += length;
+-   }
+    b->shader->info.float_controls_execution_mode = options->float_controls_execution_mode;
+    if (mesa_shader_stage_uses_workgroup(stage))
+       b->shader->info.workgroup_size_variable = true;

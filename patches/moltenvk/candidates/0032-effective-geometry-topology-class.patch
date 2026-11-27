@@ -1,0 +1,41 @@
+Subject: [PATCH] Compile list/fan/strip geometry objects for their shared input class
+
+Apply after 0030. PR 2851 render-state backport 0031 supplies the effective
+Vulkan topology; 0019/0023/0026/0028/0030 now read it. The object shader must
+also avoid baking a strip-created pipeline's assembly into generated MSL.
+Compile triangle and line classes alike; DrawInfo.topoStrip selects the
+effective list/strip/fan at draw time through 0030's existing GPU assembly.
+Invalidate generated shader archives: 4c4d0006 -> 4c4d0007.
+Checked 2026-10-09: Khronos main 67b2682699d7, open PR 2851 (no reviews)
+at 368e50db3326e8d98294ae5a1fdd94acacde99e5. PR 2822 is separate binding work.
+This relies on the opt-in UTM geometry stack, not standalone Khronos main.
+Assisted-by: LLM
+
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -1779,12 +1779,12 @@
+ 	using Topology = CompilerMSL::Options::PrimitiveTopology;
+ 	switch (topology) {
+ 		case VK_PRIMITIVE_TOPOLOGY_LINE_LIST: return Topology::Lines;
+-		case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP: return Topology::LineStrip;
++		case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP: return Topology::Lines;
+ 		case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY: return Topology::LinesAdjacency;
+ 		case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY: return Topology::LineStripAdjacency;
+ 		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY: return Topology::TrianglesAdjacency;
+ 		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY: return Topology::TriangleStripAdjacency;
+-		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP: return Topology::TriangleStrip;
++		case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP: return Topology::Triangles;
+ 		case VK_PRIMITIVE_TOPOLOGY_POINT_LIST: return Topology::Points;
+ 		default: return Topology::Triangles;
+ 	}
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -3298,7 +3298,7 @@
+ 	uuidComponentOffset += sizeof(mtlFeatures);
+ 
+ 	// Limen archive schema: reject caches missing fork/depth-clip options.
+-	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d0006);
++	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d0007);
+ }
+ 
+ // Combine OS major (8 bits), OS minor (8 bits), Mac GPU family (8 bits), and

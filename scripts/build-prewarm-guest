@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+image=limen-release-prewarm:arm64
+docker build --platform linux/arm64 --file "$project_dir/tools/fex-builder.Dockerfile" --tag "$image" "$project_dir/tools"
+prewarm_builder_id=$(docker image inspect "$image" --format '{{.Id}}')
+python3 "$project_dir/tools/build_prewarm_guest.py" --image "$prewarm_builder_id" \
+    --output "$project_dir/build/runtime/prewarm" --jobs "${LIMEN_BUILD_JOBS:-2}"

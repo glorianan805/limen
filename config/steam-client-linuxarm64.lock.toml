@@ -1,0 +1,221 @@
+# Exact snapshot of Valve's official `steamdeck_publicbeta` linuxarm64 manifest.
+# Captured 2026-09-25. Normal builds never follow the moving endpoint; update
+# this file and its checked manifest together only after reviewing a new snapshot.
+schema_version = 2
+
+[manifest]
+channel = "steamdeck_publicbeta"
+url = "https://client-update.steamstatic.com/steam_client_publicbeta_linuxarm64"
+version = "1790380355"
+size = 12582
+sha256 = "6e1f8283f58bcf1fcd45151c3532786a6daf73195ad82377228225ec4ee9582d"
+
+[[package]]
+key = "tenfoot_images_all"
+file = "tenfoot_images_all.zip.86419c7a56c12dd107b5e0d46f50c8a9b121f3cc"
+size = 6582204
+sha256 = "990676bc29d01736477c6b571b5048258a6156284ef242503112fc68567cbf01"
+
+[[package]]
+key = "steamui_websrc_all"
+file = "steamui_websrc_all.zip.f0f32a271fe631a123bb70de656d704292b653a2"
+size = 35556125
+sha256 = "1dabf59beaff3ed84f9797c3f3d45262507f6635f5fd4fea56351f0ad7a76608"
+
+[[package]]
+key = "resources_misc_all"
+file = "resources_misc_all.zip.99ed79ed868d732d8e9e9a45444b8f003191e3dd"
+size = 4317962
+sha256 = "187e562403c7544af7162e08baf7677d030ad6f60947c2cdc7dcbcbf0a7a7fe6"
+
+[[package]]
+key = "resources_hidpi_all"
+file = "resources_hidpi_all.zip.a110d78e994c028dc1c412951e87a0c4e9c819f7"
+size = 98371
+sha256 = "5bdb97ec734f035c1d06a59b62980028b1b05b920c544ae3673b1a515d3d507e"
+
+[[package]]
+key = "resources_all"
+file = "resources_all.zip.213fe769fd8484a0d149453c5655e70c1d13b086"
+size = 4301386
+sha256 = "769840cdb2b22ad9798a1a3950de2fe82b8b5d3d37389dcc9b1393f77480d67b"
+
+[[package]]
+key = "strings_en_all"
+file = "strings_en_all.zip.e716a67d7fa91ba70490a6417e25d45c5435e393"
+size = 114150
+sha256 = "0c56193fac4fa518eaaac0dc66ecd21a3cee510ece85594b6c308f8d31ee98a3"
+
+[[package]]
+key = "strings_all"
+file = "strings_all.zip.ad0779a3a2612ae06fe66604b121245d3905fd12"
+size = 4014754
+sha256 = "5a5370f3b16675cc39d928d8557ff42f4f6caa427ea4d6bc7f98ee31d8ef9513"
+
+[[package]]
+key = "public_all"
+file = "public_all.zip.10426d0860e311f024654d1f932d4434e6d55a92"
+size = 31197775
+sha256 = "3cbb29584059934c95145400304319ca9a4a47d54a4978c6ecac1cfad2357847"
+
+[[package]]
+key = "bins_hardware_all"
+file = "bins_hardware_all.zip.08e06107fc29032a743211975a447189839af5a9"
+size = 381013
+sha256 = "5b81dbc36048eb0d5b99e212e935f15f500eac1ad24998f88d4f4df1e5203c39"
+
+[[package]]
+key = "steamui_websrc_sounds_all"
+file = "steamui_websrc_sounds_all.zip.74727ca40ef88c5012bb631488fd285418dce825"
+size = 4676203
+sha256 = "c823bd39d234e7d9a5fdb5ec6605eae3f175e52bb847725e8826ff526a61641c"
+
+[[package]]
+key = "steamui_websrc_movies_all"
+file = "steamui_websrc_movies_all.zip.40e78cdda48e9a8a74baf614e0cdc7a6b96d26d1"
+size = 10900690
+sha256 = "885a32533327f0fd5ea98e6c6f13552e965cab4852dad7ce9ccf3d929d726b5b"
+
+[[package]]
+key = "bins_linuxarm64"
+file = "bins_linuxarm64.zip.40c29ccae5e304ee5b98c8eb5abb1cdc1cf28dad"
+size = 76062324
+sha256 = "93d2211c811af6953a3365ffd2c786ba8aa936127605d08e6c9cd0475a6e127a"
+
+[[package]]
+key = "bins_sdk_linuxarm64"
+file = "bins_sdk_linuxarm64.zip.e1a903d347f5cbd8a101cbfdc341875588fd2889"
+size = 35622464
+sha256 = "ee06db481f19937e03dfcce11088e8ccae54cf901be229210683f54d83d282ab"
+
+[[package]]
+key = "bins_codecs_linuxarm64"
+file = "bins_codecs_linuxarm64.zip.c600840b40bb3c1f85ebf7412a0ffbf617ee60af"
+size = 17608289
+sha256 = "59c1208ec34b4eaef91da1704dfb50acb3da11a86a4d4ede8a31a69ccfe177ef"
+
+[[package]]
+key = "bins_misc_linuxarm64"
+file = "bins_misc_linuxarm64.zip.d79fc694490ac7a4879326942756c8d0e475a432"
+size = 29377308
+sha256 = "436d2f65fa13a64c98d8f1bd04fd4c829bb0374089c52d983908cbf80cd8901c"
+
+[[package]]
+key = "bins_hardware_linuxarm64"
+file = "bins_hardware_linuxarm64.zip.da8814f3cc3788fd3789ce233dd86f107b2b244a"
+size = 10039405
+sha256 = "5ab880e76e725d674f877fac8728a37298903a65e7455f8fdf05a592d787e2b4"
+
+[[package]]
+key = "webkit_linuxarm64"
+file = "webkit_linuxarm64.zip.e228cb81d596d47e0b829467fd6cf62c298079d8"
+size = 124887415
+sha256 = "4030d3a85d036cea241a66bafa6ded53e37323dd46d961715756855cf785c02b"
+
+[[package]]
+key = "miles_linuxarm64"
+file = "miles_linuxarm64.zip.2ff534200d16e16de747d01e97f3f55753839aa3"
+size = 359623
+sha256 = "a4ceeda568ec4336b6d7f6661cfd7e0af2956bdbcd5607359cfc93ff091c42c3"
+
+[[package]]
+key = "sdl3_linuxarm64"
+file = "sdl3_linuxarm64.zip.1d478feaa17b420495cddd1678ff4645ff26e000"
+size = 16562054
+sha256 = "5560bab1af09d2f5a4dd7d9fd978c280fd2f4ef8579f3c65295db92e5037ec95"
+
+[[package]]
+key = "steam_linuxarm64"
+file = "steam_linuxarm64.zip.37f6da1aaba65a7fe7f37f2005ebc9c029959273"
+size = 4550541
+sha256 = "92513dbbb925554ad7701abd8d1a29add5440c0710499d8a6df95ec895b17216"
+
+[[package]]
+key = "runtime_scout_linuxarm64"
+file = "runtime_scout_linuxarm64.zip.96f38007c19d31769ada4b7e07966303be8fd58e"
+size = 63540407
+sha256 = "4db16f83f5a12fa60f24e1200e4c0939ab0cffba2d1c475bdfd1e17901083740"
+
+[[package]]
+key = "runtime_steamrt_linuxarm64"
+file = "runtime_steamrt_linuxarm64.zip.e9edd7325258d74533681f158780da72e5c1c333"
+size = 127613727
+sha256 = "05c77fe295f385c0f6a877580976fba51093d2ea9fb1e4268d14e44cf5ffa1ee"
+
+[[package]]
+key = "bins_steamrt_linuxarm64"
+file = "bins_steamrt_linuxarm64.zip.18d02ef2a21169a87b2e3fbc5efde97f914aa621"
+size = 110054638
+sha256 = "31b16989a27a132d8136d2e8d91c1a3dabf5216f98e34680a8269884fc66e9f7"
+
+[[package]]
+key = "bins_codecs_steamrt_linuxarm64"
+file = "bins_codecs_steamrt_linuxarm64.zip.e47700370dd5a06dcd38ebab2349c2b56152106a"
+size = 12540479
+sha256 = "26cba1b3c810844bb881448772a8a62f13eb0ee8ca3684bff1df8791e7bb31bc"
+
+[[package]]
+key = "bins_misc_steamrt_linuxarm64"
+file = "bins_misc_steamrt_linuxarm64.zip.baa75862df05243875fbc0f5d9c52c6ad9ca704d"
+size = 1080650
+sha256 = "67b6d63efa3a70500c5668cf71d78b3bf7046133ee8700b1371c1a1680317a8a"
+
+[[package]]
+key = "webkit_steamrt_linuxarm64"
+file = "webkit_steamrt_linuxarm64.zip.b4f55c0bf5ddb0d2768886083af4798710a90681"
+size = 10630
+sha256 = "9c16b3018e3ff358c2a6b60ca148ac46a4c10de626d9005c79be9b8e62d9a77e"
+
+[[package]]
+key = "sdl3_steamrt_linuxarm64"
+file = "sdl3_steamrt_linuxarm64.zip.5a8b8864d2eef2b386c6c72bb91084af257a456f"
+size = 137041
+sha256 = "1d96c183000638234e5c08d4af90a6e427c86ebea39b3d31041cc514cbf09f91"
+
+[[package]]
+key = "steam_steamrt_linuxarm64"
+file = "steam_steamrt_linuxarm64.zip.0673f54e36958b3797195b0e437b84e9263771ca"
+size = 4705736
+sha256 = "a736b2d72fa28628a1b7854bc78e10b3612bcfbb962c1371d5b5400a2e03b46c"
+
+[[package]]
+key = "webkit_linuxarm64_linuxarm64"
+file = "webkit_linuxarm64_linuxarm64.zip.c1d5fa58a564375f71b34bccaa51c19be1143137"
+size = 111396433
+sha256 = "b8687e0f20668d24055d8f2e9f6c4fbcbe84fbb99a7bc9de4595530be7029990"
+
+[[package]]
+key = "sdl3_linuxarm64_linuxarm64"
+file = "sdl3_linuxarm64_linuxarm64.zip.bbceb28ca57f1a435f07d80214b9c240e27f8738"
+size = 9307440
+sha256 = "6d4e92fe01f1414906fe85c8519fc4bc9f77a0ed80917b0020e3a90b30168fc3"
+
+[[package]]
+key = "codecs_linuxarm64_linuxarm64"
+file = "codecs_linuxarm64_linuxarm64.zip.b27e1d78cec034a8c73b0ff1bc6acbe3b8586344"
+size = 11186125
+sha256 = "8e77a5e4605d7c7b576ce64abf39cfd342aea8d6783e17f2fb91e1c8f4357a0f"
+
+[[package]]
+key = "bins_linuxarm64_linuxarm64"
+file = "bins_linuxarm64_linuxarm64.zip.bd1540ec09b8573aa2677e15520f93004e8e5fac"
+size = 110286223
+sha256 = "700351b30fdc4d8113a07ed17d43385b50901f2a2240b2a317ca59399256fb5f"
+
+[[package]]
+key = "bins_sdk_linuxarm64_linuxarm64"
+file = "bins_sdk_linuxarm64_linuxarm64.zip.80861db61a11b09a37ba19427e09f4de5154fe9d"
+size = 15908465
+sha256 = "c9a0209f9b3edd2b61afdbf8f0dba7e1d373371ba82cc0c8f8c90d1568f43757"
+
+[[package]]
+key = "bins_androidarm64_linuxarm64"
+file = "bins_androidarm64_linuxarm64.zip.0311adfbe6dd185bc6b97d7d91179d4cde65c641"
+size = 17946987
+sha256 = "2751690f1b396d20be84256ec3e6a3dde210a45c4658e0835379a00719562e74"
+
+[[package]]
+key = "resource_linuxarm64_linuxarm64"
+file = "resource_linuxarm64_linuxarm64.zip.6e5691ac5a1a55a554250468a98c3f8e454fea4a"
+size = 2371
+sha256 = "f78280db38d95a74096a00f7d2bc3061286db135e9e61bbf963eb65de39d66fc"

@@ -1,0 +1,323 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+. "$project_dir/scripts/lib/cargo-cache-env"
+cargo_target_dir=$CARGO_TARGET_DIR
+boot_dir="$project_dir/build/boot/alpine-3.24.2"
+guest_dir="$project_dir/build/guest"
+release_url="https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/aarch64"
+rootfs_name="alpine-minirootfs-3.24.2-aarch64.tar.gz"
+rootfs_sha256="9bf70a7f18ea44094cbb5f70c58f9af129c8214745743db0e68e5502cc2ce773"
+modloop_sha256="32a189d5e4ae4417cf65bfcc91d2cc8ffdf5957fbbc1f055b037861c595b7328"
+kernel_release="6.18.52-0-virt"
+disk_blocks=65536
+e2fs_prefix=/opt/homebrew/opt/e2fsprogs
+if test "${LIMEN_GUEST_VENUS:-0}" = 1; then
+    disk_blocks=131072
+fi
+
+mkdir -p "$boot_dir" "$guest_dir"
+"$project_dir/scripts/fetch-alpine-bootstrap" >/dev/null
+
+verify() {
+    expected=$1
+    path=$2
+    actual=$(shasum -a 256 "$path" | awk '{print $1}')
+    test "$actual" = "$expected"
+}
+
+fetch() {
+    url=$1
+    expected=$2
+    destination=$3
+
+    if test -e "$destination"; then
+        if verify "$expected" "$destination"; then
+            return
+        fi
+        printf '%s\n' "checksum mismatch for existing $destination; refusing to replace it" >&2
+        exit 1
+    fi
+
+    temporary=$(mktemp "$boot_dir/download.XXXXXX")
+    curl --fail --location --silent --show-error --output "$temporary" "$url"
+    if ! verify "$expected" "$temporary"; then
+        printf '%s\n' "checksum mismatch for $url" >&2
+        rm -f "$temporary"
+        exit 1
+    fi
+    mv "$temporary" "$destination"
+}
+
+fetch "$release_url/$rootfs_name" "$rootfs_sha256" "$boot_dir/$rootfs_name"
+fetch "$release_url/netboot-3.24.2/modloop-virt" "$modloop_sha256" "$boot_dir/modloop-virt"
+
+"$project_dir/scripts/build-guest-control"
+key_settings=$("$project_dir/scripts/runtime-manifest-key")
+IFS='|' read -r signing_key manifest_public_key manifest_key_id <<EOF
+$key_settings
+EOF
+test -r "$manifest_public_key" || {
+    printf '%s\n' "runtime-manifest public key is unreadable: $manifest_public_key" >&2
+    exit 1
+}
+if test "$signing_key" != environment; then
+    runtime_manifest_signing_key=$(cat "$signing_key")
+else
+    runtime_manifest_signing_key=${LIMEN_RUNTIME_MANIFEST_SIGNING_KEY:?missing release runtime-manifest signing key}
+fi
+
+root_stage=$(mktemp -d /tmp/limen-root.XXXXXX)
+init_stage=$(mktemp -d /tmp/limen-initramfs.XXXXXX)
+module_stage=$(mktemp -d /tmp/limen-modules.XXXXXX)
+disk_temporary=$(mktemp "$guest_dir/root.ext4.XXXXXX")
+initrd_temporary=$(mktemp "$boot_dir/initramfs-limen.XXXXXX")
+cleanup() {
+    rm -rf "$root_stage" "$init_stage" "$module_stage"
+    rm -f "$disk_temporary" "$initrd_temporary"
+}
+trap cleanup EXIT HUP INT TERM
+
+tar -xzf "$boot_dir/$rootfs_name" -C "$root_stage"
+if test "${LIMEN_GUEST_VENUS:-0}" = 1; then
+    "$project_dir/scripts/install-alpine-apks" \
+        --root "$root_stage" \
+        --cache "$project_dir/build/alpine/v3.24" \
+        --lock "$project_dir/tools/alpine-venus-packages.lock.json" \
+        mesa-vulkan-virtio vulkan-loader vulkan-tools
+    "$project_dir/scripts/build-venus-smoke"
+    "$project_dir/scripts/build-presentation-smoke"
+fi
+install -d "$root_stage/usr/local/bin" "$root_stage/usr/local/sbin" \
+    "$root_stage/usr/local/share/limen"
+install -m 0755 \
+    "$cargo_target_dir/aarch64-unknown-linux-musl/release/limen-agent" \
+    "$root_stage/usr/local/bin/limen-agent"
+install -m 0755 \
+    "$cargo_target_dir/aarch64-unknown-linux-musl/release/limen-probe" \
+    "$root_stage/usr/local/bin/limen-probe"
+if test "${LIMEN_GUEST_VENUS:-0}" = 1; then
+    install -m 0755 \
+        "$project_dir/build/guest/venus-smoke/venus-smoke" \
+        "$root_stage/usr/local/bin/limen-venus-render-smoke"
+    install -m 0755 \
+        "$project_dir/build/guest/venus-smoke/venus-shared-blob-smoke" \
+        "$root_stage/usr/local/bin/limen-venus-shared-blob-smoke"
+    install -m 0644 \
+        "$project_dir/build/guest/venus-smoke/venus-smoke.spv" \
+        "$root_stage/usr/local/share/limen/venus-smoke.spv"
+    install -m 0755 \
+        "$project_dir/build/guest/presentation-smoke/blob-scanout" \
+        "$root_stage/usr/local/bin/limen-presentation-smoke"
+    install -m 0755 \
+        "$project_dir/build/guest/presentation-smoke/venus-scanout" \
+        "$root_stage/usr/local/bin/limen-venus-scanout-smoke"
+fi
+
+printf '%s\n' \
+    '#!/bin/sh' \
+    'case " $(cat /proc/cmdline) " in' \
+    '  *" limen.control=1 "*) ;;' \
+    '  *) exit 0 ;;' \
+    'esac' \
+    'until exec 3<>/dev/hvc1 2>/dev/null; do sleep 0.1; done' \
+    'stty raw -echo <&3' \
+    'echo LIMEN_CONTROL_READY >/dev/console' \
+    'exec /usr/local/bin/limen-agent <&3 >&3 2>/dev/console' \
+    >"$root_stage/usr/local/sbin/limen-agent-service"
+chmod 0755 "$root_stage/usr/local/sbin/limen-agent-service"
+
+printf '%s\n' \
+    '#!/bin/sh' \
+    'mount -o remount,rw /' \
+    'mkdir -p /var/lib/limen' \
+    'counter=/var/lib/limen/direct-boot-count' \
+    'count=$(cat "$counter" 2>/dev/null || echo 0)' \
+    'count=$((count + 1))' \
+    'printf "%s\\n" "$count" >"$counter"' \
+    'sync' \
+    'mount -o remount,ro /' \
+    'echo "LIMEN_DIRECT_ROOT_OK:$count"' \
+    'exec /sbin/init' \
+    >"$root_stage/usr/local/sbin/limen-direct-root-init"
+chmod 0755 "$root_stage/usr/local/sbin/limen-direct-root-init"
+
+printf '%s\n' \
+    '#!/bin/sh' \
+    'case " $(cat /proc/cmdline) " in' \
+    '  *" limen.gpu_smoke=1 "*) ;;' \
+    '  *) exit 0 ;;' \
+    'esac' \
+    'attempt=0' \
+    'while test ! -e /dev/dri/card0 && test "$attempt" -lt 100; do' \
+    '  attempt=$((attempt + 1))' \
+    '  sleep 0.1' \
+    'done' \
+    'test -e /dev/dri/card0 || { echo LIMEN_VIRTIO_GPU_NO_CARD; exit 1; }' \
+    'if test -e /dev/fb0; then' \
+    '  dd if=/dev/zero of=/dev/fb0 bs=4096 count=1 2>/dev/null' \
+    'fi' \
+    'echo LIMEN_VIRTIO_GPU_OK >/dev/console' \
+    >"$root_stage/usr/local/sbin/limen-gpu-smoke"
+chmod 0755 "$root_stage/usr/local/sbin/limen-gpu-smoke"
+
+printf '%s\n' \
+    '#!/bin/sh' \
+    'case " $(cat /proc/cmdline) " in' \
+    '  *" limen.venus_smoke=1 "*) ;;' \
+    '  *) exit 0 ;;' \
+    'esac' \
+    'attempt=0' \
+    'while test ! -e /dev/dri/renderD128 && test "$attempt" -lt 100; do' \
+    '  attempt=$((attempt + 1))' \
+    '  sleep 0.1' \
+    'done' \
+    'test -e /dev/dri/renderD128 || { echo LIMEN_VENUS_NO_RENDER_NODE >/dev/console; exit 1; }' \
+    'if vulkaninfo --summary >/tmp/limen-vulkaninfo 2>&1; then' \
+    '  cat /tmp/limen-vulkaninfo >/dev/console' \
+    '  echo LIMEN_VENUS_INSTANCE_OK >/dev/console' \
+    '  if /usr/local/bin/limen-venus-render-smoke >/tmp/limen-venus-render 2>&1; then' \
+    '    cat /tmp/limen-venus-render >/dev/console' \
+    '    echo LIMEN_VENUS_RENDER_OK >/dev/console' \
+    '  else' \
+    '    cat /tmp/limen-venus-render >/dev/console' \
+    '    echo LIMEN_VENUS_RENDER_FAILED >/dev/console' \
+    '  fi' \
+    'else' \
+    '  cat /tmp/limen-vulkaninfo >/dev/console' \
+    '  echo LIMEN_VENUS_INSTANCE_FAILED >/dev/console' \
+    'fi' \
+    >"$root_stage/usr/local/sbin/limen-venus-smoke"
+chmod 0755 "$root_stage/usr/local/sbin/limen-venus-smoke"
+
+printf '%s\n' \
+    '#!/bin/sh' \
+    'case " $(cat /proc/cmdline) " in' \
+    '  *" limen.venus_shared_blob=1 "*) ;;' \
+    '  *) exit 0 ;;' \
+    'esac' \
+    'attempt=0' \
+    'while test ! -e /dev/dri/renderD128 && test "$attempt" -lt 100; do' \
+    '  attempt=$((attempt + 1))' \
+    '  sleep 0.1' \
+    'done' \
+    'test -e /dev/dri/renderD128 || { echo LIMEN_VENUS_SHARED_BLOB_NO_RENDER_NODE >/dev/console; exit 1; }' \
+    'if /usr/local/bin/limen-venus-shared-blob-smoke >/dev/console 2>&1; then' \
+    '  status=0' \
+    '  echo LIMEN_VENUS_SHARED_BLOB_COMPLETE >/dev/console' \
+    'else' \
+    '  status=$?' \
+    '  echo "LIMEN_VENUS_SHARED_BLOB_FAILED:$status" >/dev/console' \
+    'fi' \
+    'sync' \
+    'if mount -o remount,ro /; then' \
+    '  echo LIMEN_VENUS_SHARED_BLOB_ROOT_READONLY >/dev/console' \
+    'else' \
+    '  echo LIMEN_VENUS_SHARED_BLOB_REMOUNT_FAILED >/dev/console' \
+    '  status=1' \
+    'fi' \
+    '/bin/busybox poweroff -f' \
+    'exit "$status"' \
+    >"$root_stage/usr/local/sbin/limen-venus-shared-blob-smoke"
+chmod 0755 "$root_stage/usr/local/sbin/limen-venus-shared-blob-smoke"
+
+printf '%s\n' \
+    '#!/bin/sh' \
+    'case " $(cat /proc/cmdline) " in' \
+    '  *" limen.presentation_smoke=1 "*) ;;' \
+    '  *) exit 0 ;;' \
+    'esac' \
+    'attempt=0' \
+    'while test ! -e /dev/dri/card0 && test "$attempt" -lt 100; do' \
+    '  attempt=$((attempt + 1))' \
+    '  sleep 0.1' \
+    'done' \
+    'test -e /dev/dri/card0 || { echo LIMEN_PRESENTATION_NO_CARD >/dev/console; exit 1; }' \
+    'if /usr/local/bin/limen-presentation-smoke >/tmp/limen-presentation 2>&1; then' \
+    '  cat /tmp/limen-presentation >/dev/console' \
+    'else' \
+    '  cat /tmp/limen-presentation >/dev/console' \
+    '  echo LIMEN_PRESENTATION_FAILED >/dev/console' \
+    'fi' \
+    >"$root_stage/usr/local/sbin/limen-presentation-smoke-service"
+chmod 0755 "$root_stage/usr/local/sbin/limen-presentation-smoke-service"
+
+printf '%s\n' \
+    '#!/bin/sh' \
+    'case " $(cat /proc/cmdline) " in' \
+    '  *" limen.venus_scanout_smoke=1 "*) ;;' \
+    '  *) exit 0 ;;' \
+    'esac' \
+    'attempt=0' \
+    'while test ! -e /dev/dri/renderD128 && test "$attempt" -lt 100; do' \
+    '  attempt=$((attempt + 1))' \
+    '  sleep 0.1' \
+    'done' \
+    'if /usr/local/bin/limen-venus-scanout-smoke >/tmp/limen-venus-scanout 2>&1; then' \
+    '  cat /tmp/limen-venus-scanout >/dev/console' \
+    'else' \
+    '  cat /tmp/limen-venus-scanout >/dev/console' \
+    '  echo LIMEN_VENUS_SCANOUT_FAILED >/dev/console' \
+    'fi' \
+    >"$root_stage/usr/local/sbin/limen-venus-scanout-smoke-service"
+chmod 0755 "$root_stage/usr/local/sbin/limen-venus-scanout-smoke-service"
+
+printf '%s\n' \
+    '::sysinit:/bin/mount -o remount,rw /' \
+    '::sysinit:/bin/mkdir -p /run /tmp' \
+    '::once:/usr/local/sbin/limen-gpu-smoke' \
+    '::once:/usr/local/sbin/limen-venus-smoke' \
+    '::once:/usr/local/sbin/limen-venus-shared-blob-smoke' \
+    '::once:/usr/local/sbin/limen-presentation-smoke-service' \
+    '::once:/usr/local/sbin/limen-venus-scanout-smoke-service' \
+    '::once:/usr/local/sbin/limen-agent-service' \
+    '::ctrlaltdel:/sbin/reboot' \
+    '::shutdown:/bin/umount -a -r' \
+    >"$root_stage/etc/inittab"
+bootstrap_manifest="$root_stage/usr/local/share/limen/runtime-manifest.toml"
+bootstrap_signature="$bootstrap_manifest.sig"
+project_revision=$(git -C "$project_dir" rev-parse HEAD)
+agent_sha256=$(shasum -a 256 "$root_stage/usr/local/bin/limen-agent" | awk '{print $1}')
+probe_sha256=$(shasum -a 256 "$root_stage/usr/local/bin/limen-probe" | awk '{print $1}')
+service_sha256=$(shasum -a 256 "$root_stage/usr/local/sbin/limen-agent-service" | awk '{print $1}')
+printf '%s\n' \
+    'schema_version = 1' \
+    'id = "bootstrap-alpine-3.24.2"' \
+    '' \
+    '[components.guest-control]' \
+    'version = "0.1.0"' \
+    'source_repository = "urn:limen:source"' \
+    "source_revision = \"$project_revision\"" \
+    '' \
+    '[[components.guest-control.artifacts]]' \
+    'path = "/usr/local/bin/limen-agent"' \
+    "sha256 = \"$agent_sha256\"" \
+    '' \
+    '[[components.guest-control.artifacts]]' \
+    'path = "/usr/local/bin/limen-probe"' \
+    "sha256 = \"$probe_sha256\"" \
+    '' \
+    '[[components.guest-control.artifacts]]' \
+    'path = "/usr/local/sbin/limen-agent-service"' \
+    "sha256 = \"$service_sha256\"" \
+    >"$bootstrap_manifest"
+LIMEN_RUNTIME_MANIFEST_SIGNING_KEY="$runtime_manifest_signing_key" \
+    cargo run --quiet --manifest-path "$project_dir/Cargo.toml" \
+    -p limen-core --bin limen-manifest-tool -- \
+    sign --manifest "$bootstrap_manifest" --signature "$bootstrap_signature" \
+    --key-id "$manifest_key_id"
+
+"$e2fs_prefix/sbin/mke2fs" -q -F -t ext4 -b 4096 -m 0 -L limen-root \
+    -U 8d476ec0-5f2d-4b3f-b31e-c9aab8215934 \
+    -d "$root_stage" "$disk_temporary" "$disk_blocks"
+python3 "$project_dir/tools/ext4_image.py" "$disk_temporary" --e2fsck "$e2fs_prefix/sbin/e2fsck" --log "$disk_temporary.fsck.log"
+
+. "$project_dir/scripts/lib/build-initrd"
+mv "$disk_temporary" "$guest_dir/bootstrap-root.ext4"
+mv "$initrd_temporary" "$boot_dir/initramfs-limen"
+trap - EXIT HUP INT TERM
+cleanup
+
+printf '%s\n' "built $guest_dir/bootstrap-root.ext4"
+printf '%s\n' "built $boot_dir/initramfs-limen"

@@ -1,0 +1,159 @@
+#!/bin/sh
+# Build the pinned UTM/WebKit ANGLE Metal runtime used by VirGL's EGL bridge.
+set -eu
+
+project_dir=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+. "$project_dir/scripts/lib/public-build-env"
+. "$project_dir/scripts/lib/neutral-native-workspace"
+source_dir="$project_dir/build/upstream/WebKit-angle"
+angle_dir="$source_dir/Source/ThirdParty/ANGLE"
+output_dir="$project_dir/build/runtime/angle"
+revision=ed78ab6e1a37f4f11583a0bd038f22ec91f3ff10
+stride_patch="$project_dir/patches/angle/0001-metal-vertex-layout-stride.patch"
+stride_upstream=59adc1910597788676022adb154728a01227dd8e
+jobs=${LIMEN_BUILD_JOBS:-2}
+case "$jobs" in ''|*[!0-9]*|0) echo 'LIMEN_BUILD_JOBS must be a positive integer' >&2; exit 2;; esac
+
+for command in git xcodebuild xcrun lipo install_name_tool codesign shasum; do
+    command -v "$command" >/dev/null 2>&1 || {
+        printf '%s\n' "missing required command: $command" >&2
+        exit 1
+    }
+done
+
+if test ! -d "$source_dir/.git"; then
+    rm -rf "$source_dir"
+    mkdir -p "$source_dir"
+    git -C "$source_dir" init -q
+    git -C "$source_dir" remote add origin https://github.com/utmapp/WebKit.git
+    git -C "$source_dir" sparse-checkout init --cone
+    git -C "$source_dir" sparse-checkout set         Source/ThirdParty/ANGLE Configurations Tools/ccache
+    git -C "$source_dir" fetch --depth 1 origin "$revision"
+    git -C "$source_dir" -c advice.detachedHead=false checkout --detach FETCH_HEAD
+fi
+test "$(git -C "$source_dir" rev-parse HEAD)" = "$revision" || {
+    echo "unexpected ANGLE revision in $source_dir; refusing to reset it" >&2
+    exit 1
+}
+# Recover only our known patch after an interrupted build, never unrelated edits.
+if git -C "$source_dir" apply --reverse --check "$stride_patch" 2>/dev/null; then
+    git -C "$source_dir" apply --reverse "$stride_patch"
+fi
+test -z "$(git -C "$source_dir" status --porcelain --untracked-files=no)" || {
+    echo "modified ANGLE source: $source_dir" >&2
+    exit 1
+}
+stride_patch_sha256=$(shasum -a 256 "$stride_patch" | awk '{print $1}')
+
+inputs=$(
+    {
+        printf '%s\n' "$revision"
+        printf '%s\n' "$stride_upstream" "$stride_patch_sha256"
+        xcodebuild -version
+        xcrun --sdk macosx --show-sdk-version
+        printf '%s\n' "arm64 Release deployment=26.0 jobs=$jobs"
+        shasum -a 256 "$0" "$project_dir/scripts/lib/public-build-env" \
+            "$project_dir/scripts/lib/neutral-native-workspace" | awk '{print $1}'
+    } | shasum -a 256 | awk '{print $1}'
+)
+if test -f "$output_dir/build.inputs" &&
+   test "$(cat "$output_dir/build.inputs")" = "$inputs" &&
+   test -f "$output_dir/lib/EGL.framework/Versions/A/EGL" &&
+   test -f "$output_dir/lib/GLESv2.framework/Versions/A/GLESv2" &&
+   (cd "$output_dir" && shasum -a 256 -c artifacts.sha256 >/dev/null 2>&1); then
+    printf '%s\n' 'pinned ARM64 ANGLE is already built'
+    exit 0
+fi
+
+git -C "$source_dir" apply --check "$stride_patch"
+git -C "$source_dir" apply "$stride_patch"
+cleanup_patch() {
+    git -C "$source_dir" apply --reverse "$stride_patch"
+    limen_remove_neutral_workspace
+}
+trap cleanup_patch EXIT
+trap 'exit 130' INT
+trap 'exit 143' HUP TERM
+
+limen_prepare_neutral_workspace angle "$inputs" "$source_dir"
+angle_dir="$limen_neutral_workspace/source/Source/ThirdParty/ANGLE"
+(
+    cd "$angle_dir"
+    xcodebuild archive -jobs "$jobs" -derivedDataPath "$limen_neutral_workspace/DerivedData" -archivePath ANGLE -scheme ANGLE -sdk macosx -arch arm64 -configuration Release MTL_ENABLE_DEBUG_INFO=NO WEBCORE_LIBRARY_DIR=/usr/local/lib NORMAL_UMBRELLA_FRAMEWORKS_DIR= CODE_SIGNING_ALLOWED=NO IPHONEOS_DEPLOYMENT_TARGET=14.0 MACOSX_DEPLOYMENT_TARGET=26.0 XROS_DEPLOYMENT_TARGET=1.0 COMPILER_INDEX_STORE_ENABLE=NO "OTHER_CFLAGS=\$(inherited) $CFLAGS -Wno-unnecessary-virtual-specifier -Wno-nontrivial-memcall" "OTHER_CPLUSPLUSFLAGS=\$(inherited) $CXXFLAGS -U_LIBCPP_ENABLE_ASSERTIONS -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE -Wno-unnecessary-virtual-specifier -Wno-nontrivial-memcall"
+) > "$project_dir/build/build-angle-host.log" 2>&1 || {
+    tail -n 80 "$project_dir/build/build-angle-host.log" >&2
+    exit 1
+}
+
+temp="$project_dir/build/runtime/.angle.tmp.$$"
+rm -rf "$temp"
+mkdir -p "$temp/lib/pkgconfig" "$temp/include"
+cp "$angle_dir/ANGLE.xcarchive/Products/usr/local/lib/libEGL.dylib" "$temp/lib/"
+cp "$angle_dir/ANGLE.xcarchive/Products/usr/local/lib/libGLESv2.dylib" "$temp/lib/"
+cp -RL "$angle_dir/include/." "$temp/include/"
+# Some archive/header layouts preserve these Khronos headers as symlinks.
+cp -L "$angle_dir/include/EGL/eglplatform.h" "$temp/include/EGL/eglplatform.h"
+cp -L "$angle_dir/include/KHR/khrplatform.h" "$temp/include/KHR/khrplatform.h"
+
+for stem in EGL GLESv2; do
+    loose="$temp/lib/lib${stem}.dylib"
+    framework="$temp/lib/${stem}.framework"
+    binary="$framework/Versions/A/$stem"
+    resources="$framework/Versions/A/Resources"
+    mkdir -p "$resources"
+    mv "$loose" "$binary"
+    install_name_tool -id "@rpath/lib${stem}.dylib" "$binary"
+    codesign --force --sign - "$binary" >/dev/null
+    cat > "$resources/Info.plist" <<EOF_PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>$stem</string>
+<key>CFBundleIdentifier</key><string>dev.limen.angle.$stem</string>
+<key>CFBundlePackageType</key><string>FMWK</string>
+<key>CFBundleVersion</key><string>1</string>
+</dict></plist>
+EOF_PLIST
+    ln -s A "$framework/Versions/Current"
+    ln -s "Versions/Current/$stem" "$framework/$stem"
+    ln -s Versions/Current/Resources "$framework/Resources"
+    ln -s "${stem}.framework/Versions/Current/$stem" "$loose"
+done
+
+cat > "$temp/lib/pkgconfig/egl.pc" <<EOF_PC
+prefix=$output_dir
+libdir=\${prefix}/lib
+includedir=\${prefix}/include
+Name: EGL
+Description: Pinned UTM ANGLE EGL
+Version: 2026.02.23
+Libs: -L\${libdir} -lEGL
+Cflags: -I\${includedir}
+EOF_PC
+cat > "$temp/lib/pkgconfig/glesv2.pc" <<EOF_PC
+prefix=$output_dir
+libdir=\${prefix}/lib
+includedir=\${prefix}/include
+Name: GLESv2
+Description: Pinned UTM ANGLE GLESv2
+Version: 2026.02.23
+Libs: -L\${libdir} -lGLESv2
+Cflags: -I\${includedir}
+EOF_PC
+{
+    printf 'angle_revision=%s\n' "$revision"
+    printf 'vertex_stride_upstream=%s\nvertex_stride_patch_sha256=%s\n' "$stride_upstream" "$stride_patch_sha256"
+    printf 'architecture=arm64\nconfiguration=Release\nminimum_macos=26.0\n'
+    xcodebuild -version
+    xcrun --sdk macosx --show-sdk-version
+} > "$temp/build.lock"
+(
+    cd "$temp"
+    shasum -a 256         lib/EGL.framework/Versions/A/EGL         lib/GLESv2.framework/Versions/A/GLESv2 > artifacts.sha256
+)
+printf '%s\n' "$inputs" > "$temp/build.inputs"
+
+rm -rf "$output_dir"
+mv "$temp" "$output_dir"
+file "$output_dir/lib/libEGL.dylib" "$output_dir/lib/libGLESv2.dylib"
+cat "$output_dir/artifacts.sha256"

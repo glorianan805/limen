@@ -1,0 +1,15 @@
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+index 612a527..00663db 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -2576,6 +2576,10 @@ void MVKPhysicalDevice::initMetalFeatures() {
+ 
+ 		_metalFeatures.astcHDRTextures = !MVK_TVOS || mvkOSVersionIsAtLeast(16.0);
+ 		_metalFeatures.residencySets = mvkOSVersionIsAtLeast(15.0, 18.0, 2.0);
++		if (getenv("LIMEN_MVK_DISABLE_RESIDENCY_SETS")) {
++			_metalFeatures.residencySets = false;
++			fprintf(stderr, "LIMEN_MVK_DIAGNOSTIC residency-sets=disabled\n");
++		}
+ 		_metalFeatures.simdPermute = true;
+ 	}
+ 

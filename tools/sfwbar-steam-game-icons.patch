@@ -1,0 +1,24 @@
+Map Proton game windows to the icon Steam installs for them.
+
+Proton names a game window steam_app_<appid>; Steam installs the game icon
+as steam_icon_<appid>, so the dock fell back to sfwbar's missing icon.
+
+--- a/src/appinfo.c
++++ b/src/appinfo.c
+@@ -266,6 +266,16 @@
+   for(i=0; clean_app_id[i]; i++)
+     clean_app_id[i] = g_ascii_tolower(clean_app_id[i]);
+   icon = app_info_lookup_id(clean_app_id, symbolic_pref);
++  /* Proton names a game's window steam_app_<id>; Steam installs that game's
++   * icon as steam_icon_<id>. */
++  if(!icon && g_str_has_prefix(clean_app_id, "steam_app_") &&
++      clean_app_id[strlen("steam_app_")])
++  {
++    gchar *steam_icon = g_strconcat("steam_icon_",
++        clean_app_id + strlen("steam_app_"), NULL);
++    icon = app_info_lookup_id(steam_icon, symbolic_pref);
++    g_free(steam_icon);
++  }
+   g_free(clean_app_id);
+ 
+   return icon;

@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Build/run native bounded subgroup controls; never starts or changes a VM.
+
+The identical C/GLSL sources run in an AArch64 Linux guest. See the October 19
+subgroup report for disposable Venus/lavapipe execution and buffer layout.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[1]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("output", type=Path)
+parser.add_argument("--frameworks", type=Path, required=True)
+parser.add_argument("--headers", type=Path, default=ROOT / "build/runtime/kosmickrisp/loader")
+args = parser.parse_args()
+out, frameworks, headers = (p.resolve() for p in (args.output, args.frameworks, args.headers))
+out.mkdir(parents=True, exist_ok=True)
+if (out / "probe").exists():
+    parser.error("use a fresh output directory")
+subprocess.run(["xcrun", "clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-arch", "arm64",
+                f"-I{headers}", f"-L{frameworks}", "-lvulkan.1", "-pthread",
+                str(ROOT / "tools/tests/fragment_subgroup_loop.c"), "-o", str(out / "probe")], check=True)
+for stage in ("vert", "frag"):
+    target = out / f"{stage}.spv"
+    subprocess.run(["glslangValidator", "-V", "--target-env", "vulkan1.2",
+                    str(ROOT / f"tools/tests/fragment_subgroup_loop.{stage}"), "-o", str(target)], check=True)
+    subprocess.run(["spirv-val", "--target-env", "vulkan1.2", str(target)], check=True)
+paths = [frameworks / name for name in ("libvulkan.1.dylib", "libMoltenVK.dylib",
+         "libvulkan_kosmickrisp.dylib", "libSPIRV-Tools.dylib")]
+paths += [out / name for name in ("probe", "vert.spv", "frag.spv")]
+paths += [ROOT / "tools/tests" / f"fragment_subgroup_loop.{suffix}" for suffix in ("c", "vert", "frag")]
+(out / "sha256.json").write_text(json.dumps({str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}, indent=2) + "\n")
+summary = {}
+for lane, library in (("kk", "libvulkan_kosmickrisp.dylib"), ("mvk", "libMoltenVK.dylib")):
+    dest = out / lane
+    dest.mkdir()
+    manifest = dest / "icd.json"
+    manifest.write_text(json.dumps({"file_format_version": "1.0.0", "ICD": {
+        "library_path": str(frameworks / library), "api_version": "1.3.0",
+        "is_portability_driver": lane == "mvk"}}, indent=2) + "\n")
+    env = {"HOME": str(dest), "PATH": "/usr/bin:/bin",
+           "DYLD_LIBRARY_PATH": str(frameworks), "DYLD_PRINT_LIBRARIES": "1",
+           "VK_DRIVER_FILES": str(manifest), "VK_LOADER_DEBUG": "driver",
+           "LIMEN_SUBGROUP_VERTEX": str(out / "vert.spv"),
+           "LIMEN_SUBGROUP_DUMP": str(dest / "results"),
+           "LIMEN_KK_METAL_CACHE_DIR": str(dest / "metal-cache"),
+           "MESA_SHADER_CACHE_DIR": str(dest / "shader-cache")}
+    (dest / "environment.json").write_text(json.dumps(env, indent=2) + "\n")
+    with (dest / "stdout.txt").open("w") as stdout, (dest / "dyld.txt").open("w") as stderr:
+        result = subprocess.run([str(out / "probe"), str(out / "frag.spv")], env=env,
+                                stdout=stdout, stderr=stderr, timeout=120)
+    loaded = [s for s in (dest / "dyld.txt").read_text().splitlines() if s.startswith("dyld[")]
+    proof = {}
+    for name in [library, "libvulkan.1.dylib"] + (["libSPIRV-Tools.dylib"] if lane == "kk" else []):
+        matches = [s for s in loaded if name in s]
+        proof[name] = bool(matches) and all(str(frameworks / name) in s for s in matches)
+    (dest / "loader-proof.json").write_text(json.dumps(proof, indent=2) + "\n")
+    if not all(proof.values()) or any("/opt/homebrew/" in s for s in loaded):
+        raise SystemExit(f"{lane}: loader proof failed")
+    summary[lane] = {"exit_status": result.returncode, "buffer_pass":
+                     "SUBGROUP_BUFFER_RESULT:PASS fragments=64 failures=0" in (dest / "stdout.txt").read_text()}
+    if result.returncode == 0 and summary[lane]["buffer_pass"]:
+        original = (dest / "results-64.bin").read_bytes()
+        # Exercise the readback checker independently of GPU success.
+        for name, word, value in (("unresolved", 2, 0), ("wrong-iterations", 0, 128),
+                                  ("wrong-ballot", 4, 0), ("wrong-count", 1, 0)):
+            damaged = bytearray(original)
+            struct.pack_into("<I", damaged, word * 4, value)
+            bad = dest / f"negative-{name}.bin"
+            bad.write_bytes(damaged)
+            with (dest / f"negative-{name}.txt").open("w") as log:
+                rejected = subprocess.run([str(out / "probe"), "--validate", str(bad)],
+                                          env=env, stdout=log, stderr=subprocess.DEVNULL)
+            if rejected.returncode != 1:
+                raise SystemExit(f"{lane}: validator missed {name}")
+        summary[lane]["negative_controls"] = 4
+    print(lane, summary[lane])
+(out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+if not all(r["exit_status"] == 0 and r["buffer_pass"] for r in summary.values()):
+    raise SystemExit(1)

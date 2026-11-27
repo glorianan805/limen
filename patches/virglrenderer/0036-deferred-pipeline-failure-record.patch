@@ -1,0 +1,42 @@
+Venus: report deferred pipeline failure without retiring the worker.
+Upstream reviewed 2026-10-25: virglrenderer pipeline searches and !1045;
+Mesa !41842; no deferred-result implementation to adopt.
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/merge_requests/1045
+A driver first-use future can poison recording after a successful create.
+Latch DEVICE_LOST returned by EndCommandBuffer into the existing per-device
+failed-pipeline containment, and emit the app's typed context failure record.
+Other devices and decoder identities keep their existing validation.
+Local review copy. Assisted-by: LLM
+
+--- a/src/venus/vkr_command_buffer.c
++++ b/src/venus/vkr_command_buffer.c
+@@ -5,6 +5,8 @@
+ 
+ #include "vkr_command_buffer.h"
+ #include "vkr_pipeline.h"
++#include <unistd.h>
++#include <errno.h>
+ 
+ #include "vkr_command_buffer_gen.h"
+ 
+@@ -154,6 +156,20 @@
+       return;
+    }
+    args->ret = vk->EndCommandBuffer(args->commandBuffer);
++   if (args->ret == VK_ERROR_DEVICE_LOST &&
++       !atomic_exchange(&cmd->device->pipeline_failed, true)) {
++      struct vkr_context *ctx = dispatch->data;
++      char line[256];
++      int size = snprintf(line, sizeof(line),
++         "LIMEN_GRAPHICS_CONTEXT_LOST:{\"context\":%u,\"message\":\"Graphics preparation failed. Try reopening the game.\"}\n",
++         ctx->ctx_id);
++      if (size > 0 && size < (int)sizeof(line)) {
++         ssize_t written;
++         do {
++            written = write(STDERR_FILENO, line, size);
++         } while (written < 0 && errno == EINTR);
++      }
++   }
+ }
+ 
+ static void

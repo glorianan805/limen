@@ -1,0 +1,13 @@
+"compatibilitytools"
+{
+  "compat_tools"
+  {
+    "limen-proton-11.0-2c"
+    {
+      "install_path" "."
+      "display_name" "Limen Proton 11"
+      "from_oslist" "windows"
+      "to_oslist" "linux"
+    }
+  }
+}

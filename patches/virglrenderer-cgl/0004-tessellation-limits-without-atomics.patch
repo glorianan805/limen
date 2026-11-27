@@ -1,0 +1,44 @@
+From: Limen local integration
+Subject: [PATCH] Report tessellation output limits independently of atomics
+
+Apply after the shared renderer prerequisites and CGL patches 0001-0003.
+Upstream checked 2026-10-02 at aafa9bd234a43c31004ec768ce000b21cf7b99ca:
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/blob/aafa9bd234a43c31004ec768ce000b21cf7b99ca/src/vrend/vrend_renderer.c
+The same queries remain inside the atomic-counter capability branch.
+MR search tessellation found no matching correction. GL 4.1 CGL supports
+tessellation but not atomic counters; zero max_tcs_outputs causes guest
+Heaven control shaders to fail linking (16/20 components greater than 0),
+leaving holes in the world. Preserve the protocol's existing values/units,
+but query them whenever tessellation exists. No invented feature limits.
+Keep local for human review; no upstream submission.
+
+Assisted-by: LLM
+---
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -13147,6 +13147,12 @@
+    if (has_feature(feat_tessellation)) {
+       glGetIntegerv(GL_MAX_TESS_PATCH_COMPONENTS, &max);
+       caps->v2.max_shader_patch_varyings = max / 4;
++      /* Tessellation is GL 4.0; atomic counters are GL 4.2. These limits
++       * must be reported even on a tessellation-only host such as CGL 4.1. */
++      glGetIntegerv(GL_MAX_TESS_CONTROL_TOTAL_OUTPUT_COMPONENTS, &max);
++      caps->v2.max_tcs_outputs = max / 4;
++      glGetIntegerv(GL_MAX_TESS_EVALUATION_OUTPUT_COMPONENTS, &max);
++      caps->v2.max_tes_outputs = max / 4;
+    } else
+       caps->v2.max_shader_patch_varyings = 0;
+ 
+@@ -13297,11 +13303,6 @@
+          glGetIntegerv(GL_MAX_TESS_EVALUATION_ATOMIC_COUNTER_BUFFERS,
+                        (GLint*)(caps->v2.max_atomic_counter_buffers + PIPE_SHADER_TESS_EVAL));
+ 
+-         glGetIntegerv(GL_MAX_TESS_CONTROL_TOTAL_OUTPUT_COMPONENTS, &max);
+-         caps->v2.max_tcs_outputs = max / 4;
+-
+-         glGetIntegerv(GL_MAX_TESS_EVALUATION_OUTPUT_COMPONENTS, &max);
+-         caps->v2.max_tes_outputs = max / 4;
+       }
+ 
+       if (has_feature(feat_compute_shader)) {

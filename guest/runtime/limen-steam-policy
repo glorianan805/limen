@@ -1,0 +1,686 @@
+#!/usr/bin/python3
+"""Limen-owned Steam mapping and launch policy; never read or log credentials.
+
+Config changes preserve all bytes outside CompatToolMapping. Malformed VDF,
+symlinked configuration, or a running client prevents an offline edit.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+import ast
+
+TOOL = "limen-proton-11.0-2c"
+# The same runtime with one game's diagnostics on. A player picks it in a
+# game's Compatibility properties; the policy keeps that choice.
+DIAGNOSTICS_TOOL = TOOL + "-diagnostics"
+# These are native compatibility/runtime packages, not games. Their files can
+# be absent during an update, so manifest discovery alone isn't sufficient.
+_tools_file = next((path for path in (
+    Path(__file__).resolve().with_name('steam-runtime-packages.json'),
+    Path('/usr/local/share/limen/steam-runtime-packages.json'),
+    Path(__file__).resolve().parents[2] / 'config/steam-runtime-packages.json',
+) if path.is_file()), None)
+if _tools_file is None:
+    raise FileNotFoundError('Steam runtime package catalogue is missing')
+_packages = json.loads(_tools_file.read_text())
+NATIVE_TOOLS = set(_packages['native'])
+# Common Redistributables contains Windows installers: keep the Windows
+# wildcard for it, but never offer it as a selectable game version.
+LIBRARY_PACKAGES = set(_packages.get('library_only', {}))
+PATH = ("InstallConfigStore", "Software", "Valve", "Steam", "CompatToolMapping")
+TOKEN = re.compile(r'\s+|//[^\n]*|"(?:\\.|[^"\\])*"|[{}]|[^\s{}"]+')
+VERSION_REQUEST = Path('/mnt/mac/Shared/LimenSettings/steam-title-version.json')
+VERSION_RESULT = Path('/mnt/mac/Shared/LimenLogs/steam-title-version.json')
+LINUX_GAMES = Path('/mnt/mac/Shared/LimenSettings/linux-games.json')
+NATIVE_RUNTIME_TOOLS = frozenset(('native', 'SteamLinuxRuntime',
+                                 'SteamLinuxRuntime_soldier', 'SteamLinuxRuntime_sniper'))
+# Steam's generic `native` choice runs scout on soldier. Each Limen tool
+# requires the same container and adds the app's compilation choices inside
+# it (limen-linux-run), so Linux versions follow per-app Settings too.
+LIMEN_LINUX_TOOLS = {'native': 'limen-linux-scout', 'SteamLinuxRuntime': 'limen-linux-scout',
+                     'SteamLinuxRuntime_soldier': 'limen-linux-soldier',
+                     'SteamLinuxRuntime_sniper': 'limen-linux-sniper'}
+NATIVE_RUNTIME_NAMES = frozenset(tool.lower() for tool in
+                                 NATIVE_RUNTIME_TOOLS | set(LIMEN_LINUX_TOOLS.values()))
+
+
+def parse(text):
+    """Return VDF pairs with source spans, rejecting ambiguous duplicate keys."""
+    tokens = []
+    pos = 0
+    while pos < len(text):
+        match = TOKEN.match(text, pos)
+        if not match:
+            raise ValueError("malformed VDF token")
+        raw = match[0]
+        if not raw.isspace() and not raw.startswith('//'):
+            value = re.sub(r'\\(["\\])', r'\1', raw[1:-1]) if raw.startswith('"') else raw
+            tokens.append((value, pos, match.end()))
+        pos = match.end()
+    index = 0
+
+    def pairs(nested=False):
+        nonlocal index
+        result = []
+        seen = set()
+        while index < len(tokens) and tokens[index][0] != '}':
+            key, start, _ = tokens[index]
+            index += 1
+            if key in ('{', '}') or key.lower() in seen or index == len(tokens):
+                raise ValueError("ambiguous VDF keys")
+            seen.add(key.lower())
+            value, _, end = tokens[index]
+            index += 1
+            if value == '{':
+                value = pairs(True)
+                end = tokens[index - 1][2]
+            elif value == '}':
+                raise ValueError("missing VDF value")
+            result.append((key, value, start, end))
+        if nested:
+            if index == len(tokens):
+                raise ValueError("unclosed VDF object")
+            index += 1
+        return result
+
+    result = pairs()
+    if index != len(tokens):
+        raise ValueError("unmatched VDF object")
+    return result
+
+
+def find(pairs, key):
+    return next((pair for pair in pairs if pair[0].lower() == key.lower()), None)
+
+
+def quoted(value):
+    return '"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
+def render(pairs):
+    return '\n'.join(quoted(k) + ('\n{\n' + render(v) + '\n}' if isinstance(v, list)
+                                  else '\t' + quoted(v)) for k, v, *_ in pairs)
+
+
+def enforce_text(text, appids, excluded=(), selection=None, linux_tool='native'):
+    """Force the Windows default, with native dependency and player exceptions.
+
+    A forced wildcard without explicit native dependency entries makes Steam
+    delete its runtime depots. Per-app priority 250 is Steam's player override;
+    keep those entries, including native and third-party tools, across starts.
+    ``selection`` is an explicit offline Version change, never a startup policy.
+    """
+    excluded = set(excluded)
+    def fields(appid):
+        name = 'native' if appid in excluded else TOOL
+        if selection and appid == selection[0]:
+            name = linux_tool if selection[1] == 'linux' else TOOL
+        return [("name", name), ("config", ""), ("priority", "250")]
+    tree = parse(text)
+    current = tree
+    for depth, key in enumerate(PATH):
+        pair = find(current, key)
+        if pair is None:
+            mapping = [(appid, fields(appid))
+                       for appid in sorted(set(appids) | excluded | {'0'}, key=int)]
+            addition = mapping
+            for ancestor in reversed(PATH[depth:]):
+                addition = [(ancestor, addition)]
+            # Insert before the enclosing object's closing brace, or at EOF.
+            insertion = len(text) if depth == 0 else parent[3] - 1
+            return text[:insertion] + '\n' + render(addition) + '\n' + text[insertion:]
+        if not isinstance(pair[1], list):
+            raise ValueError("Steam mapping ancestor is not an object")
+        parent = pair
+        current = pair[1]
+    desired = set(appids) | excluded | {'0'}
+    mapping = []
+    for key, value, *_ in current:
+        if key in desired:
+            desired.remove(key)
+            name = find(value, 'name') if isinstance(value, list) else None
+            priority = find(value, 'priority') if isinstance(value, list) else None
+            player = priority and str(priority[1]).isdecimal() and int(priority[1]) >= 250
+            if (key != '0' and name and (player or name[1] == DIAGNOSTICS_TOOL
+                    or (key in excluded and name[1] != 'native'))
+                    and not (key in excluded and name[1] in (TOOL, DIAGNOSTICS_TOOL))
+                    and not (selection and key == selection[0])):
+                mapping.append((key, value))
+                continue
+            # Preserve unknown per-tool metadata, replacing policy fields only.
+            if not isinstance(value, list):
+                raise ValueError("Steam app mapping is not an object")
+            value = [(k, v) for k, v, *_ in value if k.lower() not in ('name', 'config', 'priority')]
+            value += fields(key)
+        mapping.append((key, value))
+    mapping += [(key, fields(key))
+                for key in sorted(desired, key=int)]
+    replacement = render([(PATH[-1], mapping)])
+    return text[:parent[2]] + replacement + text[parent[3]:]
+
+
+def installed_ids_by_kind(root):
+    libraries = {root / 'steamapps'}
+    folders = root / 'steamapps/libraryfolders.vdf'
+    if folders.is_file():
+        data = parse(folders.read_text())
+        entry = find(data, 'libraryfolders')
+        if entry and isinstance(entry[1], list):
+            for _, library, *_ in entry[1]:
+                path = find(library, 'path') if isinstance(library, list) else None
+                if path and isinstance(path[1], str):
+                    libraries.add(Path(path[1]) / 'steamapps')
+    games, native_tools = set(), set()
+    for library in libraries:
+        for manifest in library.glob('appmanifest_*.acf'):
+            match = re.fullmatch(r'appmanifest_([1-9][0-9]*)\.acf', manifest.name)
+            if not match:
+                continue
+            appid = match[1]
+            if appid in LIBRARY_PACKAGES:
+                continue
+            native_tool = appid in NATIVE_TOOLS
+            try:
+                data = parse(manifest.read_text()) if manifest.stat().st_size else []
+                state = find(data, 'AppState')
+                directory = find(state[1], 'installdir') if state and isinstance(state[1], list) else None
+                if directory and isinstance(directory[1], str):
+                    name = directory[1]
+                    if name in ('.', '..') or '/' in name or '\\' in name:
+                        raise ValueError('unsafe Steam install directory')
+                    install = library / 'common' / name
+                    native_tool |= any((install / filename).is_file() for filename in
+                                       ('toolmanifest.vdf', 'compatibilitytool.vdf'))
+            except (ValueError, OSError) as error:
+                # A broken title is not a broken global policy. Never echo VDF
+                # contents or decoder errors, which can include arbitrary bytes.
+                reason = 'unreadable-manifest' if isinstance(error, OSError) else 'invalid-manifest'
+                print(f'LIMEN_STEAM_POLICY_SKIPPED_TITLE:appid={appid}:manifest={str(manifest)!r}:'
+                      f'reason={reason}:action=repair or restore this title manifest, then restart Steam',
+                      file=sys.stderr, flush=True)
+                continue
+            (native_tools if native_tool else games).add(appid)
+    return games, native_tools
+
+
+def installed_ids(root, tools=False):
+    games, native_tools = installed_ids_by_kind(root)
+    return native_tools if tools else games
+
+
+def enforce(root, selection=None):
+    if selection:
+        appid, version = selection
+        if (not re.fullmatch(r'[1-9][0-9]{0,9}', appid) or int(appid) > 0xffffffff
+                or appid in NATIVE_TOOLS | LIBRARY_PACKAGES or version not in ('windows', 'linux')):
+            raise ValueError('select-version requires a game AppID and windows or linux')
+    if subprocess.run(['pidof', 'steam'], stdout=subprocess.DEVNULL).returncode == 0:
+        if selection:
+            raise ValueError('quit Steam before selecting a title version')
+        print('LIMEN_STEAM_POLICY:running-client-config-unchanged', file=sys.stderr, flush=True)
+        return
+    config = root / 'config/config.vdf'
+    config.parent.mkdir(parents=True, exist_ok=True)
+    before = config.lstat() if config.exists() or config.is_symlink() else None
+    if before and not stat.S_ISREG(before.st_mode):
+        raise ValueError("Steam config is not a regular file")
+    original = config.read_bytes() if before else b''
+    games, native_tools = installed_ids_by_kind(root)
+    if selection:
+        if selection[0] in native_tools:
+            raise ValueError('cannot select a game version for a Steam runtime package')
+        games.add(selection[0])
+    linux_tool = 'native'
+    if selection and selection[1] == 'linux':
+        helper = Path(__file__).with_name('limen-steam-builds')
+        linux_tool = runpy.run_path(str(helper))['native_runtime'](root, selection[0])
+        if linux_tool not in NATIVE_RUNTIME_TOOLS:
+            raise ValueError('unsupported native runtime tool')
+        linux_tool = LIMEN_LINUX_TOOLS[linux_tool]
+    updated = enforce_text(original.decode('utf-8'), games,
+                           NATIVE_TOOLS | native_tools, selection, linux_tool).encode('utf-8')
+    if updated != original:
+        if before:
+            backup = config.with_name('config.vdf.limen-' + hashlib.sha256(original).hexdigest() + '.bak')
+            try:
+                with backup.open('xb') as file:
+                    file.write(original)
+                    file.flush()
+                    os.fsync(file.fileno())
+                backup.chmod(stat.S_IMODE(before.st_mode))
+            except FileExistsError:
+                if backup.is_symlink() or backup.read_bytes() != original:
+                    raise ValueError("Steam policy backup mismatch")
+        fd, temporary = tempfile.mkstemp(prefix='.limen-config-', dir=config.parent)
+        try:
+            with os.fdopen(fd, 'wb') as file:
+                file.write(updated)
+                file.flush()
+                os.fsync(file.fileno())
+            os.chmod(temporary, stat.S_IMODE(before.st_mode) if before else 0o600)
+            now = config.lstat() if config.exists() or config.is_symlink() else None
+            identity = lambda value: None if value is None else (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns)
+            if identity(before) != identity(now) or subprocess.run(['pidof', 'steam'], stdout=subprocess.DEVNULL).returncode == 0:
+                raise ValueError("Steam started or changed config during policy update")
+            os.replace(temporary, config)
+            directory = os.open(config.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+    print(f'LIMEN_STEAM_POLICY:tool={TOOL}:installed={len(games)}', file=sys.stderr, flush=True)
+
+
+def atomic_json(path, value):
+    """Publish a small non-secret receipt without following a destination link."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError('Steam version receipt is not a regular file')
+    fd, temporary = tempfile.mkstemp(prefix='.limen-version-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w') as stream:
+            json.dump(value, stream, sort_keys=True)
+            stream.write('\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def configure(root):
+    """Consume one host request once, then apply the normal startup policy.
+
+    The host publishes a single atomic request while Steam is stopped. A
+    durable guest receipt prevents replay from undoing a later Steam choice.
+    Result export can be retried without reapplying the selection. The host
+    must match request_id and state, never treat a stale result as success.
+    """
+    configure_linux_games(root)
+    export_builds(root)
+    if not VERSION_REQUEST.exists() and not VERSION_REQUEST.is_symlink():
+        return enforce(root)
+    if subprocess.run(['pidof', 'steam'], stdout=subprocess.DEVNULL).returncode == 0:
+        return enforce(root)  # Keep the request pending while Steam owns config.
+    request_id = None
+    try:
+        if (VERSION_REQUEST.is_symlink() or not VERSION_REQUEST.is_file()
+                or VERSION_REQUEST.stat().st_size > 4096):
+            raise ValueError('invalid version request file')
+        request = json.loads(VERSION_REQUEST.read_text())
+        if (not isinstance(request, dict)
+                or set(request) != {'schema_version', 'request_id', 'app_id', 'version'}
+                or type(request['schema_version']) is not int or request['schema_version'] != 1
+                or not isinstance(request['request_id'], str)
+                or not re.fullmatch(r'[0-9a-f]{32}', request['request_id'])
+                or not isinstance(request['app_id'], str) or not isinstance(request['version'], str)):
+            raise ValueError('invalid version request')
+        request_id = request['request_id']
+        receipt_path = root / 'config/limen-steam-version-receipt.json'
+        previous = None
+        if receipt_path.exists() or receipt_path.is_symlink():
+            if (receipt_path.is_symlink() or not receipt_path.is_file()
+                    or receipt_path.stat().st_size > 4096):
+                raise ValueError('invalid version receipt')
+            previous = json.loads(receipt_path.read_text())
+        result = dict(request, state='applied')
+        if isinstance(previous, dict) and previous.get('request_id') == request_id:
+            if previous != result:
+                raise ValueError('version request ID reused with different content')
+            enforce(root)  # Preserve any subsequent player override.
+        else:
+            enforce(root, (request['app_id'], request['version']))
+            atomic_json(receipt_path, result)
+    except (ValueError, OSError):
+        # Never echo untrusted request contents, account config or JSON errors.
+        result = dict(schema_version=1, request_id=request_id, state='rejected')
+        enforce(root)
+    try:
+        atomic_json(VERSION_RESULT, result)
+    except (ValueError, OSError):
+        # The guest receipt still prevents replay if the log share is absent.
+        print('LIMEN_STEAM_VERSION_RESULT_UNAVAILABLE', file=sys.stderr, flush=True)
+
+
+def linux_games_state(path=None):
+    path = LINUX_GAMES if path is None else path
+    if not path.exists():
+        return None
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 65536:
+        raise ValueError('invalid Linux games state')
+    state = json.loads(path.read_text())
+    if (set(state) != {'schema_version', 'generation', 'installed', 'versions'}
+            or state['schema_version'] != 1
+            or not re.fullmatch('[0-9a-f]{32}', state['generation'])
+            or (state['installed'] is not None and not re.fullmatch('[0-9a-f]{64}', state['installed']))
+            or not isinstance(state['versions'], dict) or len(state['versions']) > 512
+            or any(not re.fullmatch('[1-9][0-9]{0,9}', key) or int(key) > 0xffffffff
+                   or key in NATIVE_TOOLS | LIBRARY_PACKAGES or value not in ('windows', 'linux')
+                   for key, value in state['versions'].items())):
+        raise ValueError('invalid Linux games state')
+    if state['installed'] is None and 'linux' in state['versions'].values():
+        raise ValueError('Linux games package is missing')
+    return state
+
+
+def linux_games_pending(root):
+    state = linux_games_state()
+    if state is None:
+        return False
+    receipt = root / 'config/limen-linux-games-receipt.json'
+    return not receipt.is_file() or json.loads(receipt.read_text()) != state
+
+
+def configure_linux_games(root):
+    state = linux_games_state()
+    if state is None or not linux_games_pending(root):
+        return
+    if subprocess.run(['pidof', 'steam'], stdout=subprocess.DEVNULL).returncode == 0:
+        raise ValueError('Steam must exit before changing game versions')
+    receipt = root / 'config/limen-linux-games-receipt.json'
+    old = json.loads(receipt.read_text()) if receipt.is_file() else {}
+    if state['installed'] is not None:
+        provider = LINUX_GAMES.parent / 'linux-games/versions' / state['installed'] / 'graphics_provider.json'
+        if not provider.is_file():
+            raise ValueError('Linux graphics provider is missing')
+    choices = dict(state['versions'])
+    if state['installed'] is None:
+        # Removal also resets explicit native choices made inside Steam itself.
+        config = root / 'config/config.vdf'
+        current = parse(config.read_text()) if config.exists() else []
+        for key in PATH:
+            pair = find(current, key)
+            current = pair[1] if pair and isinstance(pair[1], list) else []
+        for key, value, *_ in current:
+            name = find(value, 'name') if isinstance(value, list) else None
+            if (key.isdecimal() and key != '0' and key not in NATIVE_TOOLS | LIBRARY_PACKAGES
+                    and name and isinstance(name[1], str) and name[1].lower() in NATIVE_RUNTIME_NAMES):
+                choices[key] = 'windows'
+    for appid, version in choices.items():
+        # Do not undo later manual Steam overrides when an unrelated title changes.
+        if (state['installed'] is None or old.get('versions', {}).get(appid) != version):
+            enforce(root, (appid, version))
+    atomic_json(receipt, state)
+
+
+def export_builds(root):
+    helper = Path(__file__).with_name('limen-steam-builds')
+    if not helper.is_file():
+        return
+    try:
+        builds = runpy.run_path(str(helper))['linux_builds'](root, installed_ids(root))
+        atomic_json(VERSION_RESULT.with_name('steam-builds.json'),
+                    dict(schema_version=1, linux=sorted(key for key, value in builds.items() if value)))
+    except (ValueError, OSError):
+        print('LIMEN_STEAM_BUILDS_UNAVAILABLE', file=sys.stderr)
+
+
+def sanitize(environment):
+    """Remove translator/loader switches; report names, never arbitrary values.
+
+    Only variables that choose which translator, loader, driver, Venus lane or
+    shader cache a title uses are removed. Translator tuning such as
+    DXVK_CONFIG, VKD3D_CONFIG or DXVK_HUD is the player's choice; it passes
+    through and its name is logged so comparisons can account for it.
+    """
+    exact = {'WINEDLLOVERRIDES', 'WINEDLLPATH', 'WINE', 'WINESERVER', 'WINELOADER',
+             'PROTON_USE_WINED3D', 'PROTON_USE_WINED3D11', 'PROTON_NO_D3D10',
+             'PROTON_NO_D3D11', 'PROTON_USE_ARM64', 'PROTON_USE_WOW64',
+             'VK_DRIVER_FILES', 'VK_ICD_FILENAMES', 'VK_LAYER_PATH', 'VK_INSTANCE_LAYERS',
+             'LD_PRELOAD', 'LD_LIBRARY_PATH', 'LIBGL_DRIVERS_PATH', 'GALLIUM_DRIVER',
+             'MESA_LOADER_DRIVER_OVERRIDE', 'LIBGL_ALWAYS_SOFTWARE',
+             'LIMEN_GAME_API', 'LIMEN_PROCESS_APIS', 'LIMEN_GRAPHICS_PROFILE',
+             'LIMEN_DESKTOP_PROFILE', 'LIMEN_GAME_GRAPHICS_PROFILE', 'NPT_BACKEND',
+             # Shader caches stay separate per backend; Limen owns their paths.
+             'DXVK_SHADER_CACHE', 'DXVK_SHADER_CACHE_PATH', 'DXVK_STATE_CACHE_PATH',
+             'VKD3D_SHADER_CACHE_PATH'}
+    exact.update(('LIMEN_STEAM_TOOL_ROOT', 'LIMEN_STEAM_DRIVER_PROBE'))
+    if environment.get('LIMEN_CRASH_DIAGNOSTICS') != '1' and not environment.get('LIMEN_MSC_CAPTURE_SESSION'):
+        exact.add('LIMEN_KK_MSC_DUMP_DIR')
+    prefixes = ('PROTON_DXVK_', 'PROTON_VKD3D_', 'VN_LIMEN_', 'LIMEN_API_', 'LIMEN_COMPOSED_', 'LIMEN_VULKAN_', 'LIMEN_SHADER_CACHE_', 'LIMEN_D3D', 'LIMEN_STEAM_ROUTE_NOTICE_', 'LIMEN_ROUTE_', 'LIMEN_ACK_')
+    tuning = ('DXVK_', 'VKD3D_', 'VN_', 'NPT_', 'DXMT_')
+    # A launcher must not spoof a previous route's notices in the Proton log.
+    environment.pop('LIMEN_GRAPHICS_ROUTE_NOTICES', None)
+    diagnostics = runpy.run_path(str(Path(__file__).with_name('limen-game-diagnostics')))
+    removed = []
+    for key in list(environment):
+        if key in exact or key.startswith(prefixes) or (key.startswith(tuning) and key.endswith('_LIBRARY_PATH')):
+            del environment[key]
+            removed.append(key)
+    for key in sorted(removed):
+        diagnostics['route_notice'](f'LIMEN_GRAPHICS_ROUTE_OVERRIDDEN:variable={key}:requested=external-environment:actual=saved-route-policy:reason=translator-environment-stripped', env=environment)
+    for key in sorted(key for key in environment if key.startswith(tuning)):
+        diagnostics['route_notice'](f'LIMEN_GRAPHICS_USER_TUNING:variable={key}', env=environment)
+    # Steam's own title defaults can also request WineD3D. Limen routes win.
+    config = environment.get('STEAM_COMPAT_CONFIG', '').split(',')
+    stripped = {'wined3d', 'wined3d11', 'dxvkd3d8', 'nod3d10', 'nod3d11'}
+    for option in sorted(set(config) & stripped):
+        diagnostics['route_notice'](f'LIMEN_GRAPHICS_ROUTE_OVERRIDDEN:variable=SteamCompatConfig.{option}:requested={option}:actual=saved-route-policy:reason=translator-config-stripped', env=environment)
+    environment['STEAM_COMPAT_CONFIG'] = ','.join(value for value in config if value not in stripped)
+    return environment
+
+
+def title_config(environment, replay_appid=None):
+    """Apply title defaults and explicit tuning, independent of game CWD."""
+    appid = replay_appid if replay_appid is not None else (
+        environment.get('STEAM_COMPAT_APP_ID') or environment.get('SteamAppId', ''))
+    if not re.fullmatch(r'[1-9][0-9]{0,9}', appid) or int(appid) > 0xffffffff:
+        return environment
+    if replay_appid is None and any(environment.get(key) not in (None, '', appid)
+                                   for key in ('STEAM_COMPAT_APP_ID', 'SteamAppId')):
+        raise ValueError('managed title config app IDs disagree')
+    home = environment.get('XDG_CONFIG_HOME') or str(Path(environment['HOME']) / '.config')
+    root = Path(home)
+    if not root.is_absolute():
+        raise ValueError('managed title config requires an absolute XDG_CONFIG_HOME or HOME')
+    # Drag Racing's bundled x64 HotSpot 19 intermittently crashes in C1 under
+    # FEX. C2-only keeps JIT compilation and avoids that tiered-code path.
+    # Explicit Java options (including
+    # an empty value) owns all JVM tuning; shader replay isn't a Java launch.
+    if (appid == '2249600' and replay_appid is None
+            and not any(key in environment for key in
+                        ('JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS'))):
+        environment['JAVA_TOOL_OPTIONS'] = '-XX:-TieredCompilation'
+    path = root / 'limen' / 'titles' / appid / 'graphics.json'
+    try:
+        mode = path.stat().st_mode
+    except FileNotFoundError:
+        return environment
+    if not stat.S_ISREG(mode):
+        raise ValueError(f'managed title config is not a regular file: {path}')
+    with path.open('rb') as stream:
+        raw = stream.read(65537)
+    if len(raw) > 65536:
+        raise ValueError(f'managed title config exceeds 64 KiB: {path}')
+    config = json.loads(raw)
+    if (not isinstance(config, dict) or type(config.get('schema_version')) is not int
+            or config['schema_version'] != 1
+            or set(config) - {'schema_version', 'dxvk_config_file', 'vkd3d_config', 'keep_launcher', 'frame_timeline'}):
+        raise ValueError(f'unsupported managed title config: {path}')
+    if 'keep_launcher' in config:
+        if type(config['keep_launcher']) is not bool:
+            raise ValueError(f'invalid keep_launcher in managed title config: {path}')
+        environment.setdefault('LIMEN_KEEP_LAUNCHER', '1' if config['keep_launcher'] else '0')
+    if 'frame_timeline' in config:
+        if type(config['frame_timeline']) is not bool:
+            raise ValueError(f'invalid frame_timeline in managed title config: {path}')
+        if replay_appid is None:
+            environment.setdefault('LIMEN_FRAME_TIMELINE', '1' if config['frame_timeline'] else '0')
+    diagnostics = runpy.run_path(str(Path(__file__).with_name('limen-game-diagnostics')))
+    for key, variable in (('dxvk_config_file', 'DXVK_CONFIG_FILE'), ('vkd3d_config', 'VKD3D_CONFIG')):
+        if key not in config:
+            continue
+        value = config[key]
+        if not isinstance(value, str) or any(char in value for char in ('\0', '\n', '\r')):
+            raise ValueError(f'invalid {key} in managed title config: {path}')
+        if key == 'dxvk_config_file' and not value:
+            raise ValueError(f'empty dxvk_config_file in managed title config: {path}')
+        if variable in environment:
+            # Includes an explicit empty value: launch options remain authoritative.
+            diagnostics['route_notice'](
+                f'LIMEN_GRAPHICS_TITLE_CONFIG:appid={appid}:variable={variable}:source=user-environment',
+                env=environment)
+            continue
+        if key == 'dxvk_config_file':
+            candidate = Path(value)
+            if not candidate.is_absolute():
+                candidate = path.parent / candidate
+            try:
+                candidate = candidate.resolve(strict=True)
+                if not candidate.is_file():
+                    raise ValueError('not a regular file')
+                with candidate.open('rb'):
+                    pass
+            except (OSError, ValueError) as error:
+                raise ValueError(f'managed DXVK config is not a readable regular file: {candidate}') from error
+            value = str(candidate)
+        # VKD3D_CONFIG is an option string, never a path to a configuration file.
+        environment[variable] = value
+        diagnostics['route_notice'](
+            f'LIMEN_GRAPHICS_TITLE_CONFIG:appid={appid}:variable={variable}:source=managed',
+            env=environment)
+    return environment
+
+
+def windows_arguments(arguments, environment):
+    """Keep offline modes usable for reviewed Windows titles.
+
+    This boundary belongs only to Limen's Proton tool. Native FEX tools never
+    call it. Check the Windows target too, and never rewrite Launch Options.
+    """
+    appid = environment.get('SteamAppId', environment.get('SteamGameId', ''))
+    if (not appid.isdecimal() or len(arguments) < 2 or arguments[0] not in ('run', 'waitforexitandrun')
+            or not arguments[1].lower().endswith('.exe')):
+        return arguments
+    catalogue = next((p for p in (
+        Path(__file__).resolve().with_name('online-multiplayer.toml'),
+        Path('/usr/local/share/limen/online-multiplayer.toml'),
+        Path(__file__).resolve().parents[2] / 'config/online-multiplayer.toml',
+    ) if p.is_file()), None)
+    if catalogue is None:
+        raise FileNotFoundError('online multiplayer catalogue is missing')
+    # This reviewed catalogue intentionally uses only one integer-array key.
+    # Keep host fixture controls compatible with macOS's Python 3.9 too.
+    text = re.sub(r'#[^\n]*', '', catalogue.read_text()).strip()
+    match = re.fullmatch(r'steam_app_ids\s*=\s*(\[[0-9,\s]*\])', text)
+    if match is None:
+        raise ValueError('invalid online multiplayer catalogue')
+    reviewed = ast.literal_eval(match[1])
+    if appid.isdecimal() and int(appid) in reviewed and '-insecure' not in arguments[2:]:
+        return [*arguments, '-insecure']
+    return arguments
+
+
+def main():
+    if sys.argv[1] == 'configure':
+        configure(Path(sys.argv[2]))
+    elif sys.argv[1] == 'select-version' and len(sys.argv) == 5:
+        enforce(Path(sys.argv[2]), (sys.argv[3], sys.argv[4]))
+    elif sys.argv[1] == 'linux-games-pending' and len(sys.argv) == 3:
+        sys.exit(0 if linux_games_pending(Path(sys.argv[2])) else 1)
+    elif sys.argv[1] == 'linux-games-env':
+        state = linux_games_state()
+        if state and state['installed']:
+            provider = LINUX_GAMES.parent / 'linux-games/versions' / state['installed'] / 'graphics_provider.json'
+            print('export STEAM_COMPAT_GRAPHICS_PROVIDER=' + shlex.quote(str(provider)))
+            print('export STEAM_COMPAT_FEX_CONFIG=ThunksDB_GL:0,ThunksDB_Vulkan:0')
+    elif sys.argv[1] == 'title-config':
+        replay_appid = None
+        if len(sys.argv) != 2:
+            if len(sys.argv) != 4 or sys.argv[2] != '--replay':
+                raise ValueError('title-config accepts only --replay APPID')
+            replay_appid = sys.argv[3]
+        original = dict(os.environ)
+        environment = title_config(original.copy(), replay_appid)
+        # The shared shell graphics entry point consumes only these fixed names.
+        # Values are quoted as data; the JSON file is never sourced as code.
+        for key in ('DXVK_CONFIG_FILE', 'VKD3D_CONFIG', 'LIMEN_KEEP_LAUNCHER', 'LIMEN_FRAME_TIMELINE',
+                    'JAVA_TOOL_OPTIONS', 'LIMEN_GRAPHICS_ROUTE_NOTICES'):
+            if key in environment and environment[key] != original.get(key):
+                print('export ' + key + '=' + shlex.quote(environment[key]))
+    elif sys.argv[1] in ('run', 'replay'):
+        environment = sanitize(dict(os.environ))
+        if sys.argv[1] == 'run' and len(sys.argv) >= 4:
+            try:
+                diagnostics = runpy.run_path(str(Path(__file__).with_name('limen-game-diagnostics')))
+                environment.update(diagnostics['route_notification_environment'](sys.argv[2], sys.argv[3], environment))
+            except Exception as notice_error:
+                print(f'LIMEN_ROUTE_NOTIFICATION_UNAVAILABLE:{notice_error}', file=sys.stderr)
+        environment['PATH'] = '/usr/local/bin:/usr/bin:/bin'
+        tool = Path(__file__).resolve().parent
+        if (tool / 'graphics-profile-env').is_file():
+            environment['LIMEN_STEAM_TOOL_ROOT'] = str(tool)
+        else:
+            # The system copy in /usr/local/bin serves Run with Limen. It has
+            # no Steam tool layout, so proton-run must use its own defaults; a
+            # tool root here broke every second launch of such a program, when
+            # the recorded shaders were replayed first.
+            environment.pop('LIMEN_STEAM_TOOL_ROOT', None)
+        # Recover boot policy from a trusted source, then proton-run applies
+        # live host Settings unconditionally for Steam launches.
+        cmdline = Path('/proc/cmdline').read_text().split()
+        for word in cmdline:
+            if word.startswith('limen.api_profile_'):
+                key, _, value = word.partition('=')
+                environment['LIMEN_API_' + key.removeprefix('limen.api_profile_').upper() + '_PROFILE'] = value
+            elif word.startswith('limen.desktop_profile='):
+                environment['LIMEN_DESKTOP_PROFILE'] = word.partition('=')[2]
+            elif word.startswith('limen.graphics_profile='):
+                environment['LIMEN_GAME_GRAPHICS_PROFILE'] = word.partition('=')[2]
+            elif word.startswith('limen.vulkan_lane='):
+                environment['LIMEN_VULKAN_LANE'] = word.partition('=')[2]
+            elif word.startswith('limen.vulkan_lane_qualified='):
+                environment['LIMEN_VULKAN_LANE_QUALIFIED'] = word.partition('=')[2]
+            elif word == 'limen.graphics_cache=disabled':
+                environment.update(MESA_SHADER_CACHE_DISABLE='true', DXVK_SHADER_CACHE='0', VKD3D_SHADER_CACHE_PATH='0')
+            elif word == 'limen.graphics_cache=ephemeral-bounded':
+                # Init created this trusted boot-local mount before Steam.
+                cache_key = next((item.partition('=')[2].removeprefix('sha256-') for item in cmdline if item.startswith('limen.cache_key=')), '')
+                if not re.fullmatch('[0-9a-f]{64}', cache_key):
+                    raise ValueError('invalid boot-local shader cache key')
+                cache = '/run/limen/graphics-cache/' + cache_key
+                environment.update(MESA_SHADER_CACHE_DIR=cache+'/mesa', MESA_SHADER_CACHE_MAX_SIZE='256M',
+                                   DXVK_SHADER_CACHE='1', DXVK_SHADER_CACHE_PATH=cache+'/dxvk',
+                                   VKD3D_SHADER_CACHE_PATH=cache+'/vkd3d')
+        mode = '--shader-replay' if sys.argv[1] == 'replay' else '--steam'
+        arguments = sys.argv[2:]
+        if sys.argv[1] == 'run':
+            arguments = windows_arguments(arguments, environment)
+        os.execve(str(tool / 'proton-run'), ['proton-run', mode, *arguments], environment)
+    else:
+        raise ValueError('unknown Steam policy operation')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (ValueError, OSError) as error:
+        message = f'LIMEN_STEAM_POLICY_REJECTED:{error}'
+        print(message, file=sys.stderr)
+        if len(sys.argv) >= 4 and sys.argv[1] == 'run':
+            try:
+                diagnostics = runpy.run_path(str(Path(__file__).with_name('limen-game-diagnostics')))
+                environment = {key: value for key, value in os.environ.items()
+                               if not key.startswith('LIMEN_STEAM_ROUTE_NOTICE_')}
+                environment.update(diagnostics['route_notification_environment'](sys.argv[2], sys.argv[3], environment))
+                diagnostics['publish_route_notification'](environment, rejected=True, message=message)
+            except Exception as notice_error:
+                print(f'LIMEN_ROUTE_NOTIFICATION_UNAVAILABLE:{notice_error}', file=sys.stderr)
+        raise SystemExit(1)

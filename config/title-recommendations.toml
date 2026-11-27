@@ -1,0 +1,36 @@
+# Reviewed menu/normal-exit results on the native AArch64 Proton runtime.
+# These are startup recommendations, not sustained-gameplay qualification.
+# No FPS band until a comparable gameplay measurement is available.
+[[games]]
+title_id = "steam-380840" # Teeworlds, Windows
+result = "runs-with-issues"
+date = "2026-10-29"
+evidence = "20261029-prerelease-candidate.md"
+[games.settings.api_stacks]
+open-gl = "wined3d-zink-kosmickrisp"
+
+[[games]]
+title_id = "steam-230410" # Warframe, title/sign-in screen
+result = "runs-with-issues"
+date = "2026-10-29"
+evidence = "20261029-prerelease-candidate.md"
+[games.settings.api_stacks]
+d3d11 = "dxvk-kosmickrisp"
+
+[[games]]
+title_id = "steam-238960" # Path of Exile, D3D11 (Vulkan is not recommended)
+result = "runs-with-issues"
+date = "2026-11-03"
+evidence = "20261103-game-fixes.md"
+# Select DirectX11 in the game's own Options and Save too. Its Vulkan
+# allocation failure otherwise falls back while leaving a Vulkan UI label.
+[games.settings.api_stacks]
+d3d11 = "dxvk-kosmickrisp"
+
+[[games]]
+title_id = "steam-12210" # Grand Theft Auto IV, title selector and helper cleanup
+result = "runs-with-issues"
+date = "2026-10-29"
+evidence = "20261029-prerelease-candidate.md"
+[games.settings.api_stacks]
+d3d9 = "dxvk-kosmickrisp"

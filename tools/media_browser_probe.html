@@ -1,0 +1,356 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Limen local media check</title>
+<style>body{background:#202020;color:white;font:18px sans-serif}video{width:512px;height:384px}canvas{width:256px;height:192px}pre{white-space:pre-wrap}</style>
+<h1>Local media check</h1><video id="video" controls></video><canvas id="canvas" width="128" height="96"></canvas><pre id="status"></pre>
+<script>
+// Original generated media only. This page talks only to its loopback server.
+const delay = ms => new Promise(r => setTimeout(r, ms));
+const canvas = document.querySelector('canvas');
+const ctx = canvas.getContext('2d', {willReadFrequently:true});
+const rows = [], frames = new Set();
+let playbackAudio;
+const timeout = (promise, ms) => Promise.race([promise,new Promise((_,r)=>setTimeout(()=>r(Error('timeout')),ms))]);
+async function play(row, url) {
+  await fetch('/progress',{method:'POST',body:JSON.stringify({stage:row.file})});
+  document.querySelector('#status').textContent=row.file;
+  // Retired MediaSource events must never act on the next case's player.
+  const previous=document.querySelector('#video');
+  previous.pause();previous.removeAttribute('src');previous.load();
+  const video=document.createElement(row.video?'video':'audio');video.id='video';video.controls=true;previous.replaceWith(video);
+  const result = {file:row.file,element:video.tagName.toLowerCase(),canPlayType:video.canPlayType(row.mime),frames:0,changed:false,ended:false};
+  const events=[];
+  const Audio=window.AudioContext||window.webkitAudioContext;
+  if(!playbackAudio && Audio)playbackAudio=new Audio();
+  let analyser, source, audioNonzero=false;
+  if(playbackAudio){
+    await playbackAudio.resume();
+    source=playbackAudio.createMediaElementSource(video);
+    analyser=playbackAudio.createAnalyser();source.connect(analyser);analyser.connect(playbackAudio.destination);
+  }
+  for(const name of ['play','playing','pause','waiting','loadedmetadata','ended','error','abort','emptied','durationchange'])
+    video.addEventListener(name,()=>events.push({event:name,time:video.currentTime,duration:Number.isFinite(video.duration)?video.duration:null}));
+  frames.clear(); let active = true;
+  const sample = () => {
+    if (!active) return;
+    if(analyser){const samples=new Float32Array(analyser.fftSize);analyser.getFloatTimeDomainData(samples);audioNonzero ||= samples.some(x=>Math.abs(x)>.01);}
+    if (video.readyState >= 2 && video.videoWidth) {
+      ctx.drawImage(video,0,0,128,96);
+      const data = ctx.getImageData(0,0,128,96).data;
+      let hash=2166136261;
+      for(let i=0;i<data.length;i+=7) hash=Math.imul(hash^data[i],16777619)>>>0;
+      frames.add(hash); result.frames++;
+    }
+    requestAnimationFrame(sample);
+  };
+  sample();
+  try {
+    const ended = new Promise((resolve,reject)=>{
+      video.onended=resolve;
+      video.onerror=()=>reject(Error('media error '+(video.error?.code||0)));
+    });
+    video.src=url;
+    await timeout(video.play(),5000);
+    await timeout(ended,7000);
+    result.ended=true; result.time=video.currentTime;
+    result.width=video.videoWidth; result.height=video.videoHeight;
+    result.changed=frames.size>2;
+    result.audioNonzero=audioNonzero;
+    result.passed=result.time>1.5 && (!row.audio || audioNonzero) && (!row.video || (result.width===128 && result.height===96 && result.changed));
+    if(row.video && result.changed) result.canvas_png=canvas.toDataURL('image/png');
+  } catch(error) {result.passed=false; result.error=String(error);result.events=events;result.time=video.currentTime;result.readyState=video.readyState;result.mediaError=video.error?{code:video.error.code,message:video.error.message}:null;}
+  active=false;video.pause();if(source)source.disconnect();if(analyser)analyser.disconnect();return result;
+}
+function tone(samples,rate) {
+  let peak=0,rising=0,nonfinite=0;
+  for(let i=0;i<samples.length;i++){if(!Number.isFinite(samples[i])){nonfinite++;continue;}peak=Math.max(peak,Math.abs(samples[i]));if(i && samples[i-1]<=0 && samples[i]>0)rising++;}
+  return {peak,hz:rising*rate/samples.length,nonfinite};
+}
+async function playPCM(samples,rate) {
+  const Audio=window.AudioContext||window.webkitAudioContext;
+  if(!playbackAudio)playbackAudio=new Audio();
+  await playbackAudio.resume();
+  const buffer=playbackAudio.createBuffer(1,samples.length,rate);buffer.copyToChannel(samples,0);
+  const source=playbackAudio.createBufferSource(),analyser=playbackAudio.createAnalyser();
+  source.buffer=buffer;source.connect(analyser);analyser.connect(playbackAudio.destination);source.start();
+  try{await delay(300);const values=new Float32Array(analyser.fftSize);analyser.getFloatTimeDomainData(values);return values.some(x=>Math.abs(x)>.01);}
+  finally{source.stop();source.disconnect();analyser.disconnect();}
+}
+async function webaudio(manifest) {
+  const Audio = window.AudioContext || window.webkitAudioContext;
+  if(!Audio) return {supported:false};
+  const audio = new Audio(),rows=[];
+  let output=false;
+  try {
+    await audio.resume();
+    for(const row of manifest.cases){
+      const result={file:row.file};
+      try{
+        const buffer=await audio.decodeAudioData(await (await fetch('/'+row.file)).arrayBuffer());
+        const content=tone(buffer.getChannelData(0),buffer.sampleRate);
+        Object.assign(result,{duration:buffer.duration,rate:buffer.sampleRate,frames:buffer.length,channels:buffer.numberOfChannels,...content});
+        result.passed=buffer.duration>1.5 && buffer.duration<2.5 && content.peak>.01 && Math.abs(content.hz-1000)<100 && !content.nonfinite;
+        if(row.file==='pcm.wav')output=await playPCM(buffer.getChannelData(0),buffer.sampleRate);
+      }catch(error){result.passed=false;result.error=String(error);}
+      rows.push(result);
+    }
+    return {supported:true,rows,output,passed:output && rows.some(r=>r.file==='pcm.wav' && r.passed),state:audio.state};
+  } catch(error) {return {supported:true,passed:false,error:String(error)};}
+  finally {await audio.close();}
+}
+async function mse(manifest) {
+  if(!window.MediaSource) return {supported:false};
+  const rows=[];
+  for(const row of manifest.mse||[]) {
+    const parts=row.parts||[row];
+    if(!parts.every(p=>MediaSource.isTypeSupported(p.mime))){rows.push({file:row.file,supported:false});continue;}
+    const media=new MediaSource(), url=URL.createObjectURL(media);
+    let appendError=null;
+    media.addEventListener('sourceopen',async()=>{
+      try {
+        await Promise.all(parts.map(async part=>{
+          const buffer=media.addSourceBuffer(part.mime);
+          const bytes=await (await fetch('/'+part.file)).arrayBuffer();
+          await new Promise((resolve,reject)=>{
+            buffer.addEventListener('updateend',resolve,{once:true});
+            buffer.addEventListener('error',()=>reject(Error('SourceBuffer append failed')),{once:true});
+            buffer.appendBuffer(bytes);
+          });
+        }));
+        if(media.readyState==='open')media.endOfStream();
+      }catch(error){appendError=String(error);}
+    },{once:true});
+    try{rows.push({...await play(row,url),supported:true,appendError});}
+    finally{URL.revokeObjectURL(url);}
+  }
+  return {supported:true,rows};
+}
+async function rtcCase(family) {
+  if(!window.RTCPeerConnection || !canvas.captureStream) return {supported:false};
+  const a=new RTCPeerConnection({iceServers:[]}), b=new RTCPeerConnection({iceServers:[]});
+  const out=document.createElement('video');out.autoplay=true;out.volume=.25;document.body.append(out);
+  const verification=document.createElement('canvas');verification.width=128;verification.height=96;
+  const received=verification.getContext('2d',{willReadFrequently:true}),remoteHashes=new Set();let remoteNonzero=false;
+  const pendingA=[], pendingB=[], candidateCounts={a:0,b:0}, iceErrors=[];
+  a.onicecandidate=e=>{if(e.candidate){candidateCounts.a++;if(b.remoteDescription)b.addIceCandidate(e.candidate).catch(e=>iceErrors.push(String(e)));else pendingB.push(e.candidate);}};
+  b.onicecandidate=e=>{if(e.candidate){candidateCounts.b++;if(a.remoteDescription)a.addIceCandidate(e.candidate).catch(e=>iceErrors.push(String(e)));else pendingA.push(e.candidate);}};
+  const stream=canvas.captureStream(25);
+  const audio=new (window.AudioContext||window.webkitAudioContext)();
+  await audio.resume();
+  const tone=audio.createOscillator(), destination=audio.createMediaStreamDestination();
+  tone.frequency.value=1000;tone.connect(destination);tone.start();
+  destination.stream.getAudioTracks().forEach(track=>stream.addTrack(track));
+  try {
+    stream.getTracks().forEach(track=>a.addTrack(track,stream));
+    const transceiver=a.getTransceivers().find(t=>t.sender.track?.kind==='video');
+    const codecs=RTCRtpSender.getCapabilities('video').codecs.filter(c=>c.mimeType.toLowerCase()===family.toLowerCase());
+    transceiver.setCodecPreferences(codecs);
+    b.ontrack=e=>{out.srcObject=e.streams[0];out.play().catch(()=>{});};
+    await timeout(a.setLocalDescription(await timeout(a.createOffer(),5000)),5000);
+    await timeout(b.setRemoteDescription(a.localDescription),5000);
+    for(const c of pendingB)await b.addIceCandidate(c);
+    await timeout(b.setLocalDescription(await timeout(b.createAnswer(),5000)),5000);
+    await timeout(a.setRemoteDescription(b.localDescription),5000);
+    for(const c of pendingA)await a.addIceCandidate(c);
+    for(let i=0;i<150;i++){
+      ctx.fillStyle=`rgb(${(i*8)%255},90,170)`;ctx.fillRect(0,0,128,96);await delay(60);
+      if(out.videoWidth===128 && out.readyState>=2){
+        received.drawImage(out,0,0,128,96);const pixels=received.getImageData(0,0,128,96).data;let hash=2166136261;
+        for(let n=0;n<pixels.length;n+=4){hash=Math.imul(hash^pixels[n],16777619)>>>0;remoteNonzero ||= pixels[n]>5||pixels[n+1]>5||pixels[n+2]>5;}
+        remoteHashes.add(hash);
+      }
+      if(i>30 && out.videoWidth===128 && b.connectionState==='connected')break;
+    }
+    const allStats=[...(await b.getStats()).values()];
+    const stats=allStats.filter(s=>s.type==='inbound-rtp' && (s.kind==='video' || s.mediaType==='video' || s.framesDecoded!==undefined));
+    const sent=[...(await a.getStats()).values()].filter(s=>s.type==='outbound-rtp');
+    const receivedAudio=allStats.filter(s=>s.type==='inbound-rtp' && (s.kind==='audio'||s.mediaType==='audio'));
+    const codecFor=entry=>allStats.find(s=>s.id===entry?.codecId)?.mimeType;
+    const actualVideoCodec=codecFor(stats[0]),actualAudioCodec=codecFor(receivedAudio[0]);
+    return {family,supported:true,passed:stats.some(s=>(s.framesDecoded||0)>5) && out.videoWidth===128 && remoteHashes.size>2 && remoteNonzero &&
+              actualVideoCodec?.toLowerCase()===family.toLowerCase() && actualAudioCodec?.toLowerCase()==='audio/opus' && receivedAudio.some(s=>(s.totalAudioEnergy||0)>0),
+            actualVideoCodec,actualAudioCodec,
+            audioContext:{state:audio.state,time:audio.currentTime},
+            tracks:stream.getTracks().map(t=>({kind:t.kind,state:t.readyState,enabled:t.enabled})),
+            mediaSections:(a.localDescription.sdp.match(/^m=/gm)||[]).length,
+            remote:{width:out.videoWidth,height:out.videoHeight,state:out.readyState,changed:remoteHashes.size>2,nonzero:remoteNonzero,pixelHashCount:remoteHashes.size},statTypes:[...new Set(allStats.map(s=>s.type))],
+            sent:sent.map(s=>({framesEncoded:s.framesEncoded,framesSent:s.framesSent,packetsSent:s.packetsSent,bytesSent:s.bytesSent,kind:s.kind})),
+            candidateCounts,iceErrors,connectionStates:[a.connectionState,b.connectionState],
+            audio:receivedAudio.map(s=>({totalAudioEnergy:s.totalAudioEnergy,totalSamplesReceived:s.totalSamplesReceived,packetsReceived:s.packetsReceived})),
+            stats:stats.map(s=>({framesDecoded:s.framesDecoded,framesDropped:s.framesDropped,packetsReceived:s.packetsReceived}))};
+  } catch(error) {return {family,supported:true,passed:false,error:String(error)};}
+  finally {tone.stop();await audio.close();stream.getTracks().forEach(t=>t.stop());a.close();b.close();out.remove();}
+}
+async function rtc() {
+  if(!window.RTCPeerConnection || !canvas.captureStream || !RTCRtpSender.getCapabilities)return {supported:false};
+  const sender=RTCRtpSender.getCapabilities('video').codecs,receiver=RTCRtpReceiver.getCapabilities('video').codecs;
+  const families=['video/VP8','video/VP9','video/H264','video/AV1','video/H265'];
+  const advertisedCommon=families.filter(f=>sender.some(c=>c.mimeType.toLowerCase()===f.toLowerCase())&&receiver.some(c=>c.mimeType.toLowerCase()===f.toLowerCase()));
+  const cases=[];
+  for(const family of advertisedCommon){
+    await fetch('/progress',{method:'POST',body:JSON.stringify({stage:'WebRTC '+family})});
+    cases.push(await rtcCase(family));
+  }
+  return {supported:true,advertisedCommon,senderCodecs:sender,receiverCodecs:receiver,cases,
+          passed:advertisedCommon.includes('video/VP8')&&cases.every(c=>c.passed)};
+}
+async function codecs() {
+  if(!window.VideoDecoder) return {supported:false};
+  const bytes = value => Uint8Array.from(atob(value), c=>c.charCodeAt(0));
+  const decode_cases=[];
+  for(const row of await (await fetch('/webcodecs.json')).json()) {
+    const config={...row.config};
+    if(config.description_base64){config.description=bytes(config.description_base64);delete config.description_base64;}
+    const result={family:row.family,codec:config.codec,frames:0,changed:false,errors:[]}, hashes=new Set();
+    let decoder;
+    try {
+      result.supported=(await VideoDecoder.isConfigSupported(config)).supported;
+      if(result.supported){
+        decoder=new VideoDecoder({output:frame=>{
+          try{
+            if(frame.displayWidth!==128||frame.displayHeight!==96)throw Error('unexpected decoded geometry');
+            ctx.drawImage(frame,0,0,128,96);
+            const pixels=ctx.getImageData(0,0,128,96).data;let hash=2166136261;
+            for(let i=0;i<pixels.length;i+=7)hash=Math.imul(hash^pixels[i],16777619)>>>0;
+            hashes.add(hash);result.frames++;
+          }catch(e){result.errors.push(String(e));}finally{frame.close();}
+        },error:e=>result.errors.push(String(e))});
+        decoder.configure(config);
+        for(const chunk of row.chunks)decoder.decode(new EncodedVideoChunk({type:chunk.type,timestamp:chunk.timestamp,duration:chunk.duration,data:bytes(chunk.data_base64)}));
+        await decoder.flush();
+      }
+      result.changed=hashes.size>2;
+      result.passed=result.frames===row.chunks.length && result.changed && !result.errors.length;
+    }catch(e){result.passed=false;result.errors.push(String(e));}
+    finally{if(decoder && decoder.state!=='closed')decoder.close();}
+    decode_cases.push(result);
+  }
+  // Actual encode/decode round trip uses an original canvas frame. Config
+  // queries are reported separately and aren't described as decoded frames.
+  const configs={};
+  for(const codec of ['avc1.42E01E','hvc1.1.6.L93.B0','vp8','vp09.00.10.08','av01.0.04M.08']) {
+    try{configs[codec]=(await VideoDecoder.isConfigSupported({codec,codedWidth:128,codedHeight:96})).supported;}
+    catch(e){configs[codec]=false;}
+  }
+  if(!window.VideoEncoder || !window.VideoFrame) return {supported:true,configs,decode_cases,roundtrip:'encoder unavailable',passed:true};
+  let decoded=0, errors=[];const roundtripPixels=new Set();
+  const decoder=new VideoDecoder({output:frame=>{
+    try{if(frame.displayWidth!==128||frame.displayHeight!==96)throw Error('roundtrip geometry');ctx.drawImage(frame,0,0,128,96);roundtripPixels.add([...ctx.getImageData(0,0,1,1).data].join(','));decoded++;}
+    catch(e){errors.push(String(e));}finally{frame.close();}
+  },error:e=>errors.push(String(e))});
+  const encoder=new VideoEncoder({output:(chunk,meta)=>{
+    if(meta.decoderConfig)decoder.configure(meta.decoderConfig);
+    decoder.decode(chunk);
+  },error:e=>errors.push(String(e))});
+  try{
+    encoder.configure({codec:'vp8',width:128,height:96,bitrate:200000,framerate:25});
+    for(let i=0;i<5;i++){ctx.fillStyle=`rgb(${i*40},80,20)`;ctx.fillRect(0,0,128,96);const f=new VideoFrame(canvas,{timestamp:i*40000});encoder.encode(f,{keyFrame:i===0});f.close();}
+    await encoder.flush();await decoder.flush();
+    return {supported:true,configs,decode_cases,decoded,changed:roundtripPixels.size>2,errors,passed:decoded===5 && roundtripPixels.size>2 && errors.length===0};
+  }catch(error){return {supported:true,configs,decode_cases,passed:false,error:String(error)};}
+  finally{if(encoder.state!=='closed')encoder.close();if(decoder.state!=='closed')decoder.close();}
+}
+async function audioCodecs() {
+  if(!window.AudioDecoder || !window.AudioData) return {supported:false};
+  const bytes=value=>Uint8Array.from(atob(value),c=>c.charCodeAt(0)),decode_cases=[];
+  // A tone/duration check can miss a sign or low-bit layout error. Compare
+  // raw decoder output with the independent original WAV samples as well.
+  const original=new DataView(await (await fetch('/pcm.wav')).arrayBuffer());
+  let waveSamples;
+  for(let pos=12;pos+8<=original.byteLength;){
+    const size=original.getUint32(pos+4,true);
+    if(pos+8+size>original.byteLength)throw Error('truncated original WAV');
+    if(original.getUint32(pos,false)===0x64617461){
+      waveSamples=Float32Array.from({length:size/2},(_,i)=>original.getInt16(pos+8+i*2,true)/32768);break;
+    }
+    pos+=8+size+(size&1);
+  }
+  if(!waveSamples)throw Error('original WAV has no PCM samples');
+  // A known renderer crash would lose the whole matrix; record it unrun.
+  const skip=new Set((new URLSearchParams(location.search).get('skip')||'').split(',').filter(Boolean));
+  for(const row of await (await fetch('/webcodecs-audio.json')).json()){
+    if(skip.has(row.family)){decode_cases.push({family:row.family,supported:true,skipped:'known crash',passed:false,errors:[]});continue;}
+    await fetch('/progress',{method:'POST',body:JSON.stringify({stage:'AudioDecoder '+row.family})});
+    const config={...row.config};
+    if(config.description_base64){config.description=bytes(config.description_base64);delete config.description_base64;}
+    const result={family:row.family,codec:config.codec,frames:0,errors:[]},parts=[];
+    let decoder;
+    try{
+      result.supported=(await AudioDecoder.isConfigSupported(config)).supported;
+      if(result.supported){
+        decoder=new AudioDecoder({output:data=>{
+          try{
+            if(!data.numberOfFrames){result.zeroFrameOutputs=(result.zeroFrameOutputs||0)+1;return;}
+            const pcm=new Float32Array(data.numberOfFrames);
+            data.copyTo(pcm,{planeIndex:0,format:'f32-planar'});
+            parts.push(pcm);result.frames+=data.numberOfFrames;result.rate=data.sampleRate;
+          }catch(e){result.errors.push(String(e));}finally{data.close();}
+        },error:e=>result.errors.push(String(e))});
+        decoder.configure(config);
+        for(const chunk of row.chunks)decoder.decode(new EncodedAudioChunk({...chunk,data:bytes(chunk.data_base64)}));
+        await decoder.flush();
+        const pcm=new Float32Array(result.frames);let offset=0;
+        for(const part of parts){pcm.set(part,offset);offset+=part.length;}
+        Object.assign(result,tone(pcm,result.rate));result.duration=result.frames/result.rate;
+        if(row.family.startsWith('pcm-')){
+          result.originalFrames=waveSamples.length;result.maxSampleError=0;
+          for(let i=0;i<Math.min(pcm.length,waveSamples.length);i++)result.maxSampleError=Math.max(result.maxSampleError,Math.abs(pcm[i]-waveSamples[i]));
+          result.sampleTolerance=row.family==='pcm-u8'?1/128:row.family==='pcm-s16'?1/32768:1e-6;
+          result.samplesMatch=pcm.length===waveSamples.length && result.maxSampleError<=result.sampleTolerance;
+        }
+        result.output=result.frames>0 && !result.nonfinite && result.peak<=1 && Math.abs(result.hz-1000)<100 && await playPCM(pcm,result.rate);
+      }
+      result.passed=result.duration>1.5 && result.duration<2.5 && result.peak>.01 && Math.abs(result.hz-1000)<100 && !result.nonfinite && result.output && !result.errors.length && result.samplesMatch!==false;
+    }catch(e){result.passed=false;result.errors.push(String(e));}
+    finally{if(decoder && decoder.state!=='closed')decoder.close();}
+    decode_cases.push(result);
+  }
+  const roundtrip={supported:!!window.AudioEncoder,frames:0,errors:[]},encodedPCM=[];
+  let encoder,decoder;
+  if(roundtrip.supported){
+    try{
+      decoder=new AudioDecoder({output:data=>{
+        try{if(data.numberOfFrames){const pcm=new Float32Array(data.numberOfFrames);data.copyTo(pcm,{planeIndex:0,format:'f32-planar'});encodedPCM.push(pcm);roundtrip.frames+=data.numberOfFrames;}}
+        catch(e){roundtrip.errors.push(String(e));}finally{data.close();}
+      },error:e=>roundtrip.errors.push(String(e))});
+      encoder=new AudioEncoder({output:(chunk,meta)=>{if(meta.decoderConfig)decoder.configure(meta.decoderConfig);decoder.decode(chunk);},error:e=>roundtrip.errors.push(String(e))});
+      encoder.configure({codec:'opus',sampleRate:48000,numberOfChannels:1,bitrate:64000});
+      for(let i=0;i<30;i++){
+        const pcm=Float32Array.from({length:960},(_,n)=>.25*Math.sin(2*Math.PI*1000*(i*960+n)/48000));
+        const data=new AudioData({format:'f32',sampleRate:48000,numberOfFrames:960,numberOfChannels:1,timestamp:i*20000,data:pcm});
+        encoder.encode(data);data.close();
+      }
+      await encoder.flush();await decoder.flush();
+      const pcm=new Float32Array(roundtrip.frames);let offset=0;for(const part of encodedPCM){pcm.set(part,offset);offset+=part.length;}
+      Object.assign(roundtrip,tone(pcm,48000));roundtrip.output=roundtrip.frames>0 && !roundtrip.nonfinite && roundtrip.peak<=1 && Math.abs(roundtrip.hz-1000)<100 && await playPCM(pcm,48000);
+      roundtrip.passed=roundtrip.frames>24000 && roundtrip.frames<36000 && roundtrip.peak>.01 && Math.abs(roundtrip.hz-1000)<100 && !roundtrip.nonfinite && roundtrip.output && !roundtrip.errors.length;
+    }catch(e){roundtrip.passed=false;roundtrip.errors.push(String(e));}
+    finally{if(encoder && encoder.state!=='closed')encoder.close();if(decoder && decoder.state!=='closed')decoder.close();}
+  }
+  return {supported:true,decode_cases,roundtrip,passed:decode_cases.every(r=>!r.supported || r.passed || r.skipped) && (!roundtrip.supported || roundtrip.passed)};
+}
+async function runMediaProbe(){
+  const manifest=await (await fetch('/manifest.json')).json();
+  const only=new URLSearchParams(location.search).get('only');
+  const progress=async stage=>fetch('/progress',{method:'POST',body:JSON.stringify({stage})});
+  if(!only)for(const row of manifest.cases){await progress(row.file);document.querySelector('#status').textContent=row.file;rows.push(await play(row,'/'+row.file));}
+  const bounded=async fn=>{try{return await timeout(fn(),15000);}catch(error){return {passed:false,error:String(error)};}};
+  // Each MSE item already has its own playback timeout. A group timeout can
+  // leave it changing the shared player while the next API check starts.
+  const result={userAgent:navigator.userAgent,rows,diagnosticOnly:only};
+  for(const [key,fn] of [['mse',()=>mse(manifest)],['webaudio',()=>webaudio(manifest)],['webrtc',rtc],['webcodecs',codecs],['audio_webcodecs',audioCodecs]]) {
+    if(only && only!==key)continue;
+    await progress(key);result[key]=['mse','webrtc'].includes(key)?await fn():await bounded(fn);
+  }
+  document.querySelector('#status').textContent=JSON.stringify(result,null,2);
+  await fetch('/result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(result)});
+}
+const reportFatal=async e=>{await fetch('/result',{method:'POST',body:JSON.stringify({fatal:String(e)})});};
+if(new URLSearchParams(location.search).has('defer')){
+  // An existing Steam client keeps its ordinary autoplay policy. Start from
+  // a real diagnostic-page button gesture rather than changing that policy.
+  const start=document.createElement('button');start.id='start-media-check';start.textContent='Start media check';
+  start.onclick=()=>{start.disabled=true;runMediaProbe().catch(reportFatal);};
+  document.body.insertBefore(start,document.querySelector('#video'));
+}else runMediaProbe().catch(reportFatal);
+</script>

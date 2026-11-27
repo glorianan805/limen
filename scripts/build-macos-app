@@ -1,0 +1,629 @@
+#!/bin/sh
+# Build the native ARM64 host app; converter distribution policy permits one exact Apple universal dylib.
+# Linux runtime data remains a sealed versioned package. It can be included
+# explicitly for a self-contained local bundle or distributed separately.
+set -eu
+
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+# Timestamped phase lines: a build log must show where its time went.
+phase() { printf '== %s %s\n' "$(date +%T)" "$1"; }
+python3 "$project_dir/tools/build_checkout.py" "$project_dir"
+destination=${1:-"$project_dir/build/bundles/Limen.app"}
+identity=${LIMEN_CODESIGN_IDENTITY:--}
+test_application_support_root=${LIMEN_TEST_APPLICATION_SUPPORT_ROOT:-}
+test_cache_root=${LIMEN_TEST_CACHE_ROOT:-}
+test_desktop_backend=${LIMEN_TEST_DESKTOP_BACKEND:-}
+. "$project_dir/scripts/lib/cargo-cache-env"
+cargo_target_dir=$CARGO_TARGET_DIR
+virgl_dir=${LIMEN_HOST_VIRGL_BUILD_ROOT:-"$project_dir/build/upstream/virglrenderer/build-limen"}
+moltenvk_dir=${LIMEN_MOLTENVK_OUTPUT_DIR:-"$project_dir/build/runtime/moltenvk"}
+kosmickrisp_dir=${LIMEN_KOSMICKRISP_OUTPUT_DIR:-"$project_dir/build/runtime/kosmickrisp"}
+export LIMEN_KOSMICKRISP_OUTPUT_DIR="$kosmickrisp_dir"
+case "$virgl_dir" in
+    /*) ;;
+    *) echo 'LIMEN_HOST_VIRGL_BUILD_ROOT must be an absolute build root (src/ and server/)' >&2; exit 2 ;;
+esac
+bundle_cgl=${LIMEN_BUNDLE_CGL:-1}
+case "$bundle_cgl" in 0|1) ;; *) echo 'LIMEN_BUNDLE_CGL must be 0 or 1' >&2; exit 2 ;; esac
+cgl_dir=${LIMEN_CGL_RENDERER_BUILD_DIR:-"$project_dir/build/build/virgl-cgl"}
+cgl_runtime=${LIMEN_CGL_RENDERER_OUTPUT_DIR:-"$project_dir/build/runtime/virgl-cgl"}
+cgl_bundle_vmm="$project_dir/build/build/cgl-bundle/limen-vmm"
+runtime_version=${LIMEN_RUNTIME_VERSION:-$(tr -d '[:space:]' < "$project_dir/config/runtime-version")}
+runtime_package=${LIMEN_RUNTIME_PACKAGE:-${LIMEN_RUNTIME_VERIFY_PACKAGE:-"$project_dir/build/runtime-package/LimenRuntime-$runtime_version.tar.zst"}}
+runtime_package_url=${LIMEN_RUNTIME_PACKAGE_URL:-}
+embed_runtime=${LIMEN_EMBED_RUNTIME_PACKAGE:-0}
+case "$embed_runtime" in 0|1) ;; *) echo 'LIMEN_EMBED_RUNTIME_PACKAGE must be 0 or 1' >&2; exit 2 ;; esac
+runtime_requirement=${LIMEN_RUNTIME_REQUIREMENT:-}
+if test -z "$runtime_requirement" && test -z "${LIMEN_RUNTIME_PACKAGE:-}" && \
+    test -z "$runtime_package_url" && test -f "$project_dir/config/runtime-requirement-$runtime_version.json"; then
+    runtime_requirement="$project_dir/config/runtime-requirement-$runtime_version.json"
+fi
+if test -n "${LIMEN_RUNTIME_VERIFY_PACKAGE:-}"; then
+    if test -z "$runtime_requirement" || test -n "${LIMEN_RUNTIME_PACKAGE:-}"; then
+        echo 'LIMEN_RUNTIME_VERIFY_PACKAGE requires a reviewed requirement and no package input' >&2
+        exit 2
+    fi
+    case "$runtime_package" in /*) ;; *)
+        echo 'LIMEN_RUNTIME_VERIFY_PACKAGE must be absolute' >&2; exit 2 ;;
+    esac
+fi
+ext4_tools="$project_dir/build/runtime/ext4-tools"
+e2fsck="$ext4_tools/bin/e2fsck"
+e2image="$ext4_tools/bin/e2image"
+debugfs="$ext4_tools/dev-bin/debugfs"
+e2fsprogs_notice="$ext4_tools/licenses/e2fsprogs-NOTICE"
+ext4_tools_provenance="$ext4_tools/provenance.json"
+# Homebrew's GLib targets the build Mac's macOS; on macOS 27 it calls pipe2,
+# which macOS 26 lacks, so the VMM could not load there. Bundle the pinned
+# build for the oldest supported macOS in its place (scripts/build-glib-host).
+glib_host_library="$project_dir/build/runtime/glib-host/lib/libglib-2.0.0.dylib"
+test -f "$glib_host_library" || {
+    echo "missing $glib_host_library; run scripts/build-glib-host" >&2; exit 1;
+}
+zstd_host_binary=${LIMEN_ZSTD_HOST_BINARY:-/opt/homebrew/opt/zstd/bin/zstd}
+zstd_host_license=${LIMEN_ZSTD_HOST_LICENSE:-/opt/homebrew/opt/zstd/LICENSE}
+# Homebrew zstd 1.5.7_1, ARM64 bottle. A different local binary must be
+# reviewed and pinned before it can enter a signed app.
+zstd_host_sha256=aff8169fb421bb925fb16c44a7e0143fa2c7a941dc45cce76b15062a2ce54917
+zstd_license_sha256=7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8
+
+for command in cargo codesign cp ditto file find install_name_tool lipo mkdir mktemp mv otool rm sed sort awk tar python3 shasum stat tr; do
+    command -v "$command" >/dev/null 2>&1 || {
+        printf '%s\n' "missing required build command: $command" >&2
+        exit 1
+    }
+done
+test ! -e "$destination" || {
+    printf '%s\n' "refusing to overwrite existing app bundle: $destination" >&2
+    exit 1
+}
+if test -n "$test_application_support_root" && test "${test_application_support_root#/}" = "$test_application_support_root"; then
+    printf '%s\n' 'LIMEN_TEST_APPLICATION_SUPPORT_ROOT must be an absolute path' >&2
+    exit 1
+fi
+if test -n "$test_cache_root" && test "${test_cache_root#/}" = "$test_cache_root"; then
+    printf '%s\n' 'LIMEN_TEST_CACHE_ROOT must be an absolute path' >&2
+    exit 1
+fi
+if test -n "$test_desktop_backend"; then
+    case "$test_desktop_backend" in
+        labwc|x11) ;;
+        *) printf '%s\n' 'LIMEN_TEST_DESKTOP_BACKEND must be labwc or x11' >&2; exit 2 ;;
+    esac
+    if test -z "$test_application_support_root"; then
+        printf '%s\n' 'LIMEN_TEST_DESKTOP_BACKEND requires an isolated test application support root' >&2
+        exit 2
+    fi
+fi
+# Host-only builds can use a reviewed download lock, with its matching local
+# package required above for graphics provenance. No Linux build tree is needed.
+set -- --version "$runtime_version"
+if test -n "$runtime_requirement"; then
+    if test -n "${LIMEN_RUNTIME_PACKAGE:-}" || test -n "$runtime_package_url"; then
+        printf '%s\n' 'choose LIMEN_RUNTIME_REQUIREMENT or PACKAGE/URL, not both' >&2
+        exit 2
+    fi
+    set -- "$@" --record "$runtime_requirement"
+else
+    set -- "$@" --package "$runtime_package"
+    if test -n "$runtime_package_url"; then set -- "$@" --url "$runtime_package_url"; fi
+fi
+# Session summaries upload only to an endpoint fixed at build time. An unset
+# value builds an app that never uploads; an empty one must not compile in "".
+telemetry_endpoint=${LIMEN_TELEMETRY_ENDPOINT:-}
+case "$telemetry_endpoint" in
+    '') unset LIMEN_TELEMETRY_ENDPOINT ;;
+    *[!A-Za-z0-9./:_-]*)
+        echo 'LIMEN_TELEMETRY_ENDPOINT has characters a plain URL never needs' >&2; exit 2 ;;
+    https://*/v1/events) export LIMEN_TELEMETRY_ENDPOINT="$telemetry_endpoint" ;;
+    *) echo 'LIMEN_TELEMETRY_ENDPOINT must be an https:// URL ending in /v1/events' >&2; exit 2 ;;
+esac
+echo "Session summary endpoint: ${telemetry_endpoint:-none (this app never uploads)}"
+release_build=${LIMEN_RELEASE_BUILD:-0}
+if test "$release_build" = 1; then set -- "$@" --release; fi
+if test -n "${LIMEN_RUNTIME_DELTA_PACKAGE:-}"; then
+    set -- "$@" --delta-package "$LIMEN_RUNTIME_DELTA_PACKAGE"
+fi
+runtime_requirement_json=$(python3 "$project_dir/tools/runtime_requirement.py" "$@")
+if test "$embed_runtime" = 1 && test -n "$runtime_requirement"; then
+    echo 'Embedding requires an explicit runtime package, not a requirement-only build' >&2
+    exit 2
+fi
+if test "$release_build" = 1; then
+    release_url=$(printf '%s' "$runtime_requirement_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["package_url"])')
+    python3 "$project_dir/tools/runtime_release_gate.py" release-config \
+        --version "$runtime_version" --url "$release_url" \
+        --codesign-identity "$identity" \
+        --test-application-support-root "$test_application_support_root" \
+        --test-cache-root "$test_cache_root"
+fi
+
+# Check the bytes and every required patch before spending time on Cargo or
+# staging a bundle, but after the cheap release-configuration guards above.
+# Legacy locks are accepted only when they prove the complete
+# current patch set; recording a stale lock is not a freshness check.
+graphics_records=$(mktemp -d /tmp/limen-graphics-bundle.XXXXXX)
+trap 'rm -rf "$graphics_records"' EXIT HUP INT TERM
+set -- host --virgl "$virgl_dir" --moltenvk "$moltenvk_dir" \
+    --kosmickrisp "$kosmickrisp_dir" --output "$graphics_records/host.json"
+if test "$bundle_cgl" = 1; then set -- "$@" --cgl "$cgl_runtime"; fi
+phase "checking graphics provenance"
+python3 "$project_dir/tools/graphics_provenance.py" "$@"
+# Reject old/partial MSC outputs instead of silently omitting their converter.
+bundle_msc=$(python3 "$project_dir/tools/msc_bundle.py" enabled --driver "$kosmickrisp_dir")
+if test -n "$runtime_requirement"; then
+    # A reviewed requirement must identify the same local package whose guest
+    # provenance we record, rather than an older download beside a newer cache.
+    python3 "$project_dir/tools/runtime_release_gate.py" package "$runtime_package" \
+        --version "$runtime_version" --requirement "$runtime_requirement" \
+        > "$graphics_records/requirement-package.json"
+fi
+python3 "$project_dir/tools/graphics_provenance.py" package \
+    --package "$runtime_package" --output "$graphics_records/guest.json"
+for artifact in \
+    "$project_dir/config/macos/Limen-Info.plist" \
+    "$project_dir/config/macos/Limen.icns" \
+    "$project_dir/config/macos/LimenVMMService-Info.plist" \
+    "$project_dir/config/graphics-catalogue.toml" \
+    "$project_dir/config/limen-vmm.entitlements" \
+    "$virgl_dir/server/virgl_render_server" \
+    "$virgl_dir/src/libvirglrenderer.1.dylib" \
+    "$project_dir/build/runtime/epoxy-angle/lib/libepoxy.0.dylib" \
+    "$project_dir/build/runtime/angle/lib/EGL.framework/Versions/A/EGL" \
+    "$project_dir/build/runtime/angle/lib/GLESv2.framework/Versions/A/GLESv2" \
+    "$moltenvk_dir/libMoltenVK.dylib" \
+    "$project_dir/build/runtime/dxmt/lib/libdxmt-native.dylib" \
+    "$kosmickrisp_dir/lib/libvulkan_kosmickrisp.dylib" \
+    "$kosmickrisp_dir/lib/libSPIRV-Tools.dylib" \
+    "$kosmickrisp_dir/loader/lib/libvulkan.1.dylib" \
+    "$kosmickrisp_dir/icd.d/kosmickrisp_mesa_icd.aarch64.json" \
+    "$e2fsck" "$e2image" "$debugfs" "$e2fsprogs_notice" "$ext4_tools_provenance" \
+    "$zstd_host_binary" "$zstd_host_license"; do
+    test -s "$artifact" || {
+        printf '%s\n' "missing pinned bundle artifact: $artifact" >&2
+        exit 1
+    }
+done
+test "$(shasum -a 256 "$zstd_host_binary" | awk '{print $1}')" = "$zstd_host_sha256" || {
+    printf '%s\n' 'host zstd binary does not match the reviewed ARM64 artifact' >&2
+    exit 1
+}
+test "$(shasum -a 256 "$zstd_host_license" | awk '{print $1}')" = "$zstd_license_sha256" || {
+    printf '%s\n' 'host zstd license does not match the reviewed artifact' >&2
+    exit 1
+}
+# Refuse ext4 tools built without the current overlay fixes.
+python3 - "$ext4_tools_provenance" "$project_dir" <<'PY' || exit 1
+import hashlib, json, sys
+from pathlib import Path
+builder = json.loads(Path(sys.argv[1]).read_text())["builder"]
+root = Path(sys.argv[2])
+for key, path in (("sha256", "tools/build_ext4_tools.py"),
+                  ("lock_sha256", "config/ext4-tools-host.lock.toml"),
+                  ("overlay_io_sha256", "tools/ext4_overlay_io.c")):
+    if builder.get(key) != hashlib.sha256((root / path).read_bytes()).hexdigest():
+        sys.exit(f"ext4-tools are stale for {path}; run tools/build_ext4_tools.py")
+PY
+
+phase "compiling"
+if test "$bundle_cgl" = 1; then
+    test -f "$cgl_runtime/build.lock" && test -f "$cgl_runtime/artifacts.sha256" || {
+        echo 'Run scripts/build-virgl-cgl-host first, or set LIMEN_BUNDLE_CGL=0 to build without Apple OpenGL' >&2; exit 1;
+    }
+    (cd "$project_dir" && shasum -a 256 -c "$cgl_runtime/artifacts.sha256")
+    LIMEN_VIRGL_LIB_DIR="$cgl_dir/src" cargo build --locked --release \
+        -p limen-vmm --features virgl-cgl
+    mkdir -p "$(dirname -- "$cgl_bundle_vmm")"
+    cp "$cargo_target_dir/release/limen-vmm" "$cgl_bundle_vmm"
+fi
+LIMEN_VIRGL_LIB_DIR="$virgl_dir/src" \
+    cargo build --locked --release -p limen-app -p limen-vmm -p limen-xpc --features limen-vmm/venus
+phase "staging bundle"
+
+app_binary="$cargo_target_dir/release/Limen"
+vmm_binary="$cargo_target_dir/release/limen-vmm"
+vmm_service_binary="$cargo_target_dir/release/limen-vmm-service"
+test -x "$app_binary" && test -x "$vmm_binary" && test -x "$vmm_service_binary" || {
+    printf '%s\n' 'release build did not produce Limen, limen-vmm, and the VMM XPC service' >&2
+    exit 1
+}
+
+mkdir -p "$(dirname -- "$destination")"
+temporary=$(mktemp -d "$(dirname -- "$destination")/.limen-app.XXXXXX")
+cleanup() { rm -rf "$temporary" "$graphics_records"; }
+trap cleanup EXIT HUP INT TERM
+bundle="$temporary/Limen.app"
+contents="$bundle/Contents"
+macos="$contents/MacOS"
+frameworks="$contents/Frameworks"
+resources="$contents/Resources"
+xpc_services="$contents/XPCServices"
+vmm_service_bundle="$xpc_services/LimenVMMService.xpc"
+mkdir -p "$macos" "$frameworks" "$resources/config" \
+    "$resources/ext4-tools/bin" "$resources/ext4-tools/licenses" \
+    "$resources/runtime-tools/licenses" "$resources/licenses/limen" \
+    "$resources/kosmickrisp/icd.d" \
+    "$vmm_service_bundle/Contents/MacOS"
+
+cp "$project_dir/LICENSE" "$project_dir/LICENSE-MIT" "$project_dir/LICENSE-APACHE" \
+    "$resources/licenses/limen/"
+cp "$project_dir/config/macos/Limen-Info.plist" "$contents/Info.plist"
+if test -n "${LIMEN_UPDATE_CONFIG:-}"; then
+    python3 "$project_dir/tools/github_release.py" validate-update-config "$LIMEN_UPDATE_CONFIG"
+    cp "$LIMEN_UPDATE_CONFIG" "$resources/config/app-updates.json"
+    # Apple's marketing version is numeric. The full SemVer channel version
+    # remains in the signed update configuration used by the checker.
+    update_version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["current_version"].split("-", 1)[0])' "$LIMEN_UPDATE_CONFIG")
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $update_version" "$contents/Info.plist"
+fi
+cp "$project_dir/config/macos/Limen.icns" "$resources/Limen.icns"
+if test -n "$test_application_support_root"; then
+    /usr/libexec/PlistBuddy -c "Add :LimenTestApplicationSupportRoot string $test_application_support_root" "$contents/Info.plist"
+    if test -z "$test_cache_root"; then
+        test_cache_root="$test_application_support_root/cache"
+    fi
+fi
+if test -n "$test_cache_root"; then
+    /usr/libexec/PlistBuddy -c "Add :LimenTestCacheRoot string $test_cache_root" "$contents/Info.plist"
+fi
+if test -n "$test_desktop_backend"; then
+    /usr/libexec/PlistBuddy -c "Add :LimenTestDesktopBackend string $test_desktop_backend" "$contents/Info.plist"
+fi
+cp "$app_binary" "$macos/Limen"
+cp "$vmm_binary" "$macos/limen-vmm"
+install -m 755 "$zstd_host_binary" "$macos/zstd"
+cp "$virgl_dir/server/virgl_render_server" "$macos/virgl_render_server"
+if test "$bundle_msc" = 1; then
+    cp "$kosmickrisp_dir/bin/limen-msc-compile-worker" "$macos/limen-msc-compile-worker"
+fi
+if test "$bundle_cgl" = 1; then
+    mkdir -p "$frameworks/virgl-cgl"
+    cp "$cgl_bundle_vmm" "$macos/limen-vmm-cgl"
+    cp "$cgl_dir/server/virgl_render_server" "$macos/virgl_render_server-cgl"
+    cp -L "$cgl_dir/src/libvirglrenderer.1.dylib" "$frameworks/virgl-cgl/"
+    cp -L "$project_dir/build/runtime/epoxy-cgl/lib/libepoxy.0.dylib" "$frameworks/virgl-cgl/"
+    install_name_tool -id '@rpath/virgl-cgl/libvirglrenderer.1.dylib' "$frameworks/virgl-cgl/libvirglrenderer.1.dylib"
+    install_name_tool -id '@rpath/virgl-cgl/libepoxy.0.dylib' "$frameworks/virgl-cgl/libepoxy.0.dylib"
+    for artifact in "$macos/limen-vmm-cgl" "$macos/virgl_render_server-cgl" "$frameworks/virgl-cgl"/*.dylib; do
+        install_name_tool -change '@rpath/libvirglrenderer.1.dylib' '@rpath/virgl-cgl/libvirglrenderer.1.dylib' "$artifact"
+        install_name_tool -change "$project_dir/build/runtime/epoxy-cgl/lib/libepoxy.0.dylib" '@rpath/virgl-cgl/libepoxy.0.dylib' "$artifact"
+    done
+fi
+cp "$project_dir/config/macos/LimenVMMService-Info.plist" "$vmm_service_bundle/Contents/Info.plist"
+cp "$vmm_service_binary" "$vmm_service_bundle/Contents/MacOS/limen-vmm-service"
+ditto "$project_dir/build/runtime/angle/lib/EGL.framework" "$frameworks/EGL.framework"
+ditto "$project_dir/build/runtime/angle/lib/GLESv2.framework" "$frameworks/GLESv2.framework"
+ln -s 'EGL.framework/Versions/Current/EGL' "$frameworks/libEGL.dylib"
+ln -s 'GLESv2.framework/Versions/Current/GLESv2' "$frameworks/libGLESv2.dylib"
+python3 "$project_dir/tools/public_material.py" catalogue \
+    "$project_dir/config/graphics-catalogue.toml" "$project_dir/config/graphics-catalogue-product.toml" --check
+cp "$project_dir/config/graphics-catalogue-product.toml" "$resources/config/graphics-catalogue.toml"
+if test -n "${LIMEN_LINUX_GAMES_REQUIREMENT:-}"; then
+    cp "$LIMEN_LINUX_GAMES_REQUIREMENT" "$resources/config/linux-games.json"
+    # The package's hash and sizes stay pinned when its public release URL
+    # becomes known. Never bake a guessed repository into the source tree.
+    if test -n "${LIMEN_LINUX_GAMES_URL:-}"; then
+        python3 - "$resources/config/linux-games.json" "$LIMEN_LINUX_GAMES_URL" <<'PY'
+from pathlib import Path
+import json, sys
+path = Path(sys.argv[1])
+assert sys.argv[2].startswith('https://'), 'Linux Games requires an HTTPS release URL'
+data = json.loads(path.read_text())
+data['url'] = sys.argv[2]
+path.write_text(json.dumps(data, indent=2) + '\n')
+PY
+    fi
+fi
+cp "$graphics_records/host.json" "$resources/config/host-graphics-provenance.json"
+cp "$graphics_records/guest.json" "$resources/config/guest-graphics-provenance.json"
+if test -n "${LIMEN_PRERELEASE_SETTINGS_POLICY:-}"; then
+    python3 -m json.tool "$LIMEN_PRERELEASE_SETTINGS_POLICY" >/dev/null
+    cp "$LIMEN_PRERELEASE_SETTINGS_POLICY" "$resources/config/prerelease-settings.json"
+fi
+printf '%s\n' "$runtime_requirement_json" > "$resources/config/runtime-requirement.json"
+# The seed's file index lets this app update an installed runtime in place
+# without unpacking the seed image (about 5 GB a small Mac may not have). It
+# is made once per seed and reused; a build with only a requirement record and
+# no local package ships without it and updates the old way.
+if test -f "$runtime_package"; then
+    phase "seed index"
+    python3 "$project_dir/tools/runtime_seed_index.py" --package "$runtime_package" \
+        --output "$resources/config/runtime-seed-index.json.zst" \
+        --tool "$cargo_target_dir/release/limen-seed-index" --zstd "$zstd_host_binary" \
+        --debugfs "$debugfs" --e2fsck "$e2fsck"
+else
+    printf '%s\n' 'No local runtime package: this app ships without a seed index' >&2
+fi
+if test "$embed_runtime" = 1; then
+    cp "$runtime_package" "$resources/runtime-package.tar.zst"
+fi
+python3 - "$project_dir" "$resources/config/host-build-provenance.json" "$bundle_cgl" "$virgl_dir" "$moltenvk_dir" "$kosmickrisp_dir" "$cgl_runtime" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+names = [
+    'build/runtime/moltenvk/build.inputs',
+    'build/runtime/dxmt/build.lock',
+    'build/runtime/kosmickrisp/build.lock',
+    'build/runtime/kosmickrisp/loader/build.lock',
+    'build/runtime/angle/build.lock',
+    'build/runtime/epoxy-angle/build.lock',
+    'build/upstream/virglrenderer/build-limen/limen-artifacts.lock',
+    'build/upstream/virglrenderer/build-limen/limen-dependency.inputs',
+]
+if sys.argv[3] == '1':
+    names += ['build/runtime/virgl-cgl/build.lock']
+records = {}
+for name in names:
+    path = root / name
+    for prefix, selected in (
+        ('build/upstream/virglrenderer/build-limen', sys.argv[4]),
+        ('build/runtime/moltenvk', sys.argv[5]),
+        ('build/runtime/kosmickrisp', sys.argv[6]),
+        ('build/runtime/virgl-cgl', sys.argv[7]),
+    ):
+        if name.startswith(prefix + '/'):
+            path = Path(selected) / name[len(prefix) + 1:]
+            break
+    data = path.read_bytes()
+    selected_name = name.removeprefix('build/runtime/').removeprefix('build/upstream/')
+    records[selected_name] = {'sha256': hashlib.sha256(data).hexdigest(),
+                     'size': len(data)}
+Path(sys.argv[2]).write_text(json.dumps({'schema_version': 1, 'build_metadata': records},
+                                    indent=2, sort_keys=True) + '\n')
+PY
+if test -n "$test_desktop_backend"; then
+    printf '%s\n' '{"file_format_version":"1.0.0","ICD":{"library_path":"../../Frameworks/libMoltenVK.dylib","api_version":"1.4.0"}}' > "$resources/config/test-moltenvk-icd.json"
+fi
+cp "$kosmickrisp_dir/icd.d/kosmickrisp_mesa_icd.aarch64.json" \
+    "$resources/kosmickrisp/icd.d/kosmickrisp_mesa_icd.aarch64.json"
+# The staged manifest names its neighboring build-tree library. In a signed
+# bundle it must name the relocated Frameworks copy, without an absolute path
+# or an opportunity to fall back to MoltenVK.
+sed -i '' 's|"../lib/libvulkan_kosmickrisp.dylib"|"../../../Frameworks/libvulkan_kosmickrisp.dylib"|' \
+    "$resources/kosmickrisp/icd.d/kosmickrisp_mesa_icd.aarch64.json"
+grep -Fq '"../../../Frameworks/libvulkan_kosmickrisp.dylib"' \
+    "$resources/kosmickrisp/icd.d/kosmickrisp_mesa_icd.aarch64.json" || {
+    printf '%s\n' 'KosmicKrisp ICD manifest was not relocated for the bundle' >&2
+    exit 1
+}
+cp "$e2fsck" "$resources/ext4-tools/bin/e2fsck"
+cp "$e2image" "$resources/ext4-tools/bin/e2image"
+cp "$debugfs" "$resources/ext4-tools/bin/debugfs"
+cp "$e2fsprogs_notice" "$resources/ext4-tools/licenses/e2fsprogs-NOTICE"
+cp "$ext4_tools_provenance" "$resources/ext4-tools/provenance.json"
+cp "$zstd_host_license" "$resources/runtime-tools/licenses/zstd-LICENSE"
+printf '{"tool":"zstd","version":"1.5.7_1","source_binary_sha256":"%s","license_sha256":"%s"}\n' \
+    "$zstd_host_sha256" "$zstd_license_sha256" \
+    > "$resources/runtime-tools/zstd-provenance.json"
+
+# Each line maps every observed install name to its one bundle-relative name.
+# The closure is restricted to explicit project artifacts and Homebrew paths;
+# any other non-system absolute dependency is a packaging error.
+aliases="$temporary/dependency-aliases"
+copied="$temporary/copied-libraries"
+: > "$aliases"
+: > "$copied"
+copy_library() {
+    source=$1
+    test -f "$source" || { printf '%s\n' "missing dynamic library: $source" >&2; exit 1; }
+    name=$(basename -- "$source")
+    target="$frameworks/$name"
+    test -e "$target" && return
+    cp -L "$source" "$target"
+    printf '%s\n' "$target" >> "$copied"
+    printf '%s|@rpath/%s\n' "$source" "$name" >> "$aliases"
+    install_id=$(/usr/bin/otool -D "$source" 2>/dev/null | /usr/bin/sed -n '2p' || true)
+    if test -n "$install_id"; then
+        printf '%s|@rpath/%s\n' "$install_id" "$name" >> "$aliases"
+        install_name_tool -id "@rpath/$name" "$target"
+    fi
+}
+for source in \
+    "$glib_host_library" \
+    /opt/homebrew/opt/zstd/lib/libzstd.1.dylib \
+    "$virgl_dir/src/libvirglrenderer.1.dylib" \
+    "$project_dir/build/runtime/epoxy-angle/lib/libepoxy.0.dylib" \
+    "$moltenvk_dir/libMoltenVK.dylib" \
+    "$project_dir/build/runtime/dxmt/lib/libdxmt-native.dylib" \
+    "$kosmickrisp_dir/lib/libvulkan_kosmickrisp.dylib" \
+    "$kosmickrisp_dir/lib/libSPIRV-Tools.dylib" \
+    "$kosmickrisp_dir/loader/lib/libvulkan.1.dylib"; do
+    copy_library "$source"
+done
+
+changed=1
+while test "$changed" = 1; do
+    changed=0
+    for inspected in "$macos/Limen" "$macos/limen-vmm" "$macos/virgl_render_server" "$macos/zstd" \
+        "$macos/limen-vmm-cgl" "$macos/virgl_render_server-cgl" "$macos/limen-msc-compile-worker" \
+        "$resources/ext4-tools/bin/e2fsck" "$resources/ext4-tools/bin/e2image" "$resources/ext4-tools/bin/debugfs" "$frameworks"/*.dylib "$frameworks/virgl-cgl"/*.dylib; do
+        test -f "$inspected" || continue
+        dependencies=$(/usr/bin/otool -L "$inspected" | /usr/bin/sed '1d' | /usr/bin/awk '{print $1}')
+        for dependency in $dependencies; do
+            case "$dependency" in
+                /opt/homebrew/opt/glib/lib/libglib-2.0.0.dylib|/opt/homebrew/Cellar/glib/*/lib/libglib-2.0.0.dylib)
+                    # Relink Homebrew's GLib references to the pinned copy.
+                    grep -Fqx "$dependency|@rpath/libglib-2.0.0.dylib" "$aliases" ||
+                        printf '%s|@rpath/libglib-2.0.0.dylib\n' "$dependency" >> "$aliases"
+                    ;;
+                /opt/homebrew/*)
+                    name=$(basename -- "$dependency")
+                    if test ! -e "$frameworks/$name"; then
+                        copy_library "$dependency"
+                        changed=1
+                    fi
+                    ;;
+                /usr/local/*|/Library/*|"$project_dir"/*)
+                    printf '%s\n' "unrelocatable host dependency in $inspected: $dependency" >&2
+                    exit 1
+                    ;;
+            esac
+        done
+    done
+done
+
+find -L "$contents" -type f -print | while IFS= read -r artifact; do
+    /usr/bin/lipo -archs "$artifact" >/dev/null 2>&1 || continue
+    while IFS='|' read -r old new; do
+        test -n "$old" || continue
+        if /usr/bin/otool -L "$artifact" | /usr/bin/awk '{print $1}' | /usr/bin/grep -Fx "$old" >/dev/null 2>&1; then
+            install_name_tool -change "$old" "$new" "$artifact"
+        fi
+    done < "$aliases"
+done
+
+add_rpath() {
+    artifact=$1
+    rpath=$2
+    if ! /usr/bin/otool -l "$artifact" | /usr/bin/awk '
+        /LC_RPATH/ { seen=1; next }
+        seen && /path / { if ($2 == target) found=1; seen=0 }
+        END { exit(found ? 0 : 1) }
+    ' target="$rpath"; then
+        install_name_tool -add_rpath "$rpath" "$artifact"
+    fi
+}
+for artifact in "$macos/Limen" "$macos/limen-vmm" "$macos/virgl_render_server" "$macos/zstd" "$macos/limen-vmm-cgl" "$macos/virgl_render_server-cgl"; do
+    test -f "$artifact" || continue
+    add_rpath "$artifact" '@executable_path/../Frameworks'
+done
+for artifact in "$frameworks"/*.dylib "$frameworks/virgl-cgl"/*.dylib; do
+    test -f "$artifact" || continue
+    add_rpath "$artifact" '@loader_path'
+done
+
+# A checkout/Homebrew rpath would make a seemingly valid bundle depend on its
+# build machine even after every LC_LOAD_DYLIB was relocated. Strip every
+# non-system absolute rpath from every bundled Mach-O, not only the executables:
+# a copied dylib's @rpath dependency participates in dyld's search chain too.
+find -L "$contents" -type f -print | while IFS= read -r artifact; do
+    /usr/bin/lipo -archs "$artifact" >/dev/null 2>&1 || continue
+    /usr/bin/otool -l "$artifact" | /usr/bin/awk '
+        /LC_RPATH/ { seen=1; next }
+        seen && /path / { print $2; seen=0 }
+    ' | while IFS= read -r rpath; do
+        case "$rpath" in
+            @*|/System/*|/usr/lib/*) ;;
+            /*) install_name_tool -delete_rpath "$rpath" "$artifact" ;;
+            *)
+                printf '%s\n' "unsafe relative rpath in $artifact: $rpath" >&2
+                exit 1
+                ;;
+        esac
+    done
+done
+
+# Verify the final load search paths as an explicit self-containment gate. This
+# catches future copied libraries that reintroduce a checkout, Homebrew, or
+# other host-specific search directory without relying on a live lsof audit.
+find -L "$contents" -type f -print | while IFS= read -r artifact; do
+    /usr/bin/lipo -archs "$artifact" >/dev/null 2>&1 || continue
+    /usr/bin/otool -l "$artifact" | /usr/bin/awk '
+        /LC_RPATH/ { seen=1; next }
+        seen && /path / { print $2; seen=0 }
+    ' | while IFS= read -r rpath; do
+        case "$rpath" in
+            @*|/System/*|/usr/lib/*) ;;
+            *)
+                printf '%s\n' "unsafe bundled rpath in $artifact: $rpath" >&2
+                exit 1
+                ;;
+        esac
+    done
+done
+
+# converter distribution policy requires byte-for-byte preservation, including Apple's existing
+# signature and load commands. Copy only after all install_name_tool passes.
+# msc_bundle.py accepts only the pinned file and ships its licence/notices.
+if test "$bundle_msc" = 1; then
+    python3 "$project_dir/tools/msc_bundle.py" stage-app \
+        --driver "$kosmickrisp_dir" --app "$bundle" >/dev/null
+fi
+phase "collecting notices"
+set -- python3 -B "$project_dir/tools/third_party_notices.py" \
+    --project "$project_dir" --output "$resources/third-party/notices"
+case "${LIMEN_ALLOW_INCOMPLETE_NOTICES:-0}" in
+    0) ;;
+    1)
+        test "$release_build" != 1 || {
+            echo 'Release builds require complete notices' >&2; exit 2;
+        }
+        case "$destination" in "$project_dir"/build/results/*) ;; *)
+            echo 'Incomplete notices require an isolated results bundle' >&2; exit 2 ;;
+        esac
+        set -- "$@" --allow-incomplete
+        ;;
+    *) echo 'LIMEN_ALLOW_INCOMPLETE_NOTICES must be 0 or 1' >&2; exit 2 ;;
+esac
+"$@" host --bundle "$bundle" \
+    --source-cache "${LIMEN_NOTICE_SOURCE_CACHE:-$project_dir/build/results/third-party-notice-sources}" \
+    --fetch-homebrew-sources
+for record in "$resources/config/host-graphics-provenance.json" "$resources/config/guest-graphics-provenance.json" "$resources/ext4-tools/provenance.json"; do
+    python3 "$project_dir/tools/public_material.py" provenance "$record" "$record"
+done
+# The macOS linker can retain absolute object-file paths in debug information
+# even when compiler source paths are remapped. Keep function symbols; remove
+# debug information before scanning or signing. Apple's pinned converter stays
+# byte-for-byte unchanged, including its own signature.
+find "$contents" -type f -print | while IFS= read -r artifact; do
+    /usr/bin/lipo -archs "$artifact" >/dev/null 2>&1 || continue
+    if test "$bundle_msc" = 1 && test "$artifact" = "$frameworks/libmetalirconverter.dylib"; then
+        continue
+    fi
+    # Source bottles/frameworks may be read-only. Change only their real
+    # staged copies, never a symlink target outside the bundle.
+    chmod u+w "$artifact"
+    /usr/bin/strip -S "$artifact"
+done
+phase "host audit"
+cargo run --locked --release -p limen-cli -- host audit "$contents"
+sign_artifact() {
+    artifact=$1
+    shift
+    if test "$identity" = -; then
+        codesign --force --sign "$identity" "$@" "$artifact" >/dev/null
+    else
+        # Developer ID distribution requires the hardened runtime. codesign
+        # supplies a secure timestamp by default for Developer ID identities.
+        codesign --force --options runtime --timestamp --sign "$identity" "$@" "$artifact" >/dev/null
+    fi
+}
+find -L "$contents" -type f -print | while IFS= read -r artifact; do
+    /usr/bin/lipo -archs "$artifact" >/dev/null 2>&1 || continue
+    if test "$bundle_msc" = 1 && test "$artifact" = "$frameworks/libmetalirconverter.dylib"; then
+        # Revalidate the exact file before skipping our own signing identity.
+        python3 "$project_dir/tools/msc_bundle.py" verify-library "$artifact" >/dev/null
+        continue
+    fi
+    if test "$artifact" = "$macos/limen-vmm" || test "$artifact" = "$macos/limen-vmm-cgl"; then
+        sign_artifact "$artifact" --entitlements "$project_dir/config/limen-vmm.entitlements"
+    else
+        sign_artifact "$artifact"
+    fi
+done
+# Seal framework bundles after their versioned binaries, then the XPC and app.
+find "$frameworks" -type d -name '*.framework' -print | sort -r | while IFS= read -r framework; do
+    sign_artifact "$framework"
+done
+sign_artifact "$vmm_service_bundle"
+sign_artifact "$bundle"
+phase "verifying signatures"
+codesign --verify --deep --strict --verbose=2 "$bundle"
+if test "$identity" != -; then
+    python3 "$project_dir/tools/macos_distribution.py" audit "$bundle"
+fi
+if test "$bundle_msc" = 1; then
+    # Outer signing must leave Apple's bytes and signature unchanged.
+    python3 "$project_dir/tools/msc_bundle.py" verify --layout app --root "$bundle" >/dev/null
+fi
+phase "bundle release gate"
+python3 "$project_dir/tools/runtime_release_gate.py" bundle "$bundle" >/dev/null
+phase "bundle complete"
+mv "$bundle" "$destination"
+trap - EXIT HUP INT TERM
+rm -rf "$temporary" "$graphics_records"
+printf '%s\n' "created native ARM64 app bundle (converter distribution policy converter exception if enabled): $destination"

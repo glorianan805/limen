@@ -1,0 +1,160 @@
+Vertex shader inputs without a vertex attribute read zero instead of failing the pipeline.
+
+From fxgl/steamac 6ef3992, Apache-2.0, author line "steamac <steamac@localhost>":
+https://github.com/fxgl/steamac/blob/6ef3992d869e41291bb2841bef2e71ae318d2a02/host/moltenvk/patches/spirv-cross/0034-MSL-Vertex-inputs-without-a-vertex-attribute-read-ze.patch (2026-10-12)
+https://github.com/fxgl/steamac/blob/6ef3992d869e41291bb2841bef2e71ae318d2a02/host/moltenvk/patches/moltenvk/0036-Zero-vertex-shader-inputs-that-have-no-vertex-attrib.patch (2026-10-12)
+Original authorship is unverified; preserve the upstream source attribution.
+Rebased onto Limen UTM ef1c5461 + SPIRV-Cross 939b40b3 + patches 0000-0038. MoltenVK part re-ported by hand: new option serialized, cereal
+padding recomputed for our struct layout (Options 5->8, conversion options 23->30,
+configuration 103->110; verified by MoltenVK's runtime archive-size check) and Limen's cache
+archive marker bumped 4c4d0002 -> 4c4d0003 because this series changes serialized options and
+generated MSL. Repro: steamac repro/vertex_input.c missing_attribute.
+Upstream checked 2026-10-18: KhronosGroup/MoltenVK 5189f8de, KhronosGroup/SPIRV-Cross 300681bb,
+utmapp/MoltenVK geometry-shaders 0790efd5, utmapp/SPIRV-Cross geometry-shaders 939b40b3. No upstream fix found.
+Assisted-by: LLM
+
+diff --git a/External/SPIRV-Cross/spirv_msl.cpp b/External/SPIRV-Cross/spirv_msl.cpp
+index 8eb04a3..b24e983 100644
+--- a/External/SPIRV-Cross/spirv_msl.cpp
++++ b/External/SPIRV-Cross/spirv_msl.cpp
+@@ -2652,6 +2652,8 @@ string CompilerMSL::compile()
+ 	}
+ 	sync_entry_point_aliases_and_names();
+ 
++	zero_missing_vertex_attributes();
++
+ 	build_function_control_flow_graphs_and_analyze();
+ 	update_active_builtins();
+ 	analyze_image_and_sampler_usage();
+@@ -2923,6 +2925,48 @@ void CompilerMSL::preprocess_op_codes()
+ 	}
+ }
+ 
++// Vertex inputs at locations without an msl_shader_input (no vertex attribute, see
++// Options::zero_missing_vertex_attributes) become zero-initialized Private variables: add_interface_block()
++// leaves them out of stage_in and localize_global_variables() declares them in the entry point.
++void CompilerMSL::zero_missing_vertex_attributes()
++{
++	if (!msl_options.zero_missing_vertex_attributes || get_execution_model() != ExecutionModelVertex ||
++	    msl_options.vertex_for_tessellation || msl_options.for_mesh_pipeline)
++		return;
++
++	SmallVector<uint32_t> missing;
++	ir.for_each_typed_id<SPIRVariable>([&](uint32_t var_id, SPIRVariable &var) {
++		if (var.storage != StorageClassInput || has_decoration(var_id, DecorationBuiltIn) ||
++		    !has_decoration(var_id, DecorationLocation))
++			return;
++		// Inputs that take several locations (matrices, arrays) are kept when any of them has an attribute.
++		uint32_t location = get_decoration(var_id, DecorationLocation);
++		uint32_t count = type_to_location_count(get_variable_data_type(var));
++		for (auto &input : inputs_by_location)
++			if (input.first.location >= location && input.first.location < location + count)
++				return;
++		missing.push_back(var_id);
++	});
++
++	for (uint32_t var_id : missing)
++	{
++		// New ids (also those of a null array's or struct's elements) may reallocate the id table: the variable is
++		// looked up after allocating them.
++		uint32_t ptr_type_id = ir.increase_bound_by(2);
++		uint32_t null_id = ptr_type_id + 1;
++		SPIRType ptr_type = get<SPIRType>(get<SPIRVariable>(var_id).basetype);
++		ptr_type.storage = StorageClassPrivate;
++		set<SPIRType>(ptr_type_id, ptr_type);
++		ir.make_constant_null(null_id, ptr_type.parent_type, false);
++		auto &var = get<SPIRVariable>(var_id);
++		var.basetype = ptr_type_id;
++		var.storage = StorageClassPrivate;
++		var.initializer = null_id;
++		// Only Private, Workgroup and Output variables were collected as global variables when parsing.
++		global_variables.push_back(var_id);
++	}
++}
++
+ // Move the Private and Workgroup global variables to the entry function.
+ // Non-constant variables cannot have global scope in Metal.
+ void CompilerMSL::localize_global_variables()
+diff --git a/External/SPIRV-Cross/spirv_msl.hpp b/External/SPIRV-Cross/spirv_msl.hpp
+index 5f31424..55897ee 100644
+--- a/External/SPIRV-Cross/spirv_msl.hpp
++++ b/External/SPIRV-Cross/spirv_msl.hpp
+@@ -550,6 +550,12 @@ public:
+ 		// functions, and geometry shaders as [[mesh]].
+ 		bool for_mesh_pipeline = false;
+ 
++		// Vertex shaders of plain vertex pipelines (neither vertex_for_tessellation nor for_mesh_pipeline): inputs at
++		// locations without an msl_shader_input (no vertex attribute) read zeros. Metal fails a render pipeline whose
++		// vertex function reads an attribute missing from the vertex descriptor, while Vulkan only leaves the values
++		// read undefined; such inputs become zero-initialized local variables instead of stage_in members.
++		bool zero_missing_vertex_attributes = false;
++
+ 		enum class PrimitiveTopology
+ 		{
+ 			Triangles, TriangleStrip, Lines, LineStrip, Points,
+@@ -1062,6 +1068,7 @@ protected:
+ 	bool is_mesh_shader() const;
+ 
+ 	void preprocess_op_codes();
++	void zero_missing_vertex_attributes();
+ 	void localize_global_variables();
+ 	void extract_global_variables_from_functions();
+ 	void mark_packable_structs();
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+index 22db881..13f62c3 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -3301,7 +3301,7 @@ void MVKPhysicalDevice::initPipelineCacheUUID() {
+ 	uuidComponentOffset += sizeof(mtlFeatures);
+ 
+ 	// Limen archive schema: reject caches missing fork/depth-clip options.
+-	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d0002);
++	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(0x4c4d0003);
+ }
+ 
+ // Combine OS major (8 bits), OS minor (8 bits), Mac GPU family (8 bits), and
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index 497a4b9..9ace163 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -1726,6 +1726,11 @@ bool MVKGraphicsPipeline::addVertexShaderToPipeline(MTLRenderPipelineDescriptor*
+ 	setEmulatedReversedDepthViewportConfig(shaderConfig, implicit, getPhysicalDevice()->shouldEmulateReversedDepthViewport());
+ 	setDepthClipConfig(shaderConfig, implicit, _isRasterizing && isPossibleBothDepthClipClamp(_dynamicStateFlags, _staticStateData, false));
+ 	addVertexInputToShaderConversionConfig(shaderConfig, pCreateInfo);
++	// Metal fails a render pipeline whose vertex function reads an attribute missing from the vertex descriptor
++	// ("Vertex attribute in_var_NORMAL(1) is missing from the vertex descriptor"), while Vulkan only leaves the
++	// values read undefined: SPIRV-Cross makes inputs without an attribute read zeros. It ignores this option for
++	// tessellation and mesh (geometry emulation) vertex stages.
++	shaderConfig.options.mslOptions.zero_missing_vertex_attributes = true;
+ 
+ 	MVKMTLFunction func = getMTLFunction(shaderConfig, pVertexSS, pVertexFB, _vertexModule, "Vertex");
+ 	id<MTLFunction> mtlFunc = func.getMTLFunction();
+@@ -3387,6 +3392,7 @@ namespace SPIRV_CROSS_NAMESPACE {
+ 				opt.robust_buffer_access2,
+ 				opt.robust_image_access2,
+ 				opt.for_mesh_pipeline,
++				opt.zero_missing_vertex_attributes,
+ 				opt.input_primitive_type);
+ 	}
+ 
+@@ -3693,17 +3699,17 @@ static size_t mvkValidateCerealArchiveSize(size_t padByteCnt = 0) {
+ 
+ void mvkValidateCeralArchiveDefinitions() {
+ 	[[maybe_unused]] size_t missingBytes = 0;
+-	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::CompilerMSL::Options>(5);
++	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::CompilerMSL::Options>(8);
+ 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLShaderInterfaceVariable>(3);
+ 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLResourceBinding>();
+ 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLConstexprSampler>();
+ 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVWorkgroupSizeDimension>(3);
+ 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVEntryPoint>(20);						// Contains string
+-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionOptions>(23);			// Contains string
++	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionOptions>(30);			// Contains string
+ 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLShaderInterfaceVariable>(6);
+ 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLResourceBinding>(2);
+ 	missingBytes += mvkValidateCerealArchiveSize<mvk::DescriptorBinding>();
+-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(103);	// Contains collection
++	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(110);	// Contains collection
+ 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionResultInfo>(38);		// Contains collection
+ 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLSpecializationMacroInfo>(22);			// Contains string
+ 	missingBytes += mvkValidateCerealArchiveSize<MVKShaderModuleKey>();

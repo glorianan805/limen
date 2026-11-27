@@ -1,0 +1,35 @@
+#!/bin/sh
+# Diagnostic 24.1.6 only; exported into this task, never into a runtime.
+set -eu
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+base="$project_dir/build/results/freeze-20261015"
+archive="$base/source/xwayland-24.1.6.tar.xz"
+builder=sha256:c68b55b99f147d5102fbc5fd68d7515e44d0bf6f5c91893658e2033afaed0130
+mkdir -p "$base/source" "$base/xwayland"
+if test ! -f "$archive"; then
+    curl --fail --location --silent --show-error \
+        https://www.x.org/releases/individual/xserver/xwayland-24.1.6.tar.xz --output "$archive"
+fi
+printf '%s  %s\n' 737e612ca36bbdf415a911644eb7592cf9389846847b47fa46dc705bd754d2d7 "$archive" | shasum -a 256 -c -
+# This frozen labwc builder already contains the matching Wayland/DRM headers
+# and snapshot Debian source list. Record every installed build dependency.
+docker run --rm --platform linux/arm64 --cpus 2 --memory 3g \
+    --volume "$base/source:/source:ro" --volume "$project_dir/tools:/patches:ro" \
+    --volume "$base/xwayland:/out" "$builder" /bin/sh -c '
+    set -eu
+    apt-get update > /out/apt.log 2>&1
+    apt-get build-dep -y --no-install-recommends xwayland >> /out/apt.log 2>&1
+    tar -xJf /source/xwayland-24.1.6.tar.xz -C /tmp
+    cd /tmp/xwayland-24.1.6
+    patch --fuzz=0 -p1 < /patches/xwayland-frame-trace.patch
+    meson setup build --buildtype=release -Dxvfb=false -Dxwayland_ei=false -Dlibdecor=false -Ddocs=false
+    meson compile -C build -j 2
+    cp build/hw/xwayland/Xwayland /out/Xwayland
+    dpkg-query -W > /out/builder-packages.lock
+    ldd /out/Xwayland > /out/dependencies.txt
+    '
+{
+    printf 'builder=%s\nxwayland_version=24.1.6\ndiagnostic_only=1\n' "$builder"
+    shasum -a 256 "$archive" "$project_dir/tools/xwayland-frame-trace.patch" \
+        "$base/xwayland/Xwayland" "$base/xwayland/builder-packages.lock"
+} > "$base/xwayland/build.lock"
