@@ -962,9 +962,14 @@ impl SettingsModel {
             .clone()
             .or_else(|| (!(1024..=maximum).contains(&saved)).then(|| saved.to_string()));
         let mut values: Vec<_> = (1024..=maximum).step_by(1024).collect();
-        if maximum >= 1024 && !values.contains(&maximum) {
-            values.push(maximum);
+        // The Mac's own default is off the whole-GB grid on small Macs (3.5 GB
+        // on 8 GB), so offer it and the largest size explicitly.
+        for extra in [maximum, self.host.default_memory_mib()] {
+            if (1024..=maximum).contains(&extra) && !values.contains(&extra) {
+                values.push(extra);
+            }
         }
+        values.sort_unstable();
         let (mut labels, values, selected) = choices(values, saved, raw.as_deref());
         for (label, mib) in labels.iter_mut().zip(&values) {
             *label = crate::storage_capacity::memory_label(*mib);
@@ -2330,6 +2335,26 @@ mod tests {
             TEST_HOST,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn an_8_gb_mac_can_always_choose_its_default_memory() {
+        let directory = tempdir().unwrap();
+        let mut model = SettingsModel::open_with_host(
+            directory.path().to_owned(),
+            &default_catalogue_path().unwrap(),
+            HostResources {
+                cores: 8,
+                memory_mib: 8192,
+                gpu_working_set_mib: 5461,
+            },
+        )
+        .unwrap();
+        assert_eq!(model.preferences().vm.memory_mib, 3584);
+        model.preferences.vm.memory_mib = 1024;
+        let (labels, values, _) = model.memory_choices();
+        assert_eq!(values, [1024, 2048, 3072, 3584, 4096]);
+        assert_eq!(labels[3], "3.5 GB");
     }
 
     #[test]
