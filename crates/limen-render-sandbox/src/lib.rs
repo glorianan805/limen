@@ -590,7 +590,10 @@ mod tests {
         environment.insert("DYLD_LIBRARY_PATH".into(), frameworks.clone().into());
         environment.insert("VIRGL_VULKAN_LIBRARY_MOLTENVK".into(), moltenvk.into());
         environment.insert("HOME".into(), home.clone().into());
-        environment.insert("UNRELATED_PATH".into(), concat!("/Us", "ers/someone/Documents").into());
+        environment.insert(
+            "UNRELATED_PATH".into(),
+            concat!("/Us", "ers/someone/Documents").into(),
+        );
         let host = Host {
             darwin_user_cache: Some(fixture.root.join("var/C")),
         };
