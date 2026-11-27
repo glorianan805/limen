@@ -3043,7 +3043,9 @@ while True:
             })
             .stderr(Stdio::piped());
         let mut child = command.spawn().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        // A loaded CI runner can take seconds to start Python; this only waits
+        // for readiness and times nothing.
+        let deadline = Instant::now() + Duration::from_secs(30);
         while !ready.exists() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }

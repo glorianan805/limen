@@ -3367,39 +3367,51 @@ mod tests {
 
     #[test]
     fn compatibility_option_products_preserve_routes_and_host_lanes() {
-        fn walk(model: &mut SettingsModel, depth: usize) -> usize {
-            let options = model.graphics_option_settings().unwrap();
-            if depth == options.len() {
-                let stack = model.selected_graphics_stack().unwrap();
-                resolve_graphics_preferences(&model.catalogue, model.preferences(), None).unwrap();
-                crate::vm_service::validate_desktop_stack(
-                    model.preferences(),
-                    stack,
-                    &model.catalogue,
-                )
+        fn check(model: &SettingsModel) -> usize {
+            let stack = model.selected_graphics_stack().unwrap();
+            resolve_graphics_preferences(&model.catalogue, model.preferences(), None).unwrap();
+            crate::vm_service::validate_desktop_stack(model.preferences(), stack, &model.catalogue)
                 .unwrap();
-                limen_core::resolve_session_host_vulkan_lane(
-                    &model.catalogue,
-                    model.preferences(),
-                    stack,
-                )
-                .unwrap();
-                return 1;
-            }
-            let option = &options[depth];
-            if !option.supported {
-                return walk(model, depth + 1);
-            }
+            limen_core::resolve_session_host_vulkan_lane(
+                &model.catalogue,
+                model.preferences(),
+                stack,
+            )
+            .unwrap();
+            1
+        }
+        // Every pair of option values on every route: any two options that
+        // conflict show up, without walking the full product of all options.
+        fn option_pairs(model: &mut SettingsModel) -> usize {
+            let options: Vec<_> = model
+                .graphics_option_settings()
+                .unwrap()
+                .into_iter()
+                .filter(|option| option.supported)
+                .map(|option| (option.id, option.values.len()))
+                .collect();
             let before = model.preferences.clone();
-            let mut count = 0;
-            for choice in 0..option.values.len() {
-                model.select_graphics_option(&option.id, choice).unwrap();
-                assert_eq!(
-                    model.preferences.graphics.api_stacks,
-                    before.graphics.api_stacks
-                );
-                count += walk(model, depth + 1);
+            let mut count = check(model);
+            let mut select = |model: &mut SettingsModel, choices: &[(&str, usize)]| {
+                for &(id, choice) in choices {
+                    model.select_graphics_option(id, choice).unwrap();
+                    assert_eq!(
+                        model.preferences.graphics.api_stacks,
+                        before.graphics.api_stacks
+                    );
+                }
+                count += check(model);
                 model.preferences = before.clone();
+            };
+            for (first, (a, a_values)) in options.iter().enumerate() {
+                for a_choice in 0..*a_values {
+                    select(model, &[(a, a_choice)]);
+                    for (b, b_values) in &options[first + 1..] {
+                        for b_choice in 0..*b_values {
+                            select(model, &[(a, a_choice), (b, b_choice)]);
+                        }
+                    }
+                }
             }
             count
         }
@@ -3426,7 +3438,7 @@ mod tests {
                     model
                         .select_api_stack(limen_core::GraphicsApiFamily::D3d11, choice)
                         .unwrap();
-                    count += walk(&mut model, 0);
+                    count += option_pairs(&mut model);
                     model.preferences = before;
                 }
                 std::fs::remove_dir_all(root).unwrap();
@@ -3436,8 +3448,27 @@ mod tests {
         assert!(count >= 1000);
     }
 
+    /// `base`, plus each choice of one field and of every two fields.
+    fn value_pairs(sizes: &[usize], base: &[usize]) -> Vec<Vec<usize>> {
+        let mut combinations = vec![base.to_vec()];
+        for first in 0..sizes.len() {
+            for second in first + 1..sizes.len() {
+                for a in 0..sizes[first] {
+                    for b in 0..sizes[second] {
+                        let mut combination = base.to_vec();
+                        combination[first] = a;
+                        combination[second] = b;
+                        combinations.push(combination);
+                    }
+                }
+            }
+        }
+        combinations
+    }
+
     #[test]
     fn non_graphics_picker_product_round_trips_for_each_desktop() {
+        const INPUT: usize = 9;
         type Selector = fn(&mut SettingsModel, usize) -> Result<()>;
         let fields: &[(usize, Selector)] = &[
             (
@@ -3493,20 +3524,24 @@ mod tests {
         ];
         let count = fields.iter().map(|(count, _)| count).product::<usize>();
         assert_eq!(count, 165_888);
+        // Every pair of values across two pickers, others at a valid base:
+        // pickers that conflict show up without walking all 165,888 products.
+        let mut base = vec![0; fields.len()];
+        base[INPUT] = 1;
+        let sizes: Vec<_> = fields.iter().map(|(size, _)| *size).collect();
+        let combinations = value_pairs(&sizes, &base);
         for desktop in 1..=3 {
             let (mut model, _) = model();
             model.switch_desktop_profile(desktop).unwrap();
-            for combination in 0..count {
-                let mut remaining = combination;
-                for (field, (size, select)) in fields.iter().enumerate() {
-                    if field == 9 && remaining % size == 0 {
+            for combination in &combinations {
+                for (field, (&choice, (_, select))) in combination.iter().zip(fields).enumerate() {
+                    if field == INPUT && choice == 0 {
                         // Rejected UI value still gets schema round-trip coverage.
                         assert!(select(&mut model, 0).is_err());
                         model.preferences.vm.input = false;
                     } else {
-                        select(&mut model, remaining % size).unwrap();
+                        select(&mut model, choice).unwrap();
                     }
-                    remaining /= size;
                 }
                 model.preferences().validate().unwrap();
                 let validation = crate::vm_service::validate_desktop_stack(

@@ -26,7 +26,7 @@ const BASE_CHIP_MAX_CORES: usize = 10;
 impl HostResources {
     /// Physical inventory, never current free RAM or a performance recommendation.
     /// Inventory failures are errors; no guessed host capacity is substituted.
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(test)))]
     pub fn detect() -> Result<Self> {
         let info = objc2_foundation::NSProcessInfo::processInfo();
         let memory_mib = info.physicalMemory() / (1024 * 1024);
@@ -49,7 +49,7 @@ impl HostResources {
         Ok(host)
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(target_os = "macos"), not(test)))]
     pub fn detect() -> Result<Self> {
         use anyhow::Context;
         let memory = std::fs::read_to_string("/proc/meminfo")?;
@@ -67,6 +67,21 @@ impl HostResources {
             cores: std::thread::available_parallelism()?.get(),
             memory_mib: kib / 1024,
             gpu_working_set_mib: kib / 1024 * 2 / 3,
+        })
+    }
+
+    /// Unit tests see one fixed Mac, not the machine running them, so a small
+    /// CI runner and a large workstation check the same choices.
+    #[cfg(test)]
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "same signature as the real inventory"
+    )]
+    pub fn detect() -> Result<Self> {
+        Ok(Self {
+            cores: 16,
+            memory_mib: 65_536,
+            gpu_working_set_mib: 49_152,
         })
     }
 

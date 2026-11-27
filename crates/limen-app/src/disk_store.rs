@@ -1256,14 +1256,17 @@ mod tests {
             .unwrap()
             .set_len(1024 * 1024)
             .unwrap();
-        grow_disk(&path, 1024).unwrap();
-        assert_eq!(fs::metadata(&path).unwrap().len(), 1024_u64.pow(4));
-        // But never beyond the drive that holds it.
+        // Up to the size of the drive that holds it, whatever is free.
         let largest = crate::storage_capacity::largest_disk_gib(&path).unwrap();
+        let size = largest.min(limen_core::MAX_DISK_GIB);
+        grow_disk(&path, size).unwrap();
+        let bytes = u64::from(size) * 1024_u64.pow(3);
+        assert_eq!(fs::metadata(&path).unwrap().len(), bytes);
+        // But never beyond it.
         if largest < limen_core::MAX_DISK_GIB {
             let message = grow_disk(&path, largest + 1).unwrap_err().to_string();
             assert!(message.contains("size of your Mac’s drive"), "{message}");
-            assert_eq!(fs::metadata(&path).unwrap().len(), 1024_u64.pow(4));
+            assert_eq!(fs::metadata(&path).unwrap().len(), bytes);
         }
     }
 
